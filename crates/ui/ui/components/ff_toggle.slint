@@ -11,12 +11,17 @@ export component FFToggle inherits Rectangle {
     in property <string> name: "";
     // Sits on a tint as light as its own off track: draws the base surface.
     in property <bool> recessed: false;
+    // Draws a 1 px `border-strong` edge on the off track and a `text-muted` knob
+    // while off, so the knob reads against the recessed track.
+    in property <bool> outlined: false;
     callback toggled();
 
     width: 36px;
     height: 20px;
     border-radius: root.height / 2;
     background: root.on ? Theme.accent-default : root.recessed ? Theme.surface-base : Theme.surface-overlay;
+    border-width: root.outlined && !root.on ? 1px : 0px;
+    border-color: Theme.border-strong;
     opacity: root.disabled ? 0.5 : 1.0;
 
     knob := Rectangle {
@@ -25,7 +30,7 @@ export component FFToggle inherits Rectangle {
         y: 2px;
         x: root.on ? parent.width - self.width - 2px : 2px;
         border-radius: self.height / 2;
-        background: Theme.text-on-accent;
+        background: root.outlined && !root.on ? Theme.text-muted : Theme.text-on-accent;
         animate x { duration: Theme.motion-fast; easing: ease-out; }
     }
 

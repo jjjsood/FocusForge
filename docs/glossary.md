@@ -64,7 +64,7 @@ files and develops them once into the camera's own linear colour, using each
 file's recorded white balance. The developed frames, the fused result and a
 RAW project's saved composite stay unclipped, so highlights above white
 survive until the result is exported. One stack is always one kind of file.
-See: [Camera RAW, JPEG and compressed TIFF](guide/first-stack.md#camera-raw-jpeg-and-compressed-tiff)
+See: [Camera RAW, JPEG and compressed TIFF](guide/open-and-fuse.md#camera-raw-jpeg-and-compressed-tiff)
 and [Choose a file format](stacking/shooting-practice.md#choose-a-file-format).
 
 ## Checkpoint
@@ -111,12 +111,13 @@ See: [What depth of field is](stacking/depth-of-field.md#what-depth-of-field-is)
 
 ## Developing
 
-The first stage of a fuse of camera RAW frames: each frame is converted once
-from the camera's recorded data to linear colour, and the later stages work
-on that. The bottom bar reads **Developing** with the number of frames done.
-TIFF and JPEG frames need no developing, so their fuse starts at
-**Preparing**.
-See: [Fuse the stack](guide/first-stack.md#fuse-the-stack).
+The first stage of a fuse of a camera RAW, JPEG, 8-bit TIFF, or compressed or
+tiled TIFF stack: each frame is read once, and the later stages work on that
+copy. Camera RAW frames are converted here from the camera's recorded data to
+linear colour. The bottom bar reads **Developing** with the number of frames
+done. A stack of only uncompressed 16-bit TIFF frames, in strips and without a
+rotation tag, skips this stage.
+See: [What the bottom bar shows during a fuse](guide/open-and-fuse.md#what-the-bottom-bar-shows-during-a-fuse).
 
 ## Details
 
@@ -181,7 +182,7 @@ See: [What makes it deep or shallow](stacking/depth-of-field.md#what-makes-it-de
 The extension of a FocusForge [project](#project) file. One `.ffp` file holds
 the list of source frames and every [checkpoint](#checkpoint); it does not
 contain the frames themselves.
-See: [What you need](guide/first-stack.md#what-you-need) and
+See: [Which frames FocusForge reads](guide/open-and-fuse.md#which-frames-focusforge-reads) and
 [Checkpoints and saving](guide/history.md).
 
 ## Focus breathing
@@ -219,7 +220,7 @@ See: [What focus stacking does](stacking/depth-of-field.md#what-focus-stacking-d
 
 One photograph of a [stack](#stack). The frames of one stack sit in one
 folder and are read in file-name order.
-See: [What you need](guide/first-stack.md#what-you-need).
+See: [Which frames FocusForge reads](guide/open-and-fuse.md#which-frames-focusforge-reads).
 
 ## Fuse
 
@@ -247,7 +248,7 @@ See: [Use the graphics card](guide/settings-window.md#use-the-graphics-card).
 How FocusForge splits a folder into stacks: by subfolder, and within a
 folder by a gap of more than a minute in the frames' capture times. The
 window asks before it opens a folder as several projects.
-See: [A folder with several stacks](guide/first-stack.md#a-folder-with-several-stacks).
+See: [A folder with several stacks](guide/open-and-fuse.md#a-folder-with-several-stacks).
 
 ## Halo
 
@@ -291,8 +292,8 @@ See: [Step and overlap](stacking/shooting-practice.md#step-and-overlap).
 ## Pane
 
 One of the two image areas of the window: **Frame** on the left, showing one
-source frame, and **Composite** on the right, showing the result. Either can
-move into a window of its own.
+source frame or an earlier result, and **Composite** on the right, showing the
+result. Either can move into a window of its own.
 See: [The two panes](guide/gui.md#the-two-panes).
 
 ## Project
@@ -300,7 +301,7 @@ See: [The two panes](guide/gui.md#the-two-panes).
 One stack with everything you did to it: its frames, settings and
 [checkpoints](#checkpoint). Each open project has its own [tab](#tab);
 saved, it is one [`.ffp`](#ffp) file.
-See: [What you need](guide/first-stack.md#what-you-need) and
+See: [Which frames FocusForge reads](guide/open-and-fuse.md#which-frames-focusforge-reads) and
 [Projects, notifications and quitting](guide/batch-runs.md).
 
 ## Projects overview
@@ -329,13 +330,13 @@ One of the original frames a project was made from. In the editor, it is the
 frame you choose to paint from. A project recognises its source frames by
 their location and a fingerprint of their content.
 See: [Choose the frame to paint from](guide/retouch.md#choose-the-frame-to-paint-from)
-and [Damaged or moved projects](guide/first-stack.md#damaged-or-moved-projects).
+and [Damaged or moved projects](guide/open-and-fuse.md#damaged-or-moved-projects).
 
 ## Stack
 
 The series of frames of one subject, each focused a little deeper than the
 last. In FocusForge one stack becomes one [project](#project).
-See: [What you need](guide/first-stack.md#what-you-need) and
+See: [Which frames FocusForge reads](guide/open-and-fuse.md#which-frames-focusforge-reads) and
 [Shooting a stack](stacking/shooting-practice.md).
 
 ## Step
@@ -367,7 +368,7 @@ An image file format FocusForge stacks besides camera RAW and JPEG: 8-bit or
 TIFF, BigTIFF and TIFF compressed with JPEG are not read. Uncompressed 16-bit
 TIFFs open fastest.
 See: [Choose a file format](stacking/shooting-practice.md#choose-a-file-format)
-and [Camera RAW, JPEG and compressed TIFF](guide/first-stack.md#camera-raw-jpeg-and-compressed-tiff).
+and [Camera RAW, JPEG and compressed TIFF](guide/open-and-fuse.md#camera-raw-jpeg-and-compressed-tiff).
 
 ## Z-Map
 

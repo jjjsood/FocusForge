@@ -3,10 +3,10 @@
 //! [`StatusSink`]: the `--status <path>` NDJSON stream -- one record per
 //! stack, appended and flushed as it happens.
 //!
-//! Three streams, three owners, never mixed: `--json`'s document owns
-//! stdout, progress output owns stderr, and this file owns the status
-//! records. A script driving many invocations branches on these records
-//! instead of parsing progress text.
+//! Four streams, four owners, never mixed: `--json`'s document owns
+//! stdout, progress text owns stderr, `--progress-file` owns the progress
+//! records, and this file owns the status records. A script driving many
+//! invocations branches on these records instead of parsing progress text.
 //!
 //! Every terminal path writes exactly one record: [`StatusSink::fail`]
 //! records, then refuses like [`crate::fail`], and [`StatusSink`]'s [`Drop`]

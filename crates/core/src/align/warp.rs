@@ -67,10 +67,18 @@
 //! frame edge; those tap *indices* are clamped to the edge exactly as
 //! `crate::fuse::pyramid` clamps its reduce/expand taps, and the pixel
 //! stays covered.
+//!
+//! An affine map whose unclamped footprint lies inside the source window skips
+//! the divide (`w == 1.0`), centre test, clamps and window check: its `f64`
+//! rounding is monotone per axis, so none can fire and no bit changes. A
+//! warped read ([`warp_tile_samples_into`]) allocates its source buffer and,
+//! only when a pixel is uncovered, the mask; it warps straight into `out`.
+
+use std::num::NonZeroU32;
 
 use crate::algorithm::{AlgorithmError, TileReader};
 use crate::align::error::AlignError;
-use crate::align::transform::Transform;
+use crate::align::transform::{SourceFootprint, Transform};
 use crate::tile::{Rect, Sample, Tile};
 
 /// The four Catmull-Rom (`a = -0.5`) weights for fractional offset `t`
@@ -171,59 +179,130 @@ pub fn warp_samples_into<S: Sample>(
         });
     }
 
-    let (frame_w, frame_h) = frame;
-    let src_stride = src_rect.width as usize * spp;
-
-    // Reads one sample of channel `c` at absolute frame coordinates
-    // `(col, row)`, which must already be edge-clamped into `0..frame_w` /
-    // `0..frame_h` and verified inside `src.rect`.
-    let sample = |col: i64, row: i64, c: usize| -> f32 {
-        let x = (col as u32 - src_rect.x) as usize;
-        let y = (row as u32 - src_rect.y) as usize;
-        samples[y * src_stride + x * spp + c].widen()
-    };
-
+    let window = SourceWindow::new(samples, src_rect, spp, frame, dst, t);
     for dy in 0..dst.height {
         for dx in 0..dst.width {
             let pixel_idx = dy as usize * dst.width as usize + dx as usize;
-            let ddx = (dst.x + dx) as f64;
-            let ddy = (dst.y + dy) as f64;
+            out_covered[pixel_idx] = window.warp_pixel(
+                frame,
+                t,
+                dst.x + dx,
+                dst.y + dy,
+                &mut out_samples[pixel_idx * spp..(pixel_idx + 1) * spp],
+            )?;
+        }
+    }
 
-            let mapped = t.map_point(ddx, ddy);
+    Ok(())
+}
+
+/// The interleaved samples of `rect`, in absolute frame coordinates.
+struct SourceWindow<'a, S> {
+    samples: &'a [S],
+    rect: Rect,
+    spp: usize,
+    /// Every pixel of the destination rect maps, with a constant `w`, to a
+    /// covered centre whose unclamped 4x4 taps lie inside the frame and `rect`.
+    interior: bool,
+    /// The bottom-right matrix entry is exactly 1, so an interior pixel's `w`
+    /// is 1 and needs no divide.
+    unit_w: bool,
+}
+
+impl<'a, S: Sample> SourceWindow<'a, S> {
+    /// The window over `samples` for warping `dst` of a `frame`-sized frame
+    /// through `t`.
+    fn new(
+        samples: &'a [S],
+        rect: Rect,
+        spp: usize,
+        frame: (u32, u32),
+        dst: Rect,
+        t: &Transform,
+    ) -> Self {
+        // A bottom row `[0, 0, m22]` makes `w` constant, and dividing by a constant
+        // is monotone, so the footprint's corners bound every pixel's centre.
+        let interior = t.m[2][0] == 0.0
+            && t.m[2][1] == 0.0
+            && matches!(
+                t.source_footprint(dst, frame),
+                Ok(SourceFootprint::Covers { read, clamped: false })
+                    if read.x >= rect.x
+                        && read.y >= rect.y
+                        && read.x + read.width <= rect.x + rect.width
+                        && read.y + read.height <= rect.y + rect.height
+            );
+        SourceWindow {
+            samples,
+            rect,
+            spp,
+            interior,
+            unit_w: t.m[2][2] == 1.0,
+        }
+    }
+
+    /// Warps destination pixel `(x, y)` through `t` into `out` (one sample
+    /// per channel) and returns whether its centre is covered. An uncovered
+    /// pixel writes zero samples.
+    fn warp_pixel(
+        &self,
+        frame: (u32, u32),
+        t: &Transform,
+        x: u32,
+        y: u32,
+        out: &mut [S],
+    ) -> Result<bool, AlignError> {
+        let (frame_w, frame_h) = frame;
+        let src_rect = self.rect;
+        let spp = self.spp;
+        let src_stride = src_rect.width as usize * spp;
+
+        // Reads one sample of channel `c` at absolute frame coordinates
+        // `(col, row)`, which must already be edge-clamped into `0..frame_w` /
+        // `0..frame_h` and verified inside `src.rect`.
+        let sample = |col: i64, row: i64, c: usize| -> f32 {
+            let x = (col as u32 - src_rect.x) as usize;
+            let y = (row as u32 - src_rect.y) as usize;
+            self.samples[y * src_stride + x * spp + c].widen()
+        };
+
+        let (sx, sy) = if self.interior && self.unit_w {
+            // `map_point` with `w == 1.0`, whose divide changes no bit.
+            let m = t.m;
+            let (x, y) = (x as f64, y as f64);
+            (
+                m[0][0] * x + m[0][1] * y + m[0][2],
+                m[1][0] * x + m[1][1] * y + m[1][2],
+            )
+        } else if self.interior {
+            t.map_point(x as f64, y as f64)
+                .expect("a constant w admitted at the corners is admitted at every pixel")
+        } else {
+            let mapped = t.map_point(x as f64, y as f64);
             let covered_centre = mapped.is_some_and(|(sx, sy)| {
                 sx >= 0.0 && sx <= (frame_w - 1) as f64 && sy >= 0.0 && sy <= (frame_h - 1) as f64
             });
-
             if !covered_centre {
-                out_covered[pixel_idx] = false;
-                for c in 0..spp {
-                    out_samples[pixel_idx * spp + c] = S::default();
-                }
-                continue;
+                out.fill(S::default());
+                return Ok(false);
             }
+            mapped.expect("covered_centre implies mapped is Some")
+        };
 
-            let (sx, sy) = mapped.expect("covered_centre implies mapped is Some");
-            let ix = sx.floor() as i64;
-            let iy = sy.floor() as i64;
-            let tx = (sx - ix as f64) as f32;
-            let ty = (sy - iy as f64) as f32;
+        let ix = sx.floor() as i64;
+        let iy = sy.floor() as i64;
+        let tx = (sx - ix as f64) as f32;
+        let ty = (sy - iy as f64) as f32;
 
-            let wx = catmull_rom_weights(tx);
-            let wy = catmull_rom_weights(ty);
+        let wx = catmull_rom_weights(tx);
+        let wy = catmull_rom_weights(ty);
 
-            let cols: [i64; 4] = [
-                clamp_tap(ix - 1, frame_w),
-                clamp_tap(ix, frame_w),
-                clamp_tap(ix + 1, frame_w),
-                clamp_tap(ix + 2, frame_w),
-            ];
-            let rows: [i64; 4] = [
-                clamp_tap(iy - 1, frame_h),
-                clamp_tap(iy, frame_h),
-                clamp_tap(iy + 1, frame_h),
-                clamp_tap(iy + 2, frame_h),
-            ];
-
+        let taps = |i: i64| [i - 1, i, i + 1, i + 2];
+        let (cols, rows) = if self.interior {
+            (taps(ix), taps(iy))
+        } else {
+            let cols = taps(ix).map(|v| clamp_tap(v, frame_w));
+            let rows = taps(iy).map(|v| clamp_tap(v, frame_h));
             let needed = Rect {
                 x: cols[0] as u32,
                 y: rows[0] as u32,
@@ -240,26 +319,25 @@ pub fn warp_samples_into<S: Sample>(
                     have: src_rect,
                 });
             }
+            (cols, rows)
+        };
 
-            for c in 0..spp {
-                let mut row_results = [0f32; 4];
-                for (j, &row) in rows.iter().enumerate() {
-                    row_results[j] = wx[0] * sample(cols[0], row, c)
-                        + wx[1] * sample(cols[1], row, c)
-                        + wx[2] * sample(cols[2], row, c)
-                        + wx[3] * sample(cols[3], row, c);
-                }
-                let value = wy[0] * row_results[0]
-                    + wy[1] * row_results[1]
-                    + wy[2] * row_results[2]
-                    + wy[3] * row_results[3];
-                out_samples[pixel_idx * spp + c] = S::narrow(value);
+        for (c, slot) in out.iter_mut().enumerate() {
+            let mut row_results = [0f32; 4];
+            for (j, &row) in rows.iter().enumerate() {
+                row_results[j] = wx[0] * sample(cols[0], row, c)
+                    + wx[1] * sample(cols[1], row, c)
+                    + wx[2] * sample(cols[2], row, c)
+                    + wx[3] * sample(cols[3], row, c);
             }
-            out_covered[pixel_idx] = true;
+            let value = wy[0] * row_results[0]
+                + wy[1] * row_results[1]
+                + wy[2] * row_results[2]
+                + wy[3] * row_results[3];
+            *slot = S::narrow(value);
         }
+        Ok(true)
     }
-
-    Ok(())
 }
 
 /// Convenience over [`warp_from_tile_into`] that allocates its own output.
@@ -327,32 +405,145 @@ pub fn warp_tile_samples<S: Sample>(
 ) -> Result<(Vec<S>, Vec<bool>), AlignError> {
     let pixel_count = dst.width as usize * dst.height as usize;
     let mut samples = vec![S::default(); pixel_count * samples_per_pixel as usize];
-    let mut covered = vec![false; pixel_count];
-    if let crate::align::SourceFootprint::Covers { read, .. } = t.source_footprint(dst, frame)? {
-        let mut source =
-            vec![
-                S::default();
-                read.width as usize * read.height as usize * samples_per_pixel as usize
-            ];
-        S::read_tile(reader, frame_index, read, &mut source).map_err(
-            |source: AlgorithmError| AlignError::Read {
-                frame: frame_index,
-                rect: read,
-                source: Box::new(source),
-            },
-        )?;
-        warp_samples_into(
-            &source,
-            read,
-            samples_per_pixel,
-            frame,
-            dst,
-            t,
-            &mut samples,
-            &mut covered,
-        )?;
-    }
+    let covered = warp_tile_samples_into(
+        reader,
+        frame_index,
+        frame,
+        samples_per_pixel,
+        dst,
+        t,
+        &mut samples,
+    )?
+    .unwrap_or_else(|| vec![true; pixel_count]);
     Ok((samples, covered))
+}
+
+/// [`warp_tile_samples`] writing the samples into `out`
+/// ([`AlignError::BufferSize`] before any read). Returns the coverage mask
+/// only when some pixel is uncovered; an `Outside` footprint zero-fills `out`
+/// and returns an all-uncovered mask without reading.
+#[allow(clippy::too_many_arguments)] // the reader and frame, the target, the transform and the output
+pub fn warp_tile_samples_into<S: Sample>(
+    reader: &dyn TileReader,
+    frame_index: usize,
+    frame: (u32, u32),
+    samples_per_pixel: u32,
+    dst: Rect,
+    t: &Transform,
+    out: &mut [S],
+) -> Result<Option<Vec<bool>>, AlignError> {
+    let spp = samples_per_pixel as usize;
+    let pixel_count = dst.width as usize * dst.height as usize;
+    let expected = pixel_count * spp;
+    if out.len() != expected {
+        return Err(AlignError::BufferSize {
+            expected,
+            got: out.len(),
+        });
+    }
+    let SourceFootprint::Covers { read, .. } = t.source_footprint(dst, frame)? else {
+        out.fill(S::default());
+        return Ok(Some(vec![false; pixel_count]));
+    };
+    let mut source = vec![S::default(); read.width as usize * read.height as usize * spp];
+    read_source(reader, frame_index, read, &mut source)?;
+    let window = SourceWindow::new(&source, read, spp, frame, dst, t);
+    let mut covered: Option<Vec<bool>> = None;
+    for (pixel, px) in out.chunks_exact_mut(spp).enumerate() {
+        let x = dst.x + (pixel % dst.width as usize) as u32;
+        let y = dst.y + (pixel / dst.width as usize) as u32;
+        let hit = window.warp_pixel(frame, t, x, y, px)?;
+        if !hit && covered.is_none() {
+            covered = Some(vec![true; pixel_count]);
+        }
+        if let Some(mask) = &mut covered {
+            mask[pixel] = hit;
+        }
+    }
+    Ok(covered)
+}
+
+/// Sampled rows warped from one source read by [`warp_lattice_samples`].
+const LATTICE_BAND_ROWS: u32 = 16;
+
+/// Warps the `step`-spaced lattice of `rect` through `t` into `out`, one
+/// sample per lattice point and channel, row-major ([`AlignError::BufferSize`]
+/// before any read). Each sample equals the one [`warp_tile_samples`] gives
+/// that point. A band of 16 sampled rows reads its
+/// [`Transform::source_footprint`] once; an `Outside` band reads nothing.
+/// Uncovered points are zero.
+#[allow(clippy::too_many_arguments)] // the reader and frame, the lattice, the transform and the output
+pub fn warp_lattice_samples<S: Sample>(
+    reader: &dyn TileReader,
+    frame_index: usize,
+    frame: (u32, u32),
+    samples_per_pixel: u32,
+    rect: Rect,
+    step: NonZeroU32,
+    t: &Transform,
+    out: &mut [S],
+) -> Result<(), AlignError> {
+    let step = step.get();
+    let spp = samples_per_pixel as usize;
+    let out_width = rect.width.div_ceil(step) as usize;
+    let out_height = rect.height.div_ceil(step);
+    let expected = out_width * out_height as usize * spp;
+    if out.len() != expected {
+        return Err(AlignError::BufferSize {
+            expected,
+            got: out.len(),
+        });
+    }
+    if out.is_empty() {
+        return Ok(());
+    }
+
+    let mut source = Vec::new();
+    for first in (0..out_height).step_by(LATTICE_BAND_ROWS as usize) {
+        let end = (first + LATTICE_BAND_ROWS).min(out_height);
+        let band = Rect {
+            x: rect.x,
+            y: rect.y + first * step,
+            width: rect.width,
+            height: (end - 1 - first) * step + 1,
+        };
+        let band_out = &mut out[first as usize * out_width * spp..end as usize * out_width * spp];
+        let SourceFootprint::Covers { read, .. } = t.source_footprint(band, frame)? else {
+            band_out.fill(S::default());
+            continue;
+        };
+        source.clear();
+        source.resize(
+            read.width as usize * read.height as usize * spp,
+            S::default(),
+        );
+        read_source(reader, frame_index, read, &mut source)?;
+        let window = SourceWindow::new(&source, read, spp, frame, band, t);
+        for (row, out_row) in band_out.chunks_exact_mut(out_width * spp).enumerate() {
+            let y = rect.y + (first + row as u32) * step;
+            for (col, pixel) in out_row.chunks_exact_mut(spp).enumerate() {
+                window.warp_pixel(frame, t, rect.x + col as u32 * step, y, pixel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads `read` of `frame_index` into `source` through `reader` in sample
+/// type `S`.
+fn read_source<S: Sample>(
+    reader: &dyn TileReader,
+    frame_index: usize,
+    read: Rect,
+    source: &mut [S],
+) -> Result<(), AlignError> {
+    S::read_tile(reader, frame_index, read, source).map_err(|source: AlgorithmError| {
+        AlignError::Read {
+            frame: frame_index,
+            rect: read,
+            source: Box::new(source),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -427,5 +618,199 @@ mod tests {
         assert_eq!(expected.covered, covered);
         let narrowed: Vec<u16> = out.iter().map(|v| u16::narrow(*v)).collect();
         assert_eq!(expected.tile.samples, narrowed);
+    }
+
+    /// A whole frame of `spp` samples a pixel in memory; a `u16` read casts.
+    struct InMemory {
+        width: u32,
+        spp: usize,
+        samples: Vec<f32>,
+    }
+
+    impl InMemory {
+        fn copy<T>(&self, r: Rect, out: &mut [T], convert: impl Fn(f32) -> T) {
+            let row = r.width as usize * self.spp;
+            for (j, line) in out.chunks_exact_mut(row).enumerate() {
+                let from = ((r.y as usize + j) * self.width as usize + r.x as usize) * self.spp;
+                for (o, &v) in line.iter_mut().zip(&self.samples[from..from + row]) {
+                    *o = convert(v);
+                }
+            }
+        }
+    }
+
+    impl TileReader for InMemory {
+        fn read_tile_into(&self, _: usize, r: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
+            self.copy(r, out, |v| v as u16);
+            Ok(())
+        }
+
+        fn read_tile_f32_into(
+            &self,
+            _: usize,
+            r: Rect,
+            out: &mut [f32],
+        ) -> Result<(), AlgorithmError> {
+            self.copy(r, out, |v| v);
+            Ok(())
+        }
+
+        fn sample_format(&self) -> crate::tile::SampleFormat {
+            crate::tile::SampleFormat::F32
+        }
+    }
+
+    /// The warped samples of `dst` and whether each pixel is covered.
+    fn warped<S: Sample>(
+        reader: &InMemory,
+        frame: (u32, u32),
+        dst: Rect,
+        t: &Transform,
+    ) -> (Vec<S>, Vec<bool>) {
+        let pixels = dst.width as usize * dst.height as usize;
+        let mut out = vec![S::default(); pixels * reader.spp];
+        let covered = warp_tile_samples_into(reader, 0, frame, reader.spp as u32, dst, t, &mut out)
+            .unwrap()
+            .unwrap_or_else(|| vec![true; pixels]);
+        (out, covered)
+    }
+
+    /// Whether `dst` takes the interior path through `t`.
+    fn interior(frame: (u32, u32), dst: Rect, t: &Transform) -> bool {
+        match t.source_footprint(dst, frame).unwrap() {
+            SourceFootprint::Covers { read, .. } => {
+                SourceWindow::<u16>::new(&[], read, 1, frame, dst, t).interior
+            }
+            SourceFootprint::Outside => false,
+        }
+    }
+
+    /// Tier: synthetic; layer: core unit.
+    #[test]
+    fn near_unit_w_takes_the_interior_path() {
+        let frame = (101u32, 73u32);
+        let inside = Rect {
+            x: 30,
+            y: 20,
+            width: 25,
+            height: 18,
+        };
+        let clamped = |dst: Rect, t: &Transform| match t.source_footprint(dst, frame).unwrap() {
+            SourceFootprint::Covers { clamped, .. } => clamped,
+            SourceFootprint::Outside => panic!("{dst:?} is outside the frame"),
+        };
+        let one = 1.0f64.to_bits();
+        for m22 in [f64::from_bits(one - 7), f64::from_bits(one + 5)] {
+            let mut m = Transform::similarity(1.01, 0.02, 1.3, -0.7).m;
+            m[2][2] = m22;
+            let t = Transform::projective(m);
+            assert!(!clamped(inside, &t), "m22 {m22:?}");
+            assert!(interior(frame, inside, &t), "m22 {m22:?}: inside dst");
+            let edge = whole(frame.0, frame.1);
+            assert!(clamped(edge, &t), "m22 {m22:?}");
+            assert!(!interior(frame, edge, &t), "m22 {m22:?}: clamped dst");
+        }
+        let projective = Transform::projective([
+            [1.01, 0.02, 1.5],
+            [-0.015, 0.99, -2.0],
+            [0.0004, 0.0003, 1.0],
+        ]);
+        assert!(!clamped(inside, &projective));
+        assert!(!interior(frame, inside, &projective), "projective");
+    }
+
+    fn sub_rects_match_their_enclosing_read<S: Sample + PartialEq + std::fmt::Debug>(
+        reader: &InMemory,
+        frame: (u32, u32),
+    ) -> [usize; 2] {
+        let transforms = [
+            Transform::translation(3.37, -2.61),
+            Transform::similarity(1.05, 0.12, -4.0, 6.0),
+            Transform::projective([
+                [1.01, 0.02, 1.5],
+                [-0.015, 0.99, -2.0],
+                [0.0004, 0.0003, 1.0],
+            ]),
+            Transform::translation(-9.5, -11.25),
+            Transform::translation(25.5, 30.25),
+            Transform::translation(0.0, 500.0),
+        ];
+        let (w, h) = frame;
+        let outers = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            Rect {
+                x: w / 2,
+                y: h / 3,
+                width: w,
+                height: h,
+            },
+        ];
+        // Interior sub-rects of a read that is not interior, and fully
+        // uncovered sub-rects.
+        let mut seen = [0usize; 2];
+        for t in &transforms {
+            for outer in outers {
+                let (samples, covered) = warped::<S>(reader, frame, outer, t);
+                let spp = reader.spp;
+                for (dx, dy, sw, sh) in [
+                    (12, 10, 9, 7),
+                    (0, 0, 5, 4),
+                    (outer.width - 6, outer.height - 5, 6, 5),
+                    (3, outer.height / 2, outer.width - 3, 2),
+                    (outer.width / 2, 1, 1, outer.height - 1),
+                ] {
+                    let inner = Rect {
+                        x: outer.x + dx,
+                        y: outer.y + dy,
+                        width: sw,
+                        height: sh,
+                    };
+                    let (got, got_covered) = warped::<S>(reader, frame, inner, t);
+                    for row in 0..sh as usize {
+                        let at = (dy as usize + row) * outer.width as usize + dx as usize;
+                        let want = &samples[at * spp..(at + sw as usize) * spp];
+                        let have = &got[row * sw as usize * spp..(row + 1) * sw as usize * spp];
+                        let label = format!("{t:?}, {outer:?}, {inner:?}, row {row}");
+                        assert_eq!(have, want, "{label}: samples");
+                        assert_eq!(
+                            got_covered[row * sw as usize..(row + 1) * sw as usize],
+                            covered[at..at + sw as usize],
+                            "{label}: coverage"
+                        );
+                    }
+                    if interior(frame, inner, t) && !interior(frame, outer, t) {
+                        seen[0] += 1;
+                    }
+                    if !got_covered.contains(&true) {
+                        seen[1] += 1;
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_warped_sub_rect_is_the_same_pixels_of_an_enclosing_read() {
+        let frame = (60u32, 48u32);
+        let spp = 3;
+        let reader = InMemory {
+            width: frame.0,
+            spp,
+            samples: (0..frame.0 * frame.1 * spp as u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32)
+                .collect(),
+        };
+        let seen = sub_rects_match_their_enclosing_read::<u16>(&reader, frame);
+        assert!(
+            seen.iter().all(|&n| n > 0),
+            "interior sub-rects of edge reads and uncovered rects ran: {seen:?}"
+        );
+        sub_rects_match_their_enclosing_read::<f32>(&reader, frame);
     }
 }

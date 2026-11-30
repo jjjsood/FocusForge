@@ -180,12 +180,7 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
     let child = project::append_ops_onto(
         &project_path,
         &sealed.checkpoint,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 4, y: 4 }],
-            radius: 6.0,
-            softness: 0.5,
-        }],
+        vec![Op::frame_stroke(1, vec![Point { x: 4, y: 4 }], 6.0, 0.5)],
         None,
         1,
     )
@@ -221,13 +216,13 @@ fn peak_growth_for(height: u32, fused: bool) -> usize {
     peak_growth_since_reset()
 }
 
-fn assert_independent_of_height(label: &str, fused: bool, short_height: u32) {
-    let short = peak_growth_for(short_height, fused);
+fn assert_independent_of_height(label: &str, fused: bool) {
+    let short = peak_growth_for(2800, fused);
     let tall = peak_growth_for(5600, fused);
     let diff = short.abs_diff(tall);
     assert!(
         diff < 1 << 20,
-        "{label}: peak growth differs by {diff} B between heights {short_height} ({short} B) and \
+        "{label}: peak growth differs by {diff} B between heights 2800 ({short} B) and \
          5600 ({tall} B) -- more than the 1 MiB budget, so the render is not staying band-bounded"
     );
 }
@@ -293,6 +288,7 @@ fn export_peak_growth(
         &out,
         options,
         &MetadataOptions::default(),
+        None,
     )
     .expect("export must succeed");
     let growth = peak_growth_since_reset();
@@ -332,11 +328,18 @@ const EXPORT_BUDGET: usize = 3 << 20;
 // allocator count.
 #[test]
 fn peak_growth_is_independent_of_height() {
-    assert_independent_of_height("op-bearing render", false, 1400);
-    assert_independent_of_height("fused render", true, 2800);
+    assert_independent_of_height("op-bearing render", false);
+    assert_independent_of_height("fused render", true);
 
-    let short = export_growths_at(2800);
-    let tall = export_growths_at(5600);
+    // A compressed export holds up to one 1 MiB strip per rayon thread. On
+    // a pool larger than the strip count of the short image the short export
+    // never fills that batch, so growth would rise with height until it does.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let short = pool.install(|| export_growths_at(2800));
+    let tall = pool.install(|| export_growths_at(5600));
     for ((label, short_growth), (_, tall_growth)) in short.iter().zip(tall.iter()) {
         let diff = short_growth.abs_diff(*tall_growth);
         assert!(
@@ -497,6 +500,7 @@ fn png_and_jpeg_refuse_unsupported_samples_per_pixel() {
                 &out,
                 &options,
                 &MetadataOptions::default(),
+                None,
             )
             .expect_err(&format!("spp={spp} {name} must be refused"));
             assert!(
@@ -514,6 +518,7 @@ fn png_and_jpeg_refuse_unsupported_samples_per_pixel() {
             &tiff_out,
             &ExportOptions::default(),
             &MetadataOptions::default(),
+            None,
         )
         .expect("TIFF must accept any samples-per-pixel");
     }
@@ -539,6 +544,7 @@ fn export_checkpoint_validates_options_built_directly_not_through_from_values() 
         &out,
         &options,
         &MetadataOptions::default(),
+        None,
     )
     .unwrap_err();
     assert!(matches!(err, ProjectError::ExportOptions { .. }), "{err}");

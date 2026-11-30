@@ -4,7 +4,9 @@
 //! `Pipeline` type, bind-group-layout-entry helpers, the pipeline builder,
 //! the dispatch-and-submit helpers and the uniform-buffer upload helper.
 
-use focusforge_core::timing::{TimingCounter, gpu_tile_stage, measurement_scope, record_timing};
+use focusforge_core::timing::{
+    TimingCounter, bind_group_scope, gpu_tile_stage, measurement_scope, record_timing,
+};
 
 /// One compute pipeline plus the bind group layout it was built with.
 pub(crate) struct Pipeline {
@@ -178,6 +180,29 @@ pub(crate) fn run_pass_2d(
     );
 }
 
+/// [`run_pass_2d`] into a caller's `encoder`: the same workgroup counts, no
+/// submit. A zero side dispatches nothing.
+pub(crate) fn record_pass_2d(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &Pipeline,
+    entries: &[wgpu::BindGroupEntry],
+    (width, height): (u32, u32),
+    label: &str,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    record_dispatch(
+        device,
+        encoder,
+        pipeline,
+        entries,
+        [width.div_ceil(8), height.div_ceil(8), 1],
+        label,
+    );
+}
+
 fn dispatch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -189,8 +214,14 @@ fn dispatch(
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     record_dispatch(device, &mut encoder, pipeline, entries, groups, label);
-    queue.submit(Some(encoder.finish()));
+    submit(queue, encoder);
+}
+
+/// Submits `encoder`'s commands as one submission and counts it.
+pub(crate) fn submit(queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+    let index = queue.submit(Some(encoder.finish()));
     record_timing(TimingCounter::CpuSubmissions, 1);
+    index
 }
 
 /// Records one compute pass of `pipeline` over `entries` into `encoder`
@@ -204,11 +235,14 @@ fn record_dispatch(
     label: &str,
 ) {
     crate::errors::record_dispatch(label);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout: &pipeline.bind_group_layout,
-        entries,
-    });
+    let bind_group = {
+        let _scope = bind_group_scope();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipeline.bind_group_layout,
+            entries,
+        })
+    };
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
         timestamp_writes: None,
@@ -216,6 +250,18 @@ fn record_dispatch(
     pass.set_pipeline(&pipeline.compute);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.dispatch_workgroups(x, y, z);
+}
+
+/// An empty uniform buffer of `size` bytes, for a caller that rewrites it
+/// with [`crate::transfer::write_counted`] as often as it draws.
+pub(crate) fn create_uniform_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
+    record_timing(TimingCounter::BufferCreations, 1);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 /// A uniform buffer of exactly `bytes.len()` bytes: `create_buffer` +
@@ -236,6 +282,8 @@ pub(crate) fn upload_params(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    #[cfg(feature = "gpu-tests")]
+    crate::harness::forced_upload_loss();
     queue.write_buffer(&buffer, 0, bytes);
     record_timing(TimingCounter::UploadBytes, bytes.len() as u64);
     buffer

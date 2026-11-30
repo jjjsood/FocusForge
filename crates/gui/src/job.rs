@@ -8,21 +8,30 @@
 //! The one module in this crate besides `entry.rs`/`settings_panel.rs`/the
 //! canvas files allowed to name `focusforge_core`.
 
+use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
+use std::time::{Duration, Instant};
 
+use crate::brush::RunningDistance;
+use crate::diagnostics::{EditSpanFields, measurement_scope, measurement_scope_with_edit};
 use crate::source_previews::PreviewPixels;
 use focusforge_core::algorithm::{AlignAlgorithm, AlignStatus, StackAlgorithm, TileReader};
 use focusforge_core::align::WarpingReader;
+use focusforge_core::defect_repair::DefectSettings;
 pub use focusforge_core::display::PreviewKinds;
 use focusforge_core::display::{PreviewKind, StagePreview};
 use focusforge_core::equalize::{EqualizeSettings, GainReader};
 use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
-    COMPOSITE_FILENAME, FrameError, FrameReader, RawError, TiffStack, ZMAP_FILENAME, open_frame_set,
+    COMPOSITE_FILENAME, FrameError, FrameReader, RawError, TiffStack, ZMAP_FILENAME,
+    open_frame_set_at,
 };
-pub use focusforge_core::io::{DNG_EXTENSIONS, JPEG_EXTENSIONS, PNG_EXTENSIONS, TIFF_EXTENSIONS};
+pub use focusforge_core::io::{
+    DNG_EXTENSIONS, JPEG_EXTENSIONS, PNG_EXTENSIONS, RawPrecision, TIFF_EXTENSIONS,
+};
 use focusforge_core::job::StageCache;
 use focusforge_core::params::ParamValues;
 use focusforge_core::pipeline::{
@@ -30,14 +39,16 @@ use focusforge_core::pipeline::{
     StageObserver,
 };
 pub use focusforge_core::project::PendingState;
+pub use focusforge_core::project::ProjectSnapshot;
 pub use focusforge_core::project::export::{
     ExportFormat, ExportOptions, JpegSubsampling, MetadataOptions, PngBits, PngCompression,
     params_for,
 };
 use focusforge_core::project::{self, Project, ProjectError};
 use focusforge_core::registry::{self, LookupError};
+use focusforge_core::retouch::blend;
 use focusforge_core::retouch::blend::Blend;
-use focusforge_core::retouch::{RetouchError, blend};
+use focusforge_core::retouch::replay_mode_conditions;
 use focusforge_core::tile::SampleFormat;
 pub use focusforge_core::tile::{HostBudget, Rect};
 use focusforge_core::zmap::{ZMapError, ZMapInfo, ZMapReader};
@@ -47,18 +58,25 @@ use focusforge_gpu::blend::Blender;
 /// can hold and drive these through the `job::` path alone.
 pub use focusforge_core::align::{Registration, Transform};
 pub use focusforge_core::equalize::UNIT_GAIN;
+pub use focusforge_core::io::DevelopedStore;
 pub use focusforge_core::job::{ControlState, JobControl, JobProgress, JobStage, StageCacheError};
-pub use focusforge_core::pipeline::{FuseOutcome, PipelineError};
-pub use focusforge_core::project::Op;
-pub use focusforge_core::project::{
-    HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, kept_entries, now_unix,
+pub use focusforge_core::pipeline::{
+    FreeSpaceProbe, FuseOutcome, PipelineError, VolumeShortfall, check_free_space,
 };
-pub use focusforge_core::retouch::{footprint, top_source};
+pub use focusforge_core::project::entry_colour_index;
+pub use focusforge_core::project::strokes_using_in;
+pub use focusforge_core::project::{BrushMode, GridMismatch, Op, PixelGrid, StrokeSource};
+pub use focusforge_core::project::{
+    GONE_KEY, HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, kept_entries, now_unix,
+};
+pub use focusforge_core::retouch::{
+    ModeConditions, RetouchError, footprint, needs_mode_conditions, source_frame, top_source,
+};
 pub use focusforge_core::update::{
     CheckFailure, HttpReleaseSource, ReleaseSource, UpdateCheck, check as check_for_update,
     parse_version,
 };
-pub use focusforge_core::zmap::{NO_SOURCE, source_color};
+pub use focusforge_core::zmap::{NO_SOURCE, checkpoint_color, source_color};
 
 /// Which operation a failure belongs to, classified from the typed
 /// [`PipelineError`] variant rather than from [`JobStage`] or the message
@@ -178,6 +196,9 @@ pub struct JobRequest {
     pub crop: bool,
     /// What brightness equalization runs with, `None` when off.
     pub equalize: Option<EqualizeSettings>,
+    /// What defect repair runs with, `None` when off. The window has no mask
+    /// file, so only hot-pixel detection feeds it.
+    pub defects: Option<DefectSettings>,
     /// Whether this run may use the headless GPU backend at all -- resolved
     /// against the real device only inside [`spawn`], on the worker thread,
     /// never here.
@@ -185,6 +206,8 @@ pub struct JobRequest {
     /// A ceiling on the host-memory budget the run derives; it only lowers
     /// it. `None` leaves the derived budget.
     pub max_host_memory: Option<u64>,
+    /// The RAW develop precision the run uses: the tab's project's own.
+    pub raw_precision: RawPrecision,
     /// A ceiling on the device budget the first GPU use probes; it only
     /// lowers it, and only the first use in a process takes effect.
     pub max_vram: Option<u64>,
@@ -209,6 +232,48 @@ pub fn interactive_cap() -> usize {
 /// readers against.
 pub fn host_budget() -> HostBudget {
     HostBudget::host_derived(&focusforge_core::host::snapshot())
+}
+
+/// Bytes the developed-frame store of `reader` still has to write: the frames
+/// it does not hold yet. `0` for a reader that develops nothing.
+pub fn developed_fill_bytes(reader: &dyn FrameReader) -> u64 {
+    let frames = reader.len() as u64;
+    let total = reader.develop_scratch_bytes().unwrap_or(0);
+    let stored = reader.developed_store().map_or(0, |store| store.stored()) as u64;
+    (total / frames.max(1)) * frames.saturating_sub(stored)
+}
+
+/// Stores `reader`'s frames in `order` under `root` on a thread of its own.
+/// The thread holds the reader only while it develops one frame, so dropping
+/// the reader ends the pass after the frame in hand; a frame that fails is
+/// skipped.
+pub fn spawn_developed_fill(reader: &Arc<dyn FrameReader>, root: PathBuf, order: Vec<usize>) {
+    let reader = Arc::downgrade(reader);
+    std::thread::Builder::new()
+        .name("developed-fill".into())
+        .spawn(move || {
+            for index in order {
+                let Some(reader) = reader.upgrade() else {
+                    return;
+                };
+                if let Err(error) = reader.store_developed_frame(&root, index) {
+                    tracing::warn!(%error, index, "a frame could not be stored developed");
+                }
+            }
+        })
+        .expect("the OS starts the developed-frame fill thread");
+}
+
+/// Removes the developed-frame store directories under `base` that belong to
+/// a process that has ended; returns how many went.
+pub fn remove_orphaned_developed_dirs(base: &Path) -> usize {
+    focusforge_core::tile::scratch::remove_orphaned_dirs(base, focusforge_core::host::process_alive)
+}
+
+/// Removes the developed-frame store directories under `base` that process
+/// `pid` wrote; returns how many went.
+pub fn remove_developed_dirs_of(base: &Path, pid: u32) -> usize {
+    focusforge_core::tile::scratch::remove_orphaned_dirs(base, |owner| owner != pid)
 }
 
 /// The registered algorithms a [`JobRequest`]'s ids name, resolved before
@@ -333,21 +398,6 @@ pub fn spawn_after(
 mod stage_tests {
     use super::*;
 
-    #[test]
-    fn eta_display_enabled_only_for_exactly_one() {
-        use std::ffi::OsStr;
-        assert!(eta_display_enabled(Some(OsStr::new("1"))));
-        for value in ["", "0", "true", "yes", " 1", "1 ", "01"] {
-            assert!(!eta_display_enabled(Some(OsStr::new(value))), "{value:?}");
-        }
-        assert!(!eta_display_enabled(None));
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            assert!(!eta_display_enabled(Some(OsStr::from_bytes(b"\xff"))));
-        }
-    }
-
     const EXTENT: Rect = Rect {
         x: 0,
         y: 0,
@@ -360,17 +410,12 @@ mod stage_tests {
             stage: JobStage::Fuse,
             units_done,
             unit_total: 8,
-            pixels_done: 0,
-            pixel_total: 0,
-            running: Duration::ZERO,
-            eta: None,
             align_done: 0,
             align_total: 0,
             prepare_done: 0,
             prepare_total: 0,
             develop_done: 0,
             develop_total: 0,
-            total_eta: None,
         }
     }
 
@@ -448,6 +493,7 @@ mod stage_tests {
         // Two tiles fuse in one preview, one of them in the ragged last column.
         observer.preview(&preview(PreviewKind::Composite, &[0, 3], 90));
         observer.preview(&preview(PreviewKind::Heat, &[0, 3], 255));
+        observer.previews_delivered();
         let first = view();
         assert_eq!(front(&first), vec![tiles[0], tiles[3]]);
         let unfused = first.tiles.iter().filter(|mark| !mark.front).count();
@@ -461,6 +507,7 @@ mod stage_tests {
 
         // The next preview fused nothing new: the front is empty.
         observer.preview(&preview(PreviewKind::Composite, &[0, 3], 90));
+        observer.previews_delivered();
         let second = view();
         assert!(front(&second).is_empty());
         assert_eq!(second.tiles.len(), 6);
@@ -468,13 +515,18 @@ mod stage_tests {
 
         // A later preview marks only what it added.
         observer.preview(&preview(PreviewKind::Composite, &[0, 3, 7], 90));
+        observer.previews_delivered();
         assert_eq!(front(&view()), vec![tiles[7]]);
     }
 
     #[test]
     fn fuse_stage_replaces_the_aligned_frame_with_the_fusing_phase_at_once() {
         let observer = GuiObserver::with_previews(PreviewKinds::default(), HeatRamp::default());
-        observer.stage(RunStage::Prepare { frames: 2 });
+        observer.stage(RunStage::Prepare {
+            frames: 2,
+            units: 2,
+            source: focusforge_core::pipeline::PrepareSource::Computed,
+        });
         observer.stage(RunStage::Fuse);
         assert_eq!(
             progress_phase(observer.last_progress().as_ref()),
@@ -508,12 +560,174 @@ mod stage_tests {
         let all: Vec<usize> = (0..8).collect();
         observer.preview(&preview(PreviewKind::Composite, &all, 90));
         observer.preview(&preview(PreviewKind::Heat, &all, 200));
+        observer.previews_delivered();
         observer.tick(&progress(8));
         let now = Instant::now();
         let at =
             |later: Duration| image(observer.stage_view(Some(&progress(8)), true, now + later));
         assert!(at(Duration::from_millis(1900)).inset.is_some());
         assert!(at(Duration::from_secs(3)).inset.is_none());
+    }
+
+    /// Sharpness stops shaped like the theme's: near black through warm
+    /// colours to near white.
+    const THEME_STOPS: [[u8; 3]; 5] = [
+        [0x08, 0x08, 0x08],
+        [0x2A, 0x18, 0x10],
+        [0xC8, 0x5F, 0x28],
+        [0xE8, 0x76, 0x3A],
+        [0xF2, 0xF2, 0xF2],
+    ];
+
+    #[test]
+    fn heat_table_is_the_ramp_colour_of_every_value() {
+        for ramp in [HeatRamp::default(), HeatRamp::new(THEME_STOPS)] {
+            let table = ramp.table();
+            for value in 0..=255u8 {
+                assert_eq!(
+                    table[usize::from(value)],
+                    ramp.colour(value),
+                    "value {value} of {ramp:?}"
+                );
+            }
+        }
+    }
+
+    /// A heat preview whose `fused` tiles are opaque, every pixel a
+    /// different value offset by `seed`.
+    fn varying_heat(fused: &[usize], seed: u8) -> StagePreview {
+        let mut heat = preview(PreviewKind::Heat, fused, 0);
+        for (i, pixel) in heat.rgba.chunks_exact_mut(4).enumerate() {
+            if pixel[3] == 255 {
+                let value = (i as u8).wrapping_mul(37).wrapping_add(seed);
+                pixel[..3].fill(value);
+            }
+        }
+        heat
+    }
+
+    /// The stage image and inset for `composite` with its `front` tiles
+    /// showing `heat`, coloured by `ramp` pixel by pixel: opaque where the
+    /// heat is, transparent where it is not.
+    fn composed(
+        ramp: &HeatRamp,
+        composite: &StagePreview,
+        front: &[usize],
+        heat: Option<&StagePreview>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let heated = |i: usize| match heat {
+            Some(h) if h.rgba[i * 4 + 3] == 255 => {
+                let [r, g, b] = ramp.colour(h.rgba[i * 4]);
+                [r, g, b, 255]
+            }
+            _ => [0; 4],
+        };
+        let tiles = tiles();
+        let mut image = composite.rgba.clone();
+        for &t in front {
+            let t = tiles[t];
+            for y in t.y / 10..(t.y + t.height) / 10 {
+                for x in t.x / 10..(t.x + t.width) / 10 {
+                    let i = (y * 10 + x) as usize;
+                    image[i * 4..i * 4 + 4].copy_from_slice(&heated(i));
+                }
+            }
+        }
+        let inset = match heat {
+            Some(_) => (0..60).flat_map(heated).collect(),
+            None => vec![0; 4],
+        };
+        (image, inset)
+    }
+
+    #[test]
+    fn stage_composed_once_per_delivery_matches_the_ramp_reference() {
+        let ramp = HeatRamp::new(THEME_STOPS);
+        let kinds = PreviewKinds {
+            aligned_frame: false,
+            composite: true,
+            heat: true,
+        };
+        let observer = GuiObserver::with_previews(kinds, ramp);
+        let tiles = tiles();
+        let now = Instant::now();
+        let view = || observer.stage_view(Some(&progress(2)), false, now);
+        let check = |label: &str,
+                     composite: &StagePreview,
+                     fused: &[usize],
+                     front: &[usize],
+                     heat: Option<&StagePreview>| {
+            let shown = image(view());
+            let (pixels, inset) = composed(&ramp, composite, front, heat);
+            assert!(shown.pixels.rgba == pixels, "{label}: stage image");
+            assert_eq!(shown.inset.expect("heat on").rgba, inset, "{label}: inset");
+            let marks: Vec<StageTileMark> = (0..8)
+                .filter(|i| front.contains(i) || !fused.contains(i))
+                .map(|i| StageTileMark {
+                    rect: tiles[i],
+                    front: front.contains(&i),
+                })
+                .collect();
+            assert_eq!(shown.tiles, marks, "{label}: tile marks");
+        };
+        let card = || matches!(view(), Some(StageView::Placeholder { .. }));
+
+        // Heat before the first composite is dropped.
+        observer.preview(&varying_heat(&[0], 1));
+        observer.previews_delivered();
+        assert!(card(), "heat alone composes nothing without a composite");
+
+        // A composite alone: front tiles stay transparent without heat.
+        let first = preview(PreviewKind::Composite, &[0, 3], 90);
+        observer.preview(&first);
+        assert!(card(), "nothing shows before the delivery ends");
+        observer.previews_delivered();
+        check("composite alone", &first, &[0, 3], &[0, 3], None);
+
+        // A composite then heat in one delivery.
+        let second = preview(PreviewKind::Composite, &[0, 3, 5], 120);
+        let heat = varying_heat(&[0, 3, 5], 7);
+        observer.preview(&second);
+        check("after the composite", &first, &[0, 3], &[0, 3], None);
+        observer.preview(&heat);
+        check("after the heat", &first, &[0, 3], &[0, 3], None);
+        observer.previews_delivered();
+        check("composite and heat", &second, &[0, 3, 5], &[5], Some(&heat));
+
+        // Heat alone recolours the same front.
+        let later_heat = varying_heat(&[0, 3, 5, 6], 50);
+        observer.preview(&later_heat);
+        check(
+            "before heat alone ends",
+            &second,
+            &[0, 3, 5],
+            &[5],
+            Some(&heat),
+        );
+        observer.previews_delivered();
+        check("heat alone", &second, &[0, 3, 5], &[5], Some(&later_heat));
+
+        // A composite alone keeps the latest heat; tile 7 has none.
+        let third = preview(PreviewKind::Composite, &[0, 3, 5, 7], 60);
+        observer.preview(&third);
+        observer.previews_delivered();
+        check(
+            "composite after heat",
+            &third,
+            &[0, 3, 5, 7],
+            &[7],
+            Some(&later_heat),
+        );
+
+        // Heat marked unavailable: no inset, front tiles transparent.
+        let unavailable = GuiObserver::with_previews(kinds, ramp);
+        unavailable.preview_unavailable(kinds);
+        unavailable.preview(&first);
+        unavailable.previews_delivered();
+        let shown = image(unavailable.stage_view(Some(&progress(2)), false, now));
+        assert!(shown.inset.is_none(), "heat unavailable: no inset");
+        let (pixels, _) = composed(&ramp, &first, &[0, 3], None);
+        assert!(shown.pixels.rgba == pixels, "heat unavailable: stage image");
     }
 
     #[test]
@@ -588,8 +802,10 @@ mod spawn_tests {
             align_lax: false,
             crop: false,
             equalize: None,
+            defects: None,
             gpu: false,
             max_host_memory: Some(1024 * 1024),
+            raw_precision: Default::default(),
             max_vram: None,
         };
         let algorithms = resolve_request(&request).unwrap();
@@ -651,6 +867,7 @@ pub fn fuse_request(
         align,
         crop: request.crop,
         equalize: request.equalize,
+        defects: request.defects,
         tile_size: None,
         max_host_memory: request.max_host_memory,
         backend,
@@ -659,6 +876,7 @@ pub fn fuse_request(
         cache: true,
         poll: POLL,
         free_space: None,
+        raw_precision: request.raw_precision,
     }
 }
 
@@ -715,6 +933,11 @@ impl HeatRamp {
             let (a, b) = (f32::from(self.0[upper - 1][c]), f32::from(self.0[upper][c]));
             (a + (b - a) * t).round() as u8
         })
+    }
+
+    /// [`Self::colour`] of every 8-bit heat value, indexed by the value.
+    fn table(&self) -> [[u8; 3]; 256] {
+        std::array::from_fn(|value| self.colour(value as u8))
     }
 }
 
@@ -804,7 +1027,12 @@ struct CompositeStage {
 #[derive(Default)]
 struct StageImages {
     aligned: Option<(usize, Arc<PreviewPixels>, Rect)>,
+    /// The composed stage the pane shows.
     composite: Option<CompositeStage>,
+    /// The composite and heat of the delivery in progress, composed into
+    /// `composite` when it ends.
+    pending: Option<CompositeStage>,
+    pending_heat: Option<Vec<u8>>,
     heat_unavailable: bool,
 }
 
@@ -823,7 +1051,9 @@ fn preview_rect(rect: Rect, extent: Rect, width: u32, height: u32) -> (usize, us
 }
 
 impl CompositeStage {
-    fn new(preview: &StagePreview, previous: Option<CompositeStage>) -> Self {
+    /// The stage of `preview`, without heat; its front is what fused since
+    /// `previous`.
+    fn new(preview: &StagePreview, previous: Option<&CompositeStage>) -> Self {
         let (width, height) = (preview.width, preview.height);
         let fused: Vec<bool> = preview
             .tiles
@@ -840,11 +1070,8 @@ impl CompositeStage {
                 preview.rgba[(y * width as usize + x) * 4 + 3] == 255
             })
             .collect();
-        let was_fused = |i: usize| {
-            previous
-                .as_ref()
-                .is_some_and(|p| p.fused.get(i).copied().unwrap_or(false))
-        };
+        let was_fused =
+            |i: usize| previous.is_some_and(|p| p.fused.get(i).copied().unwrap_or(false));
         let front = fused
             .iter()
             .enumerate()
@@ -865,7 +1092,7 @@ impl CompositeStage {
             tiles: Arc::clone(&preview.tiles),
             fused,
             front,
-            heat: previous.and_then(|p| p.heat),
+            heat: None,
             image: Arc::clone(&empty),
             inset: empty,
         }
@@ -873,11 +1100,12 @@ impl CompositeStage {
 
     /// Rebuilds the composed image and the inset from the composite and the
     /// latest heat: front tiles show their heat, or nothing without it.
-    fn compose(&mut self, ramp: &HeatRamp) {
+    /// `colours` is the heat ramp's [`HeatRamp::table`].
+    fn compose(&mut self, colours: &[[u8; 3]; 256]) {
         let (width, height) = (self.complete.width, self.complete.height);
         let heat_at = |heat: &[u8], i: usize| {
             (heat.len() == self.complete.rgba.len() && heat[i * 4 + 3] == 255)
-                .then(|| ramp.colour(heat[i * 4]))
+                .then(|| colours[usize::from(heat[i * 4])])
         };
         let mut rgba = self.complete.rgba.clone();
         for (tile, _) in self
@@ -938,7 +1166,8 @@ pub struct GuiObserver {
     /// Why the align stage reran on the CPU, when it did.
     rerun_reason: Mutex<Option<String>>,
     kinds: PreviewKinds,
-    ramp: HeatRamp,
+    /// The heat ramp's colour of every 8-bit heat value.
+    heat_colours: [[u8; 3]; 256],
     images: Mutex<StageImages>,
     /// When the first progress snapshot showed every tile fused.
     fusion_ended: OnceLock<Instant>,
@@ -954,7 +1183,7 @@ impl GuiObserver {
     pub fn with_previews(kinds: PreviewKinds, ramp: HeatRamp) -> Self {
         GuiObserver {
             kinds,
-            ramp,
+            heat_colours: ramp.table(),
             images: Mutex::new(StageImages::default()),
             last_progress: Mutex::new(None),
             pause_gate: Mutex::new(false),
@@ -1175,21 +1404,16 @@ impl StageObserver for GuiObserver {
             stage,
             units_done: 0,
             unit_total: 0,
-            pixels_done: 0,
-            pixel_total: 0,
-            running: Duration::ZERO,
-            eta: None,
             align_done: 0,
             align_total: 0,
             prepare_done: 0,
             prepare_total,
             develop_done: 0,
             develop_total,
-            total_eta: self.last_progress().and_then(|p| p.total_eta),
         };
         match stage {
             RunStage::Develop { frames } => self.tick(&snapshot(JobStage::Develop, 0, frames)),
-            RunStage::Prepare { frames } => self.tick(&snapshot(JobStage::Prepare, frames, 0)),
+            RunStage::Prepare { units, .. } => self.tick(&snapshot(JobStage::Prepare, units, 0)),
             RunStage::Align {
                 source: AlignSource::Cached,
                 ..
@@ -1219,17 +1443,35 @@ impl StageObserver for GuiObserver {
                 images.aligned = Some((frame, Arc::new(pixels), preview.extent));
             }
             PreviewKind::Composite => {
-                let mut stage = CompositeStage::new(preview, images.composite.take());
-                stage.compose(&self.ramp);
-                images.composite = Some(stage);
+                images.pending = Some(CompositeStage::new(preview, images.composite.as_ref()));
             }
-            PreviewKind::Heat => {
-                if let Some(stage) = &mut images.composite {
-                    stage.heat = Some(preview.rgba.clone());
-                    stage.compose(&self.ramp);
-                }
-            }
+            PreviewKind::Heat => images.pending_heat = Some(preview.rgba.clone()),
         }
+    }
+
+    /// Composes the delivery's composite and heat once and shows the result.
+    /// A new composite keeps the latest heat; heat with no composite yet is
+    /// dropped.
+    fn previews_delivered(&self) {
+        let mut images = self.stage_images();
+        let heat = images.pending_heat.take();
+        let shown = images.composite.take();
+        let mut stage = match (images.pending.take(), shown) {
+            (Some(mut stage), shown) => {
+                stage.heat = heat.or_else(|| shown.and_then(|s| s.heat));
+                stage
+            }
+            (None, Some(mut shown)) if heat.is_some() => {
+                shown.heat = heat;
+                shown
+            }
+            (None, shown) => {
+                images.composite = shown;
+                return;
+            }
+        };
+        stage.compose(&self.heat_colours);
+        images.composite = Some(stage);
     }
 
     fn preview_unavailable(&self, kinds: PreviewKinds) {
@@ -1277,7 +1519,8 @@ impl StageObserver for GuiObserver {
 
 /// The run's own phases, in order. A phase declares its name and whether it
 /// counts frames ([`Phase::frames`]) -- the one place either is decided, so a
-/// phase added later needs only an arm here.
+/// phase added later needs only an arm here. The fuse phase counts tiles,
+/// which [`progress_text`] renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Developing,
@@ -1298,10 +1541,13 @@ impl Phase {
         }
     }
 
-    /// `Some((done, total))` while `self` works per frame and `progress`
+    /// `Some((done, total))` while `self` counts work and `progress`
     /// carries a non-zero total for it, `None` otherwise -- a cached or
     /// resumed alignment included, since its total is `0`. `Developing`,
-    /// `Preparing` and `Aligning` are the phases with a frame total.
+    /// `Preparing` and `Aligning` are the phases with a frame total; the
+    /// Preparing count is in strips read (frames for a RAW source), the
+    /// others in frames. `Fusing` counts tiles, not frames, so it is `None`
+    /// here.
     pub fn frames(self, progress: &JobProgress) -> Option<(usize, usize)> {
         match self {
             Phase::Developing if progress.develop_total > 0 => {
@@ -1410,11 +1656,12 @@ pub fn current_phase(state: &RunState, progress: Option<&JobProgress>) -> Option
 }
 
 /// The bottom bar's step-text slot: `"<done> of <total>"` while the current
-/// phase works per frame and `progress` carries a total for it
-/// ([`Phase::frames`]), `"from cache"` while the align stage has no total
-/// (the alignment is served from the stage cache), empty for any other
-/// name-only phase, outside a running state, or with no progress to derive a
-/// phase from.
+/// phase counts frames and `progress` carries a total for it
+/// ([`Phase::frames`]), `"<done> of <total> tiles"` (`tile` for a total of 1)
+/// while the fuse stage reports a tile total, `"from cache"` while the align
+/// stage has no total (the alignment is served from the stage cache), empty
+/// for any other name-only phase (`Writing`, a fuse stage with no total yet),
+/// outside a running state, or with no progress to derive a phase from.
 pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> String {
     let (Some(phase), Some(p)) = (current_phase(state, progress), progress) else {
         return String::new();
@@ -1422,14 +1669,19 @@ pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> String
     match (phase, phase.frames(p)) {
         (_, Some((done, total))) => format!("{done} of {total}"),
         (Phase::Aligning, None) => "from cache".to_string(),
+        (Phase::Fusing, None) if p.unit_total > 0 => {
+            let tiles = if p.unit_total == 1 { "tile" } else { "tiles" };
+            format!("{} of {} {tiles}", p.units_done, p.unit_total)
+        }
         _ => String::new(),
     }
 }
 
 /// The run's phase line for a card or overlay meta text: the lower-cased
-/// phase name, plus `, <k> of <N>` or `, from cache` when [`progress_text`]
-/// has a step text to show. `None` outside `Running` -- a name-only phase
-/// still returns `Some`, so it never falls back to some other line.
+/// phase name, plus `, <k> of <N>`, `, <k> of <N> tiles` or `, from cache`
+/// when [`progress_text`] has a step text to show. `None` outside `Running`
+/// -- a name-only phase still returns `Some`, so it never falls back to some
+/// other line.
 pub fn phase_line(state: &RunState, progress: Option<&JobProgress>) -> Option<String> {
     if !matches!(state, RunState::Running) {
         return None;
@@ -1441,37 +1693,6 @@ pub fn phase_line(state: &RunState, progress: Option<&JobProgress>) -> Option<St
     } else {
         format!("{name}, {text}")
     })
-}
-
-/// Whether the remaining-time estimate is shown: only for the exact
-/// environment value `1`. Unset, empty, `0` or anything else leaves it hidden.
-pub fn eta_display_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
-}
-
-/// The time left in the whole run, not just the current stage: `estimating`
-/// while no total estimate exists, `ETA M:SS` while running with one (`ETA
-/// H:MM:SS` from an hour up), `ETA —` once paused, cancelling or failed --
-/// never a rendered zero. Empty when `shown` is false.
-pub fn eta_text(state: &RunState, progress: Option<&JobProgress>, shown: bool) -> String {
-    if !shown {
-        return String::new();
-    }
-    match state {
-        RunState::Paused | RunState::Cancelling | RunState::Failed(_) => "ETA —".to_string(),
-        RunState::Idle | RunState::Fused { .. } | RunState::Queued { .. } => String::new(),
-        RunState::Running => match progress.and_then(|p| p.total_eta) {
-            Some(eta) => {
-                let secs = eta.as_secs();
-                if secs >= 3600 {
-                    format!("ETA {}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-                } else {
-                    format!("ETA {}:{:02}", secs / 60, secs % 60)
-                }
-            }
-            None => "estimating".to_string(),
-        },
-    }
 }
 
 /// The bar's fill fraction: during the develop pass,
@@ -1516,14 +1737,23 @@ pub fn plane_cache_dir(scratch_root: &Path, project_path: &Path) -> PathBuf {
     ))
 }
 
-/// Whether `path` already exists with a modification time at or after
-/// `ffp_modified` -- what lets a reopened, already-materialized project skip
-/// re-decompressing its planes.
-fn is_fresh(path: &Path, ffp_modified: SystemTime) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|mtime| mtime >= ffp_modified)
-        .unwrap_or(false)
+/// The file a checkpoint's plane directory holds once its planes are
+/// complete; it is written last.
+const PLANES_MARKER_FILENAME: &str = "planes.complete";
+
+/// The marker naming `checkpoint`, its Z-Map blob and the byte lengths of
+/// its composite and of its Z-Map, or `none` when it has none.
+fn planes_marker(
+    checkpoint: &project::Checkpoint,
+    composite: &Path,
+    zmap: &Path,
+) -> std::io::Result<String> {
+    let composite = std::fs::metadata(composite)?.len();
+    let zmap = std::fs::metadata(zmap).map_or_else(|_| "none".to_string(), |m| m.len().to_string());
+    Ok(format!(
+        "{}\n{}\n{composite}\n{zmap}\n",
+        checkpoint.id, checkpoint.zmap_blob
+    ))
 }
 
 /// The directory holding checkpoint `id`'s planes in the project's plane cache.
@@ -1553,41 +1783,81 @@ pub enum CheckpointPlanes {
     NeedsRender,
 }
 
-/// A fused checkpoint's cached planes when its composite is already newer
-/// than the `.ffp`; the Z-Map is carried only when it is as fresh. Any other
-/// checkpoint, or a stale or missing composite, answers
-/// [`CheckpointPlanes::NeedsRender`]. Reads metadata only, never a plane.
+/// Checkpoint `id`'s cached planes while its marker names this checkpoint and
+/// Z-Map blob and the files' byte lengths, the Z-Map carried when recorded;
+/// any other entry answers [`CheckpointPlanes::NeedsRender`], or is refused
+/// when the project file it would render from is gone. A checkpoint with ops
+/// is refused, as its render is, on a missing or changed source frame. Reads
+/// metadata and the marker only, never a plane.
 pub fn cached_checkpoint_planes(
     project: &Project,
     scratch_root: &Path,
     id: &str,
 ) -> Result<CheckpointPlanes, PlaneCacheError> {
-    if !project.history().get(id)?.ops.is_empty() {
-        return Ok(CheckpointPlanes::NeedsRender);
-    }
+    let checkpoint = project.history().get(id)?;
     let (composite, zmap) = checkpoint_plane_paths(scratch_root, project.path(), id);
-    let ffp_modified = std::fs::metadata(project.path())?.modified()?;
-    if !is_fresh(&composite, ffp_modified) {
+    let found = std::fs::read_to_string(composite.with_file_name(PLANES_MARKER_FILENAME));
+    let expected = planes_marker(checkpoint, &composite, &zmap);
+    if !matches!((found, expected), (Ok(found), Ok(expected)) if found == expected) {
+        std::fs::metadata(project.path())?;
         return Ok(CheckpointPlanes::NeedsRender);
     }
-    let zmap = is_fresh(&zmap, ffp_modified).then_some(zmap);
+    project::check_checkpoint_sources(project, id)?;
+    let zmap = zmap.exists().then_some(zmap);
     Ok(CheckpointPlanes::Ready(composite, zmap))
 }
 
-/// Renders checkpoint `id` of the project at `project_path` into its plane
-/// cache, over a project opened on the calling thread. An op-bearing
+/// Renders checkpoint `id` of `project` into its plane cache, over the
+/// project reopened on the calling thread. An op-bearing
 /// checkpoint re-hashes its sources on every call and refuses on any
-/// missing or changed frame. A Z-Map that fails to materialize is logged and
-/// answered as `None`: the composite is the image, the map only analysis.
+/// missing or changed frame, and its source frames open under `memory_cap`.
+/// A Z-Map that fails to materialize is logged and answered as `None`: the
+/// composite is the image, the map only analysis. The marker
+/// [`cached_checkpoint_planes`] trusts is removed first and written last.
 pub fn render_checkpoint_planes(
-    project_path: &Path,
+    project: &ProjectSnapshot,
     scratch_root: &Path,
     id: &str,
+    memory_cap: Option<u64>,
 ) -> Result<(PathBuf, Option<PathBuf>), PlaneCacheError> {
-    let mut project = Project::open(project_path)?;
-    let (composite, zmap) = checkpoint_plane_paths(scratch_root, project_path, id);
-    let zmap = write_checkpoint_planes(&mut project, id, &composite, zmap)?;
+    let mut project = project.open()?;
+    let (composite, zmap) = checkpoint_plane_paths(scratch_root, project.path(), id);
+    let develop_root = scratch_root.join("developed");
+    let zmap = write_checkpoint_planes(
+        &mut project,
+        id,
+        &composite,
+        zmap,
+        memory_cap,
+        &develop_root,
+    )?;
     Ok((composite, zmap))
+}
+
+/// Renders entry `index` of the unsaved list `held` to `path`, over
+/// `project` when the tab has one, developing its stroke frames under
+/// `develop_root`. Composite only: the Z-Map is `None`.
+pub fn render_held_checkpoint_planes(
+    project: Option<&ProjectSnapshot>,
+    held: &[InMemoryCheckpoint],
+    index: usize,
+    path: &Path,
+    memory_cap: Option<u64>,
+    develop_root: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), PlaneCacheError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut project = project.map(ProjectSnapshot::open).transpose()?;
+    project::render_unsaved_checkpoint(
+        held,
+        index,
+        project.as_mut(),
+        path,
+        memory_cap,
+        Some(develop_root),
+    )?;
+    Ok((path.to_path_buf(), None))
 }
 
 fn write_checkpoint_planes(
@@ -1595,14 +1865,21 @@ fn write_checkpoint_planes(
     id: &str,
     composite: &Path,
     zmap: PathBuf,
+    memory_cap: Option<u64>,
+    develop_root: &Path,
 ) -> Result<Option<PathBuf>, PlaneCacheError> {
     if let Some(dir) = composite.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    project::render_checkpoint(project, id, composite)?;
+    let marker = composite.with_file_name(PLANES_MARKER_FILENAME);
+    match std::fs::remove_file(&marker) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    project::render_checkpoint(project, id, composite, memory_cap, Some(develop_root))?;
     let checkpoint = project.history().get(id)?.clone();
-    match project::materialize_zmap(project, &checkpoint, &zmap) {
-        Ok(()) => Ok(Some(zmap)),
+    let materialized = match project::materialize_zmap(project, &checkpoint, &zmap) {
+        Ok(()) => Some(zmap.clone()),
         Err(err) => {
             tracing::warn!(
                 project = %project.path().display(),
@@ -1611,9 +1888,13 @@ fn write_checkpoint_planes(
                 "the Z-Map could not be read; the overlay is unavailable for this checkpoint"
             );
             let _ = std::fs::remove_file(&zmap);
-            Ok(None)
+            None
         }
-    }
+    };
+    let partial = marker.with_extension("partial");
+    std::fs::write(&partial, planes_marker(&checkpoint, composite, &zmap)?)?;
+    std::fs::rename(&partial, &marker)?;
+    Ok(materialized)
 }
 
 /// One `"missing: <path>"` / `"changed: <path> (found at <path>)"` detail
@@ -1668,17 +1949,23 @@ pub fn render_outcome(
 /// the calling thread so the worker needs nothing but this and a
 /// destination.
 pub enum ExportSource {
-    /// A saved checkpoint: reopens `project_path` and calls
+    /// A saved checkpoint: reopens `project` and calls
     /// [`project::export_checkpoint`].
-    Saved { project_path: PathBuf, id: String },
+    Saved {
+        project: ProjectSnapshot,
+        id: String,
+    },
     /// A held row's own state -- not yet in any `.ffp`: exports its
     /// composite through [`project::export_held`], with no project; the
     /// reference frame is read only for its metadata.
     Held(HeldCheckpoint),
     /// The active tab's strokes not yet saved, over its current row's
-    /// composite: exported through [`project::export_pending`], with no
-    /// project.
-    Pending(project::PendingState),
+    /// composite: exported through [`project::export_pending`]. A stroke
+    /// painted from a checkpoint reads it from `project`; `None` opens none.
+    Pending {
+        state: project::PendingState,
+        project: Option<ProjectSnapshot>,
+    },
 }
 
 /// [`export_position`]'s own error: a project or render failure.
@@ -1692,23 +1979,40 @@ pub enum ExportError {
 /// uncompressed, EXIF and ICC on) -- the export modal's own worker body,
 /// run off the UI thread. A held row's or a pending state's export changes
 /// nothing about the project: no checkpoint is written and no `.ffp`
-/// touched.
+/// touched. Frames that strokes paint from are developed under
+/// `develop_root`.
 pub fn export_position(
     source: ExportSource,
     path: &Path,
     options: &project::export::ExportOptions,
     metadata: &project::export::MetadataOptions,
+    develop_root: &Path,
 ) -> Result<(), ExportError> {
     match source {
-        ExportSource::Saved { project_path, id } => {
-            let mut project = Project::open(&project_path)?;
-            project::export_checkpoint(&mut project, &id, path, options, metadata)?;
+        ExportSource::Saved { project, id } => {
+            let mut project = project.open()?;
+            project::export_checkpoint(
+                &mut project,
+                &id,
+                path,
+                options,
+                metadata,
+                Some(develop_root),
+            )?;
         }
         ExportSource::Held(held) => {
             project::export_held(&held, path, options, metadata)?;
         }
-        ExportSource::Pending(state) => {
-            project::export_pending(&state, path, options, metadata)?;
+        ExportSource::Pending { state, project } => {
+            let mut project = project.as_ref().map(ProjectSnapshot::open).transpose()?;
+            project::export_pending(
+                &state,
+                project.as_mut(),
+                path,
+                options,
+                metadata,
+                Some(develop_root),
+            )?;
         }
     }
     Ok(())
@@ -1841,6 +2145,15 @@ pub fn frame_refusal_lines(path: &Path) -> Vec<String> {
     ]
 }
 
+/// The left pane's text for a checkpoint it cannot show, in
+/// [`frame_refusal_lines`]' form: a heading, then the checkpoint's `label`.
+pub fn checkpoint_refusal_lines(label: &str) -> Vec<String> {
+    vec![
+        "Cannot show this checkpoint:".to_string(),
+        label.to_string(),
+    ]
+}
+
 /// What can go wrong opening a tab's editor state: its Z-Map, the composite
 /// it edits over or the source frames a stroke blends from.
 #[derive(Debug, thiserror::Error)]
@@ -1869,6 +2182,217 @@ fn sample_label(format: SampleFormat) -> &'static str {
     }
 }
 
+/// A checkpoint rendered into a scratch TIFF holding the edited image's own
+/// samples, which region renders read their strokes' source pixels from. A
+/// rendered one removes its file when the last holder drops it; one opened
+/// over an existing file leaves the file alone.
+pub struct CheckpointSource {
+    stack: Arc<TiffStack>,
+    path: PathBuf,
+    /// Whether this source created the file and removes it on drop.
+    owned: bool,
+    /// The size of the owned file in bytes; 0 for a borrowed one.
+    bytes: u64,
+    /// How many times a region render has read the render.
+    reads: AtomicU64,
+}
+
+impl CheckpointSource {
+    /// The scratch file the render lives in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The disk space this source holds: its file's size when it owns the
+    /// file, else 0.
+    pub fn owned_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether the file is borrowed and gone.
+    pub fn borrowed_file_gone(&self) -> bool {
+        !self.owned && !self.path.is_file()
+    }
+
+    /// Describes the picture's size, samples per pixel and sample type.
+    fn describe(stack: &TiffStack) -> String {
+        let (width, height) = stack.dimensions();
+        format!(
+            "{width}x{height} px, {} samples a pixel, {}",
+            stack.header(0).samples_per_pixel,
+            sample_label(stack.sample_format())
+        )
+    }
+
+    /// Whether the picture matches `base` in sample type, size and samples
+    /// per pixel, as a brush source over it must.
+    pub fn fits(&self, base: &TiffStack) -> bool {
+        Self::describe(&self.stack) == Self::describe(base)
+    }
+}
+
+impl Drop for CheckpointSource {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Why a checkpoint could not become a [`CheckpointSource`].
+#[derive(Debug, thiserror::Error)]
+pub enum CheckpointSourceError {
+    #[error(transparent)]
+    Render(#[from] ProjectError),
+    #[error(transparent)]
+    Open(#[from] focusforge_core::TiffError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("checkpoint {0} is saved, and no project is open")]
+    NoProject(String),
+    #[error("checkpoint {key} renders as {found}, the edited image is {expected}")]
+    Mismatch {
+        key: String,
+        found: String,
+        expected: String,
+    },
+}
+
+/// Opens the composite at `composite` as the base [`render_checkpoint_source`]
+/// compares a render against, for a row with no edit session or origin
+/// readers.
+pub fn open_checkpoint_base(composite: &Path) -> Result<Arc<TiffStack>, CheckpointSourceError> {
+    Ok(Arc::new(TiffStack::open_staged(composite)?))
+}
+
+/// Opens the composite of a finished in-memory fuse as a [`CheckpointSource`]
+/// without copying it; dropping the source leaves the file.
+pub fn open_held_composite(composite: &Path) -> Result<CheckpointSource, CheckpointSourceError> {
+    Ok(CheckpointSource {
+        stack: Arc::new(TiffStack::open_staged(composite)?),
+        path: composite.to_path_buf(),
+        owned: false,
+        bytes: 0,
+        reads: AtomicU64::new(0),
+    })
+}
+
+/// Renders checkpoint `key` -- a saved id of `project`, or `held:<n>` of the
+/// unsaved list `held` -- to `path`, and opens it. The render must match
+/// `base` in sample type, size and samples per pixel; a failed or
+/// mismatching render leaves no file behind. Stroke frames are developed
+/// under `develop_root`.
+pub fn render_checkpoint_source(
+    project: Option<&ProjectSnapshot>,
+    held: &[InMemoryCheckpoint],
+    key: &str,
+    path: &Path,
+    memory_cap: Option<u64>,
+    develop_root: &Path,
+    base: &TiffStack,
+) -> Result<CheckpointSource, CheckpointSourceError> {
+    let mut project = project.map(ProjectSnapshot::open).transpose()?;
+    render_checkpoint_source_over(
+        project.as_mut(),
+        held,
+        key,
+        path,
+        memory_cap,
+        develop_root,
+        base,
+    )
+}
+
+fn render_checkpoint_source_over(
+    project: Option<&mut Project>,
+    held: &[InMemoryCheckpoint],
+    key: &str,
+    path: &Path,
+    memory_cap: Option<u64>,
+    develop_root: &Path,
+    base: &TiffStack,
+) -> Result<CheckpointSource, CheckpointSourceError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match project::held_index(key) {
+        Some(index) => project::render_unsaved_checkpoint(
+            held,
+            index,
+            project,
+            path,
+            memory_cap,
+            Some(develop_root),
+        )?,
+        None => {
+            let project =
+                project.ok_or_else(|| CheckpointSourceError::NoProject(key.to_string()))?;
+            project::render_checkpoint(project, key, path, memory_cap, Some(develop_root))?;
+        }
+    }
+    let source = CheckpointSource {
+        stack: Arc::new(TiffStack::open_staged(path)?),
+        path: path.to_path_buf(),
+        owned: true,
+        bytes: std::fs::metadata(path)?.len(),
+        reads: AtomicU64::new(0),
+    };
+    if !source.fits(base) {
+        return Err(CheckpointSourceError::Mismatch {
+            key: key.to_string(),
+            found: CheckpointSource::describe(&source.stack),
+            expected: CheckpointSource::describe(base),
+        });
+    }
+    Ok(source)
+}
+
+/// Renders each `(key, path)` of `wanted` with [`render_checkpoint_source`]
+/// against the composite at `composite`, over one reopen of `project`. A
+/// checkpoint that cannot be rendered is logged and left out of the result.
+pub fn render_checkpoint_sources(
+    composite: &Path,
+    project: Option<&ProjectSnapshot>,
+    held: &[InMemoryCheckpoint],
+    wanted: Vec<(String, PathBuf)>,
+    memory_cap: Option<u64>,
+    develop_root: &Path,
+) -> HashMap<String, CheckpointSource> {
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(base) = TiffStack::open_staged(composite) else {
+        return HashMap::new();
+    };
+    let mut project = match project.map(ProjectSnapshot::open).transpose() {
+        Ok(project) => project,
+        Err(error) => {
+            tracing::error!(%error, "the project could not be reopened for its brush sources");
+            return HashMap::new();
+        }
+    };
+    wanted
+        .into_iter()
+        .filter_map(|(key, path)| {
+            match render_checkpoint_source_over(
+                project.as_mut(),
+                held,
+                &key,
+                &path,
+                memory_cap,
+                develop_root,
+                &base,
+            ) {
+                Ok(rendered) => Some((key, rendered)),
+                Err(error) => {
+                    tracing::error!(%error, checkpoint = %key, "the checkpoint could not be rendered as a brush source");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// What a region render starts from before its ops are blended over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreImage {
@@ -1892,42 +2416,147 @@ pub struct RegionRender {
     pub ends_drag: bool,
 }
 
-/// What a region-render worker renders: each region, in dispatch order, with
-/// its samples or the reason it failed.
-type Rendered = Vec<(Rect, Result<Vec<f32>, String>)>;
+/// The live stroke a tick belongs to: its id and its whole path as the tick
+/// was queued, which every cover rect of one queueing shares.
+#[derive(Debug, Clone)]
+struct LiveTick {
+    id: u64,
+    whole: Arc<Op>,
+}
 
-/// What a worker parks: its regions, the pre-drag tiles it holds once the
-/// batch is done (`None` when it panicked), and whether the batch ended the
-/// drag.
+/// The resident tiles an undo or redo puts back: before the undo, the tiles
+/// as they were before the op's drag; after it, the tiles the undo replaced.
+/// Empty when the op's settle failed, its drag kept nothing, or the image was
+/// dropped under the budget.
+type RetainedImage = Arc<Mutex<Option<crate::canvas::ResidentTiles>>>;
+
+/// Why locking a retained image cannot fail.
+const IMAGE_LOCK: &str = "no thread panicked while holding a retained image";
+
+/// A region render waiting for the worker: the job, the fields its spans
+/// carry, what it reads apart from the resident samples, and the live stroke
+/// whose tick it renders, if it is one. A job that ends a drag may carry the
+/// slot its pre-drag tiles go to; an undo or redo carries the image it puts
+/// back, and renders `job` only while that image is empty.
+struct Pending {
+    job: RegionRender,
+    edit: EditSpanFields,
+    input: Arc<RenderInput>,
+    live: Option<LiveTick>,
+    retain: Option<RetainedImage>,
+    restore: Option<RetainedImage>,
+}
+
+impl Pending {
+    /// `job` with spans that carry `edit`, the area of its region and the
+    /// path segments its ops hand the blend.
+    fn new(
+        job: RegionRender,
+        mut edit: EditSpanFields,
+        input: &Arc<RenderInput>,
+        live: Option<LiveTick>,
+    ) -> Self {
+        edit.area = u64::from(job.region.width) * u64::from(job.region.height);
+        edit.blended = blended_segments(&job.ops);
+        Self {
+            job,
+            edit,
+            input: Arc::clone(input),
+            live,
+            retain: None,
+            restore: None,
+        }
+    }
+}
+
+/// The path segments `ops` hand the blend: a stroke's points less one, and one
+/// for a single-point stroke.
+fn blended_segments(ops: &[Op]) -> u64 {
+    ops.iter()
+        .map(|op| match op {
+            Op::BrushStroke { path, .. } => path.len().saturating_sub(1).max(1) as u64,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// What a worker renders for one job: its region, the fields its spans carry,
+/// the live stroke whose tick it was, and its samples or the reason it failed;
+/// or, for an undo or redo, the retained tiles it put back.
+struct Rendered {
+    region: Rect,
+    edit: EditSpanFields,
+    live: Option<u64>,
+    samples: Result<Vec<f32>, String>,
+    restored: Option<crate::canvas::ResidentTiles>,
+}
+
+/// What a worker parks per batch: its jobs' results in queue order and the
+/// pre-drag tiles it holds once the batch is done.
 struct Parked {
-    rendered: Rendered,
-    snapshot: Option<crate::canvas::ResidentTiles>,
-    ends_drag: bool,
+    rendered: Vec<Rendered>,
+    snapshot: crate::canvas::ResidentTiles,
 }
 
 /// Wakes the UI thread once a region-render worker has parked its result.
 pub type RegionRenderWake = Arc<dyn Fn() + Send + Sync>;
 
-/// One session's region-render queue: jobs waiting for a worker, whether a
-/// worker holds a batch, and where it parks the result.
+/// The thread that renders a session's regions, and the way to ring it.
+struct RegionWorker {
+    /// Carries the wake the worker runs once it has parked what it took.
+    doorbell: mpsc::Sender<RegionRenderWake>,
+    /// Dangles once the worker thread has exited.
+    alive: Weak<()>,
+}
+
+/// One session's region-render queue: the jobs the worker has not taken, the
+/// batches it has parked, how many jobs are not yet installed, and the worker
+/// itself, started with the first job.
 #[derive(Default)]
 struct RegionRenders {
-    queued: Vec<RegionRender>,
-    in_flight: bool,
-    parked: Arc<Mutex<Option<Parked>>>,
+    pending: Arc<Mutex<Vec<Pending>>>,
+    parked: Arc<Mutex<Vec<Parked>>>,
+    /// Notified, with `parked` locked, each time the worker parks a batch.
+    parked_ready: Arc<Condvar>,
+    outstanding: usize,
+    worker: Option<RegionWorker>,
 }
+
+impl RegionRenders {
+    /// Appends `jobs` to what the worker has not taken.
+    fn push(&mut self, jobs: impl IntoIterator<Item = Pending>) {
+        let mut pending = self.pending.lock().expect(QUEUE_LOCK);
+        let before = pending.len();
+        pending.extend(jobs);
+        self.outstanding += pending.len() - before;
+    }
+}
+
+/// Why locking a region-render queue cannot fail.
+const QUEUE_LOCK: &str = "no thread panicked while holding a region-render queue";
 
 /// One tab's live editor state: the strokes not yet saved with their undo
 /// and redo stacks, the composite and the frame set the edited image is
 /// blended from and the registration warping each frame read, the resident
 /// display cache the renderer overlays, the in-progress stroke, if any, and
-/// the regions still being rendered. The queue lives here, so a state that
-/// is dropped takes its queued results with it.
+/// the regions still being rendered. The queue and its worker live here, so
+/// a state that is dropped takes its queued results with it.
 pub struct EditState {
     /// The ops over `chain` not yet saved, oldest first.
     pending: Vec<Op>,
     /// The ops undone from `pending`, the most recent last.
     undone: Vec<Op>,
+    /// The image an undo of each `pending` op puts back, in step with it.
+    pending_images: Vec<RetainedImage>,
+    /// The image a redo of each `undone` op puts back, in step with it.
+    undone_images: Vec<RetainedImage>,
+    /// The most bytes the retained images hold, each tile counted at full
+    /// size; the oldest are dropped past it.
+    retained_budget: u64,
+    /// Whether undo and redo may keep retained images: cleared for good by
+    /// the first render of the session that fails or panics, since the tiles
+    /// it left can be stale and an image taken over them would put them back.
+    retaining: Arc<AtomicBool>,
     /// The stored Z-Map of the row being edited, read-only; `None` when it
     /// could not be read.
     zmap: Option<ZMapReader>,
@@ -1944,6 +2573,9 @@ pub struct EditState {
     /// The ops the row stacks over `base` before the pending ones, oldest
     /// first.
     chain: Vec<Op>,
+    /// The checkpoints the strokes may paint from, each rendered into a
+    /// scratch file that goes with the entry.
+    checkpoints: HashMap<String, Arc<CheckpointSource>>,
     pub tiles: crate::canvas::ResidentTiles,
     /// The blend kernel on the display device, while one is attached; a
     /// region renders on the CPU without it.
@@ -1953,11 +2585,24 @@ pub struct EditState {
     snapshot: crate::canvas::ResidentTiles,
     pub stroke: Option<crate::brush::LiveStroke>,
     region_renders: RegionRenders,
+    /// Bumped whenever the ops [`Self::drawn_ops`] lists change.
+    op_revision: u64,
+    /// The dragged stroke that landed as the last op: its id, its path
+    /// length and the op revision it landed at.
+    landed: Option<(u64, usize, u64)>,
 }
 
 /// A resident tile's default edge -- edits are small, so a fixed 256 px grid
 /// keeps memory proportional to the edited area.
 pub const RESIDENT_TILE_SIZE: u32 = 256;
+
+/// The fewest samples a stroke's own read region holds for the device blend
+/// of that stroke to be tried; the CPU finishes smaller ones before the
+/// device's round trip would, however large the job's region. Release-build
+/// crossovers of a one-segment stroke: a Linux workstation 55 413 (Normal)
+/// and 57 057 (Detail); an integrated-GPU Windows laptop 205 857 (Detail),
+/// where Normal was never faster.
+pub const DEVICE_BLEND_MIN_SAMPLES: usize = 205_857;
 
 /// Runs `f` over `reader`'s frames each read through its recorded transform,
 /// with the registration's own crop origin -- the same view the left pane
@@ -1978,6 +2623,7 @@ fn with_registered_sources<R>(
 /// What rendering a region reads, apart from the resident samples.
 struct RenderInput {
     base: Arc<TiffStack>,
+    checkpoints: HashMap<String, Arc<CheckpointSource>>,
     sources: Arc<dyn FrameReader>,
     registration: Registration,
     info: ZMapInfo,
@@ -1988,16 +2634,100 @@ struct RenderInput {
 /// Renders `job`: the pre-image's samples over its region with its ops
 /// blended in order from their frames, the same step a saved checkpoint's
 /// render takes. The result is installed in `local`; a job that ends the
-/// drag then empties `snapshot`, whether it rendered or not. The samples are
-/// the base's own type: a 16-bit base blends on the device while one is
-/// attached, a float base on the CPU. They come back as `f32`.
+/// drag then empties `snapshot`, whether it rendered or not, and returns what
+/// it held as the second value; an empty region renders nothing and reads
+/// nothing. The samples are the base's own type: a 16-bit base blends each
+/// stroke on the device while one is attached and the stroke's own read
+/// region holds [`DEVICE_BLEND_MIN_SAMPLES`] or more samples, anything else
+/// on the CPU. They come back as `f32`.
+///
+/// A live tick blends on the CPU from `distances`, which it first brings up to
+/// the stroke's path as it stands, leaving the samples the whole path's render
+/// does; the device blends the tick's own stroke and reads no distances, so a
+/// job whose covers all go to it folds nothing and the next CPU blend folds
+/// every segment since. A job that ends the drag empties `distances` with
+/// `snapshot`.
 fn render_region(
+    input: &RenderInput,
+    job: &RegionRender,
+    live: Option<&LiveTick>,
+    local: &mut crate::canvas::ResidentTiles,
+    snapshot: &mut crate::canvas::ResidentTiles,
+    distances: &mut RunningDistance,
+) -> (
+    Result<Vec<f32>, String>,
+    Option<crate::canvas::ResidentTiles>,
+) {
+    let rendered = if is_empty(job.region) {
+        Ok(Vec::new())
+    } else {
+        let from = live.map(|tick| (tick, &mut *distances));
+        render_samples(input, job, local, snapshot, from)
+    };
+    let drained = job.ends_drag.then(|| {
+        distances.clear();
+        let held = snapshot.clone();
+        snapshot.clear();
+        held
+    });
+    (rendered, drained)
+}
+
+/// Puts back the image `slot` holds into `tiles` over `region`, leaving the
+/// tiles it replaced in the slot, and returns the image; `None`, touching
+/// nothing, when the slot is empty.
+fn restore_retained(
+    slot: &RetainedImage,
+    tiles: &mut crate::canvas::ResidentTiles,
+    region: Rect,
+) -> Option<crate::canvas::ResidentTiles> {
+    let mut held = slot.lock().expect(IMAGE_LOCK);
+    let image = held.take()?;
+    *held = Some(tiles.restore(&image, region));
+    Some(image)
+}
+
+/// The ops among `ops` a render of `region` from the base blends: those whose
+/// footprint meets the region's read extent. A stroke that misses the final
+/// extent missed every step of its backward walk, so the extent and the
+/// samples equal those of all of `ops`.
+fn ops_meeting<'a>(info: ZMapInfo, ops: impl Iterator<Item = &'a Op>, region: Rect) -> Vec<Op> {
+    let placed: Vec<blend::PlacedStroke> = ops
+        .filter_map(|op| {
+            let footprint = footprint(op, info).ok().flatten()?;
+            Some(blend::PlacedStroke {
+                op,
+                source: blend::PlacedSource::Frame(0),
+                footprint,
+            })
+        })
+        .collect();
+    let extent = blend::read_extent(info, &placed, region);
+    placed
+        .iter()
+        .filter(|stroke| stroke.footprint.intersect(extent).is_some())
+        .map(|stroke| stroke.op.clone())
+        .collect()
+}
+
+/// Whether `region` holds no pixel.
+fn is_empty(region: Rect) -> bool {
+    region.width == 0 || region.height == 0
+}
+
+/// A live tick with the distances its CPU blend reads.
+type LiveDistances<'a> = Option<(&'a LiveTick, &'a mut RunningDistance)>;
+
+/// [`render_region`]'s blend over a region that holds pixels, from the
+/// distances of `live` where the CPU blends a tick.
+fn render_samples(
     input: &RenderInput,
     job: &RegionRender,
     local: &mut crate::canvas::ResidentTiles,
     snapshot: &mut crate::canvas::ResidentTiles,
+    mut live: LiveDistances,
 ) -> Result<Vec<f32>, String> {
-    let rendered = match input.base.sample_format() {
+    match input.base.sample_format() {
         SampleFormat::U16 => {
             // A stroke the device cannot blend, or any device failure, goes
             // through the CPU blend, which leaves the same samples.
@@ -2009,7 +2739,12 @@ fn render_region(
                                 region: Rect,
                                 src: &[u16],
                                 spp: usize| {
-                if let Some(blender) = &input.blender {
+                let _blend = measurement_scope("gui_region_blend");
+                let on_device = input
+                    .blender
+                    .as_ref()
+                    .filter(|_| src.len() >= DEVICE_BLEND_MIN_SAMPLES);
+                if let Some(blender) = on_device {
                     match blender.apply(op, info, out_rect, out, region, src, spp) {
                         Ok(()) => return Ok(()),
                         Err(error) => {
@@ -2021,17 +2756,99 @@ fn render_region(
                         }
                     }
                 }
-                blend::apply(op, info, out_rect, out, region, src, spp)
+                apply_on_cpu(op, info, out_rect, out, region, src, spp, &mut live)
             };
             blend_region(input, job, local, snapshot, blend_stroke)
                 .map(|samples| samples.into_iter().map(f32::from).collect())
         }
-        SampleFormat::F32 => blend_region(input, job, local, snapshot, blend::apply::<f32>),
-    };
-    if job.ends_drag {
-        snapshot.clear();
+        SampleFormat::F32 => blend_region(
+            input,
+            job,
+            local,
+            snapshot,
+            |op, info, out_rect, out: &mut [f32], region, src: &[f32], spp| {
+                let _blend = measurement_scope("gui_region_blend");
+                apply_on_cpu(op, info, out_rect, out, region, src, spp, &mut live)
+            },
+        ),
     }
-    rendered
+}
+
+/// [`blend::apply`], or for a live tick [`blend::apply_with_distance`] reading
+/// the tick's distances once they hold the path so far: the two leave the same
+/// samples.
+#[allow(clippy::too_many_arguments)]
+fn apply_on_cpu<S: Blend>(
+    op: &Op,
+    info: ZMapInfo,
+    out_rect: Rect,
+    out: &mut [S],
+    region: Rect,
+    src: &[S],
+    spp: usize,
+    live: &mut LiveDistances,
+) -> Result<(), RetouchError> {
+    match live {
+        Some((tick, distances)) => {
+            distances.fold(tick.id, &tick.whole, info)?;
+            blend::apply_with_distance(op, info, out_rect, out, region, src, spp, |x, y| {
+                distances.d16(x, y)
+            })
+        }
+        None => blend::apply(op, info, out_rect, out, region, src, spp),
+    }
+}
+
+/// A job's strokes placed on their sources.
+struct Placed<'a> {
+    /// The strokes with their footprints, those that miss the map left out.
+    strokes: Vec<blend::PlacedStroke<'a>>,
+    /// The checkpoint behind each [`blend::PlacedSource::Rendered`] slot, one
+    /// per distinct id in order of first use.
+    slots: Vec<&'a str>,
+}
+
+/// `job`'s strokes placed on frames and on checkpoint slots. A checkpoint id
+/// for which `rendered` answers `false` is an error naming it.
+fn placed_strokes<'a>(
+    info: ZMapInfo,
+    job: &'a RegionRender,
+    rendered: &dyn Fn(&str) -> bool,
+) -> Result<Placed<'a>, String> {
+    let mut placed = Placed {
+        strokes: Vec::new(),
+        slots: Vec::new(),
+    };
+    for op in &job.ops {
+        let Op::BrushStroke { source, .. } = op else {
+            return Err(RetouchError::Unsupported.to_string());
+        };
+        let source = match source {
+            StrokeSource::Frame(frame) => blend::PlacedSource::Frame(usize::from(*frame)),
+            StrokeSource::Checkpoint(id) => {
+                if !rendered(id) {
+                    return Err(format!("checkpoint {id} has no rendered source"));
+                }
+                let slot = placed
+                    .slots
+                    .iter()
+                    .position(|slot| slot == id)
+                    .unwrap_or_else(|| {
+                        placed.slots.push(id);
+                        placed.slots.len() - 1
+                    });
+                blend::PlacedSource::Rendered(slot)
+            }
+        };
+        if let Some(footprint) = blend::footprint(op, info).map_err(|error| error.to_string())? {
+            placed.strokes.push(blend::PlacedStroke {
+                op,
+                source,
+                footprint,
+            });
+        }
+    }
+    Ok(placed)
 }
 
 /// [`render_region`] in sample type `S`, each stroke blended by `blend_stroke`.
@@ -2052,45 +2869,161 @@ fn blend_region<S: Blend>(
 ) -> Result<Vec<S>, String> {
     let region = job.region;
     let spp = input.samples_per_pixel;
-    let mut out = vec![S::default(); region.width as usize * region.height as usize * spp];
-    S::read_tile(&*input.base, 0, region, &mut out).map_err(|error| error.to_string())?;
+    let Placed {
+        strokes: placed,
+        slots,
+    } = placed_strokes(input.info, job, &|id| input.checkpoints.contains_key(id))?;
+    // A Detail stroke blurs samples past the region, so the ops run over the
+    // extent that covers them and only `region` is kept.
+    let extent = blend::read_extent(input.info, &placed, region);
+    let mut out = vec![S::default(); extent.width as usize * extent.height as usize * spp];
+    S::read_tile(&*input.base, 0, extent, &mut out).map_err(|error| error.to_string())?;
     match job.pre {
         PreImage::Base => {}
-        PreImage::Current => local.overlay_into(region, &mut out),
+        PreImage::Current => local.overlay_into(extent, &mut out),
         PreImage::Snapshot => {
-            snapshot.capture(local, region);
-            snapshot.overlay_into(region, &mut out);
+            snapshot.capture(local, extent);
+            snapshot.overlay_into(extent, &mut out);
         }
     }
-    let mut placed = Vec::new();
-    for op in &job.ops {
-        let Op::BrushStroke { source_id, .. } = op else {
-            return Err(RetouchError::Unsupported.to_string());
-        };
-        let footprint = blend::footprint(op, input.info).map_err(|error| error.to_string())?;
-        if let Some(footprint) = footprint {
-            placed.push(blend::PlacedStroke {
-                op,
-                frame: usize::from(*source_id),
-                footprint,
-            });
-        }
-    }
+    // Each checkpoint source is read once over the extent, which holds every
+    // stroke's footprint grown by its read margin.
+    let rendered = slots
+        .iter()
+        .map(|id| {
+            let mut samples =
+                vec![S::default(); extent.width as usize * extent.height as usize * spp];
+            let source = &input.checkpoints[*id];
+            source.reads.fetch_add(1, Ordering::Relaxed);
+            S::read_tile(&*source.stack, 0, extent, &mut samples)
+                .map_err(|error| format!("checkpoint {id}: {error}"))?;
+            Ok((extent, samples))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     with_registered_sources(&*input.sources, &input.registration, |reader, origin| {
         blend::apply_strokes(
             input.info,
-            region,
+            extent,
             &mut out,
             &placed,
             reader,
             origin,
             spp,
+            &rendered,
             &mut blend_stroke,
         )
     })
     .map_err(|error| error.to_string())?;
-    local.install(region, &out);
-    Ok(out)
+    let row = region.width as usize * spp;
+    let mut kept = Vec::with_capacity(row * region.height as usize);
+    for y in region.y..region.y + region.height {
+        let start = ((y - extent.y) as usize * extent.width as usize
+            + (region.x - extent.x) as usize)
+            * spp;
+        kept.extend_from_slice(&out[start..start + row]);
+    }
+    local.install(region, &kept);
+    Ok(kept)
+}
+
+/// The region worker's loop. Each ring takes everything pending as one batch
+/// and renders its jobs in queue order into `tiles`, the worker's own copy of
+/// the resident tiles, and into `snapshot`; so a job reads what every earlier
+/// job rendered, installed or not. The batch is parked and the wake that rang
+/// runs. A job that panics fails alone and leaves both as they were. Ends once
+/// the session's queues are gone or the doorbell's sender is.
+fn run_region_worker(
+    doorbell: mpsc::Receiver<RegionRenderWake>,
+    pending: Weak<Mutex<Vec<Pending>>>,
+    parked: Weak<Mutex<Vec<Parked>>>,
+    parked_ready: Arc<Condvar>,
+    (mut tiles, mut snapshot): (crate::canvas::ResidentTiles, crate::canvas::ResidentTiles),
+    retaining: Arc<AtomicBool>,
+    alive: Arc<()>,
+) {
+    let _alive = alive;
+    let mut distances = RunningDistance::default();
+    while let Ok(wake) = doorbell.recv() {
+        let (Some(pending), Some(parked)) = (pending.upgrade(), parked.upgrade()) else {
+            break;
+        };
+        let batch = std::mem::take(&mut *pending.lock().expect(QUEUE_LOCK));
+        if batch.is_empty() {
+            continue;
+        }
+        let rendered = batch
+            .into_iter()
+            .map(
+                |Pending {
+                     job,
+                     edit,
+                     input,
+                     live,
+                     retain,
+                     restore,
+                 }| {
+                    let _job = measurement_scope_with_edit("gui_region_job", edit);
+                    if let Some(image) = restore
+                        .as_ref()
+                        .filter(|_| retaining.load(Ordering::Relaxed))
+                        .and_then(|slot| restore_retained(slot, &mut tiles, job.region))
+                    {
+                        tiles.take_rendered_regions();
+                        return Rendered {
+                            region: job.region,
+                            edit,
+                            live: None,
+                            samples: Ok(Vec::new()),
+                            restored: Some(image),
+                        };
+                    }
+                    let before = snapshot.clone();
+                    let (samples, drained) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            render_region(
+                                &input,
+                                &job,
+                                live.as_ref(),
+                                &mut tiles,
+                                &mut snapshot,
+                                &mut distances,
+                            )
+                        }))
+                        .unwrap_or_else(|_| {
+                            snapshot = before;
+                            if job.ends_drag {
+                                snapshot.clear();
+                                distances.clear();
+                            }
+                            (Err("the region render worker panicked".into()), None)
+                        });
+                    if samples.is_err() {
+                        retaining.store(false, Ordering::Relaxed);
+                    }
+                    if let (Some(slot), Some(image)) = (retain, drained)
+                        && retaining.load(Ordering::Relaxed)
+                    {
+                        *slot.lock().expect(IMAGE_LOCK) = Some(image);
+                    }
+                    tiles.take_rendered_regions();
+                    Rendered {
+                        region: job.region,
+                        edit,
+                        live: live.map(|tick| tick.id),
+                        samples,
+                        restored: None,
+                    }
+                },
+            )
+            .collect();
+        let _park = measurement_scope("gui_region_park");
+        parked.lock().expect(QUEUE_LOCK).push(Parked {
+            rendered,
+            snapshot: snapshot.clone(),
+        });
+        parked_ready.notify_all();
+        wake();
+    }
 }
 
 impl EditState {
@@ -2150,7 +3083,10 @@ impl EditState {
     pub fn append(&mut self, op: Op) -> Result<Option<Rect>, RetouchError> {
         let region = footprint(&op, self.info())?;
         self.pending.push(op);
+        self.pending_images.push(RetainedImage::default());
         self.undone.clear();
+        self.undone_images.clear();
+        self.op_revision += 1;
         Ok(region)
     }
 
@@ -2161,6 +3097,9 @@ impl EditState {
         let region =
             footprint(&op, self.info()).expect("a pending op passed footprint when appended");
         self.undone.push(op);
+        self.undone_images
+            .push(self.pending_images.pop().expect("an image per pending op"));
+        self.op_revision += 1;
         Some(region)
     }
 
@@ -2171,12 +3110,16 @@ impl EditState {
         let region =
             footprint(&op, self.info()).expect("an undone op passed footprint when appended");
         self.pending.push(op);
+        self.pending_images
+            .push(self.undone_images.pop().expect("an image per undone op"));
+        self.op_revision += 1;
         Some(region)
     }
 
     fn render_input(&self) -> RenderInput {
         RenderInput {
             base: Arc::clone(&self.base),
+            checkpoints: self.checkpoints.clone(),
             sources: Arc::clone(&self.sources),
             registration: self.registration.clone(),
             info: self.info(),
@@ -2186,7 +3129,7 @@ impl EditState {
     }
 
     /// Blends later regions on `blender`'s device, or on the CPU for `None`.
-    /// A batch already dispatched keeps the blender it was dispatched with.
+    /// A job already queued keeps the blender it was queued with.
     pub fn set_blender(&mut self, blender: Option<Blender>) {
         self.blender = blender;
     }
@@ -2207,139 +3150,659 @@ impl EditState {
             .collect()
     }
 
+    /// The count of changes to [`Self::drawn_ops`] so far: an op landing, an
+    /// undo, a redo or a checkpoint rename each add one.
+    pub fn op_revision(&self) -> u64 {
+        self.op_revision
+    }
+
+    /// Notes that the dragged stroke `id` just landed through [`Self::append`]
+    /// with `len` path points.
+    pub fn note_landed(&mut self, id: u64, len: usize) {
+        self.landed = Some((id, len, self.op_revision));
+    }
+
+    /// The stroke that landed as the last op, while no op has changed since:
+    /// its id, its path length and the op revision before it landed.
+    pub fn landed_stroke(&self) -> Option<(u64, usize, u64)> {
+        let (id, len, at) = self.landed?;
+        (at == self.op_revision).then(|| (id, len, at - 1))
+    }
+
     /// Makes the pending ops part of the chain and forgets the redo stack, so
     /// nothing is left to undo or redo.
     pub fn rebase(&mut self) {
         self.chain.append(&mut self.pending);
         self.undone.clear();
+        self.pending_images.clear();
+        self.undone_images.clear();
+    }
+
+    /// Caps the bytes the retained undo and redo images hold, each tile
+    /// counted at full size; the oldest are dropped past it at the next
+    /// install.
+    pub fn set_retained_budget(&mut self, bytes: u64) {
+        self.retained_budget = bytes;
+    }
+
+    /// Queues the render of an undo or, with `redo`, a redo that just
+    /// stepped over `region`. The worker puts back the op's retained image;
+    /// without one an undo renders `region` from the base with the ops that
+    /// meet it, and a redo blends the redone op over the resident samples.
+    pub fn queue_undo_or_redo(&mut self, region: Rect, redo: bool, wake: &RegionRenderWake) {
+        let (pre, ops, image) = if redo {
+            (
+                PreImage::Current,
+                self.pending.last().cloned().into_iter().collect(),
+                self.pending_images.last().cloned(),
+            )
+        } else {
+            (
+                PreImage::Base,
+                ops_meeting(self.info, self.chain.iter().chain(&self.pending), region),
+                self.undone_images.last().cloned(),
+            )
+        };
+        let job = RegionRender {
+            region,
+            pre,
+            ops,
+            ends_drag: false,
+        };
+        let input = Arc::new(self.render_input());
+        let mut pending = Pending::new(job, EditSpanFields::default(), &input, None);
+        pending.restore = image;
+        self.region_renders.push([pending]);
+        self.ring_region_worker(wake);
+    }
+
+    /// The bytes the retained undo and redo images hold, each tile counted at
+    /// full size.
+    pub fn retained_bytes(&self) -> u64 {
+        self.pending_images
+            .iter()
+            .chain(&self.undone_images)
+            .map(|slot| {
+                slot.lock()
+                    .expect(IMAGE_LOCK)
+                    .as_ref()
+                    .map_or(0, crate::canvas::ResidentTiles::retained_bytes)
+            })
+            .sum()
+    }
+
+    /// The slots of the retained undo and redo images, which dangle once
+    /// nothing holds them.
+    pub fn retained_images_for_test(
+        &self,
+    ) -> Vec<Weak<Mutex<Option<crate::canvas::ResidentTiles>>>> {
+        self.pending_images
+            .iter()
+            .chain(&self.undone_images)
+            .map(Arc::downgrade)
+            .collect()
+    }
+
+    /// How many times a region render has read one of the checkpoint
+    /// renders the session holds.
+    pub fn checkpoint_reads_for_test(&self) -> u64 {
+        self.checkpoints
+            .values()
+            .map(|source| source.reads.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Empties retained images, the oldest pending first and then the deepest
+    /// undone, until what is held fits the budget; every one once a render
+    /// has failed.
+    fn enforce_retained_budget(&mut self) {
+        let budget = if self.retaining.load(Ordering::Relaxed) {
+            self.retained_budget
+        } else {
+            0
+        };
+        let mut total = self.retained_bytes();
+        for slot in self.pending_images.iter().chain(&self.undone_images) {
+            if total <= budget {
+                break;
+            }
+            if let Some(image) = slot.lock().expect(IMAGE_LOCK).take() {
+                total -= image.retained_bytes();
+            }
+        }
+    }
+
+    /// Renames the checkpoint every stroke of `chain`, `pending` and `undone`
+    /// paints from: `to` maps a source id to its new id, `None` leaves it.
+    pub fn rewrite_checkpoint_sources(&mut self, to: impl Fn(&str) -> Option<String>) {
+        self.op_revision += 1;
+        let ops = self
+            .chain
+            .iter_mut()
+            .chain(&mut self.pending)
+            .chain(&mut self.undone);
+        for op in ops {
+            if let Op::BrushStroke {
+                source: StrokeSource::Checkpoint(id),
+                ..
+            } = op
+                && let Some(renamed) = to(id)
+            {
+                *id = renamed;
+            }
+        }
+        let renames: Vec<(String, Option<String>)> = self
+            .checkpoints
+            .keys()
+            .map(|id| (id.clone(), to(id)))
+            .collect();
+        for (id, renamed) in renames {
+            let Some(renamed) = renamed else {
+                continue;
+            };
+            if let Some(source) = self.checkpoints.remove(&id)
+                && renamed != GONE_KEY
+            {
+                self.checkpoints.insert(renamed, source);
+            }
+        }
+    }
+
+    /// The checkpoints a stroke of the base ops, the chain, the pending ops or
+    /// the undone ones paints from.
+    pub fn stroke_checkpoints(&self) -> BTreeSet<String> {
+        self.base_ops
+            .iter()
+            .chain(&self.chain)
+            .chain(&self.pending)
+            .chain(&self.undone)
+            .filter_map(|op| match op {
+                Op::BrushStroke {
+                    source: StrokeSource::Checkpoint(id),
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The checkpoints rendered so far, by id.
+    pub(crate) fn checkpoint_sources(&self) -> &HashMap<String, Arc<CheckpointSource>> {
+        &self.checkpoints
+    }
+
+    /// Takes over renders made before the session opened, keeping the
+    /// session's own where both hold one.
+    pub(crate) fn adopt_checkpoint_sources(
+        &mut self,
+        sources: HashMap<String, Arc<CheckpointSource>>,
+    ) {
+        for (id, source) in sources {
+            self.checkpoints.entry(id).or_insert(source);
+        }
+    }
+
+    /// Whether checkpoint `id` is rendered and ready to paint from.
+    pub fn has_checkpoint_source(&self, id: &str) -> bool {
+        self.checkpoints.contains_key(id)
+    }
+
+    /// The scratch file checkpoint `id`'s render lives in, once it is ready.
+    pub fn checkpoint_source_path(&self, id: &str) -> Option<&Path> {
+        self.checkpoints.get(id).map(|source| source.path())
+    }
+
+    /// Takes `source` as checkpoint `id`'s render, replacing an earlier one.
+    pub fn set_checkpoint_source(&mut self, id: String, source: CheckpointSource) {
+        self.share_checkpoint_source(id, Arc::new(source));
+    }
+
+    /// Takes the render another holder keeps as checkpoint `id`'s render.
+    pub(crate) fn share_checkpoint_source(&mut self, id: String, source: Arc<CheckpointSource>) {
+        self.checkpoints.insert(id, source);
+    }
+
+    /// Drops the render of every checkpoint `wanted` does not name.
+    pub fn retain_checkpoint_sources(&mut self, wanted: &BTreeSet<String>) {
+        self.checkpoints.retain(|id, _| wanted.contains(id));
     }
 
     /// Renders `job` on the calling thread straight into the resident tiles.
     /// The open-time replay uses it; a live edit goes through
-    /// [`Self::queue_region_render`].
+    /// [`Self::queue_region_render`]. The session's region worker, which holds
+    /// its own copy of the tiles, is dropped, and the next queued job starts
+    /// one from the tiles as this leaves them.
     pub fn render_region_now(&mut self, job: &RegionRender) -> Result<(), String> {
+        self.region_renders.worker = None;
         let input = self.render_input();
-        render_region(&input, job, &mut self.tiles, &mut self.snapshot).map(|_| ())
+        let mut distances = RunningDistance::default();
+        render_region(
+            &input,
+            job,
+            None,
+            &mut self.tiles,
+            &mut self.snapshot,
+            &mut distances,
+        )
+        .0
+        .map(|_| ())
+        .inspect_err(|_| self.retaining.store(false, Ordering::Relaxed))
     }
 
-    fn enqueue(&mut self, job: RegionRender) {
-        self.region_renders.queued.push(job);
-        self.tiles.touch();
+    /// The resident samples of every tile the drag in progress has reached, as
+    /// they were before it first reached each; empty between drags.
+    pub fn drag_snapshot(&self) -> &crate::canvas::ResidentTiles {
+        &self.snapshot
     }
 
-    /// Queues `job` for a worker and bumps the tiles' generation, so the
-    /// repaint picks the region up. Jobs queued while a worker holds a batch
-    /// go out together when it is installed, rendered in queue order; `wake`
-    /// runs on the worker once a batch is parked.
-    pub fn queue_region_render(&mut self, job: RegionRender, wake: &RegionRenderWake) {
-        self.enqueue(job);
-        if !self.region_renders.in_flight {
-            self.dispatch_region_renders(wake);
+    /// Queues `job` for the region worker, which renders jobs in queue order;
+    /// the tiles' generation moves when its result is installed. `wake` runs
+    /// on the worker once it has parked the batch that holds the job. `edit`
+    /// names the stroke and segment the job's trace spans carry.
+    pub fn queue_region_render(
+        &mut self,
+        job: RegionRender,
+        edit: EditSpanFields,
+        wake: &RegionRenderWake,
+    ) {
+        let input = Arc::new(self.render_input());
+        self.region_renders
+            .push([Pending::new(job, edit, &input, None)]);
+        self.ring_region_worker(wake);
+    }
+
+    /// Queues the tick of the live stroke over `region`, rendered from the
+    /// stroke's path as it stands. Ticks of the stroke no worker has taken yet
+    /// fold into it: each keeps only the part of its region outside `region`,
+    /// so one pass renders every pixel of their union once. `edit` names the
+    /// stroke and segment the tick's trace spans carry.
+    pub fn queue_live_tick(&mut self, region: Rect, edit: EditSpanFields, wake: &RegionRenderWake) {
+        let stroke = self.stroke.as_ref().expect("a live tick has a live stroke");
+        let id = stroke.id();
+        let whole = Arc::new(stroke.whole_op());
+        let input = Arc::new(self.render_input());
+        {
+            let mut pending = self.region_renders.pending.lock().expect(QUEUE_LOCK);
+            let tail = pending
+                .iter()
+                .rposition(|queued| queued.live.as_ref().map(|tick| tick.id) != Some(id))
+                .map_or(0, |at| at + 1);
+            let folded = pending.len() - tail;
+            // Each fold splits a rect in up to four, so a long queue fragments
+            // the cover.
+            let mut cover: Vec<Rect> = pending
+                .drain(tail..)
+                .flat_map(|queued| rect_difference(queued.job.region, region))
+                .collect();
+            cover.push(region);
+            pending.extend(cover.iter().map(|&rect| {
+                let job = RegionRender {
+                    region: rect,
+                    pre: PreImage::Snapshot,
+                    ops: vec![stroke.op_over(rect)],
+                    ends_drag: false,
+                };
+                let live = LiveTick {
+                    id,
+                    whole: Arc::clone(&whole),
+                };
+                Pending::new(job, edit, &input, Some(live))
+            }));
+            self.region_renders.outstanding =
+                self.region_renders.outstanding - folded + cover.len();
         }
+        self.ring_region_worker(wake);
     }
 
-    /// Ends a drag: queues every resident tile `touched` meets, each
-    /// re-rendered from its pre-drag samples with `ops` blended over them;
-    /// the last job drops the pre-drag samples.
-    pub fn end_drag(&mut self, touched: &[Rect], ops: Vec<Op>, wake: &RegionRenderWake) {
-        let tiles = self.tiles.tile_rects(touched);
-        let last = tiles.len().saturating_sub(1);
-        for (at, region) in tiles.into_iter().enumerate() {
-            self.enqueue(RegionRender {
-                region,
-                pre: PreImage::Snapshot,
-                ops: ops.clone(),
-                ends_drag: at == last,
+    /// Ends a drag: queues one job per rect of `touched`, each re-rendered
+    /// from its pre-drag samples with `ops` blended over them; the last job
+    /// drops the pre-drag samples. With no rect the one job renders nothing
+    /// and only drops them, after every job queued before it. `stroke` is the
+    /// id the jobs' trace spans carry, `0` for none. With `landed`, the drag
+    /// landed as the last pending op, and its pre-drag samples become that
+    /// op's undo image once every job of the drag rendered.
+    pub fn end_drag(
+        &mut self,
+        touched: &[Rect],
+        ops: Vec<Op>,
+        stroke: u64,
+        landed: bool,
+        wake: &RegionRenderWake,
+    ) {
+        let edit = EditSpanFields {
+            stroke,
+            ..EditSpanFields::default()
+        };
+        let regions = if touched.is_empty() {
+            vec![Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }]
+        } else {
+            touched.to_vec()
+        };
+        let last = regions.len() - 1;
+        let input = Arc::new(self.render_input());
+        let image = landed
+            .then(|| self.pending_images.last().cloned())
+            .flatten();
+        self.region_renders
+            .push(regions.into_iter().enumerate().map(|(at, region)| {
+                let job = RegionRender {
+                    region,
+                    pre: PreImage::Snapshot,
+                    ops: ops.clone(),
+                    ends_drag: at == last,
+                };
+                let mut pending = Pending::new(job, edit, &input, None);
+                if at == last {
+                    pending.retain = image.clone();
+                }
+                pending
+            }));
+        self.ring_region_worker(wake);
+    }
+
+    /// Rings the region worker, starting it first if none runs. A new worker
+    /// copies the resident tiles and the drag's snapshot as they are: from
+    /// then on every change to either is its own render's.
+    fn ring_region_worker(&mut self, wake: &RegionRenderWake) {
+        let worker = self.region_renders.worker.get_or_insert_with(|| {
+            let (doorbell, rung) = mpsc::channel();
+            let alive = Arc::new(());
+            let worker = RegionWorker {
+                doorbell,
+                alive: Arc::downgrade(&alive),
+            };
+            let pending = Arc::downgrade(&self.region_renders.pending);
+            let parked = Arc::downgrade(&self.region_renders.parked);
+            let parked_ready = Arc::clone(&self.region_renders.parked_ready);
+            let (tiles, snapshot) = (self.tiles.clone(), self.snapshot.clone());
+            let retaining = Arc::clone(&self.retaining);
+            std::thread::spawn(move || {
+                run_region_worker(
+                    rung,
+                    pending,
+                    parked,
+                    parked_ready,
+                    (tiles, snapshot),
+                    retaining,
+                    alive,
+                );
             });
-        }
-        if !self.region_renders.in_flight {
-            self.dispatch_region_renders(wake);
-        }
+            worker
+        });
+        worker
+            .doorbell
+            .send(Arc::clone(wake))
+            .expect("the region worker runs until its session drops");
     }
 
-    /// Whether no stroke is live and no region render is queued or in flight,
+    /// A handle on the thread rendering this session's regions, which dangles
+    /// once that thread has exited; `None` until the first job is queued.
+    pub fn region_worker(&self) -> Option<Weak<()>> {
+        self.region_renders
+            .worker
+            .as_ref()
+            .map(|worker| worker.alive.clone())
+    }
+
+    /// Whether no stroke is live and every queued region render is installed,
     /// so the resident tiles hold every edit.
     pub fn is_settled(&self) -> bool {
-        self.stroke.is_none()
-            && self.region_renders.queued.is_empty()
-            && !self.region_renders.in_flight
+        self.stroke.is_none() && self.region_renders.outstanding == 0
     }
 
-    /// Installs the batch a worker has parked, in the order its jobs were
-    /// queued, then dispatches whatever queued meanwhile. A region whose
-    /// render failed is logged and leaves its tiles as they were. Returns
-    /// `true` once nothing is in flight.
-    pub fn settle_region_renders(&mut self, wake: &RegionRenderWake) -> bool {
-        let parked = self
-            .region_renders
-            .parked
-            .lock()
-            .expect("no worker panicked while parking its region renders")
-            .take();
-        if let Some(parked) = parked {
-            self.region_renders.in_flight = false;
-            match parked.snapshot {
-                Some(snapshot) => self.snapshot = snapshot,
-                None if parked.ends_drag => self.snapshot.clear(),
-                None => {}
-            }
-            for (region, result) in parked.rendered {
-                match result {
-                    Ok(samples) => self.tiles.install(region, &samples),
+    /// Installs every batch the worker has parked, in the order its jobs were
+    /// queued. A region whose render failed is logged and leaves its tiles as
+    /// they were. Returns `true` once every queued job is installed.
+    pub fn settle_region_renders(&mut self, _wake: &RegionRenderWake) -> bool {
+        self.install_parked();
+        self.region_renders.outstanding == 0
+    }
+
+    /// Waits up to `bound` for the worker to park every job queued so far.
+    /// A worker that has not parked by then leaves its batch to the wake it
+    /// runs.
+    pub fn wait_for_parks(&self, bound: Duration) {
+        let queued = self.region_renders.outstanding;
+        let parked_jobs = |parked: &Vec<Parked>| {
+            parked
+                .iter()
+                .map(|batch| batch.rendered.len())
+                .sum::<usize>()
+        };
+        drop(
+            self.region_renders
+                .parked_ready
+                .wait_timeout_while(
+                    self.region_renders.parked.lock().expect(QUEUE_LOCK),
+                    bound,
+                    |parked| parked_jobs(parked) < queued,
+                )
+                .expect(QUEUE_LOCK),
+        );
+    }
+
+    /// Installs every parked batch; `true` if there was one.
+    pub(crate) fn install_parked(&mut self) -> bool {
+        let batches = std::mem::take(&mut *self.region_renders.parked.lock().expect(QUEUE_LOCK));
+        let found = !batches.is_empty();
+        for Parked { rendered, snapshot } in batches {
+            self.snapshot = snapshot;
+            for Rendered {
+                region,
+                edit,
+                live,
+                samples,
+                restored,
+            } in rendered
+            {
+                self.region_renders.outstanding -= 1;
+                if let Some(image) = restored {
+                    let _install = measurement_scope_with_edit(
+                        "gui_region_install",
+                        EditSpanFields {
+                            generation: self.tiles.generation() + 1,
+                            ..edit
+                        },
+                    );
+                    self.tiles.restore(&image, region);
+                    continue;
+                }
+                match samples {
+                    Ok(_) if is_empty(region) => {}
+                    Ok(samples) => {
+                        {
+                            // The install bumps the generation by one.
+                            let _install = measurement_scope_with_edit(
+                                "gui_region_install",
+                                EditSpanFields {
+                                    generation: self.tiles.generation() + 1,
+                                    ..edit
+                                },
+                            );
+                            self.tiles.install(region, &samples);
+                        }
+                        if let Some(stroke) = self.stroke.as_mut()
+                            && live == Some(stroke.id())
+                        {
+                            stroke.painted(self.tiles.generation());
+                        }
+                    }
                     Err(error) => {
                         tracing::error!(%error, ?region, "background region render failed");
                     }
                 }
             }
-            self.dispatch_region_renders(wake);
         }
-        !self.region_renders.in_flight
+        if found {
+            self.enforce_retained_budget();
+        }
+        found
+    }
+}
+
+/// The part of `a` outside `b`, as at most four disjoint rects.
+fn rect_difference(a: Rect, b: Rect) -> Vec<Rect> {
+    let Some(overlap) = a.intersect(b) else {
+        return vec![a];
+    };
+    let (a_end_x, a_end_y) = (a.x + a.width, a.y + a.height);
+    let (overlap_end_x, overlap_end_y) = (overlap.x + overlap.width, overlap.y + overlap.height);
+    let bands = [
+        // Above and below the overlap, across the whole of `a`.
+        (a.x, a.y, a.width, overlap.y - a.y),
+        (a.x, overlap_end_y, a.width, a_end_y - overlap_end_y),
+        // Left and right of it, between those two.
+        (a.x, overlap.y, overlap.x - a.x, overlap.height),
+        (
+            overlap_end_x,
+            overlap.y,
+            a_end_x - overlap_end_x,
+            overlap.height,
+        ),
+    ];
+    bands
+        .into_iter()
+        .filter(|&(_, _, width, height)| width > 0 && height > 0)
+        .map(|(x, y, width, height)| Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .collect()
+}
+
+/// A frame set opened once and shared by the readers of a tab.
+pub type SharedFrames = Arc<dyn FrameReader>;
+
+/// Where an edit session or the origin readers get the stroke source frames.
+pub enum FrameSource {
+    /// A frame set that is already open and read once for the whole tab.
+    Reader(Arc<dyn FrameReader>),
+    /// `frames`, opened with `budget`, a RAW frame developed at `precision`.
+    Open {
+        frames: Vec<PathBuf>,
+        budget: HostBudget,
+        precision: RawPrecision,
+    },
+}
+
+impl FrameSource {
+    /// The frame set this source names, opened if it is not yet.
+    pub fn into_reader(self) -> Result<Arc<dyn FrameReader>, EditSessionError> {
+        match self {
+            FrameSource::Reader(reader) => Ok(reader),
+            FrameSource::Open {
+                frames,
+                budget,
+                precision,
+            } => {
+                let _open = measurement_scope("gui_frame_set_open");
+                Ok(Arc::from(
+                    open_frame_set_at(&frames, budget, precision)?.reader,
+                ))
+            }
+        }
+    }
+}
+
+/// Opens `composite` and the frame set it is edited from, which must hold
+/// the same sample type.
+fn open_base_and_sources(
+    composite: &Path,
+    source: FrameSource,
+) -> Result<(Arc<TiffStack>, Arc<dyn FrameReader>), EditSessionError> {
+    let base = Arc::new(TiffStack::open_staged(composite)?);
+    let sources = source.into_reader()?;
+    if base.sample_format() != sources.sample_format() {
+        return Err(EditSessionError::SampleFormatMismatch {
+            path: composite.to_path_buf(),
+            composite: base.sample_format(),
+            sources: sources.sample_format(),
+        });
+    }
+    Ok((base, sources))
+}
+
+/// What deciding whether a Lighten or Darken stroke acts reads: the composite
+/// the strokes were drawn over, the stroke source frames and their
+/// registration.
+pub struct OriginReaders {
+    ancestor: Arc<TiffStack>,
+    sources: Arc<dyn FrameReader>,
+    registration: Registration,
+}
+
+impl OriginReaders {
+    /// Opens `ancestor_composite` (the fused composite, before any stroke)
+    /// over `source`; the composite and the frames must hold one sample type.
+    pub fn open(
+        ancestor_composite: &Path,
+        source: FrameSource,
+        registration: Registration,
+    ) -> Result<Self, EditSessionError> {
+        let (ancestor, sources) = open_base_and_sources(ancestor_composite, source)?;
+        Ok(Self {
+            ancestor,
+            sources,
+            registration,
+        })
     }
 
-    /// Hands every queued job to one worker thread, with the resident tiles
-    /// they meet as they are now, and marks the batch in flight.
-    fn dispatch_region_renders(&mut self, wake: &RegionRenderWake) {
-        if self.region_renders.queued.is_empty() {
-            return;
+    /// The stroke source frames the readers sample.
+    pub fn sources(&self) -> &Arc<dyn FrameReader> {
+        &self.sources
+    }
+
+    /// The composite the strokes were drawn over, the base a checkpoint
+    /// render is checked against.
+    pub fn ancestor(&self) -> &Arc<TiffStack> {
+        &self.ancestor
+    }
+
+    /// These readers over `sources`, a re-opened set of the same frame files.
+    pub fn with_sources(&self, sources: Arc<dyn FrameReader>) -> Self {
+        Self {
+            ancestor: Arc::clone(&self.ancestor),
+            sources,
+            registration: self.registration.clone(),
         }
-        let jobs: Vec<RegionRender> = self.region_renders.queued.drain(..).collect();
-        let regions: Vec<Rect> = jobs.iter().map(|job| job.region).collect();
-        let (mut local, mut snapshot) = (self.tiles.subset(&regions), self.snapshot.clone());
-        let ends_drag = jobs.iter().any(|job| job.ends_drag);
-        let input = self.render_input();
-        self.region_renders.in_flight = true;
-        let parked = Arc::clone(&self.region_renders.parked);
-        let wake = Arc::clone(wake);
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                jobs.iter()
-                    .map(|job| {
-                        let samples = render_region(&input, job, &mut local, &mut snapshot);
-                        (job.region, samples)
-                    })
-                    .collect::<Rendered>()
-            }));
-            let parked_result = match result {
-                Ok(rendered) => Parked {
-                    rendered,
-                    snapshot: Some(snapshot),
-                    ends_drag,
-                },
-                Err(_) => Parked {
-                    rendered: jobs
-                        .iter()
-                        .map(|job| (job.region, Err("the region render worker panicked".into())))
-                        .collect(),
-                    snapshot: None,
-                    ends_drag,
-                },
-            };
-            *parked
-                .lock()
-                .expect("no worker panicked while parking its region renders") =
-                Some(parked_result);
-            wake();
-        });
+    }
+
+    /// Replays `ops` over the ancestor composite and returns where each
+    /// Lighten or Darken stroke acts on the `step` lattice of `rect`. A stroke
+    /// painted from a checkpoint compares against that checkpoint's entry in
+    /// `checkpoints`; one without an entry acts nowhere.
+    pub fn conditions(
+        &self,
+        ops: &[Op],
+        info: ZMapInfo,
+        rect: Rect,
+        step: NonZeroU32,
+        checkpoints: &HashMap<String, Arc<CheckpointSource>>,
+    ) -> Result<ModeConditions, RetouchError> {
+        let spp = self.sources.frame(0).samples_per_pixel as usize;
+        let render = |id: &str| {
+            checkpoints
+                .get(id)
+                .map(|source| &*source.stack as &dyn TileReader)
+        };
+        with_registered_sources(&*self.sources, &self.registration, |frames, origin| {
+            let base = &*self.ancestor;
+            match self.ancestor.sample_format() {
+                SampleFormat::U16 => replay_mode_conditions::<u16>(
+                    ops, info, rect, step, base, frames, origin, spp, &render,
+                ),
+                SampleFormat::F32 => replay_mode_conditions::<f32>(
+                    ops, info, rect, step, base, frames, origin, spp, &render,
+                ),
+            }
+        })
     }
 }
 
@@ -2348,18 +3811,20 @@ impl EditState {
 /// are the ops `composite` already shows (oldest first), and `chain` (a row's
 /// ops, oldest first) is replayed over it and kept as the state's chain. An
 /// op that cannot be applied ends the replay; a region that cannot be
-/// rendered is skipped.
-// The inputs are independent; none of them groups naturally with another.
+/// rendered is skipped. While every render succeeds, each op is blended once
+/// over the resident samples, so the replay costs one blend per stroke. From
+/// the first failed render on, each op renders from `composite` under the
+/// chain so far, so the failed op is carried into every later render.
 #[allow(clippy::too_many_arguments)]
 pub fn open_edit_session(
     zmap: Option<&Path>,
     composite: &Path,
-    frames: &[PathBuf],
+    source: FrameSource,
     registration: Registration,
     tile_size: u32,
-    budget: HostBudget,
     base_ops: Vec<Op>,
     chain: Vec<Op>,
+    checkpoints: HashMap<String, CheckpointSource>,
 ) -> Result<EditState, EditSessionError> {
     let pixel = Rect {
         x: 0,
@@ -2367,14 +3832,14 @@ pub fn open_edit_session(
         width: 1,
         height: 1,
     };
-    let base = Arc::new(TiffStack::open_staged(composite)?);
+    let (base, sources) = open_base_and_sources(composite, source)?;
     let header = base.header(0);
     let mut first = vec![0u16; header.samples_per_pixel as usize];
     base.read_tile_into(0, pixel, &mut first)?;
     let info = ZMapInfo::new(
         header.width,
         header.height,
-        u32::try_from(frames.len()).unwrap_or(u32::MAX),
+        u32::try_from(sources.len()).unwrap_or(u32::MAX),
     )?;
     // Each plane is mapped on its first read; the mapping outlives the file,
     // which a save removes together with the row's other held files. A map
@@ -2391,14 +3856,6 @@ pub fn open_edit_session(
             })
             .ok()
     });
-    let sources: Arc<dyn FrameReader> = Arc::from(open_frame_set(frames, budget)?.reader);
-    if base.sample_format() != sources.sample_format() {
-        return Err(EditSessionError::SampleFormatMismatch {
-            path: composite.to_path_buf(),
-            composite: base.sample_format(),
-            sources: sources.sample_format(),
-        });
-    }
     let samples_per_pixel = sources.frame(0).samples_per_pixel;
     let tiles = crate::canvas::ResidentTiles::new(
         tile_size,
@@ -2409,6 +3866,10 @@ pub fn open_edit_session(
     let mut edit = EditState {
         pending: Vec::new(),
         undone: Vec::new(),
+        pending_images: Vec::new(),
+        undone_images: Vec::new(),
+        retained_budget: 0,
+        retaining: Arc::new(AtomicBool::new(true)),
         zmap: reader,
         info,
         sources,
@@ -2417,25 +3878,39 @@ pub fn open_edit_session(
         composite: composite.to_path_buf(),
         base_ops,
         chain: Vec::new(),
+        checkpoints: checkpoints
+            .into_iter()
+            .map(|(id, source)| (id, Arc::new(source)))
+            .collect(),
         snapshot: tiles.subset(&[]),
         tiles,
         blender: None,
         stroke: None,
         region_renders: RegionRenders::default(),
+        op_revision: 0,
+        landed: None,
     };
+    let mut failed = false;
     for op in chain {
         match footprint(&op, info) {
             Ok(region) => {
                 edit.chain.push(op);
                 if let Some(region) = region {
+                    let (pre, ops) = if failed {
+                        (PreImage::Base, edit.chain.clone())
+                    } else {
+                        let last = edit.chain.len() - 1;
+                        (PreImage::Current, edit.chain[last..].to_vec())
+                    };
                     let job = RegionRender {
                         region,
-                        pre: PreImage::Base,
-                        ops: edit.chain.clone(),
+                        pre,
+                        ops,
                         ends_drag: false,
                     };
                     if let Err(error) = edit.render_region_now(&job) {
                         tracing::error!(%error, "restored stroke render failed");
+                        failed = true;
                     }
                 }
             }
@@ -2452,10 +3927,10 @@ pub fn open_edit_session(
 pub type SavedProject = (Project, Vec<String>);
 
 /// Writes `entries`, each under its own parent, and applies `deletes` at
-/// `target` -- onto the project already there when `onto_existing` -- then
-/// opens the result. `keep` stays stored even when deleted. Returns it with
-/// the id written per entry [`kept_entries`] keeps. On failure `target` is
-/// left exactly as it was.
+/// `target` -- onto the project already there when `onto_existing` -- and
+/// returns the project written, opened once, with the id written per entry
+/// [`kept_entries`] keeps. `keep` stays stored even when deleted. On failure
+/// `target` is left exactly as it was.
 pub fn save_in_memory(
     target: &Path,
     entries: &[InMemoryCheckpoint],
@@ -2463,8 +3938,7 @@ pub fn save_in_memory(
     keep: Option<&ParentRef>,
     onto_existing: bool,
 ) -> Result<SavedProject, ProjectError> {
-    let ids = project::seal_in_memory(target, entries, deletes, keep, onto_existing)?;
-    Ok((Project::open(target)?, ids))
+    project::seal_in_memory_opened(target, entries, deletes, keep, onto_existing)
 }
 
 /// One completed worker thread's result, boiled down to the shell's next
@@ -2779,5 +4253,537 @@ mod export_refusal_tests {
         let panicked = export_outcome(Err(Box::new("boom"))).unwrap_err();
         assert!(!panicked.locate);
         assert_eq!(panicked.lines, vec!["Cannot export this position."]);
+    }
+}
+
+#[cfg(test)]
+mod rect_difference_tests {
+    use super::*;
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn area(r: Rect) -> u64 {
+        u64::from(r.width) * u64::from(r.height)
+    }
+
+    /// The pieces cover `a` minus `b` exactly: disjoint, inside `a`, outside
+    /// `b`, and as many pixels as `a` has outside `b`.
+    fn assert_exact(a: Rect, b: Rect) {
+        let pieces = rect_difference(a, b);
+        let lost = a.intersect(b).map_or(0, area);
+        assert_eq!(
+            pieces.iter().copied().map(area).sum::<u64>(),
+            area(a) - lost,
+            "{a:?} minus {b:?}: {pieces:?}"
+        );
+        for (i, piece) in pieces.iter().enumerate() {
+            assert_eq!(piece.intersect(a), Some(*piece), "{piece:?} leaves {a:?}");
+            assert!(piece.intersect(b).is_none(), "{piece:?} meets {b:?}");
+            for other in &pieces[i + 1..] {
+                assert!(
+                    piece.intersect(*other).is_none(),
+                    "{piece:?} meets {other:?}"
+                );
+            }
+        }
+        assert!(pieces.len() <= 4);
+    }
+
+    #[test]
+    fn rect_difference_covers_a_minus_b_exactly() {
+        let a = rect(10, 10, 8, 6);
+        for b in [
+            rect(12, 11, 3, 2),
+            rect(18, 10, 4, 6),
+            rect(6, 6, 6, 6),
+            rect(30, 30, 2, 2),
+            rect(9, 9, 12, 10),
+            a,
+            rect(10, 10, 8, 3),
+        ] {
+            assert_exact(a, b);
+        }
+        assert_eq!(rect_difference(a, rect(30, 30, 2, 2)), vec![a]);
+        assert!(rect_difference(a, rect(9, 9, 12, 10)).is_empty());
+
+        for x in 0..6 {
+            for y in 0..6 {
+                for width in 1..6 {
+                    for height in 1..6 {
+                        assert_exact(rect(2, 2, 3, 3), rect(x, y, width, height));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod placed_stroke_tests {
+    use super::*;
+    use crate::canvas::OverlayDraw;
+    use focusforge_core::project::Point;
+    use std::num::NonZeroU32;
+
+    const CHECKPOINT: &str = "feedfacecafebeef0123456789abcdef";
+
+    fn dab(x: i32) -> Vec<Point> {
+        vec![Point { x, y: 10 }]
+    }
+
+    fn frame_stroke(frame: u16, x: i32) -> Op {
+        Op::frame_stroke(frame, dab(x), 3.0, 0.5)
+    }
+
+    fn checkpoint_stroke(x: i32) -> Op {
+        stroke_from(CHECKPOINT, x)
+    }
+
+    fn stroke_from(id: &str, x: i32) -> Op {
+        Op::BrushStroke {
+            source: StrokeSource::Checkpoint(id.to_string()),
+            path: dab(x),
+            radius: 3.0,
+            softness: 0.5,
+            mode: BrushMode::Normal,
+            opacity: 1.0,
+        }
+    }
+
+    fn job_of(ops: Vec<Op>) -> RegionRender {
+        RegionRender {
+            region: Rect {
+                x: 0,
+                y: 0,
+                width: 48,
+                height: 32,
+            },
+            pre: PreImage::Base,
+            ops,
+            ends_drag: false,
+        }
+    }
+
+    fn info() -> ZMapInfo {
+        ZMapInfo::new(48, 32, 6).unwrap()
+    }
+
+    #[test]
+    fn fallback_undo_blends_only_the_ops_meeting_its_region() {
+        let info = ZMapInfo::new(160, 32, 6).unwrap();
+        let at = |x: i32, mode: BrushMode| Op::BrushStroke {
+            source: StrokeSource::Frame(1),
+            path: dab(x),
+            radius: 3.0,
+            softness: 0.5,
+            mode,
+            opacity: 1.0,
+        };
+        let footprint_of = |op: &Op| blend::footprint(op, info).unwrap().unwrap();
+        let region = footprint_of(&at(80, BrushMode::Normal));
+        let meets = |op: &Op| footprint_of(op).intersect(region).is_some();
+
+        let near = at(84, BrushMode::Normal);
+        let mut ops: Vec<Op> = [10, 30, 130, 150].map(|x| at(x, BrushMode::Normal)).into();
+        ops.push(near.clone());
+        assert_eq!(
+            ops_meeting(info, ops.iter(), region),
+            vec![near],
+            "of five strokes only the one meeting the region"
+        );
+
+        // The closest stroke left of the region that misses it: a Detail
+        // stroke over the region reads past it and reaches that neighbour.
+        let neighbour = (0..region.x as i32)
+            .rev()
+            .map(|x| at(x, BrushMode::Normal))
+            .find(|op| !meets(op))
+            .unwrap();
+        let detail = at(80, BrushMode::Detail);
+        assert!(blend::read_margin(&detail, info).unwrap() > 0);
+        let far = at(10, BrushMode::Normal);
+        let ops = [far.clone(), neighbour.clone(), detail.clone()];
+        assert_eq!(
+            ops_meeting(info, ops.iter(), region),
+            vec![neighbour.clone(), detail],
+            "the Detail stroke's read margin keeps its neighbour"
+        );
+        assert!(
+            ops_meeting(info, [far, neighbour].iter(), region).is_empty(),
+            "without the Detail stroke nothing meets the region"
+        );
+    }
+
+    #[test]
+    fn a_frame_only_job_places_its_strokes_with_their_frames() {
+        let job = job_of(vec![frame_stroke(5, 8), frame_stroke(2, 30)]);
+        let placed = placed_strokes(info(), &job, &|_| false).unwrap().strokes;
+        let sources: Vec<blend::PlacedSource> = placed.iter().map(|p| p.source).collect();
+        assert_eq!(
+            sources,
+            [blend::PlacedSource::Frame(5), blend::PlacedSource::Frame(2)]
+        );
+    }
+
+    /// A 48 x 32 three-sample 16-bit base of zeros, written under `dir`, as
+    /// the input a job renders from.
+    fn blank_input(dir: &tempfile::TempDir) -> Arc<RenderInput> {
+        blank_input_sized(dir, 48, 32, None)
+    }
+
+    /// [`blank_input`] of `width` x `height`, blending on `blender`.
+    fn blank_input_sized(
+        dir: &tempfile::TempDir,
+        width: u32,
+        height: u32,
+        blender: Option<Blender>,
+    ) -> Arc<RenderInput> {
+        use focusforge_core::io::{TiffSpec, TiffWriter};
+
+        let frame = dir.path().join("frame.tif");
+        let mut writer = TiffWriter::create(
+            &frame,
+            TiffSpec {
+                width,
+                height,
+                samples_per_pixel: 3,
+                description: None,
+            },
+        )
+        .expect("the frame file is created");
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        writer
+            .write_tile(whole, &vec![0u16; (width * height * 3) as usize])
+            .expect("the frame is written");
+        writer.finish().expect("the frame is finished");
+        let readers = OriginReaders::open(
+            &frame,
+            FrameSource::Open {
+                frames: vec![frame.clone()],
+                budget: host_budget(),
+                precision: Default::default(),
+            },
+            Registration::default(),
+        )
+        .expect("the readers open");
+        Arc::new(RenderInput {
+            base: Arc::clone(readers.ancestor()),
+            checkpoints: HashMap::new(),
+            sources: Arc::clone(readers.sources()),
+            registration: Registration::default(),
+            info: ZMapInfo::new(width, height, 6).unwrap(),
+            samples_per_pixel: 3,
+            blender,
+        })
+    }
+
+    #[test]
+    fn region_job_span_counts_blended_segments() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let input = blank_input(&dir);
+        let queued = |ops: Vec<Op>| {
+            Pending::new(job_of(ops), EditSpanFields::default(), &input, None)
+                .edit
+                .blended
+        };
+
+        let line = |points: i32| -> Vec<Point> {
+            (0..points).map(|i| Point { x: 4 * i, y: 10 }).collect()
+        };
+        assert_eq!(
+            queued(vec![
+                Op::frame_stroke(1, line(5), 3.0, 0.5),
+                frame_stroke(2, 8)
+            ]),
+            4 + 1,
+            "a polyline's segments and the one segment of a dab"
+        );
+        assert_eq!(
+            queued(vec![frame_stroke(2, 8)]),
+            1,
+            "a one-point stroke hands the blend one segment"
+        );
+    }
+
+    #[test]
+    fn the_last_job_of_a_drag_drops_the_running_distances() {
+        use crate::brush::{LiveStroke, RunningDistance};
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let input = blank_input(&dir);
+        let mut stroke = LiveStroke::new(
+            StrokeSource::Frame(0),
+            3.0,
+            0.5,
+            BrushMode::Normal,
+            1.0,
+            10.0,
+            10.0,
+        );
+        stroke.push(8.0, 0.0);
+        stroke.take_segment().expect("motion arrived");
+        let tick = LiveTick {
+            id: stroke.id(),
+            whole: Arc::new(stroke.whole_op()),
+        };
+        let job = job_of(vec![stroke.op_over(job_of(Vec::new()).region)]);
+        let job = RegionRender {
+            pre: PreImage::Snapshot,
+            ..job
+        };
+        let mut tiles = crate::canvas::ResidentTiles::new(RESIDENT_TILE_SIZE, 48, 32, 3);
+        let mut snapshot = tiles.clone();
+        let mut distances = RunningDistance::default();
+        render_region(
+            &input,
+            &job,
+            Some(&tick),
+            &mut tiles,
+            &mut snapshot,
+            &mut distances,
+        )
+        .0
+        .expect("the tick renders");
+        assert!(!distances.is_empty(), "a tick folds its reach");
+        let release = RegionRender {
+            ends_drag: true,
+            ..job_of(Vec::new())
+        };
+        render_region(
+            &input,
+            &release,
+            None,
+            &mut tiles,
+            &mut snapshot,
+            &mut distances,
+        )
+        .0
+        .expect("the release renders");
+        assert!(distances.is_empty(), "the drag's last job drops them");
+    }
+
+    /// A live tick whose stroke region holds [`DEVICE_BLEND_MIN_SAMPLES`] goes
+    /// to the device, which does not read the running distances; the next tick
+    /// over a smaller region blends on the CPU and folds the whole path then.
+    #[test]
+    fn a_device_tick_leaves_the_running_distances_unfolded() {
+        use crate::brush::LiveStroke;
+
+        let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+            return;
+        };
+        let (width, height) = (256, 270);
+        assert!(width as usize * height as usize * 3 >= DEVICE_BLEND_MIN_SAMPLES);
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let input = blank_input_sized(
+            &dir,
+            width,
+            height,
+            Some(Blender::new(shared.device(), shared.queue())),
+        );
+        let mut stroke = LiveStroke::new(
+            StrokeSource::Frame(0),
+            140.0,
+            0.5,
+            BrushMode::Normal,
+            1.0,
+            128.0,
+            135.0,
+        );
+        let mut tiles = crate::canvas::ResidentTiles::new(RESIDENT_TILE_SIZE, width, height, 3);
+        let mut snapshot = tiles.clone();
+        let mut distances = RunningDistance::default();
+        let mut tick = |region: Rect, dx: f32, distances: &mut RunningDistance| {
+            stroke.push(dx, 0.0);
+            stroke.take_segment().expect("motion arrived");
+            let tick = LiveTick {
+                id: stroke.id(),
+                whole: Arc::new(stroke.whole_op()),
+            };
+            let job = RegionRender {
+                region,
+                pre: PreImage::Snapshot,
+                ops: vec![stroke.op_over(region)],
+                ends_drag: false,
+            };
+            render_region(
+                &input,
+                &job,
+                Some(&tick),
+                &mut tiles,
+                &mut snapshot,
+                distances,
+            )
+            .0
+            .expect("the tick renders");
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        tick(whole, 8.0, &mut distances);
+        tick(whole, 8.0, &mut distances);
+        assert!(distances.is_empty(), "device ticks leave the buffer alone");
+        let small = Rect {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 32,
+        };
+        tick(small, 8.0, &mut distances);
+        assert!(!distances.is_empty(), "a CPU tick folds the path so far");
+    }
+
+    #[test]
+    fn a_checkpoint_job_places_its_strokes_on_rendered_slots() {
+        const OTHER: &str = "0123456789abcdef0123456789abcdef";
+        let held = |id: &str| id == CHECKPOINT || id == OTHER;
+        let job = job_of(vec![
+            frame_stroke(3, 8),
+            checkpoint_stroke(30),
+            stroke_from(OTHER, 20),
+            checkpoint_stroke(12),
+        ]);
+        let placed = placed_strokes(info(), &job, &held).unwrap();
+        let sources: Vec<blend::PlacedSource> = placed.strokes.iter().map(|p| p.source).collect();
+        assert_eq!(
+            sources,
+            [
+                blend::PlacedSource::Frame(3),
+                blend::PlacedSource::Rendered(0),
+                blend::PlacedSource::Rendered(1),
+                blend::PlacedSource::Rendered(0),
+            ],
+            "one slot per distinct id, frames unchanged"
+        );
+        assert_eq!(placed.slots, [CHECKPOINT, OTHER]);
+
+        let error = placed_strokes(info(), &job, &|id: &str| id == OTHER)
+            .err()
+            .expect("an id with no rendered source is refused");
+        assert!(error.contains(CHECKPOINT), "{error}");
+        assert!(!error.contains(OTHER), "{error}");
+    }
+
+    #[test]
+    fn the_overlay_skips_a_checkpoint_stroke_it_has_no_colour_for() {
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 32,
+        };
+        let indices = vec![1u16; 48 * 32];
+        let colors = |ops: Vec<Op>| {
+            let mut draw = OverlayDraw::for_opacity(6, 1.0);
+            draw.ops = ops.into();
+            draw.colors(info(), whole, NonZeroU32::MIN, &indices)
+        };
+        let stored = colors(Vec::new());
+        let framed = colors(vec![frame_stroke(4, 8)]);
+        assert_ne!(framed, stored, "a frame stroke recolours the overlay");
+        assert_eq!(colors(vec![checkpoint_stroke(8)]), stored);
+        for ops in [
+            vec![frame_stroke(4, 8), checkpoint_stroke(30)],
+            vec![checkpoint_stroke(30), frame_stroke(4, 8)],
+        ] {
+            assert_eq!(
+                colors(ops),
+                framed,
+                "the checkpoint stroke is skipped, the frame stroke beside it still recolours"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: one overlay refresh over fixtures/mantis-512 with a checkpoint and a frame Lighten stroke"]
+    fn overlay_refresh_time_with_checkpoint_lighten() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-512");
+        let reference = fixtures.join("reference.tif");
+        let frames: Vec<PathBuf> = (0..3)
+            .map(|i| fixtures.join(format!("frames/{i:02}.tif")))
+            .collect();
+        let scratch =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/overlay-refresh-time");
+        std::fs::create_dir_all(&scratch).expect("the scratch directory is created");
+        let copy = scratch.join("checkpoint.tif");
+        std::fs::copy(&reference, &copy).expect("the reference is copied");
+        let source = CheckpointSource {
+            stack: Arc::new(TiffStack::open_staged(&copy).expect("the copy opens")),
+            path: copy,
+            owned: true,
+            bytes: 0,
+            reads: AtomicU64::new(0),
+        };
+        let readers = OriginReaders::open(
+            &reference,
+            FrameSource::Open {
+                frames,
+                budget: host_budget(),
+                precision: Default::default(),
+            },
+            Registration::default(),
+        )
+        .expect("the readers open");
+        let (width, height) = readers.ancestor().dimensions();
+        let info = ZMapInfo::new(width, height, 3).expect("a valid map");
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let lighten = |source: StrokeSource| Op::BrushStroke {
+            source,
+            path: vec![Point {
+                x: width as i32 / 2,
+                y: height as i32 / 2,
+            }],
+            radius: width.max(height) as f32,
+            softness: 0.0,
+            mode: BrushMode::Lighten,
+            opacity: 1.0,
+        };
+        let indices = vec![0u16; (width * height) as usize];
+        let mut draw = OverlayDraw::for_opacity(3, 0.5);
+        draw.origin = Some(crate::canvas::SharedOrigin(Arc::new(readers)));
+        draw.checkpoint_colors = Arc::new(std::collections::BTreeMap::from([(
+            CHECKPOINT.to_string(),
+            [250, 190, 10],
+        )]));
+        draw.checkpoint_sources = crate::canvas::SharedCheckpointSources(HashMap::from([(
+            CHECKPOINT.to_string(),
+            Arc::new(source),
+        )]));
+        for (what, source) in [
+            ("frame", StrokeSource::Frame(1)),
+            (
+                "checkpoint",
+                StrokeSource::Checkpoint(CHECKPOINT.to_string()),
+            ),
+        ] {
+            draw.ops = Arc::from([lighten(source)]);
+            let started = std::time::Instant::now();
+            let colors = draw.colors(info, whole, NonZeroU32::MIN, &indices);
+            println!(
+                "overlay refresh over {width}x{height} with a viewport-filling Lighten stroke from a {what}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(colors.len(), indices.len());
+        }
     }
 }

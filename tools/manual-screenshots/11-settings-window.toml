@@ -68,7 +68,7 @@ pad   = 8
 [[shot]]
 name  = "settings-input-map"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "input-map"]
-steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "pick-source-under-pointer"], ["pause", "800"]]
+steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "zoom-at-cursor"], ["pause", "800"]]
 out   = "assets/manual/settings-window/settings-input-map.png"
 crop  = "FFModalPanel::panel"
 pad   = 8

@@ -13,9 +13,10 @@
 //! poll thread it owns calls the observer, never a `println!`.
 
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -26,22 +27,26 @@ use crate::align::{
     AlignDriverOptions, FailurePolicy, FrameAlignment, ReferencePolicy, Registration,
     StackAlignment, Transform, WarpingReader, align_stack_with, auto_crop,
 };
+use crate::defect_mask::{self, DefectMask, DefectMaskError};
+use crate::defect_repair::{self, DEMOSAIC_REACH, DefectReport, DefectSettings, RepairReader};
 use crate::display::{PreviewCost, PreviewFeed, PreviewKinds, StagePreview};
 use crate::equalize::{self, EqualizationReport, EqualizeSettings, GainReader};
 use crate::fuse::consumer::written_rect;
 use crate::fuse::description::format_composite_description;
 use crate::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
 use crate::gpu::{AlignBackend, TileBackend};
+use crate::host::HostProbe;
+use crate::hot_pixels;
+use crate::io::raw::document_clip;
 use crate::io::tiff::writer::file_len;
 use crate::io::{
-    COMPOSITE_FILENAME, DevelopStore, FrameDesc, FrameReader, ReaderKind, Rect, TiffStack,
-    ZMAP_FILENAME, open_frame_set, source_bits_per_sample,
+    COMPOSITE_FILENAME, DevelopStore, FrameDesc, FrameReader, FrameSet, RawPrecision, ReaderKind,
+    Rect, TiffStack, ZMAP_FILENAME, open_frame_set_at,
 };
-use crate::job::prediction::{RawSource, fuse_tile_cost, predict_run};
 use crate::job::{
-    AlignIdentity, ControlState, FrameFingerprint, Job, JobControl, JobOutcome, JobProgress,
-    JobRecord, JobStage, RecordingConsumer, Resumable, ResumeStore, StackFingerprint, StageCache,
-    StageKey, TimingConsumer, read_alignment,
+    AlignIdentity, ControlState, EqualizeKey, FrameFingerprint, Job, JobControl, JobOutcome,
+    JobProgress, JobRecord, JobStage, RecordingConsumer, Resumable, ResumeStore, StackFingerprint,
+    StageCache, StageKey, TimingConsumer, read_alignment,
 };
 use crate::params::{self, ParamValue, ParamValues, Provenance, ResolvedParams};
 use crate::project::{
@@ -49,8 +54,8 @@ use crate::project::{
 };
 use crate::tile::scheduler::pool_threads;
 use crate::tile::{
-    InFlightBound, NoopPreprocess, SampleFormat, TileConsumer, TileError, TilePlan, TileScheduler,
-    TileSchedulerOptions,
+    HostBudget, InFlightBound, NoopPreprocess, SampleFormat, TileConsumer, TileError, TilePlan,
+    TileScheduler, TileSchedulerOptions,
 };
 use crate::timing::{Stage, StageTimer, StageTimings, equalize_scope, timing_enabled};
 
@@ -85,6 +90,10 @@ pub struct FuseRequest {
     /// The brightness equalization to run before alignment; `None` leaves the
     /// frames as delivered.
     pub equalize: Option<EqualizeSettings>,
+    /// The sensor defects to repair after a RAW stack is developed and before
+    /// equalization, alignment and fusion; `None` leaves every pixel as
+    /// delivered.
+    pub defects: Option<DefectSettings>,
     pub tile_size: Option<u32>,
     pub max_host_memory: Option<u64>,
     pub backend: Option<&'static dyn TileBackend>,
@@ -98,6 +107,10 @@ pub struct FuseRequest {
     /// Answers which volume holds a directory and how many bytes are free on
     /// it; `None` asks the operating system.
     pub free_space: Option<FreeSpaceProbe>,
+    /// The sample width a RAW stack's develop is stored and read at; a TIFF
+    /// or JPEG stack has no develop and ignores it. Resuming and the stage
+    /// caches only match a run at the same width.
+    pub raw_precision: RawPrecision,
 }
 
 /// A free-space query, replaceable by a caller that needs a fixed answer.
@@ -212,9 +225,16 @@ pub struct FuseReport {
     pub budget_provenance: Provenance,
     pub backed_off: bool,
     /// Why the run fused on the host although the request carried a backend:
-    /// the backend's own account of the tile that did not fit its device.
-    /// `None` when the backend ran, or the request carried none.
+    /// the backend's own account of the tile that did not fit its device, or
+    /// the loss of its device during alignment or fusion (with the reason, the
+    /// stage and, in fusion, the first tile the host took over and how many
+    /// it fused). `None` when the backend ran throughout, or the request
+    /// carried none. `device_tiles > 0` marks a run that fused on the device
+    /// before the loss.
     pub gpu_fallback: Option<String>,
+    /// The tiles the backend fused; `0` for a run without a backend, with a
+    /// pre-run fallback or with a device lost before fusion.
+    pub device_tiles: usize,
     pub output_width: u32,
     pub output_height: u32,
     pub crop: Option<Rect>,
@@ -222,6 +242,11 @@ pub struct FuseReport {
     pub align: Option<FuseAlignReport>,
     /// The brightness equalization's estimate; `None` when it was off.
     pub equalization: Option<EqualizationReport>,
+    /// The brightness estimate came from the stage cache; `false` when it was
+    /// computed or equalization was off.
+    pub equalization_cached: bool,
+    /// The repaired pixels; `None` when defect removal was off.
+    pub defects: Option<DefectReport>,
     pub align_cached: bool,
     pub align_source: String,
     pub align_workers: Option<usize>,
@@ -259,85 +284,6 @@ pub fn host_workers(frames: usize, admission_cap: usize) -> usize {
         .min(frames)
         .min(admission_cap)
         .max(1)
-}
-
-/// The run-plan inputs a duration model reads, all known before the first
-/// stage starts. [`Self::new`] describes a cold run; the driver's report
-/// fills the two hit fields with what the run resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RunPlanFeatures {
-    /// Frames in the stack.
-    pub frame_count: usize,
-    /// Pixels in one frame (width times height), not samples.
-    pub frame_pixels: u64,
-    /// Bit depth of one source sample: 8, 16, or 32 for developed RAW.
-    pub source_bits_per_sample: u16,
-    /// The reader serving the frames, which names the input format.
-    pub reader: ReaderKind,
-    /// Whether the plan targets the GPU backend. A mid-run fallback to the
-    /// host shows in the report's `gpu_fallback`, not here.
-    pub gpu: bool,
-    /// Whether the align stage is planned on a GPU accelerator, as offered
-    /// before the run. What alignment actually used shows in the report's
-    /// `align_backend`.
-    pub align_gpu: bool,
-    /// Host worker threads the develop, prepare and align stages use.
-    pub workers: usize,
-    /// The blend method's algorithm id.
-    pub algorithm: String,
-    /// Whether the alignment was taken from the stage cache.
-    pub align_cache_hit: bool,
-    /// Fuse tiles skipped because a `--resume` ledger already held them.
-    pub resumed_units: usize,
-}
-
-impl RunPlanFeatures {
-    /// Describes a cold run of `ctx` (no cache hit, nothing resumed) without
-    /// touching the filesystem. `admission_cap` is the job's worker cap
-    /// (`usize::MAX` for none).
-    pub fn new(
-        ctx: &crate::params::StackContext,
-        reader: ReaderKind,
-        source_bits_per_sample: u16,
-        gpu: bool,
-        align_gpu: bool,
-        algorithm: &str,
-        admission_cap: usize,
-    ) -> Self {
-        Self {
-            frame_count: ctx.frame_count,
-            frame_pixels: u64::from(ctx.width) * u64::from(ctx.height),
-            source_bits_per_sample,
-            reader,
-            gpu,
-            align_gpu,
-            workers: host_workers(ctx.frame_count, admission_cap),
-            algorithm: algorithm.to_string(),
-            align_cache_hit: false,
-            resumed_units: 0,
-        }
-    }
-}
-
-/// The cold-run plan of `request`. Its align stage is planned on a GPU
-/// accelerator when the request aligns and offers one.
-fn run_plan_for(
-    request: &FuseRequest,
-    ctx: &crate::params::StackContext,
-    reader: ReaderKind,
-    source_bits_per_sample: u16,
-    fuse_gpu: bool,
-    admission_cap: usize,
-) -> RunPlanFeatures {
-    RunPlanFeatures::new(
-        ctx,
-        reader,
-        source_bits_per_sample,
-        fuse_gpu,
-        request.align.is_some() && request.align_backend.is_some(),
-        request.algorithm.id(),
-        admission_cap,
-    )
 }
 
 /// One fused tile's size and wall duration, as noted when trace accounting
@@ -380,24 +326,6 @@ fn touches_edge(tile: &crate::tile::PlannedTile, extent: (u32, u32)) -> bool {
         || interior.y + interior.height == extent.1
 }
 
-/// The relative cost of every fuse tile of `plan` over `frame_count` frames,
-/// in tile index order, which weights the fuse stage's progress.
-pub(crate) fn fuse_costs(
-    plan: &crate::tile::TilePlan,
-    gpu: bool,
-    frame_count: usize,
-    extent: (u32, u32),
-) -> Vec<f64> {
-    plan.tiles()
-        .iter()
-        .map(|tile| {
-            let read = tile.read();
-            let read_pixels = u64::from(read.width) * u64::from(read.height);
-            fuse_tile_cost(gpu, frame_count, read_pixels, touches_edge(tile, extent))
-        })
-        .collect()
-}
-
 /// The intensity encoding of the code values a reader delivers: RAW frames
 /// are developed to sRGB-encoded values; TIFF and JPEG frames are unsigned
 /// samples whose transfer function is not read from the file.
@@ -414,14 +342,19 @@ pub fn working_space(kind: ReaderKind) -> &'static str {
 /// [`StageObserver::tick`] afterwards, on [`JobProgress`]'s `align_done`/
 /// `align_total`.
 pub enum RunStage {
-    /// The up-front develop of `frames` RAW sources into scratch, before
-    /// anything else reads them.
+    /// The up-front develop or decode of `frames` RAW, JPEG or compressed
+    /// TIFF sources into the developed store, before anything else reads
+    /// them.
     Develop {
         frames: usize,
     },
-    /// Brightness preparation of `frames` sources, before alignment.
+    /// Brightness preparation of `frames` sources, before alignment. The
+    /// stage counts to `units`: one per strip read, or one per frame for a
+    /// RAW source. An estimate taken from the stage cache counts no units.
     Prepare {
         frames: usize,
+        units: usize,
+        source: PrepareSource,
     },
     Align {
         frames: usize,
@@ -432,9 +365,46 @@ pub enum RunStage {
     Finished,
 }
 
+/// Sets `done` and wakes `waiter` when dropped, so a waiter parked in
+/// [`tick_until_done`] ends with the work it watches, panic included.
+struct WakeOnDrop<'a> {
+    done: &'a AtomicBool,
+    waiter: std::thread::Thread,
+}
+
+impl<'a> WakeOnDrop<'a> {
+    fn new(done: &'a AtomicBool, waiter: std::thread::Thread) -> Self {
+        WakeOnDrop { done, waiter }
+    }
+}
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.waiter.unpark();
+    }
+}
+
+/// Calls `tick` every `poll` until `done` is set, parking in between. A wake
+/// that comes before the deadline neither ticks nor ends the wait unless
+/// `done` is set; a `done` set before the first wait ends it without a tick.
+fn tick_until_done(done: &AtomicBool, poll: Duration, mut tick: impl FnMut()) {
+    let mut next = Instant::now() + poll;
+    while !done.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now < next {
+            std::thread::park_timeout(next - now);
+            continue;
+        }
+        tick();
+        next = Instant::now() + poll;
+    }
+}
+
 /// Runs `work` while a watcher thread reports `control`'s progress to
 /// `observer` every `poll`, and joins the watcher before `work`'s result
-/// returns.
+/// returns. The observer always gets a last tick with the progress as `work`
+/// left it, however short `work` ran.
 fn with_progress_ticks<T>(
     observer: &dyn StageObserver,
     control: &JobControl,
@@ -448,16 +418,15 @@ fn with_progress_ticks<T>(
     std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             let _parent = parent.enter();
-            while !done.load(Ordering::SeqCst) {
-                std::thread::sleep(poll);
-                observer.tick(&control.progress());
-            }
+            tick_until_done(&done, poll, || observer.tick(&control.progress()));
         });
+        let wake = WakeOnDrop::new(&done, watcher.thread().clone());
         let result = work();
-        done.store(true, Ordering::SeqCst);
+        drop(wake);
         watcher
             .join()
             .expect("progress watcher thread must not panic");
+        observer.tick(&control.progress());
         result
     })
 }
@@ -469,6 +438,16 @@ pub enum AlignSource {
     Computed,
     Cached,
     Resumed,
+}
+
+/// How the brightness estimate is about to be satisfied: read from the
+/// sources, or taken from the stage cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareSource {
+    Computed,
+    Cached,
+    /// Hot-pixel detection over the frames.
+    HotPixels,
 }
 
 /// A front end's presentational hooks into [`run`]. Every method has a
@@ -505,6 +484,10 @@ pub trait StageObserver: Sync {
     /// one per kind per poll interval, from the same poll thread as
     /// [`Self::tick`], never from a worker thread.
     fn preview(&self, _preview: &StagePreview) {}
+    /// Called once per poll that sent a composite or heat preview, after the
+    /// last of them, from the same poll thread; never for a poll that sent
+    /// only an aligned frame or nothing.
+    fn previews_delivered(&self) {}
     /// Called once, right after the fuse stage starts, with the kinds
     /// [`Self::preview_kinds`] asked for that the run cannot supply (the
     /// stacking algorithm offers no sharpness plane), so a front end can drop
@@ -527,6 +510,8 @@ pub enum PipelineError {
     Params(String),
     #[error(transparent)]
     Algorithm(#[from] AlgorithmError),
+    #[error(transparent)]
+    DefectMask(#[from] DefectMaskError),
     #[error("{0}")]
     Align(String),
     #[error(transparent)]
@@ -588,9 +573,10 @@ fn volume_id(path: &Path) -> std::io::Result<OsString> {
 
 /// Refuses a run that cannot write `destinations` (directory, bytes) to
 /// their volumes: bytes are summed per volume, each directory is asked once,
-/// and every volume with less free than its sum is reported.
-fn check_disk_space(
-    request: &FuseRequest,
+/// and every volume with less free than its sum is reported. `probe` answers
+/// the free-space query, `None` asks the operating system.
+pub fn check_free_space(
+    probe: Option<&FreeSpaceProbe>,
     destinations: &[(&Path, u64)],
 ) -> Result<(), PipelineError> {
     let mut volumes: Vec<(OsString, VolumeShortfall)> = Vec::new();
@@ -602,7 +588,7 @@ fn check_disk_space(
         // The directory may not exist yet; its nearest existing ancestor
         // names the volume the new directories land on.
         let measured = dir.ancestors().find(|path| path.exists()).unwrap_or(&dir);
-        let space = match &request.free_space {
+        let space = match probe {
             Some(probe) => probe(measured),
             None => os_volume_space(measured),
         }
@@ -665,13 +651,12 @@ struct RunShape {
     fingerprint_len: u64,
 }
 
-/// Bytes of tile scheduling a run can hold at once over `frame`-sized frames
-/// read through `reader`: one accounted tile per pool thread. A run that
-/// aligns on the host (`aligned` without `gpu`) also schedules through the
-/// warping reader, so each tile carries the scratch of an identity warp: the
-/// warped samples with coverage and a source read as large as the
-/// destination.
-pub fn develop_tile_share(
+/// Bytes one in-flight tile of `options.tile_size` is accounted at over
+/// `frame`-sized frames read through `reader`. A run that aligns on the host
+/// (`aligned` without `gpu`) also schedules through the warping reader, so
+/// each tile carries the scratch of an identity warp: the warped samples with
+/// coverage and a source read as large as the destination.
+fn accounted_tile_bytes(
     options: &TileSchedulerOptions,
     reader: &dyn TileReader,
     frame: (u32, u32),
@@ -686,7 +671,78 @@ pub fn develop_tile_share(
         let sample_bytes = u64::from(samples_per_pixel) * reader.sample_format().bytes();
         tile += destination * (sample_bytes + 1) + destination * sample_bytes;
     }
-    tile.saturating_mul(pool_threads() as u64)
+    tile
+}
+
+/// Bytes of tile scheduling a run can hold at once over `frame`-sized frames
+/// read through `reader`: one accounted tile per pool thread.
+pub fn develop_tile_share(
+    options: &TileSchedulerOptions,
+    reader: &dyn TileReader,
+    frame: (u32, u32),
+    samples_per_pixel: u32,
+    aligned: bool,
+    gpu: bool,
+) -> u64 {
+    accounted_tile_bytes(options, reader, frame, samples_per_pixel, aligned, gpu)
+        .saturating_mul(pool_threads() as u64)
+}
+
+/// The tile size a run plans over `frame`-sized frames read through `reader`:
+/// the `stated` size, else the size [`TileSchedulerOptions::derived_tile_size`]
+/// derives from `options`' budget and, on a `backend`, from its device. A
+/// backend cap lowers either; a cap below the method's minimum tile sends the
+/// run to the host, which neither caps nor checks the device. An `aligned` run
+/// is checked against the warped device model before its transforms exist.
+pub fn plan_tile_size(
+    options: &TileSchedulerOptions,
+    stated: Option<u32>,
+    reader: &dyn TileReader,
+    frame: (u32, u32),
+    samples_per_pixel: u32,
+    aligned: bool,
+    backend: Option<&dyn TileBackend>,
+) -> u32 {
+    let support = options.support();
+    let device = backend
+        .map(|backend| (backend, backend.max_tile_size(samples_per_pixel)))
+        .filter(|&(_, cap)| cap >= support.min_tile_size());
+    let size = stated.unwrap_or_else(|| {
+        let hint = [Transform::translation(1.0, 0.0)];
+        let transforms: &[Transform] = if aligned { &hint } else { &[] };
+        options.derived_tile_size(
+            frame,
+            pool_threads(),
+            device.map_or(u32::MAX, |(_, cap)| cap),
+            |size| {
+                let mut at = options.clone();
+                at.tile_size = size;
+                accounted_tile_bytes(
+                    &at,
+                    reader,
+                    frame,
+                    samples_per_pixel,
+                    aligned,
+                    device.is_some(),
+                )
+            },
+            |size| {
+                device.is_none_or(|(backend, _)| {
+                    backend
+                        .tile_budget_shortfall(
+                            size.min(frame.0),
+                            size.min(frame.1),
+                            samples_per_pixel,
+                            support.decimation_levels,
+                            transforms,
+                            reader.sample_format(),
+                        )
+                        .is_none()
+                })
+            },
+        )
+    });
+    device.map_or(size, |(_, cap)| size.min(cap))
 }
 
 /// The bytes a run writes, split by where they land. `output` is `Some` when
@@ -756,6 +812,152 @@ fn run_space(shape: &RunShape, sealed: bool) -> Result<RunSpace, PipelineError> 
     })
 }
 
+/// Forwards every read to `inner` and reports each frame's first read on a
+/// channel, so the source hashes follow the order the first whole-frame pass
+/// reaches the frames.
+struct FirstRead<'a> {
+    inner: &'a dyn TileReader,
+    seen: Vec<AtomicBool>,
+    sender: Mutex<Option<mpsc::Sender<usize>>>,
+}
+
+impl<'a> FirstRead<'a> {
+    fn new(inner: &'a dyn TileReader, frames: usize) -> (Self, mpsc::Receiver<usize>) {
+        let (sender, order) = mpsc::channel();
+        let reader = FirstRead {
+            inner,
+            seen: (0..frames).map(|_| AtomicBool::new(false)).collect(),
+            sender: Mutex::new(Some(sender)),
+        };
+        (reader, order)
+    }
+
+    fn note(&self, frame: usize) {
+        let Some(seen) = self.seen.get(frame) else {
+            return;
+        };
+        if seen.load(Ordering::Relaxed) || seen.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(sender) = &*self.sender.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = sender.send(frame);
+        }
+    }
+
+    /// Ends the report: the receiver sees the channel disconnect.
+    fn close(&self) {
+        self.sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+impl TileReader for FirstRead<'_> {
+    fn sample_format(&self) -> SampleFormat {
+        self.inner.sample_format()
+    }
+
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_coverage_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_gained_into(frame, rect, gain, out)
+    }
+
+    fn read_tile_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_coverage_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.note(frame);
+        self.inner.read_tile_gained_f32_into(frame, rect, gain, out)
+    }
+
+    fn linear_means(&self, frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {
+        self.inner.linear_means(frame)
+    }
+
+    fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
+        self.inner.read_scratch_bytes(width, height)
+    }
+
+    fn read_page_cache_bytes(&self, width: u32, height: u32) -> u64 {
+        self.inner.read_page_cache_bytes(width, height)
+    }
+
+    fn read_tile_step_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        samples_per_pixel: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.note(frame);
+        self.inner
+            .read_tile_step_into(frame, rect, step, samples_per_pixel, out)
+    }
+}
+
+/// Hashes the `count` source frames one at a time: first those `order` names,
+/// as it names them, then, once it disconnects, the rest in index order. A
+/// failed hash is not retried and does not stop the walk.
+fn hash_sources<R>(count: usize, order: mpsc::Receiver<usize>, mut hash: impl FnMut(usize) -> R) {
+    let mut hashed = vec![false; count];
+    for frame in order.into_iter().chain(0..count) {
+        if !std::mem::replace(&mut hashed[frame], true) {
+            let _ = hash(frame);
+        }
+    }
+}
+
 /// Runs one stack from `request.frames` to the result `request.output`
 /// names: opens the stack and checks uniformity, resolves
 /// both schemas, aligns (ledger peek, then `stage_cache`, then a genuine
@@ -771,27 +973,73 @@ pub fn run(
     stage_cache: Option<&StageCache>,
 ) -> Result<FuseOutcome, PipelineError> {
     let start = Instant::now();
-    let mut timer = StageTimer::from_start(start);
-    timer.enter(Stage::Setup);
-    control.enter_stage(Stage::Setup);
+    let opened = open_frame_set_at(
+        &request.frames,
+        scheduler_options(request).budget,
+        request.raw_precision,
+    )
+    .map_err(|err| PipelineError::Input(err.to_string()))?;
+    run_from(start, request, opened, observer, control, stage_cache)
+}
 
+/// [`run`] over a frame set the caller already opened. `opened` must be what
+/// `open_frame_set_at` returns for `request.frames` under
+/// `request.max_host_memory` at `request.raw_precision`.
+pub fn run_with_frames(
+    request: &FuseRequest,
+    opened: FrameSet,
+    observer: &dyn StageObserver,
+    control: Arc<JobControl>,
+    stage_cache: Option<&StageCache>,
+) -> Result<FuseOutcome, PipelineError> {
+    run_from(
+        Instant::now(),
+        request,
+        opened,
+        observer,
+        control,
+        stage_cache,
+    )
+}
+
+fn scheduler_options(request: &FuseRequest) -> TileSchedulerOptions {
     let mut options = TileSchedulerOptions::new(&request.scratch_root);
     options.budget = options.budget.capped_to(request.max_host_memory);
-    let opened = open_frame_set(&request.frames, options.budget)
-        .map_err(|err| PipelineError::Input(err.to_string()))?;
-    // Hashes the sources one file at a time while the fusion reads them; the
-    // seal joins it, so the hashes are in the memo by the time it needs them.
-    // A failed hash is left for the seal to hit and report.
+    options
+}
+
+fn run_from(
+    start: Instant,
+    request: &FuseRequest,
+    opened: FrameSet,
+    observer: &dyn StageObserver,
+    control: Arc<JobControl>,
+    stage_cache: Option<&StageCache>,
+) -> Result<FuseOutcome, PipelineError> {
+    let mut timer = StageTimer::from_start(start);
+    timer.enter(Stage::Setup);
+
+    let mut options = scheduler_options(request);
+    let develop_budget = options.budget;
+    let frame_reader: &dyn FrameReader = &*opened.reader;
+    // Hashes the sources one file at a time, in the order the first pass
+    // reads them; the seal joins it, so the hashes are in the memo by the
+    // time it needs them. A failed hash is left for the seal to hit and report.
+    let (first_reads, read_order) = FirstRead::new(frame_reader, frame_reader.len());
     let source_hashes = {
         let frames = request.frames.clone();
         std::thread::spawn(move || {
-            for frame in &frames {
-                let _ = project::source_hash(frame, None);
-            }
+            hash_sources(frames.len(), read_order, |frame| {
+                project::source_hash(&frames[frame], None)
+            });
         })
     };
-    let develop_budget = options.budget;
-    let frame_reader: &dyn FrameReader = &*opened.reader;
+    // Only a RAW stack has a develop precision to record.
+    let precision = if opened.kind == ReaderKind::Raw {
+        request.raw_precision
+    } else {
+        RawPrecision::default()
+    };
     let scratch_needed = frame_reader.develop_scratch_bytes()?;
     // A developed stack is never read through the decoded-frame cache again,
     // so its scheduler keeps the whole budget.
@@ -810,6 +1058,19 @@ pub fn run(
     let stack_ctx = frame_reader.stack_context();
     let (width, height) = (stack_ctx.width, stack_ctx.height);
     let spp = stack_ctx.samples_per_pixel;
+    let file_mask = match &request.defects {
+        Some(DefectSettings {
+            mask: Some(path),
+            grow_radius,
+            ..
+        }) => {
+            let mask = defect_mask::load(path, (width, height), *grow_radius, develop_budget)?;
+            defect_repair::reach(&mask)
+                .map_err(|err| PipelineError::Input(format!("{}: {err}", path.display())))?;
+            Some(mask)
+        }
+        _ => None,
+    };
     let resolved = params::resolve(request.algorithm.params(), &request.explicit, &stack_ctx)
         .map_err(|err| PipelineError::Params(err.to_string()))?;
     let values = params::resolved_values(&resolved);
@@ -826,25 +1087,49 @@ pub fn run(
         request
             .algorithm
             .working_bytes_per_pixel(&values, spp, frame_reader.sample_format());
-    if let Some(tile_size) = request.tile_size {
-        options.tile_size = tile_size;
-    }
     // A cap below the levels' minimum tile cannot be planned; the run then
     // keeps its size and finishes on the host.
     let mut cap_fallback = None;
+    let mut cap = u32::MAX;
     if let Some(backend) = request.backend {
-        let cap = backend.max_tile_size(spp);
-        if cap >= support.min_tile_size() {
-            options.tile_size = options.tile_size.min(cap);
+        let backend_cap = backend.max_tile_size(spp);
+        if backend_cap >= support.min_tile_size() {
+            cap = backend_cap;
         } else {
             cap_fallback = Some(format!(
-                "the GPU accepts tiles up to {cap} px and {} levels need {} px; \
+                "the GPU accepts tiles up to {backend_cap} px and {} levels need {} px; \
                  continuing on the CPU path",
                 support.decimation_levels,
                 support.min_tile_size()
             ));
         }
     }
+    // A restart that states no size continues on the recorded one when it
+    // still plans.
+    let stated = request.tile_size.or_else(|| {
+        let recorded = resumed_tile_size(
+            request.resume.then_some(&request.scratch_root)?,
+            &fingerprint,
+            support.decimation_levels,
+            request.algorithm.id(),
+            &values,
+        )?;
+        (support.min_tile_size()..=cap)
+            .contains(&recorded)
+            .then_some(recorded)
+    });
+    let plan_size = |options: &TileSchedulerOptions| {
+        plan_tile_size(
+            options,
+            stated,
+            frame_reader,
+            (width, height),
+            spp,
+            request.align.is_some(),
+            request.backend,
+        )
+    };
+    options.tile_size = plan_size(&options);
 
     let workers = host_workers(frame_reader.len(), control.admission_cap());
     let cancel_requested = || control.state() == ControlState::CancelRequested;
@@ -860,32 +1145,19 @@ pub fn run(
             request.backend.is_some() && cap_fallback.is_none(),
         ),
     )?;
-    // A header that cannot be read leaves the run without a prediction, and
-    // so without a total ETA.
-    if let Some(first) = request.frames.first()
-        && let Ok(bits) = source_bits_per_sample(opened.kind, first)
-    {
-        let features = run_plan_for(
-            request,
-            &stack_ctx,
-            opened.kind,
-            bits,
-            request.backend.is_some() && cap_fallback.is_none(),
-            control.admission_cap(),
-        );
-        let raw = developed_store
-            .zip(first.extension().and_then(|ext| ext.to_str()))
-            .map(|(store, extension)| RawSource { extension, store });
-        if let Some(prediction) = predict_run(&features, request.align.is_some(), raw) {
-            control.seed_prediction(&prediction.stages);
-            if developed_store.is_none() {
-                control.drop_prediction(Stage::Develop);
-            }
+    match developed_store {
+        // Frames held in memory come off the tiles' budget.
+        Some(DevelopStore::Memory) => {
+            options.budget = develop_budget.reduced_by(scratch_needed);
+            options.tile_size = plan_size(&options);
         }
-    }
-    // Frames held in memory come off the tiles' budget.
-    if developed_store == Some(DevelopStore::Memory) {
-        options.budget = develop_budget.reduced_by(scratch_needed);
+        // A stack too large to decode up front keeps reading through its
+        // decoded cache, so its tiles get what the cache leaves.
+        None if scratch_needed != 0 => {
+            options.budget = opened.scheduler_budget;
+            options.tile_size = plan_size(&options);
+        }
+        _ => {}
     }
     {
         let (sealed, output_dir) = match &request.output {
@@ -926,13 +1198,14 @@ pub fn run(
         if let (Some(dir), Some(bytes)) = (output_dir, space.output) {
             destinations.push((dir, bytes));
         }
-        check_disk_space(request, &destinations)?;
+        check_free_space(request.free_space.as_ref(), &destinations)?;
     }
-    // A RAW stack develops every frame here, once, so no later read does.
+    // A stack that develops or decodes its frames does every frame here, once,
+    // so no later read does.
     if let Some(store) = developed_store {
+        first_reads.close();
         timer.mark(Stage::Setup);
         timer.enter(Stage::Develop);
-        control.enter_stage(Stage::Develop);
         let developed = control.begin_develop(frame_reader.len());
         control.set_stage(JobStage::Develop);
         observer.stage(RunStage::Develop {
@@ -950,7 +1223,6 @@ pub fn run(
         });
         timer.mark(Stage::Develop);
         timer.enter(Stage::Setup);
-        control.enter_stage(Stage::Setup);
         // Workers that claimed their frame before a cancel finish it, so the
         // pass can return Ok with the cancel already raised.
         let cancelled = match result {
@@ -968,34 +1240,148 @@ pub fn run(
         }
     }
 
-    let equalization = match request.equalize {
-        Some(settings) => {
-            let frames_done = control.begin_prepare(frame_reader.len());
+    // The sources' content hashes, one frame at a time through the memo the
+    // background hash thread fills; a frame that cannot be hashed is a miss,
+    // and the seal reports the failure itself.
+    let frame_hash = |i: usize| {
+        project::source_hash_change_checked(&request.frames[i])
+            .ok()
+            .map(|(_, hash)| hash)
+    };
+    let detected = match request.defects.as_ref().and_then(|d| d.hot_pixel_threshold) {
+        Some(threshold) => {
+            let units = hot_pixels::hot_pixel_units(frame_reader.len(), (width, height), spp);
+            let strips_done = control.begin_prepare(units);
             control.set_stage(JobStage::Prepare);
             observer.stage(RunStage::Prepare {
                 frames: frame_reader.len(),
+                units,
+                source: PrepareSource::HotPixels,
             });
-            let estimated = with_progress_ticks(observer, &control, request.poll, || {
-                let _prepare = equalize_scope();
-                equalize::estimate(
-                    frame_reader,
+            let found = with_progress_ticks(observer, &control, request.poll, || {
+                hot_pixels::detect(
+                    &first_reads,
                     frame_reader.len(),
                     (width, height),
                     spp,
-                    settings,
+                    threshold,
                     workers,
-                    &frames_done,
+                    &strips_done,
                     &cancel_requested,
                 )
             });
-            let report = match estimated {
+            match found {
                 Err(AlgorithmError::Cancelled) => {
                     return Ok(FuseOutcome::Cancelled {
                         units_done: 0,
                         unit_total: 0,
                     });
                 }
-                other => other?,
+                other => Some(other?),
+            }
+        }
+        None => None,
+    };
+    // Demosaicing has tinted the neighbours of a hot photosite.
+    let detected = detected.map(|mask| {
+        if frame_reader.demosaics() {
+            mask.grow(DEMOSAIC_REACH)
+        } else {
+            mask
+        }
+    });
+    let defect_report = request.defects.as_ref().map(|_| {
+        let mut union = DefectMask::new(width, height);
+        for mask in detected.iter().chain(&file_mask) {
+            union.union_with(mask);
+        }
+        (
+            DefectReport {
+                repaired: union.count(),
+                detected: detected.as_ref().map(DefectMask::count),
+                file: file_mask.as_ref().map(DefectMask::count),
+            },
+            union,
+        )
+    });
+    let (defect_report, union) = match defect_report {
+        Some((report, union)) => (Some(report), Some(union).filter(|_| report.repaired > 0)),
+        None => (None, None),
+    };
+    let defect_digest = union.as_ref().map(DefectMask::digest);
+    let repair_reader = union
+        .as_ref()
+        .map(|mask| RepairReader::new(&first_reads, mask, spp))
+        .transpose()
+        .map_err(|err| PipelineError::Input(err.to_string()))?;
+    // Everything from the brightness estimate on reads repaired samples.
+    let prepared_reader: &dyn TileReader = match &repair_reader {
+        Some(repair) => repair,
+        None => &first_reads,
+    };
+    let mut equalization_cached = false;
+    // A fresh estimate, written to the stage cache once every hash is memoised.
+    let mut pending_estimate: Option<(EqualizeKey, EqualizationReport)> = None;
+    let equalization = match request.equalize {
+        Some(settings) => {
+            // A RAW stack's estimate reads no frame, so there is nothing to reuse.
+            let estimate_key =
+                (request.cache && stage_cache.is_some() && frame_reader.linear_means(0)?.is_none())
+                    .then(|| {
+                        EqualizeKey::new(&fingerprint, settings, defect_digest.clone())
+                            .with_raw_precision(precision)
+                    });
+            let cached = estimate_key
+                .as_ref()
+                .zip(stage_cache)
+                .and_then(|(key, cache)| cache.get_equalization(key, frame_hash));
+            let report = if let Some(report) = cached {
+                equalization_cached = true;
+                control.set_stage(JobStage::Prepare);
+                observer.stage(RunStage::Prepare {
+                    frames: frame_reader.len(),
+                    units: 0,
+                    source: PrepareSource::Cached,
+                });
+                report
+            } else {
+                let units = equalize::prepare_units(
+                    prepared_reader,
+                    frame_reader.len(),
+                    (width, height),
+                    spp,
+                )?;
+                let frames_done = control.begin_prepare(units);
+                control.set_stage(JobStage::Prepare);
+                observer.stage(RunStage::Prepare {
+                    frames: frame_reader.len(),
+                    units,
+                    source: PrepareSource::Computed,
+                });
+                let estimated = with_progress_ticks(observer, &control, request.poll, || {
+                    let _prepare = equalize_scope();
+                    equalize::estimate(
+                        prepared_reader,
+                        frame_reader.len(),
+                        (width, height),
+                        spp,
+                        settings,
+                        workers,
+                        &frames_done,
+                        &cancel_requested,
+                    )
+                });
+                let report = match estimated {
+                    Err(AlgorithmError::Cancelled) => {
+                        return Ok(FuseOutcome::Cancelled {
+                            units_done: 0,
+                            unit_total: 0,
+                        });
+                    }
+                    other => other?,
+                };
+                pending_estimate = estimate_key.map(|key| (key, report.clone()));
+                report
             };
             for (frame, notice) in report.notices() {
                 observer.frame_notice(frame, &notice);
@@ -1008,7 +1394,7 @@ pub fn run(
     let prepared_gains: &[u32] = recorded.as_ref().map_or(&[], |e| e.gains.as_slice());
     // Every reader of a frame beneath this point -- alignment, host fuse,
     // device upload and the device-loss fallback -- sees the gained samples.
-    let gain_reader = GainReader::new(frame_reader, prepared_gains);
+    let gain_reader = GainReader::new(prepared_reader, prepared_gains);
 
     timer.mark(Stage::Setup);
 
@@ -1027,10 +1413,10 @@ pub fn run(
     let mut peak_align_workers: Option<usize> = None;
     let mut align_accounted_bytes: Option<u64> = None;
     let mut align_backend_used = false;
+    let mut align_loss: Option<String> = None;
 
     if let Some(align_req) = &request.align {
         timer.enter(Stage::Align);
-        control.enter_stage(Stage::Align);
         // The control exists before this stage starts (`Job::with_control`'s
         // whole point), so a poller reading `control.progress()` right now
         // sees `stage == Align`.
@@ -1048,12 +1434,14 @@ pub fn run(
         } else {
             FailurePolicy::Strict
         };
-        let identity = AlignIdentity::new(
+        let mut identity = AlignIdentity::new(
             align_req.algorithm.id(),
             align_values.clone(),
             policy,
             prepared_gains.to_vec(),
         );
+        identity.defects = defect_digest.clone();
+        identity.raw_precision = precision;
 
         let peeked = if request.resume {
             peek_resumable_alignment(
@@ -1071,19 +1459,10 @@ pub fn run(
 
         if let Some(alignment) = peeked.flatten() {
             used_peeked_alignment = true;
-            control.drop_prediction(Stage::Align);
             align_source = "resumed".to_string();
             alignment_result = Some((align_req.algorithm, align_resolved, policy, alignment));
         } else {
             let stage_key = StageKey::align(&fingerprint, &identity);
-            // The sources' content hashes, one frame at a time through the
-            // memo the background hash thread fills; a frame that cannot be
-            // hashed is a miss, and the seal reports the failure itself.
-            let frame_hash = |i: usize| {
-                project::source_hash_change_checked(&request.frames[i])
-                    .ok()
-                    .map(|(_, hash)| hash)
-            };
             let cache_hit = if request.cache {
                 stage_cache.and_then(|cache| cache.get_alignment(&stage_key, frame_hash))
             } else {
@@ -1092,7 +1471,6 @@ pub fn run(
 
             if let Some(alignment) = cache_hit {
                 align_cached = true;
-                control.drop_prediction(Stage::Align);
                 align_source = "cached".to_string();
                 observer.stage(RunStage::Align {
                     frames: frame_reader.len(),
@@ -1122,14 +1500,16 @@ pub fn run(
                         // the caller's thread, below) is the only reader of
                         // a front end's resume signal during the hold.
                         let mut warned = false;
-                        while !done.load(Ordering::SeqCst) {
-                            std::thread::sleep(poll);
+                        tick_until_done(&done, poll, || {
                             if control.state() == ControlState::PauseRequested {
-                                continue;
+                                return;
                             }
                             observer.tick(&control.progress());
                             if let Some(feed) = &feed {
-                                feed.deliver(|preview| observer.preview(preview));
+                                feed.deliver(
+                                    |preview| observer.preview(preview),
+                                    || observer.previews_delivered(),
+                                );
                             }
                             if !warned && control.state() == ControlState::CancelRequested {
                                 observer.notice(
@@ -1138,11 +1518,18 @@ pub fn run(
                                 );
                                 warned = true;
                             }
+                        });
+                        if control.state() != ControlState::PauseRequested {
+                            observer.tick(&control.progress());
                         }
                         if let Some(feed) = &feed {
-                            feed.deliver(|preview| observer.preview(preview));
+                            feed.deliver(
+                                |preview| observer.preview(preview),
+                                || observer.previews_delivered(),
+                            );
                         }
                     });
+                    let wake = WakeOnDrop::new(&done, watcher.thread().clone());
                     let result = align_stack_with(
                         align_req.algorithm,
                         stack_ctx,
@@ -1153,16 +1540,12 @@ pub fn run(
                             budget: options.budget,
                             frames_done: Some(frames_done),
                             control: Some(Arc::clone(&control)),
-                            on_pause: Some(&|control| {
-                                let held = Instant::now();
-                                observer.paused(control);
-                                control.add_hold(held.elapsed());
-                            }),
+                            on_pause: Some(&|control| observer.paused(control)),
                             align_backend: request.align_backend,
                             preview: feed.as_ref().and_then(PreviewFeed::aligned_sink),
                         },
                     );
-                    done.store(true, Ordering::SeqCst);
+                    drop(wake);
                     watcher.join().expect("align watcher thread must not panic");
                     result
                 });
@@ -1184,6 +1567,15 @@ pub fn run(
                 align_backend_used = solved.backend_used;
                 if let Some(reason) = &solved.rerun_reason {
                     observer.notice(&format!("{reason}{ALIGN_RERUN_NOTICE}"));
+                    // A rerun after a healthy device ran out of memory is not
+                    // a loss.
+                    if let Some(backend) = request.backend.filter(|b| b.device_lost()) {
+                        let why = backend.device_lost_reason();
+                        align_loss = Some(format!(
+                            "graphics device lost in align ({}); alignment and fusion ran on the CPU",
+                            why.as_deref().unwrap_or(reason)
+                        ));
+                    }
                 }
                 let alignment = solved.alignment;
                 if !align_req.lax && alignment.failure_count() > 0 {
@@ -1211,8 +1603,8 @@ pub fn run(
         }
         timer.mark(Stage::Align);
     }
+    first_reads.close();
     timer.enter(Stage::Fuse);
-    control.enter_stage(Stage::Fuse);
 
     let alignment_for_crop: StackAlignment = match &alignment_result {
         Some((_, _, _, alignment)) => alignment.clone(),
@@ -1277,7 +1669,7 @@ pub fn run(
     let warping_reader = WarpingReader::new(&gain_reader, (width, height), spp, transforms.clone());
 
     // The scheduler's own per-tile rect: the largest read rect it plans.
-    let gpu_fallback = cap_fallback.or_else(|| {
+    let gpu_fallback = align_loss.or(cap_fallback).or_else(|| {
         request.backend.and_then(|b| {
             b.tile_budget_shortfall(
                 options.tile_size.min(width),
@@ -1348,15 +1740,20 @@ pub fn run(
         align: alignment_result
             .as_ref()
             .map(|(align_algo, align_resolved, policy, _)| {
-                AlignIdentity::new(
+                let mut identity = AlignIdentity::new(
                     align_algo.id(),
                     params::resolved_values(align_resolved),
                     *policy,
                     prepared_gains.to_vec(),
-                )
+                );
+                identity.defects = defect_digest.clone();
+                identity.raw_precision = precision;
+                identity
             }),
         crop: applied_crop,
         equalization: recorded.clone(),
+        defects: defect_digest.clone(),
+        raw_precision: precision,
         composite_output: staged_composite.clone(),
         zmap_output: Some(staged_zmap.clone()),
     };
@@ -1429,15 +1826,17 @@ pub fn run(
         }
     };
 
-    let sink = sink.with_preview(mosaic, heat);
+    let preview_clip = mosaic.as_ref().and_then(|_| {
+        document_clip(
+            request.frames.first().map(PathBuf::as_path),
+            prepared_gains,
+            gain_reader.sample_format(),
+            spp,
+        )
+    });
+    let sink = sink.with_preview(mosaic, preview_clip, heat);
 
     control.set_stage(JobStage::Fuse);
-    control.set_fuse_costs(fuse_costs(
-        scheduler.plan(),
-        backend.is_some(),
-        frame_reader.len(),
-        (width, height),
-    ));
     // `Job::with_control` is what credits `control` with the plan's real
     // unit/pixel totals (and any already-completed units on a resume);
     // constructing it before `observer.stage` fires means the very first
@@ -1509,7 +1908,6 @@ pub fn run(
     }
     timer.mark(Stage::Fuse);
     timer.enter(Stage::Finalize);
-    control.enter_stage(Stage::Finalize);
     debug_assert_eq!(
         outcome,
         JobOutcome::Completed,
@@ -1522,9 +1920,25 @@ pub fn run(
     let band_columns = scheduler.band_columns();
     let page_cache_bytes_per_tile = scheduler.page_cache_bytes_per_tile();
     let tiles = final_progress.unit_total;
-    let frame_tiles_read = match &backend_consumer {
-        Some(consumer) => consumer.fallback_tiles() * frame_reader.len(),
-        None => tiles * frame_reader.len(),
+    let (frame_tiles_read, device_tiles, gpu_fallback) = match &backend_consumer {
+        Some(consumer) => {
+            let loss = consumer.first_host_tile().map(|first| {
+                format!(
+                    "graphics device lost in fuse at tile index {first} ({}); the host fused {} of {tiles} tiles",
+                    backend
+                        .and_then(|b| b.device_lost_reason())
+                        .as_deref()
+                        .unwrap_or("no reason given"),
+                    consumer.fallback_tiles(),
+                )
+            });
+            (
+                consumer.fallback_tiles() * frame_reader.len(),
+                consumer.device_tiles(),
+                loss.or(gpu_fallback),
+            )
+        }
+        None => (tiles * frame_reader.len(), 0, gpu_fallback),
     };
 
     if let Err(err) = sink.finish() {
@@ -1535,7 +1949,24 @@ pub fn run(
 
     observer.stage(RunStage::Seal);
     let _ = source_hashes.join();
-    let metrics = measure_metrics(&staged_composite, frame_reader, &gain_reader, workers);
+    // A cache write failure costs a missed optimisation next run, never this
+    // one.
+    if let Some((key, report)) = &pending_estimate
+        && let Some(cache) = stage_cache
+        && let Some(content) = (0..request.frames.len())
+            .map(frame_hash)
+            .collect::<Option<Vec<_>>>()
+        && let Err(err) = cache.put_equalization(key, &request.frames, &content, report)
+    {
+        observer.notice(&format!("warning: {err}"));
+    }
+    let metrics = measure_metrics(
+        &staged_composite,
+        frame_reader,
+        &gain_reader,
+        workers,
+        seal_metrics_budget(develop_budget, options.host.probe.as_ref()),
+    );
     let align_record =
         alignment_result
             .as_ref()
@@ -1545,34 +1976,42 @@ pub fn run(
                 reference: alignment.reference,
             });
     let product = match &request.output {
-        FuseOutput::Append(project_path) => project::append(AppendRequest {
-            project_path,
-            staged_composite: &staged_composite,
-            staged_zmap: &staged_zmap,
-            sources: &request.frames,
-            algorithm: request.algorithm.id(),
-            params: &values,
-            align: align_record,
-            registration: registration.clone(),
-            composite_description,
-            label: None,
-            metrics,
-        })
+        FuseOutput::Append(project_path) => project::append_at_precision(
+            AppendRequest {
+                project_path,
+                staged_composite: &staged_composite,
+                staged_zmap: &staged_zmap,
+                sources: &request.frames,
+                algorithm: request.algorithm.id(),
+                params: &values,
+                align: align_record,
+                registration: registration.clone(),
+                composite_description,
+                label: None,
+                metrics,
+            },
+            project::now_unix(),
+            precision,
+        )
         .map(FuseProduct::Sealed)
         .map_err(PipelineError::from),
-        FuseOutput::Seal(project_path) => project::seal(SealRequest {
-            project_path,
-            staged_composite: &staged_composite,
-            staged_zmap: &staged_zmap,
-            sources: &request.frames,
-            algorithm: request.algorithm.id(),
-            params: &values,
-            align: align_record,
-            registration: registration.clone(),
-            composite_description,
-            label: None,
-            metrics,
-        })
+        FuseOutput::Seal(project_path) => project::seal_at_precision(
+            SealRequest {
+                project_path,
+                staged_composite: &staged_composite,
+                staged_zmap: &staged_zmap,
+                sources: &request.frames,
+                algorithm: request.algorithm.id(),
+                params: &values,
+                align: align_record,
+                registration: registration.clone(),
+                composite_description,
+                label: None,
+                metrics,
+            },
+            project::now_unix(),
+            precision,
+        )
         .map(FuseProduct::Sealed)
         .map_err(PipelineError::from),
         FuseOutput::Hold(dir) => hold(
@@ -1592,6 +2031,7 @@ pub fn run(
                 composite_description,
                 metrics,
                 created_at: project::seal::now_unix(),
+                raw_precision: precision,
                 compressed_composite: None,
             },
         )
@@ -1612,7 +2052,6 @@ pub fn run(
     observer.stage(RunStage::Finished);
 
     timer.mark(Stage::Finalize);
-    control.finish_stages();
     let wall_seconds = timer.total_seconds();
     let stages = timer.finish();
     let plan = scheduler.plan();
@@ -1664,12 +2103,15 @@ pub fn run(
         budget_provenance: scheduler.budget().provenance(),
         backed_off: scheduler.final_in_flight_limit() < in_flight_limit,
         gpu_fallback,
+        device_tiles,
         output_width: applied_crop.map(|r| r.width).unwrap_or(width),
         output_height: applied_crop.map(|r| r.height).unwrap_or(height),
         crop: applied_crop,
         description,
         align: align_report,
         equalization,
+        equalization_cached,
+        defects: defect_report,
         align_cached,
         align_source,
         align_workers,
@@ -1723,16 +2165,15 @@ fn drive_job(
                     // A cancel raced the pause within the same segment.
                     continue;
                 }
-                let held = Instant::now();
                 observer.paused(control);
-                control.add_hold(held.elapsed());
             }
         }
     }
 }
 
 /// Runs exactly one [`Job::run`] segment on a scoped thread, polling
-/// `control.progress()` onto `observer.tick` from this thread every `poll`.
+/// `control.progress()` onto `observer.tick` from this thread every `poll`,
+/// and once more as the segment ends.
 fn run_segment(
     job: &mut Job<'_>,
     control: &Arc<JobControl>,
@@ -1745,24 +2186,30 @@ fn run_segment(
     // stage span current here is captured and re-entered there, so every
     // event the scheduler raises names the stage that drives it.
     let parent = tracing::Span::current();
+    let done = AtomicBool::new(false);
+    let waiter = std::thread::current();
     std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
             let _parent = parent.enter();
+            let _wake = WakeOnDrop::new(&done, waiter);
             job.run(&NoopPreprocess, consumer)
         });
-        loop {
-            if handle.is_finished() {
-                break;
-            }
-            std::thread::sleep(poll);
+        tick_until_done(&done, poll, || {
             observer.tick(&control.progress());
             if let Some(feed) = feed {
-                feed.deliver(|preview| observer.preview(preview));
+                feed.deliver(
+                    |preview| observer.preview(preview),
+                    || observer.previews_delivered(),
+                );
             }
-        }
+        });
+        observer.tick(&control.progress());
         // The last tiles land between the final poll and the job ending.
         if let Some(feed) = feed {
-            feed.deliver(|preview| observer.preview(preview));
+            feed.deliver(
+                |preview| observer.preview(preview),
+                || observer.previews_delivered(),
+            );
         }
         handle.join().expect("job segment thread must not panic")
     })
@@ -1852,40 +2299,67 @@ fn peek_resumable_alignment(
     stack_params: &ParamValues,
     align_identity: Option<&AlignIdentity>,
 ) -> Option<Option<StackAlignment>> {
-    let entries = std::fs::read_dir(scratch_base.join("resume")).ok()?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(dir.join("job.json")) else {
-            continue;
-        };
-        let Ok(candidate) = serde_json::from_str::<JobRecord>(&text) else {
-            continue;
-        };
-        if !candidate.composite_output.exists() {
-            continue;
-        }
-        if &candidate.fingerprint != fingerprint {
-            continue;
-        }
-        if candidate.tile_size != tile_size || candidate.levels != levels {
-            continue;
-        }
-        if candidate.stack_algorithm != stack_algorithm {
-            continue;
-        }
-        if &candidate.stack_params != stack_params {
-            continue;
-        }
-        if candidate.align.as_ref() != align_identity {
-            continue;
-        }
-        let alignment = read_alignment(&dir.join("alignment.json")).ok().flatten();
-        return Some(alignment);
-    }
-    None
+    let (dir, _) = resume_candidates(
+        scratch_base,
+        fingerprint,
+        levels,
+        stack_algorithm,
+        stack_params,
+    )
+    .find(|(_, candidate)| {
+        candidate.tile_size == tile_size && candidate.align.as_ref() == align_identity
+    })?;
+    Some(read_alignment(&dir.join("alignment.json")).ok().flatten())
+}
+
+/// The tile size of an interrupted run under `<scratch_base>/resume` over the
+/// same stack, depth, method and parameters, if there is one.
+fn resumed_tile_size(
+    scratch_base: &Path,
+    fingerprint: &StackFingerprint,
+    levels: u32,
+    stack_algorithm: &str,
+    stack_params: &ParamValues,
+) -> Option<u32> {
+    resume_candidates(
+        scratch_base,
+        fingerprint,
+        levels,
+        stack_algorithm,
+        stack_params,
+    )
+    .next()
+    .map(|(_, candidate)| candidate.tile_size)
+}
+
+/// The `<scratch_base>/resume/*` directories with a readable job record and a
+/// staged composite, for the same stack, depth, method and parameters.
+fn resume_candidates<'a>(
+    scratch_base: &Path,
+    fingerprint: &'a StackFingerprint,
+    levels: u32,
+    stack_algorithm: &'a str,
+    stack_params: &'a ParamValues,
+) -> impl Iterator<Item = (PathBuf, JobRecord)> + 'a {
+    let entries = std::fs::read_dir(scratch_base.join("resume")).ok();
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| {
+            let text = std::fs::read_to_string(dir.join("job.json")).ok()?;
+            let candidate = serde_json::from_str::<JobRecord>(&text).ok()?;
+            Some((dir, candidate))
+        })
+        .filter(move |(_, candidate)| {
+            candidate.composite_output.exists()
+                && &candidate.fingerprint == fingerprint
+                && candidate.levels == levels
+                && candidate.stack_algorithm == stack_algorithm
+                && &candidate.stack_params == stack_params
+        })
 }
 
 /// Best-effort removal of one run's staging directory and both staged
@@ -1912,6 +2386,7 @@ fn measure_metrics(
     sources: &dyn FrameReader,
     gained: &dyn TileReader,
     workers: usize,
+    budget_bytes: u64,
 ) -> Metrics {
     let Ok(stack) = TiffStack::open_staged(composite) else {
         return Metrics::default();
@@ -1926,12 +2401,15 @@ fn measure_metrics(
     let spps: Vec<u32> = (0..sources.len())
         .map(|index| sources.frame(index).samples_per_pixel)
         .collect();
+    let max_spp = spps.iter().copied().max().unwrap_or(0) as usize;
+    let side = (side_w, side_h);
+    let workers = metrics_workers(workers, budget_bytes, side, max_spp);
     let max_input_lapvar = max_input_lapvar(
         gained,
         sources.len(),
         sources.dimensions(),
         &spps,
-        (side_w, side_h),
+        side,
         workers,
     );
 
@@ -1973,6 +2451,32 @@ fn lapvar_into(
         rect.height,
         spp,
     ))
+}
+
+/// Bytes the seal's metrics pool may hold. A host-derived budget has this
+/// process's live anonymous memory taken off, read once here, so the pool
+/// and what the run already holds stay within the budget together; any other
+/// budget is used whole.
+fn seal_metrics_budget(budget: HostBudget, probe: &dyn HostProbe) -> u64 {
+    if !budget.arms_back_off() {
+        return budget.bytes();
+    }
+    let live = probe.facts().process_rss().unwrap_or(0);
+    budget.bytes().saturating_sub(live)
+}
+
+/// How many of `workers` metrics threads fit `budget_bytes`, at least one.
+/// A worker holds the `u16` window, the `f64` luma plane and the `f64`
+/// Laplacian values of [`crate::fuse::metrics::laplacian_variance`].
+fn metrics_workers(workers: usize, budget_bytes: u64, side: (u32, u32), max_spp: usize) -> usize {
+    let (w, h) = (u64::from(side.0), u64::from(side.1));
+    let window = w * h * max_spp as u64 * 2;
+    let luma = w * h * 8;
+    let values = w.saturating_sub(2) * h.saturating_sub(2) * 8;
+    let fit = budget_bytes / (window + luma + values).max(1);
+    workers
+        .min(usize::try_from(fit).unwrap_or(usize::MAX))
+        .max(1)
 }
 
 /// The largest [`lapvar_into`] over the central `side` window of every frame
@@ -2083,7 +2587,113 @@ pub fn uniform_check(frames: &[(&str, &FrameDesc)]) -> (bool, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{FixedFacts, HostFacts};
     use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct TickLog(Mutex<Vec<JobProgress>>);
+
+    impl StageObserver for TickLog {
+        fn tick(&self, progress: &JobProgress) {
+            self.0.lock().unwrap().push(*progress);
+        }
+    }
+
+    #[test]
+    fn progress_ticks_once_after_instant_work() {
+        for call in 0..1000 {
+            let units = 1 + call % 7;
+            let control = JobControl::new();
+            let log = TickLog::default();
+            with_progress_ticks(&log, &control, Duration::from_millis(1), || {
+                control.begin_prepare(units).store(units, Ordering::SeqCst);
+            });
+            let ticks = log.0.lock().unwrap();
+            let last = ticks
+                .last()
+                .unwrap_or_else(|| panic!("call {call} got no tick"));
+            assert_eq!(last.prepare_done, units, "call {call}: last tick's tally");
+        }
+    }
+
+    #[test]
+    fn watcher_ends_with_its_stage() {
+        // (a) Work that ends while the watcher waits, under a 5 s poll, gets
+        // only the closing tick. The pause lets the watcher reach its wait.
+        for units in 1..=7 {
+            let control = JobControl::new();
+            let log = TickLog::default();
+            with_progress_ticks(&log, &control, Duration::from_secs(5), || {
+                std::thread::sleep(Duration::from_millis(50));
+                control.begin_prepare(units).store(units, Ordering::SeqCst);
+            });
+            let ticks = log.0.lock().unwrap();
+            assert_eq!(ticks.len(), 1, "units {units}: tick count");
+            assert_eq!(ticks[0].prepare_done, units, "units {units}: final tally");
+        }
+
+        // (b) A finish signalled before the first wait ends the loop untouched.
+        let done = AtomicBool::new(true);
+        std::thread::current().unpark();
+        let mut ticks = 0;
+        tick_until_done(&done, Duration::from_secs(5), || ticks += 1);
+        assert_eq!(ticks, 0, "finish set before the wait");
+
+        // (c) Unparks while the work runs neither tick nor end the loop.
+        let done = AtomicBool::new(false);
+        let ended = AtomicBool::new(false);
+        let ticks = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                tick_until_done(&done, Duration::from_secs(5), || {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                });
+                ended.store(true, Ordering::SeqCst);
+            });
+            for _ in 0..3 {
+                waiter.thread().unpark();
+                std::thread::yield_now();
+            }
+            assert!(
+                !ended.load(Ordering::SeqCst),
+                "spurious unpark ended the loop"
+            );
+            drop(WakeOnDrop::new(&done, waiter.thread().clone()));
+            waiter.join().unwrap();
+        });
+        assert_eq!(ticks.load(Ordering::SeqCst), 0, "spurious unpark ticked");
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "guard drop did not end the loop"
+        );
+    }
+
+    #[test]
+    fn watcher_ticks_while_work_runs() {
+        let units = 9;
+        let control = JobControl::new();
+        let log = TickLog::default();
+        let during = AtomicUsize::new(0);
+        with_progress_ticks(&log, &control, Duration::from_millis(20), || {
+            let tally = control.begin_prepare(units);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while log.0.lock().unwrap().len() < 5 {
+                assert!(Instant::now() < deadline, "fewer than five ticks in 10 s");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            during.store(log.0.lock().unwrap().len(), Ordering::SeqCst);
+            tally.store(units, Ordering::SeqCst);
+        });
+        let ticks = log.0.lock().unwrap();
+        let during = during.load(Ordering::SeqCst);
+        assert!(during >= 5, "ticks while the work ran");
+        assert!(ticks.len() > during, "no closing tick after the work");
+        assert!(
+            ticks[..during].iter().all(|t| t.prepare_done == 0),
+            "in-run ticks saw the tally early"
+        );
+        assert_eq!(ticks.last().unwrap().prepare_done, units, "closing tally");
+    }
 
     /// In-memory frames whose checkerboard contrast is `amps[frame]`; reads of
     /// the frames in `failing` error out and every read is counted.
@@ -2146,6 +2756,67 @@ mod tests {
             .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
     }
 
+    /// What `hash_sources` hashes, in order, while the passes read `reads`
+    /// (a `None` closes the report) and `hash` answers each frame.
+    fn hash_order(
+        count: usize,
+        reads: &[Option<usize>],
+        mut hash: impl FnMut(usize) -> Result<(), ()> + Send + 'static,
+    ) -> Vec<usize> {
+        let frames = Frames::graded(count, 3);
+        let (paced, order) = FirstRead::new(&frames, count);
+        let walker = std::thread::spawn(move || {
+            let mut hashed = Vec::new();
+            hash_sources(count, order, |frame| {
+                hashed.push(frame);
+                hash(frame)
+            });
+            hashed
+        });
+        let mut out = vec![0u16; 4 * 4 * 3];
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        for read in reads {
+            match read {
+                Some(frame) => paced
+                    .read_tile_into(*frame, rect, &mut out)
+                    .expect("the test frames read"),
+                None => paced.close(),
+            }
+        }
+        paced.close();
+        walker.join().expect("the hash walk ends")
+    }
+
+    #[test]
+    fn source_hash_rides_on_the_first_frame_pass() {
+        let reads = [3, 3, 0, 3, 4].map(Some);
+        assert_eq!(
+            hash_order(5, &reads, |_| Ok(())),
+            [3, 0, 4, 1, 2],
+            "first reads lead, each frame once, unread frames follow in index order"
+        );
+        assert_eq!(
+            hash_order(5, &[None, Some(3)], |_| Ok(())),
+            [0, 1, 2, 3, 4],
+            "a report closed before any read leaves the index order"
+        );
+    }
+
+    #[test]
+    fn source_hash_thread_continues_past_a_failed_frame() {
+        let reads = [3, 0, 4].map(Some);
+        assert_eq!(
+            hash_order(5, &reads, |frame| if frame == 1 { Err(()) } else { Ok(()) }),
+            [3, 0, 4, 1, 2],
+            "frame 1 fails and every other frame is still hashed"
+        );
+    }
+
     #[test]
     fn develop_share_adds_the_identity_warp_scratch() {
         let reader = Frames::graded(3, 3);
@@ -2186,6 +2857,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn input_metrics_workers_fit_the_host_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        for (side, spp) in [
+            ((2048u32, 2048u32), 3usize),
+            ((512, 512), 1),
+            ((512, 512), 3),
+        ] {
+            let per_worker = (side.0 as u64 * side.1 as u64 * spp as u64 * 2)
+                + side.0 as u64 * side.1 as u64 * 8
+                + (side.0 as u64 - 2) * (side.1 as u64 - 2) * 8;
+            for budget in [GIB, 64 * MIB, per_worker - 1] {
+                for workers in [4usize, 32] {
+                    let got = metrics_workers(workers, budget, side, spp);
+                    let case = format!("{side:?} spp {spp}, {budget} B, {workers} workers");
+                    assert!((1..=workers).contains(&got), "{case}: {got}");
+                    if got > 1 {
+                        assert!(got as u64 * per_worker <= budget, "{case}: {got}");
+                    }
+                    if budget < per_worker {
+                        assert_eq!(got, 1, "{case}");
+                    } else {
+                        assert_eq!(
+                            got as u64,
+                            (budget / per_worker).min(workers as u64),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(metrics_workers(32, GIB, (2048, 2048), 3), 11);
+        // A live baseline of 400 MiB leaves room for 7 of those 11, and a
+        // baseline at or above the budget still leaves 1.
+        assert_eq!(metrics_workers(32, GIB - 400 * MIB, (2048, 2048), 3), 7);
+        assert_eq!(metrics_workers(32, 0, (2048, 2048), 3), 1);
+    }
+
+    #[test]
+    fn seal_metrics_budget_takes_the_live_baseline_off_a_host_derived_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let facts = |rss: Option<u64>| {
+            HostFacts::new(64 * GIB, 32 * GIB, None, None, 8).with_process_rss(rss)
+        };
+        let derived = HostBudget::host_derived(&facts(None)).capped_to(Some(GIB));
+        assert!(derived.arms_back_off());
+        let budget = |rss: Option<u64>| seal_metrics_budget(derived, &FixedFacts(facts(rss)));
+        assert_eq!(budget(Some(400 * MIB)), GIB - 400 * MIB);
+        assert_eq!(budget(Some(GIB)), 0);
+        assert_eq!(budget(Some(2 * GIB)), 0);
+        assert_eq!(budget(None), GIB);
+
+        let explicit = HostBudget::explicit(GIB);
+        assert_eq!(
+            seal_metrics_budget(explicit, &FixedFacts(facts(Some(400 * MIB)))),
+            GIB
+        );
     }
 
     #[test]
@@ -2244,6 +2976,8 @@ mod tests {
             align: None,
             crop: None,
             equalization: None,
+            defects: None,
+            raw_precision: RawPrecision::default(),
             composite_output: composite,
             zmap_output: None,
         };
@@ -2410,132 +3144,12 @@ mod tests {
         assert!(fits.scratch > 16 * u64::from(u32::MAX));
     }
 
-    fn plan_features(ctx: &crate::params::StackContext, cap: usize) -> RunPlanFeatures {
-        RunPlanFeatures::new(ctx, ReaderKind::Mmap, 16, false, false, "laplacian", cap)
-    }
-
     #[test]
-    fn run_plan_features_serialize_the_ten_stable_names() {
-        let ctx = crate::params::StackContext::new(3, 64, 48, 3);
-        let value = serde_json::to_value(plan_features(&ctx, usize::MAX)).unwrap();
-        let object = value.as_object().expect("a record serializes as an object");
-        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "algorithm",
-                "align_cache_hit",
-                "align_gpu",
-                "frame_count",
-                "frame_pixels",
-                "gpu",
-                "reader",
-                "resumed_units",
-                "source_bits_per_sample",
-                "workers",
-            ]
-        );
-        assert_eq!(object["reader"], "mmap");
-        assert_eq!(object["frame_pixels"], 64 * 48);
-    }
-
-    #[test]
-    fn run_plan_features_start_cold_and_map_the_context() {
-        let ctx = crate::params::StackContext::new(7, 100, 50, 3);
-        let features =
-            RunPlanFeatures::new(&ctx, ReaderKind::Raw, 32, true, true, "pmax", usize::MAX);
-        assert_eq!(features.frame_count, 7);
-        assert_eq!(features.frame_pixels, 5000);
-        assert_eq!(features.source_bits_per_sample, 32);
-        assert_eq!(features.reader, ReaderKind::Raw);
-        assert!(features.gpu);
-        assert!(features.align_gpu);
-        assert_eq!(features.algorithm, "pmax");
-        assert!(!features.align_cache_hit);
-        assert_eq!(features.resumed_units, 0);
-    }
-
-    #[test]
-    fn run_plan_features_frame_pixels_do_not_wrap() {
-        let ctx = crate::params::StackContext::new(2, 70_000, 70_000, 3);
-        assert_eq!(plan_features(&ctx, usize::MAX).frame_pixels, 4_900_000_000);
-    }
-
-    #[test]
-    fn run_plan_features_workers_respect_frames_and_cap() {
-        let one = crate::params::StackContext::new(1, 8, 8, 1);
-        assert_eq!(plan_features(&one, 2).workers, 1);
-        let many = crate::params::StackContext::new(100_000, 8, 8, 1);
+    fn host_workers_respect_frames_and_cap() {
         let host = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        assert_eq!(plan_features(&many, usize::MAX).workers, host);
-        assert_eq!(plan_features(&many, 1).workers, 1);
-        let none = crate::params::StackContext::new(0, 8, 8, 1);
-        assert_eq!(plan_features(&none, usize::MAX).workers, 1);
-    }
-
-    /// An align backend that offers an accelerator but opens no session.
-    struct OfferedAlign;
-
-    impl AlignBackend for OfferedAlign {
-        fn open_ecc(
-            &self,
-            _request: &crate::gpu::EccSessionRequest<'_>,
-        ) -> Result<Option<Box<dyn crate::gpu::EccMomentSession>>, AlgorithmError> {
-            Ok(None)
-        }
-    }
-
-    static OFFERED_ALIGN: OfferedAlign = OfferedAlign;
-
-    fn depth_map_request(aligned: bool, offered: bool) -> FuseRequest {
-        FuseRequest {
-            frames: Vec::new(),
-            output: FuseOutput::Seal(PathBuf::new()),
-            scratch_root: PathBuf::new(),
-            staging_key: String::new(),
-            algorithm: crate::registry::find_stack("depth-map").expect("depth-map is registered"),
-            explicit: ParamValues::new(),
-            align: aligned.then(|| AlignRequest {
-                algorithm: crate::registry::find_align("dummy-align")
-                    .expect("dummy-align is registered"),
-                explicit: ParamValues::new(),
-                lax: false,
-            }),
-            crop: false,
-            equalize: None,
-            tile_size: None,
-            max_host_memory: None,
-            backend: None,
-            align_backend: offered.then_some(&OFFERED_ALIGN as &'static dyn AlignBackend),
-            resume: false,
-            cache: true,
-            poll: Duration::from_millis(5),
-            free_space: None,
-        }
-    }
-
-    #[test]
-    fn the_prediction_seed_follows_the_requests_align_backend() {
-        let ctx = crate::params::StackContext::new(30, 5000, 3000, 3);
-        let plan = |aligned, offered| {
-            let request = depth_map_request(aligned, offered);
-            let features = run_plan_for(&request, &ctx, ReaderKind::Mmap, 16, false, usize::MAX);
-            let prediction = predict_run(&features, aligned, None).expect("frames and pixels");
-            (features, prediction)
-        };
-        let (offered, on_accelerator) = plan(true, true);
-        let (declined, on_cpu) = plan(true, false);
-        let (unaligned, without_align) = plan(false, true);
-        assert!(offered.align_gpu, "an offered accelerator with alignment");
-        assert!(!declined.align_gpu, "no accelerator offered");
-        assert!(!unaligned.align_gpu, "no alignment, whatever is offered");
-        assert!(on_accelerator.calibrated && on_cpu.calibrated);
-        let (fast, slow) = (on_accelerator.stages.align, on_cpu.stages.align);
-        assert!(
-            fast.zip(slow).is_some_and(|(fast, slow)| fast < slow),
-            "accelerated align {fast:?} must undercut the CPU align {slow:?}"
-        );
-        assert_eq!(without_align.stages.align, None);
+        assert_eq!(host_workers(1, 2), 1);
+        assert_eq!(host_workers(100_000, usize::MAX), host);
+        assert_eq!(host_workers(100_000, 1), 1);
+        assert_eq!(host_workers(0, usize::MAX), 1);
     }
 }

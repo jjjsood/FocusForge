@@ -71,6 +71,10 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
+- Package: arboard 3.7.0
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: MIT OR Apache-2.0
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: arrayref 0.3.9
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: BSD-2-Clause
@@ -127,15 +131,11 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: base64 0.22.1
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: base64 0.23.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: bit-set 0.9.1
+- Package: bit-set 0.10.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -263,10 +263,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: CC0-1.0 OR MIT-0 OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: copypasta 0.10.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT / Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: core-foundation 0.10.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -287,10 +283,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: macOS arm64
-- Package: core_maths 0.1.1
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: cpufeatures 0.3.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -439,7 +431,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: femtovg 0.25.1
+- Package: femtovg 0.28.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -467,27 +459,19 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 / MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: foldhash 0.1.5
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: Zlib
-  Targets: Linux x86_64, Windows x86_64
 - Package: foldhash 0.2.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: font-types 0.11.3
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: font-types 0.12.5
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: fontdb 0.23.0
+- Package: fontdb 0.24.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: fontique 0.10.0
+- Package: fontique 0.12.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -499,7 +483,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT/Apache-2.0
   Targets: macOS arm64
-- Package: form_urlencoded 1.2.2
+- Package: form_urlencoded 1.2.3
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -547,10 +531,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0
   Targets: Linux x86_64
-- Package: getopts 0.2.24
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: getrandom 0.2.17
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -574,6 +554,10 @@ Third-party Rust components
 - Package: glow 0.17.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0 OR Zlib
+  Targets: Linux x86_64, Windows x86_64
+- Package: glow 0.18.0
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: MIT OR Apache-2.0 OR Zlib
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: glutin_wgl_sys 0.6.1
   Source: registry+https://github.com/rust-lang/crates.io-index
@@ -587,14 +571,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64
-- Package: gpu-descriptor 0.3.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64
-- Package: gpu-descriptor-types 0.2.0
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64
 - Package: half 2.7.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -603,14 +579,10 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT/Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: harfrust 0.8.4
+- Package: harfrust 0.12.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: hashbrown 0.15.5
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64
 - Package: hashbrown 0.16.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -622,10 +594,6 @@ Third-party Rust components
 - Package: hex 0.4.3
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: hexf-parse 0.2.1
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: CC0-1.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: htmlparser 0.2.1
   Source: registry+https://github.com/rust-lang/crates.io-index
@@ -639,23 +607,23 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: i-slint-backend-selector 1.17.1
+- Package: i-slint-backend-selector 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: i-slint-backend-winit 1.17.1
+- Package: i-slint-backend-winit 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: i-slint-common 1.17.1
+- Package: i-slint-common 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: i-slint-core 1.17.1
+- Package: i-slint-core 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: i-slint-renderer-femtovg 1.17.1
+- Package: i-slint-renderer-femtovg 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -731,7 +699,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: imagesize 0.14.0
+- Package: imagesize 0.15.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -752,6 +720,10 @@ Third-party Rust components
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: itertools 0.14.0
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: MIT OR Apache-2.0
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
+- Package: itertools 0.15.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -831,7 +803,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: keyboard-types 0.7.0
+- Package: keyboard-types 0.8.3
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Windows x86_64, macOS arm64
@@ -862,7 +834,7 @@ Third-party Rust components
 - Package: libloading 0.8.9
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: ISC
-  Targets: Linux x86_64, Windows x86_64
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: libm 0.2.16
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
@@ -959,7 +931,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: BSD-3-Clause OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: muda 0.19.3
+- Package: muda 0.21.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Windows x86_64, macOS arm64
@@ -967,7 +939,11 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: naga 29.0.4
+- Package: naga 30.0.2
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: MIT OR Apache-2.0
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
+- Package: naga-types 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1047,7 +1023,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: macOS arm64
-- Package: objc2 0.6.4
+- Package: objc2 0.6.5
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: macOS arm64
@@ -1059,14 +1035,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib OR Apache-2.0 OR MIT
   Targets: macOS arm64
-- Package: objc2-cloud-kit 0.3.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: Zlib OR Apache-2.0 OR MIT
-  Targets: macOS arm64
-- Package: objc2-core-data 0.3.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: Zlib OR Apache-2.0 OR MIT
-  Targets: macOS arm64
 - Package: objc2-core-foundation 0.3.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib OR Apache-2.0 OR MIT
@@ -1075,15 +1043,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib OR Apache-2.0 OR MIT
   Targets: macOS arm64
-- Package: objc2-core-image 0.3.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: Zlib OR Apache-2.0 OR MIT
-  Targets: macOS arm64
 - Package: objc2-core-text 0.3.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: Zlib OR Apache-2.0 OR MIT
-  Targets: macOS arm64
-- Package: objc2-core-video 0.3.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib OR Apache-2.0 OR MIT
   Targets: macOS arm64
@@ -1155,15 +1115,23 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: parlance 0.1.0
+- Package: parlance 0.1.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: parley 0.10.0
+- Package: parley 0.12.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: parley_data 0.10.0
+- Package: parley_data 0.12.0
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: Apache-2.0 OR MIT
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
+- Package: parley_emoji 0.12.0
+  Source: registry+https://github.com/rust-lang/crates.io-index
+  Declared license: MIT
+  Targets: Linux x86_64, Windows x86_64, macOS arm64
+- Package: parley_engine 0.12.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1271,10 +1239,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: pulldown-cmark-escape 0.11.0
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: pxfm 0.1.30
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: BSD-3-Clause OR Apache-2.0
@@ -1319,10 +1283,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: read-fonts 0.39.2
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: read-fonts 0.41.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -1331,7 +1291,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64
-- Package: resvg 0.47.0
+- Package: resvg 0.49.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1390,10 +1350,6 @@ Third-party Rust components
 - Package: rustls-webpki 0.103.16
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: ISC
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: rustybuzz 0.20.1
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: sadness-generator 0.7.0
   Source: registry+https://github.com/rust-lang/crates.io-index
@@ -1487,10 +1443,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT/Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: skrifa 0.42.1
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: skrifa 0.44.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -1499,7 +1451,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: slint 1.17.1
+- Package: slint 1.19.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1507,7 +1459,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Zlib
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: smallvec 1.16.1
+- Package: smallvec 1.16.6
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1579,7 +1531,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: taffy 0.10.1
+- Package: taffy 0.15.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1694,7 +1646,7 @@ Third-party Rust components
 - Package: ttf-parser 0.25.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
+  Targets: Linux x86_64
 - Package: typed-path 0.12.3
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
@@ -1715,14 +1667,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: unicode-bidi-mirroring 0.4.0
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT/Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: unicode-ccc 0.4.0
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT/Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: unicode-ident 1.0.24
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: (MIT OR Apache-2.0) AND Unicode-3.0
@@ -1730,10 +1674,6 @@ Third-party Rust components
 - Package: unicode-linebreak 0.1.5
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0
-  Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: unicode-properties 0.1.4
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT/Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
 - Package: unicode-script 0.5.8
   Source: registry+https://github.com/rust-lang/crates.io-index
@@ -1763,11 +1703,11 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: url 2.5.8
+- Package: url 2.5.9
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: usvg 0.47.0
+- Package: usvg 0.49.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1787,7 +1727,7 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Apache-2.0 OR MIT
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: vtable 0.4.0
+- Package: vtable 0.5.1
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1839,31 +1779,31 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: wgpu 29.0.4
+- Package: wgpu 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: wgpu-core 29.0.4
+- Package: wgpu-core 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: wgpu-core-deps-apple 29.0.4
+- Package: wgpu-core-deps-apple 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: macOS arm64
-- Package: wgpu-core-deps-windows-linux-android 29.0.4
+- Package: wgpu-core-deps-windows-linux-android 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64
-- Package: wgpu-hal 29.0.4
+- Package: wgpu-hal 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: wgpu-naga-bridge 29.0.4
+- Package: wgpu-naga-bridge 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: wgpu-types 29.0.4
+- Package: wgpu-types 30.0.2
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
@@ -1947,10 +1887,6 @@ Third-party Rust components
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: Unicode-3.0
   Targets: Linux x86_64, Windows x86_64, macOS arm64
-- Package: x11-clipboard 0.9.3
-  Source: registry+https://github.com/rust-lang/crates.io-index
-  Declared license: MIT
-  Targets: Linux x86_64
 - Package: x11-dl 2.21.0
   Source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT

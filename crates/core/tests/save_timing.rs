@@ -195,18 +195,18 @@ fn run_scenarios(frames: &[PathBuf], method: &'static str, out: &Path) -> Vec<Fi
     );
 
     let (w, h) = (held.width as i32, held.height as i32);
-    let stroke = Op::BrushStroke {
-        source_id: 1,
-        path: vec![
+    let stroke = Op::frame_stroke(
+        1,
+        vec![
             Point { x: w / 4, y: h / 2 },
             Point {
                 x: 3 * w / 4,
                 y: h / 2,
             },
         ],
-        radius: w as f32 / 100.0,
-        softness: 0.5,
-    };
+        w as f32 / 100.0,
+        0.5,
+    );
     let mut head_id = String::new();
     let save_after_retouch = measure(
         method,
@@ -281,6 +281,7 @@ fn run_scenarios(frames: &[PathBuf], method: &'static str, out: &Path) -> Vec<Fi
                     &target,
                     &ExportOptions::default(),
                     &MetadataOptions::default(),
+                    None,
                 )
                 .expect("the checkpoint must export");
                 start.elapsed()
@@ -365,9 +366,9 @@ fn composite_compression_by_level() {
         let seconds = start.elapsed().as_secs_f64();
         println!(
             "level {level}: {seconds:.3} s, {} -> {} bytes, ratio {:.4}",
-            staged.uncompressed_len,
-            staged.compressed_len,
-            staged.uncompressed_len as f64 / staged.compressed_len as f64
+            staged.blob.uncompressed_len,
+            staged.blob.compressed_len,
+            staged.blob.uncompressed_len as f64 / staged.blob.compressed_len as f64
         );
         staged.remove();
     }

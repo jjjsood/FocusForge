@@ -22,23 +22,26 @@ use focusforge_core::algorithm::{
 };
 use focusforge_core::align::warp::WarpedTile;
 use focusforge_core::align::{AlignError, FailurePolicy, Transform};
+use focusforge_core::defect_mask::DefectMask;
+use focusforge_core::defect_repair::{DEMOSAIC_REACH, DefectReport, DefectSettings};
 use focusforge_core::display::{PreviewCost, PreviewKind, PreviewKinds, StagePreview};
 use focusforge_core::equalize::{EqualizeSettings, UNIT_GAIN};
 use focusforge_core::fuse::laplacian::Laplacian;
 use focusforge_core::gpu::{BackendInfo, TileBackend};
-use focusforge_core::io::{FrameDesc, TiffHeader, TiffSpec, TiffWriter};
+use focusforge_core::io::{FrameDesc, FrameReader, TiffHeader, TiffSpec, TiffWriter};
 use focusforge_core::job::{
     AlignIdentity, ControlState, FrameFingerprint, JobControl, JobProgress, JobStage,
     StackFingerprint, StageCache, StageKey,
 };
 use focusforge_core::params::{ParamDesc, ParamValue, ParamValues, Provenance};
 use focusforge_core::pipeline::{
-    AlignRequest, FreeSpaceProbe, FuseOutcome, FuseOutput, FuseProduct, FuseReport, FuseRequest,
-    PipelineError, RunStage, StageObserver, VolumeShortfall, VolumeSpace,
+    self, AlignRequest, FreeSpaceProbe, FuseOutcome, FuseOutput, FuseProduct, FuseReport,
+    FuseRequest, PipelineError, PrepareSource, RunStage, StageObserver, VolumeShortfall,
+    VolumeSpace,
 };
 use focusforge_core::project::{self, Project};
 use focusforge_core::registry;
-use focusforge_core::tile::{Rect, SampleFormat, Tile, TileError, TilePlan};
+use focusforge_core::tile::{Rect, SampleFormat, Tile, TileError};
 use focusforge_core::zmap::ZMapReader;
 use raw_dng::{DngSpec, write_dng};
 
@@ -98,6 +101,7 @@ fn base_request(label: &str, frames: Vec<PathBuf>, explicit: ParamValues) -> Fus
         align: None,
         crop: false,
         equalize: None,
+        defects: None,
         tile_size: Some(448),
         max_host_memory: None,
         backend: None,
@@ -106,6 +110,7 @@ fn base_request(label: &str, frames: Vec<PathBuf>, explicit: ParamValues) -> Fus
         cache: true,
         poll: Duration::from_millis(5),
         free_space: None,
+        raw_precision: Default::default(),
     }
 }
 
@@ -377,6 +382,28 @@ fn run_space_query_failure_refuses_the_run() {
     );
     assert!(!request.scratch_root.join("projects").exists());
     assert!(!request.scratch_root.join("resume").exists());
+}
+
+#[test]
+fn check_free_space_sums_destinations_per_volume_for_any_caller() {
+    let dir = scratch("free-space-direct");
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    let destinations = [(first.as_path(), 10), (second.as_path(), 5)];
+
+    let (probe, asked) = recording_probe(|_| volume("one", 14));
+    let Err(PipelineError::DiskSpace(short)) =
+        pipeline::check_free_space(Some(&probe), &destinations)
+    else {
+        panic!("15 bytes on a volume with 14 free must be refused");
+    };
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert_eq!((short[0].needed, short[0].free), (15, 14));
+    assert_eq!(asked.lock().expect("probe log").len(), 2);
+
+    let (probe, _) = recording_probe(|_| volume("one", 15));
+    pipeline::check_free_space(Some(&probe), &destinations).expect("15 bytes fit 15 free");
+    pipeline::check_free_space(None, &[(dir.as_path(), 1)])
+        .expect("the system answers for one byte");
 }
 
 #[test]
@@ -971,29 +998,29 @@ fn align_progress_counts_every_frame() {
     assert_eq!(progress.align_total, 0);
 }
 
-/// Logs the stage, align tally and ETA of every tick, and the tally and ETA
-/// at the moment a hold begins; holds for 500 ms, then resumes.
+/// Logs the stage and align tally of every tick, and the tally and tick
+/// count at the moment a hold begins; holds for 500 ms, then resumes.
 #[derive(Default)]
-struct AlignEtaLog {
-    ticks: Mutex<Vec<(JobStage, usize, Option<Duration>)>>,
+struct AlignPauseLog {
+    ticks: Mutex<Vec<(JobStage, usize)>>,
     tick_count: Arc<AtomicUsize>,
-    hold_entry: Mutex<Option<(usize, Option<Duration>)>>,
+    hold_entry: Mutex<Option<(usize, usize)>>,
 }
 
-impl StageObserver for AlignEtaLog {
+impl StageObserver for AlignPauseLog {
     fn tick(&self, progress: &JobProgress) {
-        self.ticks.lock().expect("no panic while logging").push((
-            progress.stage,
-            progress.align_done,
-            progress.eta,
-        ));
+        self.ticks
+            .lock()
+            .expect("no panic while logging")
+            .push((progress.stage, progress.align_done));
         self.tick_count.fetch_add(1, Ordering::SeqCst);
     }
 
     fn paused(&self, control: &JobControl) {
         let progress = control.progress();
+        let ticks = self.ticks.lock().expect("no panic while logging").len();
         *self.hold_entry.lock().expect("no panic while logging") =
-            Some((progress.align_done, progress.eta));
+            Some((progress.align_done, ticks));
         std::thread::sleep(Duration::from_millis(500));
         control.clear();
     }
@@ -1008,7 +1035,7 @@ fn timed_align_request(
     control: &Arc<JobControl>,
     pause_on: usize,
     delay: Duration,
-    observer: &AlignEtaLog,
+    observer: &AlignPauseLog,
 ) -> FuseRequest {
     let algorithm: &'static PausingAlign = Box::leak(Box::new(PausingAlign {
         control: Arc::clone(control),
@@ -1033,199 +1060,46 @@ fn timed_align_request(
 }
 
 #[test]
-fn align_progress_carries_an_eta() {
+fn align_count_holds_through_a_pause_and_finishes() {
     let control = JobControl::new();
-    let observer = AlignEtaLog::default();
-    let request = timed_align_request(
-        "align_eta",
-        5,
-        &control,
-        usize::MAX,
-        Duration::from_millis(20),
-        &observer,
-    );
-    let cache = StageCache::open(&request.scratch_root).expect("stage cache must open");
-
-    let outcome = focusforge_core::pipeline::run(&request, &observer, control, Some(&cache))
-        .expect("a computed alignment must complete");
-    assert!(matches!(outcome, FuseOutcome::Completed(_)));
-    let ticks = observer.ticks.lock().expect("no panic while logging");
-    let align: Vec<_> = ticks.iter().filter(|t| t.0 == JobStage::Align).collect();
-    assert!(
-        align.iter().filter(|t| t.1 == 0).all(|t| t.2.is_some()),
-        "before a frame completes the ETA is the scaled align prediction: {align:?}"
-    );
-    assert!(
-        align.iter().any(|t| 0 < t.1 && t.1 < 5 && t.2.is_some()),
-        "a mid-stage tick must carry an ETA: {align:?}"
-    );
-    drop(ticks);
-
-    // The same request against the same cache is served from it.
-    let observer = AlignEtaLog::default();
-    let outcome =
-        focusforge_core::pipeline::run(&request, &observer, JobControl::new(), Some(&cache))
-            .expect("a cached alignment must complete");
-    assert!(matches!(outcome, FuseOutcome::Completed(_)));
-    let ticks = observer.ticks.lock().expect("no panic while logging");
-    assert!(
-        !ticks
-            .iter()
-            .any(|t| t.0 == JobStage::Align && t.2.is_some()),
-        "a cached alignment has no per-frame work to estimate: {ticks:?}"
-    );
-}
-
-#[test]
-fn align_eta_excludes_a_pause() {
-    let control = JobControl::new();
-    let observer = AlignEtaLog::default();
+    let observer = AlignPauseLog::default();
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let request = timed_align_request(
-        "align_eta_pause",
+        "align_count_pause",
         2 + workers + 8,
         &control,
         2,
         Duration::from_millis(20),
         &observer,
     );
-    let outcome = focusforge_core::pipeline::run(&request, &observer, control, None)
+    let outcome = focusforge_core::pipeline::run(&request, &observer, Arc::clone(&control), None)
         .expect("a paused-then-resumed alignment must complete");
     assert!(matches!(outcome, FuseOutcome::Completed(_)));
 
-    let (done_at_hold, eta_at_hold) = observer
+    let (done_at_hold, ticks_before_hold) = observer
         .hold_entry
         .lock()
         .expect("no panic while logging")
         .expect("the hold must be entered");
-    let eta_at_hold = eta_at_hold.expect("frames were done when the hold began");
+    assert!(done_at_hold > 0, "frames were done when the hold began");
     let ticks = observer.ticks.lock().expect("no panic while logging");
-    let after: Vec<_> = ticks
-        .iter()
-        .filter(|t| t.0 == JobStage::Align && t.1 > done_at_hold)
-        .filter_map(|t| t.2)
-        .collect();
-    assert!(
-        !after.is_empty(),
-        "ticks after the resume must carry an ETA"
-    );
-    for eta in after {
-        assert!(
-            eta <= eta_at_hold + Duration::from_millis(250),
-            "{eta:?} after the hold vs {eta_at_hold:?} before it"
-        );
-    }
-}
-
-/// Logs every tick's snapshot, and the snapshot at the moment the seal and
-/// the end of the run are announced.
-struct TotalEtaLog {
-    control: Arc<JobControl>,
-    ticks: Mutex<Vec<JobProgress>>,
-    finalizing: Mutex<Vec<JobProgress>>,
-}
-
-impl StageObserver for TotalEtaLog {
-    fn tick(&self, progress: &JobProgress) {
-        self.ticks
-            .lock()
-            .expect("no panic while logging")
-            .push(*progress);
-    }
-
-    fn stage(&self, stage: RunStage) {
-        if matches!(stage, RunStage::Seal | RunStage::Finished) {
-            self.finalizing
-                .lock()
-                .expect("no panic while logging")
-                .push(self.control.progress());
+    for &(stage, done) in &ticks[ticks_before_hold..] {
+        if stage == JobStage::Align {
+            assert!(
+                done >= done_at_hold,
+                "the align count fell from {done_at_hold} to {done} across the hold"
+            );
         }
     }
+    let finished = control.progress();
+    assert_eq!(finished.align_done, finished.align_total);
 }
 
-#[test]
-fn total_run_eta() {
-    let control = JobControl::new();
-    control.set_min_running(Duration::from_millis(150));
-    let observer = TotalEtaLog {
-        control: Arc::clone(&control),
-        ticks: Mutex::default(),
-        finalizing: Mutex::default(),
-    };
-    let mut explicit = ParamValues::new();
-    explicit.insert("levels".to_string(), ParamValue::Int(3));
-    let mut request = base_request(
-        "total_run_eta",
-        brightness_stack("total_run_eta", 1, &[1.0, 1.0, 1.0]),
-        explicit,
-    );
-    // The smallest tile size that plans at three levels: a 3 x 3 grid on
-    // the 300 px frame, one interior tile among eight edge tiles.
-    request.tile_size = Some(160);
-    request.poll = Duration::from_millis(1);
-    request.align = Some(dummy_align_request());
-
-    let outcome = focusforge_core::pipeline::run(&request, &observer, Arc::clone(&control), None)
-        .expect("the run must complete");
-    assert!(matches!(outcome, FuseOutcome::Completed(_)));
-
-    let plan = TilePlan::new(EQ_SIZE, EQ_SIZE, 160, 3).expect("the frame plans at tile size 160");
-    let edge_tiles = plan
-        .tiles()
-        .iter()
-        .filter(|tile| {
-            let i = tile.interior();
-            i.x == 0 || i.y == 0 || i.x + i.width == EQ_SIZE || i.y + i.height == EQ_SIZE
-        })
-        .count();
-    assert!(
-        edge_tiles > 0 && edge_tiles < plan.len(),
-        "{edge_tiles} of {} tiles touch an edge",
-        plan.len()
-    );
-
-    let ticks = observer.ticks.lock().expect("no panic while logging");
-    assert!(!ticks.is_empty(), "the slow-run hook must yield fuse ticks");
-    assert_eq!(
-        ticks.last().map(|tick| tick.unit_total),
-        Some(plan.len()),
-        "the run fused the planned grid"
-    );
-    for tick in ticks.iter() {
-        let total = tick.total_eta.expect("a seeded run reports a total");
-        assert!(
-            total >= tick.eta.unwrap_or_default(),
-            "total {total:?} below stage ETA {:?}: {tick:?}",
-            tick.eta
-        );
-    }
-    for pair in ticks.windows(2) {
-        let (before, after) = (pair[0].total_eta, pair[1].total_eta);
-        assert!(
-            after <= before,
-            "the total rose from {before:?} to {after:?}: {:?} then {:?}",
-            pair[0],
-            pair[1]
-        );
-    }
-    let finalizing = observer.finalizing.lock().expect("no panic while logging");
-    assert!(!finalizing.is_empty(), "the seal must be announced");
-    for snapshot in finalizing.iter() {
-        assert_eq!(snapshot.pixels_done, snapshot.pixel_total);
-        assert!(
-            snapshot
-                .total_eta
-                .is_some_and(|total| total > Duration::ZERO),
-            "the total stays positive through finalize: {snapshot:?}"
-        );
-    }
-    assert_eq!(control.progress().total_eta, Some(Duration::ZERO));
-}
-
-/// Logs the Prepare-stage tally of every tick, and the control's tally at
-/// the moment the align stage is announced.
+/// Logs the announced Prepare stage, the Prepare-stage tally of every tick,
+/// and the control's tally at the moment the align stage is announced.
 struct PrepareTickLog {
     control: Arc<JobControl>,
+    announced: Mutex<Option<(usize, usize)>>,
     prepare_ticks: Mutex<Vec<(usize, usize)>>,
     all_ticks: Mutex<Vec<(usize, usize)>>,
     at_align: Mutex<Option<(usize, usize)>>,
@@ -1235,6 +1109,7 @@ impl PrepareTickLog {
     fn new(control: &Arc<JobControl>) -> Self {
         PrepareTickLog {
             control: Arc::clone(control),
+            announced: Mutex::default(),
             prepare_ticks: Mutex::default(),
             all_ticks: Mutex::default(),
             at_align: Mutex::default(),
@@ -1244,6 +1119,9 @@ impl PrepareTickLog {
 
 impl StageObserver for PrepareTickLog {
     fn stage(&self, stage: RunStage) {
+        if let RunStage::Prepare { frames, units, .. } = stage {
+            *self.announced.lock().expect("no panic while logging") = Some((frames, units));
+        }
         if matches!(stage, RunStage::Align { .. }) {
             let p = self.control.progress();
             *self.at_align.lock().expect("no panic while logging") =
@@ -1274,38 +1152,182 @@ fn prepare_request(label: &str, count: usize, equalize: Option<EqualizeSettings>
     request
 }
 
+/// Runs `request` and checks the Prepare tally: every tick's total is the
+/// announced unit count, `done` never exceeds it or decreases, and the stage
+/// is complete when Align is announced. Returns the announced
+/// `(frames, units)`.
+fn run_and_check_prepare_tally(request: &FuseRequest) -> (usize, usize) {
+    let control = JobControl::new();
+    let observer = PrepareTickLog::new(&control);
+    let outcome = focusforge_core::pipeline::run(request, &observer, Arc::clone(&control), None)
+        .unwrap_or_else(|err| panic!("the run must complete: {err}"));
+    assert!(matches!(outcome, FuseOutcome::Completed(_)));
+
+    let (frames, units) = observer
+        .announced
+        .lock()
+        .expect("no panic while logging")
+        .expect("the Prepare stage is announced");
+    assert_eq!(
+        *observer.at_align.lock().expect("no panic while logging"),
+        Some((units, units)),
+        "Prepare is complete when Align is announced"
+    );
+    let ticks = observer
+        .prepare_ticks
+        .lock()
+        .expect("no panic while logging");
+    assert!(!ticks.is_empty(), "the Prepare stage ticks");
+    let mut previous = 0;
+    for &(done, total) in ticks.iter() {
+        assert_eq!(
+            total, units,
+            "the total is the announced unit count on every tick"
+        );
+        assert!(done <= total, "done must never exceed total");
+        assert!(done >= previous, "done must never decrease");
+        previous = done;
+    }
+    (frames, units)
+}
+
+/// The stage announcements and ticks of a run, in the order they arrived.
+#[derive(Default)]
+struct EventLog {
+    events: Mutex<Vec<RunEvent>>,
+}
+
+enum RunEvent {
+    Stage(&'static str),
+    Tick(JobProgress),
+}
+
+impl StageObserver for EventLog {
+    fn stage(&self, stage: RunStage) {
+        let label = match stage {
+            RunStage::Fuse => "fuse",
+            RunStage::Seal => "seal",
+            _ => return,
+        };
+        self.events
+            .lock()
+            .expect("no panic while logging")
+            .push(RunEvent::Stage(label));
+    }
+
+    fn tick(&self, progress: &JobProgress) {
+        self.events
+            .lock()
+            .expect("no panic while logging")
+            .push(RunEvent::Tick(*progress));
+    }
+}
+
 #[test]
-fn prepare_progress_counts_every_frame() {
+fn last_tick_of_each_stage_sees_its_final_progress() {
+    let mut request = prepare_request("last_tick_final_progress", 4, None);
+    request.cache = false;
+    let log = EventLog::default();
+    let outcome = focusforge_core::pipeline::run(&request, &log, JobControl::new(), None)
+        .unwrap_or_else(|err| panic!("the run must complete: {err}"));
+    assert!(matches!(outcome, FuseOutcome::Completed(_)));
+
+    let events = log.events.lock().expect("no panic while logging");
+    let last_tick_before = |label: &str| {
+        let at = events
+            .iter()
+            .position(|event| matches!(event, RunEvent::Stage(name) if *name == label))
+            .unwrap_or_else(|| panic!("{label} is announced"));
+        events[..at]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                RunEvent::Tick(progress) => Some(*progress),
+                RunEvent::Stage(_) => None,
+            })
+            .unwrap_or_else(|| panic!("a tick precedes {label}"))
+    };
+    let align = last_tick_before("fuse");
+    assert!(align.align_total > 0, "the align stage counts frames");
+    assert_eq!(align.align_done, align.align_total, "last align tick");
+    let fuse = last_tick_before("seal");
+    assert!(fuse.unit_total > 0, "the fuse stage counts units");
+    assert_eq!(fuse.units_done, fuse.unit_total, "last fuse tick");
+}
+
+#[test]
+fn prepare_progress_counts_every_unit() {
     for count in [2, 5] {
         let request = prepare_request(
             &format!("prepare_progress_{count}"),
             count,
             eq_settings(1.25, 0.0),
         );
-        let control = JobControl::new();
-        let observer = PrepareTickLog::new(&control);
-        let outcome =
-            focusforge_core::pipeline::run(&request, &observer, Arc::clone(&control), None)
-                .unwrap_or_else(|err| panic!("a {count}-frame run must complete: {err}"));
-        assert!(matches!(outcome, FuseOutcome::Completed(_)));
-
-        assert_eq!(
-            *observer.at_align.lock().expect("no panic while logging"),
-            Some((count, count)),
-            "Prepare is complete when Align is announced"
-        );
-        let ticks = observer
-            .prepare_ticks
-            .lock()
-            .expect("no panic while logging");
-        let mut previous = 0;
-        for &(done, total) in ticks.iter() {
-            assert_eq!(total, count, "the total is the frame count on every tick");
-            assert!(done <= total, "done must never exceed total");
-            assert!(done >= previous, "done must never decrease");
-            previous = done;
-        }
+        let (frames, units) = run_and_check_prepare_tally(&request);
+        assert_eq!(frames, count);
+        assert_eq!(units, count, "a 64x64 frame is one strip");
     }
+}
+
+#[test]
+fn prepare_progress_counts_the_strips_of_a_tall_frame() {
+    // 1024 x 1024 x 3 samples exceed one strip (2^21 samples), so every frame
+    // is read in two.
+    let size = 1024u32;
+    let dir = scratch("prepare_progress_strips_frames");
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: size,
+        height: size,
+    };
+    let frames: Vec<PathBuf> = [1.0, 1.1]
+        .iter()
+        .enumerate()
+        .map(|(i, factor)| {
+            let path = dir.join(format!("{i:02}.tif"));
+            let samples: Vec<u16> = (0..size * size * 3)
+                .map(|n| {
+                    let hash = (n / 3)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(n % 3 * 977)
+                        >> 16;
+                    let texture = 12_000 + hash % 30_000;
+                    (f64::from(texture) * factor).round() as u16
+                })
+                .collect();
+            let mut writer = TiffWriter::create(
+                &path,
+                TiffSpec {
+                    width: size,
+                    height: size,
+                    samples_per_pixel: 3,
+                    description: None,
+                },
+            )
+            .expect("writer must create the frame");
+            writer.write_tile(full, &samples).expect("frame samples");
+            writer.finish().expect("frame must finish");
+            path
+        })
+        .collect();
+    let stack = focusforge_core::io::TiffStack::open_files(&frames).expect("the frames open");
+    let expected = focusforge_core::equalize::prepare_units(
+        &stack,
+        frames.len(),
+        stack.dimensions(),
+        stack.header(0).samples_per_pixel,
+    )
+    .expect("the unit count is known");
+
+    let mut request = base_request("prepare_progress_strips", frames, ParamValues::new());
+    request.align = Some(dummy_align_request());
+    request.equalize = eq_settings(1.25, 0.0);
+    request.poll = Duration::from_millis(1);
+    let (announced_frames, units) = run_and_check_prepare_tally(&request);
+    assert_eq!(announced_frames, 2);
+    assert_eq!(units, 4, "two frames of two strips");
+    assert_eq!(units, expected);
 }
 
 #[test]
@@ -2033,6 +2055,89 @@ fn cancel_mid_fusion_then_resume_matches_an_uninterrupted_run() {
     }
 }
 
+/// A restart that states no tile size continues on the size the interrupted
+/// run recorded, even when it would derive another; a recorded size it cannot
+/// plan is still reported as a `tile_size` mismatch.
+#[test]
+fn resume_keeps_the_recorded_tile_size_when_the_derived_one_differs() {
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    let minimum = registry::find_stack("laplacian")
+        .expect("laplacian must be registered")
+        .tile_support(&explicit)
+        .min_tile_size();
+    assert!(
+        minimum < 256,
+        "the 256 px record must exceed the cap {minimum}"
+    );
+    let request = |label: &str, tile_size: Option<u32>| {
+        let mut request = base_request(label, mantis_frames(3), explicit.clone());
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = tile_size;
+        // One tile in flight, so units finish one at a time and the cancel lands before the last.
+        request.max_host_memory = Some(1);
+        request.poll = Duration::from_millis(1);
+        request
+    };
+    let complete = |request: &FuseRequest| {
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(request, &NoopObserver, JobControl::new(), None)
+                .expect("the run must succeed")
+        else {
+            panic!("the run must complete");
+        };
+        held_run_of(report)
+    };
+
+    let whole = complete(&request("recorded_whole", Some(256)));
+    let derived = complete(&request("recorded_derived", None));
+    assert_ne!(
+        derived.report.tile_size, 256,
+        "the restart would derive another size"
+    );
+
+    let mut interrupted = request("recorded_cut", Some(256));
+    let control = JobControl::new();
+    let outcome = focusforge_core::pipeline::run(
+        &interrupted,
+        &CancelAfterFirstUnit(Arc::clone(&control)),
+        control,
+        None,
+    )
+    .expect("a cancel must not take the error path");
+    let FuseOutcome::Cancelled {
+        units_done,
+        unit_total,
+    } = outcome
+    else {
+        panic!("the run must end as cancelled");
+    };
+    assert!(
+        0 < units_done && units_done < unit_total,
+        "{units_done} of {unit_total}"
+    );
+
+    interrupted.tile_size = None;
+    interrupted.resume = true;
+    interrupted.backend = Some(capped_backend(minimum));
+    let Err(err) =
+        focusforge_core::pipeline::run(&interrupted, &NoopObserver, JobControl::new(), None)
+    else {
+        panic!("a record above the backend cap must not resume");
+    };
+    assert!(
+        err.to_string().contains("tile_size"),
+        "unexpected error: {err}"
+    );
+
+    interrupted.backend = None;
+    let resumed = complete(&interrupted);
+    assert_eq!(resumed.report.tile_size, 256);
+    assert!(resumed.report.resumed_units > 0, "no unit was resumed");
+    assert!(resumed.composite == whole.composite, "composites differ");
+    assert!(resumed.zmap == whole.zmap, "Z-Maps differ");
+}
+
 #[test]
 fn a_backend_cap_lowers_the_planned_tile_size() {
     let capped =
@@ -2163,12 +2268,17 @@ fn gpu_fallback_runs_on_the_host_and_reports_why() {
     let message = "one 256x256 tile needs more than the device holds; continuing on the CPU path";
     let plain = held_run("fallback_plain", 256, 3, None).expect("a backend-free run at 256");
     assert!(plain.report.gpu_fallback.is_none());
+    assert_eq!(plain.report.device_tiles, 0, "no backend, no device tile");
 
     let short = leaked_backend(u32::MAX, Some(message));
     let observer = NoticeObserver::default();
     let run = held_run_observed("fallback_256", 256, 3, Some(short), &observer)
         .expect("a run the backend cannot hold falls back to the host");
     assert_eq!(run.report.gpu_fallback.as_deref(), Some(message));
+    assert_eq!(
+        run.report.device_tiles, 0,
+        "a pre-run fallback fused nothing on the device"
+    );
     assert_eq!(*observer.notices.lock().unwrap(), [message]);
     assert!(run.report.tiles > 1, "ragged tiles: {}", run.report.tiles);
     assert!(run.composite == plain.composite, "composite on the host");
@@ -2182,8 +2292,39 @@ fn gpu_fallback_runs_on_the_host_and_reports_why() {
     let fits = leaked_backend(u32::MAX, None);
     let run = held_run("fallback_fits", 256, 3, Some(fits)).expect("a backend that fits");
     assert!(run.report.gpu_fallback.is_none());
+    assert_eq!(
+        run.report.device_tiles, run.report.tiles,
+        "a healthy backend fused every tile"
+    );
     assert_eq!(*fits.asked.lock().unwrap(), [(256, 256)]);
     assert!(run.composite == plain.composite);
+
+    // A device lost before fusion: every tile goes to the host and the
+    // report names the loss, with no tile fused on the device.
+    let lost: &'static CappedBackend = Box::leak(Box::new(CappedBackend {
+        cap: u32::MAX,
+        shortfall: None,
+        asked: Mutex::new(Vec::new()),
+        lost: true,
+    }));
+    let run =
+        held_run("fallback_lost", 256, 3, Some(lost)).expect("a lost device finishes on the host");
+    let tiles = run.report.tiles;
+    let reported = run
+        .report
+        .gpu_fallback
+        .as_deref()
+        .expect("a loss is reported");
+    for part in [
+        "graphics device lost in fuse at tile index 0".to_string(),
+        "(no reason given)".to_string(),
+        format!("the host fused {tiles} of {tiles} tiles"),
+    ] {
+        assert!(reported.contains(&part), "{part:?} not in {reported:?}");
+    }
+    assert_eq!(run.report.device_tiles, 0);
+    assert!(run.composite == plain.composite, "composite on the host");
+    assert!(run.zmap == plain.zmap, "Z-Map on the host");
 }
 
 // ---------------------------------------------------------------------
@@ -3014,7 +3155,14 @@ fn an_unhashable_frame_is_a_stage_cache_miss() {
     ));
     assert!(!populated.align_cached);
     assert_eq!(entry_count(), 1, "the readable run populates the cache");
+    // A cached estimate would map no frame before the notice, and the lock
+    // would then fail the run's own tile reads.
+    std::fs::remove_dir_all(root.join("scratch/stage-cache/equalize")).unwrap();
     let report = locked_run("second").expect("the frame is still unreadable");
+    assert!(
+        !report.equalization_cached,
+        "the estimate must run again so the frames are mapped before the lock"
+    );
     assert!(
         !report.align_cached,
         "a frame that cannot be hashed must not hit"
@@ -3831,4 +3979,1224 @@ fn sharpness_heatmap_backend_path() {
             "lost={lost}: differs from the CPU run"
         );
     }
+}
+
+/// Logs what a run says about its brightness estimate: the Prepare
+/// announcement and the notices.
+#[derive(Default)]
+struct EstimateLog {
+    announced: Mutex<Option<(usize, usize, PrepareSource)>>,
+    notices: Mutex<Vec<String>>,
+    frame_notices: Mutex<Vec<(usize, String)>>,
+}
+
+impl StageObserver for EstimateLog {
+    fn stage(&self, stage: RunStage) {
+        if let RunStage::Prepare {
+            frames,
+            units,
+            source,
+        } = stage
+        {
+            *self.announced.lock().unwrap() = Some((frames, units, source));
+        }
+    }
+
+    fn notice(&self, message: &str) {
+        self.notices.lock().unwrap().push(message.to_string());
+    }
+
+    fn frame_notice(&self, frame: usize, message: &str) {
+        self.frame_notices
+            .lock()
+            .unwrap()
+            .push((frame, message.to_string()));
+    }
+}
+
+impl EstimateLog {
+    fn announced(&self) -> (usize, usize, PrepareSource) {
+        self.announced
+            .lock()
+            .unwrap()
+            .expect("the Prepare stage is announced")
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let notices = self.notices.lock().unwrap();
+        notices
+            .iter()
+            .filter(|n| n.starts_with("warning:"))
+            .cloned()
+            .collect()
+    }
+}
+
+/// One held run over `frames` with `dummy-align` and equalization on, the
+/// stage cache under `root` when `cache` is given and off otherwise. Returns
+/// the report with the composite's bytes.
+fn estimate_run(
+    label: &str,
+    frames: &[PathBuf],
+    root: &Path,
+    equalize: Option<EqualizeSettings>,
+    cache: Option<&StageCache>,
+    observer: &dyn StageObserver,
+) -> (FuseReport, Vec<u8>) {
+    estimate_run_controlled(
+        label,
+        frames,
+        root,
+        equalize,
+        cache,
+        observer,
+        JobControl::new(),
+    )
+}
+
+/// [`estimate_run`] under `control`, which keeps the run's progress tally.
+fn estimate_run_controlled(
+    label: &str,
+    frames: &[PathBuf],
+    root: &Path,
+    equalize: Option<EqualizeSettings>,
+    cache: Option<&StageCache>,
+    observer: &dyn StageObserver,
+    control: Arc<JobControl>,
+) -> (FuseReport, Vec<u8>) {
+    let mut request = base_request(label, frames.to_vec(), ParamValues::new());
+    request.scratch_root = root.join("scratch");
+    request.align = Some(dummy_align_request());
+    request.equalize = equalize;
+    request.cache = cache.is_some();
+    request.output = FuseOutput::Hold(root.join(label));
+    let report = completed(focusforge_core::pipeline::run(
+        &request, observer, control, cache,
+    ));
+    let FuseProduct::Held(held) = &report.product else {
+        panic!("a hold request must report a held checkpoint");
+    };
+    let composite = std::fs::read(&held.composite).expect("composite must be readable");
+    (report, composite)
+}
+
+#[test]
+fn equalization_estimate_is_reused_bit_identical() {
+    let frames = brightness_stack("eq_reuse", 3, &[0.6, 1.0, 1.55]);
+    let root = scratch("eq_reuse_root");
+    let cache = StageCache::open(&root.join("scratch")).expect("the stage cache opens");
+    let settings = eq_settings(1.25, 0.0);
+
+    let first_log = EstimateLog::default();
+    let first_control = JobControl::new();
+    let (first, first_composite) = estimate_run_controlled(
+        "eq_reuse_1",
+        &frames,
+        &root,
+        settings,
+        Some(&cache),
+        &first_log,
+        Arc::clone(&first_control),
+    );
+    let second_log = EstimateLog::default();
+    let second_control = JobControl::new();
+    let (second, second_composite) = estimate_run_controlled(
+        "eq_reuse_2",
+        &frames,
+        &root,
+        settings,
+        Some(&cache),
+        &second_log,
+        Arc::clone(&second_control),
+    );
+
+    assert!(!first.equalization_cached, "the first run estimates");
+    assert!(
+        second.equalization_cached,
+        "the re-run takes the cached estimate"
+    );
+    assert!(!first.align_cached && second.align_cached);
+
+    let first_report = first
+        .equalization
+        .as_ref()
+        .expect("an equalized run reports");
+    let second_report = second
+        .equalization
+        .as_ref()
+        .expect("an equalized run reports");
+    assert_eq!(
+        common::equalization_bits(second_report),
+        common::equalization_bits(first_report)
+    );
+    assert!(
+        first_report.frames.iter().any(|f| f.clamped),
+        "the stack must exercise the clamp"
+    );
+    assert_eq!(
+        second_report.recorded(),
+        first_report.recorded(),
+        "the recorded gains match"
+    );
+    assert!(
+        second_composite == first_composite,
+        "the composite is unchanged"
+    );
+
+    let first_frame_notices = first_log.frame_notices.lock().unwrap();
+    assert!(!first_frame_notices.is_empty());
+    assert_eq!(
+        *second_log.frame_notices.lock().unwrap(),
+        *first_frame_notices
+    );
+
+    let (frames_n, first_units, first_source) = first_log.announced();
+    assert_eq!((frames_n, first_source), (3, PrepareSource::Computed));
+    assert!(first_units > 0);
+    assert!(first_control.progress().prepare_total > 0);
+    assert_eq!(second_log.announced(), (3, 0, PrepareSource::Cached));
+    assert_eq!(
+        second_control.progress().prepare_total,
+        0,
+        "a hit opens no Prepare tally, so no tick can carry a total"
+    );
+}
+
+#[test]
+fn a_corrupt_equalization_entry_falls_back_to_a_fresh_estimate() {
+    let frames = brightness_stack("eq_corrupt", 3, &[0.6, 1.0, 1.55]);
+    let root = scratch("eq_corrupt_root");
+    let scratch_base = root.join("scratch");
+    let cache = StageCache::open(&scratch_base).expect("the stage cache opens");
+    let settings = eq_settings(1.25, 0.0);
+
+    let (uncached, _) = estimate_run(
+        "eq_corrupt_ref",
+        &frames,
+        &root,
+        settings,
+        None,
+        &NoopObserver,
+    );
+    let expected = common::equalization_bits(uncached.equalization.as_ref().unwrap());
+
+    let (seed, _) = estimate_run(
+        "eq_corrupt_seed",
+        &frames,
+        &root,
+        settings,
+        Some(&cache),
+        &NoopObserver,
+    );
+    assert!(!seed.equalization_cached);
+    let equalize_dir = scratch_base.join("stage-cache/equalize");
+    let entries: Vec<PathBuf> = std::fs::read_dir(&equalize_dir)
+        .expect("the first run writes an entry")
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    let intact = std::fs::read(entry).unwrap();
+    let align_entry = std::fs::read_dir(scratch_base.join("stage-cache/align"))
+        .unwrap()
+        .next()
+        .expect("the first run wrote an align entry")
+        .unwrap()
+        .path();
+
+    let mut broken: Vec<(&str, Vec<u8>)> = vec![
+        ("truncated", intact[..intact.len() / 2].to_vec()),
+        (
+            "an align entry's bytes",
+            std::fs::read(&align_entry).unwrap(),
+        ),
+        ("empty", Vec::new()),
+    ];
+    for (what, bytes) in broken.drain(..) {
+        std::fs::write(entry, bytes).unwrap();
+        let log = EstimateLog::default();
+        let (run, _) = estimate_run(
+            "eq_corrupt_run",
+            &frames,
+            &root,
+            settings,
+            Some(&cache),
+            &log,
+        );
+        assert!(!run.equalization_cached, "{what}: a miss");
+        assert_eq!(
+            common::equalization_bits(run.equalization.as_ref().unwrap()),
+            expected,
+            "{what}: the fresh estimate equals an uncached run's"
+        );
+        assert_eq!(log.announced().2, PrepareSource::Computed, "{what}");
+        assert_eq!(
+            std::fs::read(entry).unwrap(),
+            intact,
+            "{what}: the miss rewrites the entry"
+        );
+    }
+
+    std::fs::remove_dir_all(&equalize_dir).unwrap();
+    std::fs::write(&equalize_dir, b"not a directory").unwrap();
+    let log = EstimateLog::default();
+    let (run, _) = estimate_run(
+        "eq_corrupt_blocked",
+        &frames,
+        &root,
+        settings,
+        Some(&cache),
+        &log,
+    );
+    assert!(!run.equalization_cached);
+    assert_eq!(
+        common::equalization_bits(run.equalization.as_ref().unwrap()),
+        expected
+    );
+    let warnings = log.warnings();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warning, no failed run: {warnings:?}"
+    );
+}
+
+#[test]
+fn raw_equalization_bypasses_the_estimate_cache() {
+    let frames = raw_frames(&scratch("raw_eq_cache_frames"), 3, 64, 64);
+    let root = scratch("raw_eq_cache_root");
+    let scratch_base = root.join("scratch");
+    let cache = StageCache::open(&scratch_base).expect("the stage cache opens");
+    let settings = eq_settings(2.0, 0.0);
+
+    let (uncached, _) = estimate_run("raw_eq_ref", &frames, &root, settings, None, &NoopObserver);
+    let expected = uncached
+        .equalization
+        .as_ref()
+        .expect("a RAW stack reports")
+        .recorded();
+
+    for run_index in 0..2 {
+        let log = EstimateLog::default();
+        let (run, _) = estimate_run(
+            &format!("raw_eq_run_{run_index}"),
+            &frames,
+            &root,
+            settings,
+            Some(&cache),
+            &log,
+        );
+        assert!(!run.equalization_cached, "run {run_index}");
+        assert_eq!(
+            log.announced(),
+            (3, 3, PrepareSource::Computed),
+            "run {run_index}: one unit per frame, computed"
+        );
+        assert_eq!(run.equalization.as_ref().unwrap().recorded(), expected);
+        assert!(
+            std::fs::read_dir(scratch_base.join("stage-cache/equalize")).is_err(),
+            "run {run_index}: no entry directory for a RAW stack"
+        );
+    }
+}
+
+/// A grey 8-bit PNG of `size` pixels, white except the `black` positions.
+fn write_defect_png(path: &Path, size: (u32, u32), black: &[(u32, u32)]) {
+    let mut pixels = vec![255u8; size.0 as usize * size.1 as usize];
+    for &(x, y) in black {
+        pixels[y as usize * size.0 as usize + x as usize] = 0;
+    }
+    let mut encoder = png::Encoder::new(
+        std::io::BufWriter::new(std::fs::File::create(path).expect("the mask file is creatable")),
+        size.0,
+        size.1,
+    );
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&pixels))
+        .expect("the mask file is writable");
+}
+
+fn defect_request(
+    label: &str,
+    frames: &[PathBuf],
+    root: &Path,
+    defects: Option<DefectSettings>,
+) -> FuseRequest {
+    let mut request = base_request(label, frames.to_vec(), ParamValues::new());
+    request.scratch_root = root.join("scratch");
+    request.align = Some(dummy_align_request());
+    request.output = FuseOutput::Hold(root.join(label));
+    request.defects = defects;
+    request
+}
+
+fn defect_run(
+    label: &str,
+    frames: &[PathBuf],
+    root: &Path,
+    defects: Option<DefectSettings>,
+    observer: &dyn StageObserver,
+    cache: Option<&StageCache>,
+) -> Result<Box<FuseReport>, PipelineError> {
+    let request = defect_request(label, frames, root, defects);
+    match focusforge_core::pipeline::run(&request, observer, JobControl::new(), cache)? {
+        FuseOutcome::Completed(report) => Ok(report),
+        FuseOutcome::Cancelled { .. } => panic!("the run was not cancelled"),
+    }
+}
+
+fn composite_bytes(report: &FuseReport) -> Vec<u8> {
+    let FuseProduct::Held(held) = &report.product else {
+        panic!("a held run");
+    };
+    std::fs::read(&held.composite).expect("the composite is readable")
+}
+
+/// Records the sources of every Prepare stage announced.
+#[derive(Default)]
+struct PrepareSources(Mutex<Vec<PrepareSource>>);
+
+impl StageObserver for PrepareSources {
+    fn stage(&self, stage: RunStage) {
+        if let RunStage::Prepare { source, .. } = stage {
+            self.0.lock().expect("no panic while logging").push(source);
+        }
+    }
+}
+
+#[test]
+fn defect_repair_counts_the_union_of_both_sources() {
+    let dir = common::fixtures_dir().join("mantis-512-hot-pixels");
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(dir.join("frames"))
+        .expect("the frames directory exists")
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    frames.sort();
+    let mask_file = dir.join("defect-mask.tif");
+    let budget = focusforge_core::tile::HostBudget::explicit(1 << 30);
+    let size = (512, 512);
+
+    let set = focusforge_core::io::open_frame_set(&frames, budget).expect("the frames open");
+    let mut union = focusforge_core::hot_pixels::detect(
+        set.reader.as_ref(),
+        frames.len(),
+        size,
+        3,
+        7.0,
+        2,
+        &AtomicUsize::new(0),
+        &|| false,
+    )
+    .expect("detection runs");
+    let detected = union.count();
+    let file = focusforge_core::defect_mask::load(&mask_file, size, 2, budget)
+        .expect("the mask file loads");
+    union.union_with(&file);
+    assert!(detected > 0 && file.count() > 0 && union.count() > detected);
+
+    let root = scratch("defect_union");
+    let sources = PrepareSources::default();
+    let settings = DefectSettings {
+        hot_pixel_threshold: Some(7.0),
+        mask: Some(mask_file),
+        grow_radius: 2,
+    };
+    let report = defect_run("on", &frames, &root, Some(settings), &sources, None)
+        .expect("the run completes");
+    assert_eq!(
+        report.defects,
+        Some(DefectReport {
+            repaired: union.count(),
+            detected: Some(detected),
+            file: Some(file.count()),
+        })
+    );
+    assert_eq!(
+        *sources.0.lock().unwrap(),
+        [PrepareSource::HotPixels],
+        "detection is its own Prepare stage"
+    );
+
+    let off =
+        defect_run("off", &frames, &root, None, &NoopObserver, None).expect("the run completes");
+    assert_eq!(off.defects, None);
+    assert_ne!(composite_bytes(&report), composite_bytes(&off));
+}
+
+/// Side of the square synthetic Bayer frames the demosaic-spread tests use.
+const SPREAD_SIZE: u32 = 96;
+/// One red, one green and one blue photosite, at least 24 px from each other
+/// and from the frame edges.
+const HOT_SITES: [(u32, u32); 3] = [(24, 24), (72, 25), (47, 71)];
+/// Reach, in pixels, of the window around a hot site that the spread tests
+/// compare against the clean develop.
+const SPREAD_WINDOW: i64 = 8;
+
+/// Three identical 12-bit Bayer DNG frames of a gentle gradient; the hot set
+/// lifts every `HOT_SITES` photosite well above the scene and below white.
+fn spread_frames(hot: bool, monochrome: bool) -> Vec<tempfile::NamedTempFile> {
+    let mut samples: Vec<u16> = (0..SPREAD_SIZE * SPREAD_SIZE)
+        .map(|i| 1_500 + (i % SPREAD_SIZE) as u16 * 3 + (i / SPREAD_SIZE) as u16 * 2)
+        .collect();
+    if hot {
+        for (x, y) in HOT_SITES {
+            samples[(y * SPREAD_SIZE + x) as usize] = 4_080;
+        }
+    }
+    (0..3)
+        .map(|_| {
+            let mut spec = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], samples.clone());
+            spec.width = SPREAD_SIZE;
+            spec.height = SPREAD_SIZE;
+            spec.monochrome = monochrome;
+            write_dng(&spec, false)
+        })
+        .collect()
+}
+
+fn spread_paths(frames: &[tempfile::NamedTempFile]) -> Vec<PathBuf> {
+    frames.iter().map(|f| f.path().to_path_buf()).collect()
+}
+
+fn held_samples(report: &FuseReport) -> Vec<f32> {
+    let FuseProduct::Held(held) = &report.product else {
+        panic!("a held run");
+    };
+    common::read_f32(&held.composite)
+}
+
+/// Offsets from a hot site, within `SPREAD_WINDOW`, where `run` differs from
+/// `clean` by more than `tolerance` in any channel; sorted, without repeats.
+fn deviating_offsets(clean: &[f32], run: &[f32], spp: usize, tolerance: f32) -> Vec<(i64, i64)> {
+    let mut offsets = std::collections::BTreeSet::new();
+    for (sx, sy) in HOT_SITES {
+        for dy in -SPREAD_WINDOW..=SPREAD_WINDOW {
+            for dx in -SPREAD_WINDOW..=SPREAD_WINDOW {
+                let at = ((sy as i64 + dy) * SPREAD_SIZE as i64 + sx as i64 + dx) as usize * spp;
+                if (0..spp).any(|c| (run[at + c] - clean[at + c]).abs() > tolerance) {
+                    offsets.insert((dx, dy));
+                }
+            }
+        }
+    }
+    offsets.into_iter().collect()
+}
+
+/// Frame 0 of `paths` developed, as `f32` samples.
+fn developed_frame(paths: &[PathBuf]) -> Vec<f32> {
+    let budget = focusforge_core::tile::HostBudget::explicit(1 << 30);
+    let set = focusforge_core::io::open_frame_set(paths, budget).expect("the frames open");
+    let mut samples = vec![0f32; (SPREAD_SIZE * SPREAD_SIZE * 3) as usize];
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: SPREAD_SIZE,
+        height: SPREAD_SIZE,
+    };
+    set.reader
+        .read_tile_f32_into(0, rect, &mut samples)
+        .expect("the frame develops");
+    samples
+}
+
+/// The ungrown hot-pixel detection over `paths`, as the `hot-pixels` command
+/// runs it.
+fn detected_in(paths: &[PathBuf]) -> DefectMask {
+    let budget = focusforge_core::tile::HostBudget::explicit(1 << 30);
+    let set = focusforge_core::io::open_frame_set(paths, budget).expect("the frames open");
+    set.reader
+        .develop_once(
+            Path::new("."),
+            focusforge_core::io::DevelopStore::Memory,
+            budget,
+            2,
+            &|| false,
+            &AtomicUsize::new(0),
+        )
+        .expect("the frames develop");
+    focusforge_core::hot_pixels::detect(
+        set.reader.as_ref(),
+        paths.len(),
+        (SPREAD_SIZE, SPREAD_SIZE),
+        3,
+        7.0,
+        2,
+        &AtomicUsize::new(0),
+        &|| false,
+    )
+    .expect("detection runs")
+}
+
+#[test]
+fn raw_stack_repairs_the_demosaic_spread_of_hot_photosites() {
+    let root = scratch("raw_demosaic_spread");
+    let clean_frames = spread_frames(false, false);
+    let hot_frames = spread_frames(true, false);
+    let (clean_paths, hot_paths) = (spread_paths(&clean_frames), spread_paths(&hot_frames));
+    let on = Some(DefectSettings {
+        hot_pixel_threshold: Some(7.0),
+        mask: None,
+        grow_radius: 0,
+    });
+
+    // What demosaicing makes of a hot photosite, measured on the developed
+    // frame itself: the fusion of identical frames smears it further.
+    let (clean_frame, hot_frame) = (developed_frame(&clean_paths), developed_frame(&hot_paths));
+    let level = clean_frame.iter().sum::<f32>() / clean_frame.len() as f32;
+    let tolerance = 0.005 * level;
+    let footprint = deviating_offsets(&clean_frame, &hot_frame, 3, tolerance);
+    assert!(
+        footprint.iter().any(|&offset| offset != (0, 0)),
+        "a hot photosite spreads past itself: {footprint:?}"
+    );
+    let reach_squared = footprint
+        .iter()
+        .map(|&(dx, dy)| dx * dx + dy * dy)
+        .max()
+        .expect("the footprint is not empty");
+    let reach = (0..).find(|r: &i64| r * r >= reach_squared).unwrap();
+    assert_eq!(reach, i64::from(DEMOSAIC_REACH), "{footprint:?}");
+
+    let hot_on = defect_run("hot-on", &hot_paths, &root, on, &NoopObserver, None)
+        .expect("the repaired run completes");
+    let found = detected_in(&hot_paths);
+    for (x, y) in HOT_SITES {
+        assert!(found.contains(x, y), "the hot site ({x}, {y}) is detected");
+    }
+    let grown = found.grow(DEMOSAIC_REACH).count();
+    assert!(grown > found.count());
+    assert_eq!(
+        hot_on.defects,
+        Some(DefectReport {
+            repaired: grown,
+            detected: Some(grown),
+            file: None,
+        })
+    );
+}
+
+/// Per `HOT_SITES` site, the offset within `SPREAD_WINDOW` at which `run`
+/// deviates most from `clean` in any channel; the first such offset in row
+/// order on a tie.
+fn peak_offsets(clean: &[f32], run: &[f32]) -> Vec<(i64, i64)> {
+    HOT_SITES
+        .iter()
+        .map(|&(sx, sy)| {
+            let mut peak = (-1.0f32, (0, 0));
+            for dy in -SPREAD_WINDOW..=SPREAD_WINDOW {
+                for dx in -SPREAD_WINDOW..=SPREAD_WINDOW {
+                    let at = ((sy as i64 + dy) * SPREAD_SIZE as i64 + sx as i64 + dx) as usize * 3;
+                    let deviation = (0..3)
+                        .map(|c| (run[at + c] - clean[at + c]).abs())
+                        .fold(0.0, f32::max);
+                    if deviation > peak.0 {
+                        peak = (deviation, (dx, dy));
+                    }
+                }
+            }
+            peak.1
+        })
+        .collect()
+}
+
+/// The Chebyshev radius around a hot site that covers every pixel (within
+/// `SPREAD_WINDOW`) where `run` differs from `clean` by more than `tolerance`
+/// in any channel, and how many such pixels there are over all sites.
+fn smear(clean: &[f32], run: &[f32], tolerance: f32) -> (i64, usize) {
+    let (mut radius, mut pixels) = (0, 0);
+    for (sx, sy) in HOT_SITES {
+        for dy in -SPREAD_WINDOW..=SPREAD_WINDOW {
+            for dx in -SPREAD_WINDOW..=SPREAD_WINDOW {
+                let at = ((sy as i64 + dy) * SPREAD_SIZE as i64 + sx as i64 + dx) as usize * 3;
+                if (0..3).any(|c| (run[at + c] - clean[at + c]).abs() > tolerance) {
+                    radius = radius.max(dx.abs().max(dy.abs()));
+                    pixels += 1;
+                }
+            }
+        }
+    }
+    (radius, pixels)
+}
+
+#[test]
+fn a_hot_photosite_keeps_its_position_through_develop_detection_and_fusion() {
+    let root = scratch("raw_hot_photosite_position");
+    let clean_frames = spread_frames(false, false);
+    let hot_frames = spread_frames(true, false);
+    let (clean_paths, hot_paths) = (spread_paths(&clean_frames), spread_paths(&hot_frames));
+    let at_site = vec![(0, 0); HOT_SITES.len()];
+
+    let (clean_frame, hot_frame) = (developed_frame(&clean_paths), developed_frame(&hot_paths));
+    let level = clean_frame.iter().sum::<f32>() / clean_frame.len() as f32;
+    assert_eq!(
+        peak_offsets(&clean_frame, &hot_frame),
+        at_site,
+        "the developed frame peaks at each hot photosite"
+    );
+
+    let found = detected_in(&hot_paths);
+    for (x, y) in HOT_SITES {
+        assert!(found.contains(x, y), "the hot site ({x}, {y}) is detected");
+    }
+    for (x, y) in found.positions() {
+        let reach = HOT_SITES
+            .iter()
+            .map(|&(sx, sy)| x.abs_diff(sx).max(y.abs_diff(sy)))
+            .min()
+            .expect("there are hot sites");
+        assert!(
+            reach <= DEMOSAIC_REACH,
+            "({x}, {y}) is detected {reach} px from the nearest hot site"
+        );
+    }
+
+    for name in ["weighted-average", "depth-map", "laplacian"] {
+        let run = |label: &str, frames: &[PathBuf], repair: bool| {
+            let mut request = defect_request(
+                &format!("{name}-{label}"),
+                frames,
+                &root,
+                repair.then_some(DefectSettings {
+                    hot_pixel_threshold: Some(7.0),
+                    mask: None,
+                    grow_radius: 0,
+                }),
+            );
+            request.algorithm = registry::find_stack(name).expect("the algorithm is registered");
+            // The test aligner translates every frame but the first.
+            request.align = None;
+            match focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
+                .expect("the run completes")
+            {
+                FuseOutcome::Completed(report) => report,
+                FuseOutcome::Cancelled { .. } => panic!("the run was not cancelled"),
+            }
+        };
+        let clean = run("clean", &clean_paths, false);
+        let hot_off = run("hot-off", &hot_paths, false);
+        let hot_on = run("hot-on", &hot_paths, true);
+        assert_eq!(hot_off.defects, None, "{name}: off reports no repair");
+        let (clean, hot_off, hot_on) = (
+            held_samples(&clean),
+            held_samples(&hot_off),
+            held_samples(&hot_on),
+        );
+
+        let peaks = peak_offsets(&clean, &hot_off);
+        eprintln!("{name}: unrepaired composite peaks at offsets {peaks:?}");
+        if name == "weighted-average" {
+            assert_eq!(peaks, at_site, "identical frames fuse to the frame");
+        }
+        for (label, run_samples) in [("unrepaired", &hot_off), ("repaired", &hot_on)] {
+            for fraction in [0.02, 0.005] {
+                let (radius, pixels) = smear(&clean, run_samples, fraction * level);
+                eprintln!(
+                    "{name}: {label} composite deviates over radius {radius}, {pixels} pixels at {}% of the level",
+                    fraction * 100.0
+                );
+            }
+        }
+        assert!(
+            !deviating_offsets(&clean, &hot_off, 3, 0.005 * level).is_empty(),
+            "{name}: without repair the hot photosites show in the result"
+        );
+        assert_eq!(
+            deviating_offsets(&clean, &hot_on, 3, 0.005 * level),
+            [],
+            "{name}: the repair leaves no spread of a hot photosite"
+        );
+    }
+}
+
+#[test]
+fn only_a_colour_filter_array_stack_reports_that_it_demosaics() {
+    let budget = focusforge_core::tile::HostBudget::explicit(1 << 30);
+    let demosaics = |monochrome: bool| {
+        let frames = spread_frames(false, monochrome);
+        let set = focusforge_core::io::open_frame_set(&spread_paths(&frames), budget)
+            .expect("the frames open");
+        let cfa = set
+            .reader
+            .frame(0)
+            .raw_identity
+            .as_ref()
+            .unwrap()
+            .cfa
+            .clone();
+        (set.reader.demosaics(), cfa.is_some())
+    };
+    assert_eq!(demosaics(false), (true, true));
+    assert_eq!(
+        demosaics(true),
+        (false, true),
+        "a monochrome DNG carries the colour filter array tag and still does not demosaic"
+    );
+    let mantis =
+        focusforge_core::io::open_frame_set(&mantis_64_frames(3), budget).expect("the frames open");
+    assert!(!mantis.reader.demosaics(), "a TIFF stack does not demosaic");
+}
+
+#[test]
+fn the_grown_detected_mask_keys_the_cached_alignment() {
+    let root = scratch("raw_grown_cache");
+    let frames = spread_frames(true, false);
+    let paths = spread_paths(&frames);
+    let cache = StageCache::open(&root.join("scratch")).expect("the stage cache opens");
+    let found = detected_in(&paths);
+    let size = (SPREAD_SIZE, SPREAD_SIZE);
+    let grown_file = root.join("grown.png");
+    let ungrown_file = root.join("ungrown.png");
+    write_defect_png(&grown_file, size, &found.grow(DEMOSAIC_REACH).positions());
+    write_defect_png(&ungrown_file, size, &found.positions());
+    let detect = || DefectSettings {
+        hot_pixel_threshold: Some(7.0),
+        mask: None,
+        grow_radius: 0,
+    };
+    let from_file = |path: &Path| DefectSettings {
+        hot_pixel_threshold: None,
+        mask: Some(path.to_path_buf()),
+        grow_radius: 0,
+    };
+    let run = |label: &str, settings: DefectSettings| {
+        defect_run(
+            label,
+            &paths,
+            &root,
+            Some(settings),
+            &NoopObserver,
+            Some(&cache),
+        )
+        .expect("the run completes")
+    };
+    assert!(!run("detected", detect()).align_cached);
+    assert!(
+        run("grown-file", from_file(&grown_file)).align_cached,
+        "a mask file holding the grown positions is the same union"
+    );
+    assert!(
+        !run("ungrown-file", from_file(&ungrown_file)).align_cached,
+        "the ungrown positions are another union"
+    );
+}
+
+/// Samples `(channel, x, y)` that stand out from their 7×7 window, in the same
+/// direction, in at least `frames / 2 + 1` of `frames` frames, over a window
+/// around each of `centres`. A window's median and MAD (floored at 1) come
+/// from the pixels outside `excluded`; an outlier lies more than 7 MADs from
+/// the median, and only frame 0's outliers are candidates.
+fn persistent_outliers(
+    reader: &dyn TileReader,
+    excluded: &DefectMask,
+    centres: &[(u32, u32)],
+    frames: usize,
+) -> std::collections::BTreeSet<(usize, u32, u32)> {
+    let (width, height) = (excluded.width(), excluded.height());
+    let mut found = std::collections::BTreeSet::new();
+    for &(cx, cy) in centres {
+        let (x0, y0) = (cx.saturating_sub(3), cy.saturating_sub(3));
+        let rect = Rect {
+            x: x0,
+            y: y0,
+            width: (cx + 4).min(width) - x0,
+            height: (cy + 4).min(height) - y0,
+        };
+        let mut seen = vec![std::collections::HashSet::new(); frames];
+        for (frame, outliers) in seen.iter_mut().enumerate() {
+            let mut samples = vec![0u16; rect.width as usize * rect.height as usize * 3];
+            reader
+                .read_tile_into(frame, rect, &mut samples)
+                .expect("the window reads");
+            for channel in 0..3 {
+                let at = |i: usize| (i % rect.width as usize, i / rect.width as usize);
+                let kept: Vec<(usize, i32)> = (0..samples.len() / 3)
+                    .filter(|&i| {
+                        let (dx, dy) = at(i);
+                        !excluded.contains(rect.x + dx as u32, rect.y + dy as u32)
+                    })
+                    .map(|i| (i, i32::from(samples[i * 3 + channel])))
+                    .collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                let median_of = |mut values: Vec<i32>| {
+                    values.sort_unstable();
+                    values[values.len() / 2]
+                };
+                let median = median_of(kept.iter().map(|&(_, v)| v).collect());
+                let mad = f64::from(median_of(
+                    kept.iter().map(|&(_, v)| (v - median).abs()).collect(),
+                ))
+                .max(1.0);
+                for &(i, value) in &kept {
+                    let deviation = f64::from(value - median);
+                    if deviation.abs() > 7.0 * mad {
+                        let (dx, dy) = at(i);
+                        outliers.insert((
+                            channel,
+                            rect.x + dx as u32,
+                            rect.y + dy as u32,
+                            deviation > 0.0,
+                        ));
+                    }
+                }
+            }
+        }
+        for &(channel, x, y, positive) in &seen[0] {
+            let shown = seen
+                .iter()
+                .filter(|outliers| outliers.contains(&(channel, x, y, positive)))
+                .count();
+            if shown > frames / 2 {
+                found.insert((channel, x, y));
+            }
+        }
+    }
+    found
+}
+
+/// The first eight CR3 frames of the RAW sample stack by name, or `None` (with
+/// a `skip:` line) when `FOCUSFORGE_RAW_SAMPLE_STACK` is unset or not a
+/// directory.
+fn raw_sample_frames() -> Option<Vec<PathBuf>> {
+    let dir = common::raw_sample_stack_dir()?;
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("the stack directory lists")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cr3"))
+        })
+        .collect();
+    paths.sort();
+    paths.truncate(8);
+    assert_eq!(paths.len(), 8, "eight CR3 frames in {}", dir.display());
+    Some(paths)
+}
+
+/// The detection score of the centre of the 3x3 window of `frame` around
+/// `(x, y)`, the largest over channels of `|centre - median| / max(MAD,
+/// MIN_SPREAD)` (the rule of the hot-pixel outlier test), and the window's
+/// samples (centre included) for comparing two develops.
+fn window_score(reader: &dyn FrameReader, frame: usize, (x, y): (u32, u32)) -> (f64, Vec<u16>) {
+    let (width, height) = reader.dimensions();
+    let (x0, y0) = (x.saturating_sub(1), y.saturating_sub(1));
+    let rect = Rect {
+        x: x0,
+        y: y0,
+        width: (x + 2).min(width) - x0,
+        height: (y + 2).min(height) - y0,
+    };
+    let mut samples = vec![0u16; rect.width as usize * rect.height as usize * 3];
+    reader
+        .read_tile_into(frame, rect, &mut samples)
+        .expect("the window reads");
+    let centre = ((y - y0) * rect.width + (x - x0)) as usize;
+    let median_of = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        let n = values.len();
+        if n % 2 == 1 {
+            values[n / 2]
+        } else {
+            (values[n / 2 - 1] + values[n / 2]) / 2.0
+        }
+    };
+    let score = (0..3)
+        .map(|channel| {
+            let neighbours: Vec<f64> = (0..samples.len() / 3)
+                .filter(|&i| i != centre)
+                .map(|i| f64::from(samples[i * 3 + channel]))
+                .collect();
+            let m = median_of(neighbours.clone());
+            let mad = median_of(neighbours.iter().map(|n| (n - m).abs()).collect());
+            (f64::from(samples[centre * 3 + channel]) - m).abs()
+                / mad.max(focusforge_core::hot_pixels::MIN_SPREAD)
+        })
+        .fold(0.0, f64::max);
+    (score, samples)
+}
+
+#[test]
+#[ignore = "reads the RAW sample stack"]
+fn raw_sample_stack_hot_pixel_counts_agree() {
+    const THRESHOLD: f64 = 7.0;
+    // Rounding of the developed samples: 0.1 % of full scale.
+    const ROUNDING_LSB: u16 = 66;
+    let Some(paths) = raw_sample_frames() else {
+        return;
+    };
+    let budget = focusforge_core::tile::HostBudget::explicit(u64::MAX);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let on_demand = focusforge_core::io::open_frame_set(&paths, budget).expect("the frames open");
+    let stored = focusforge_core::io::open_frame_set(&paths, budget).expect("the frames open");
+    let (on_demand, stored) = (on_demand.reader.as_ref(), stored.reader.as_ref());
+    let store = tempfile::tempdir().expect("a scratch directory");
+    stored
+        .develop_once(
+            store.path(),
+            focusforge_core::io::DevelopStore::ScratchFile,
+            budget,
+            workers,
+            &|| false,
+            &AtomicUsize::new(0),
+        )
+        .expect("the frames develop");
+    assert_eq!(on_demand.dimensions(), stored.dimensions());
+    assert_eq!(on_demand.len(), stored.len());
+
+    let detect = |reader: &dyn FrameReader| {
+        focusforge_core::hot_pixels::detect(
+            reader,
+            paths.len(),
+            reader.dimensions(),
+            3,
+            THRESHOLD,
+            workers,
+            &AtomicUsize::new(0),
+            &|| false,
+        )
+        .expect("detection runs")
+    };
+    let (direct, after_store) = (detect(on_demand), detect(stored));
+    eprintln!(
+        "detected {} on the on-demand develop, {} after develop_once",
+        direct.count(),
+        after_store.count()
+    );
+    let in_one: Vec<(u32, u32)> = direct
+        .positions()
+        .into_iter()
+        .filter(|&(x, y)| !after_store.contains(x, y))
+        .chain(
+            after_store
+                .positions()
+                .into_iter()
+                .filter(|&(x, y)| !direct.contains(x, y)),
+        )
+        .collect();
+    assert!(
+        !in_one.is_empty(),
+        "the two develops disagree on some position"
+    );
+    for &at in &in_one {
+        let mut rounding_only = false;
+        for frame in 0..paths.len() {
+            let (score_direct, window_direct) = window_score(on_demand, frame, at);
+            let (score_stored, window_stored) = window_score(stored, frame, at);
+            let largest_difference = window_direct
+                .iter()
+                .zip(&window_stored)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .expect("the window is not empty");
+            eprintln!(
+                "{at:?} frame {frame}: score {score_direct:.3} on demand, {score_stored:.3} stored, \
+                 largest window difference {largest_difference} LSB"
+            );
+            rounding_only |= (score_direct > THRESHOLD) != (score_stored > THRESHOLD)
+                && largest_difference <= ROUNDING_LSB;
+        }
+        assert!(
+            rounding_only,
+            "{at:?}: no frame's verdict differs with windows within {ROUNDING_LSB} LSB"
+        );
+    }
+}
+
+#[test]
+#[ignore = "reads the RAW sample stack"]
+fn raw_sample_stack_growth_clears_persistent_outliers_around_hot_pixels() {
+    let Some(paths) = raw_sample_frames() else {
+        return;
+    };
+
+    let budget = focusforge_core::tile::HostBudget::explicit(u64::MAX);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let set = focusforge_core::io::open_frame_set(&paths, budget).expect("the frames open");
+    let reader = set.reader.as_ref();
+    assert!(reader.demosaics(), "CR3 frames are a colour filter array");
+    let store = tempfile::tempdir().expect("a scratch directory");
+    reader
+        .develop_once(
+            store.path(),
+            focusforge_core::io::DevelopStore::ScratchFile,
+            budget,
+            workers,
+            &|| false,
+            &AtomicUsize::new(0),
+        )
+        .expect("the frames develop");
+
+    let start = Instant::now();
+    let ungrown = focusforge_core::hot_pixels::detect(
+        reader,
+        paths.len(),
+        reader.dimensions(),
+        3,
+        7.0,
+        workers,
+        &AtomicUsize::new(0),
+        &|| false,
+    )
+    .expect("detection runs");
+    let detection = start.elapsed();
+    let grown = ungrown.grow(DEMOSAIC_REACH);
+    eprintln!(
+        "detected {} ungrown, {} grown, detection took {detection:?}",
+        ungrown.count(),
+        grown.count()
+    );
+    assert!(ungrown.count() > 0, "detection finds hot pixels");
+
+    let centres = ungrown.positions();
+    let repaired = focusforge_core::defect_repair::RepairReader::new(reader, &grown, 3)
+        .expect("the grown mask is repairable");
+    let without = persistent_outliers(reader, &ungrown, &centres, paths.len());
+    let with = persistent_outliers(&repaired, &grown, &centres, paths.len());
+    eprintln!(
+        "persistent outliers without growth: {} {without:?}",
+        without.len()
+    );
+    eprintln!("persistent outliers with growth: {} {with:?}", with.len());
+    assert!(!without.is_empty(), "the ungrown repair leaves outliers");
+    assert!(with.is_empty(), "the grown repair leaves none: {with:?}");
+}
+
+#[test]
+fn cancelling_during_hot_pixel_detection_stops_the_run() {
+    let control = JobControl::new();
+    let probe = StageProbe {
+        control: Arc::clone(&control),
+        cancel_on_prepare: true,
+        seen: Mutex::default(),
+    };
+    let mut request = base_request(
+        "defect_detect_cancel",
+        mantis_64_frames(3),
+        ParamValues::new(),
+    );
+    request.align = Some(dummy_align_request());
+    request.defects = Some(DefectSettings {
+        hot_pixel_threshold: Some(7.0),
+        mask: None,
+        grow_radius: 0,
+    });
+    let outcome = focusforge_core::pipeline::run(&request, &probe, control, None)
+        .expect("a cancel is not an error");
+    assert!(matches!(
+        outcome,
+        FuseOutcome::Cancelled {
+            units_done: 0,
+            unit_total: 0
+        }
+    ));
+    let seen = probe.seen.lock().unwrap();
+    assert_eq!(
+        *seen,
+        [("prepare", JobStage::Prepare)],
+        "no stage past detection"
+    );
+    assert_eq!(
+        files_under(&request.scratch_root),
+        Vec::<PathBuf>::new(),
+        "nothing staged, cached or recorded"
+    );
+}
+
+#[test]
+fn a_refused_defect_mask_stops_the_run_before_develop_or_fusion() {
+    let root = scratch("defect_bad_mask");
+    let mask_file = root.join("mask.png");
+    let frames = mantis_64_frames(3);
+    let settings = || DefectSettings {
+        hot_pixel_threshold: None,
+        mask: Some(mask_file.clone()),
+        grow_radius: 0,
+    };
+
+    // A run with a usable mask announces stages, so an empty log below means
+    // the run stopped before the first one.
+    write_defect_png(&mask_file, (64, 64), &[(3, 3)]);
+    let control = StageLog::default();
+    defect_run("good", &frames, &root, Some(settings()), &control, None)
+        .expect("a mask of the frame size is accepted");
+    assert!(
+        control.stages.lock().unwrap().contains(&"fuse"),
+        "the observer sees the stages of a completed run"
+    );
+
+    write_defect_png(&mask_file, (64, 63), &[(3, 3)]);
+    let log = StageLog::default();
+    let error = defect_run("bad", &frames, &root, Some(settings()), &log, None)
+        .err()
+        .expect("a mask of another size is refused");
+    assert!(matches!(error, PipelineError::DefectMask(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(
+        text.contains(&mask_file.display().to_string()) && text.contains("64×63"),
+        "{text}"
+    );
+    assert!(!root.join("bad").exists(), "no result was written");
+    assert_eq!(
+        *log.stages.lock().unwrap(),
+        Vec::<&str>::new(),
+        "no stage was announced"
+    );
+
+    // An all-black mask leaves no pixel to repair from.
+    let everything: Vec<(u32, u32)> = (0..64 * 64).map(|at| (at % 64, at / 64)).collect();
+    write_defect_png(&mask_file, (64, 64), &everything);
+    let log = StageLog::default();
+    let error = defect_run("black", &frames, &root, Some(settings()), &log, None)
+        .err()
+        .expect("a mask covering the frame is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains(&mask_file.display().to_string()) && text.contains("(0, 0)"),
+        "{text}"
+    );
+    assert!(!root.join("black").exists(), "no result was written");
+    assert_eq!(
+        *log.stages.lock().unwrap(),
+        Vec::<&str>::new(),
+        "no stage was announced"
+    );
+}
+
+#[test]
+fn defect_repair_is_part_of_the_cached_alignment_identity() {
+    let frames = mantis_64_frames(3);
+    let root = scratch("defect_cache");
+    let cache = StageCache::open(&root.join("scratch")).expect("the stage cache opens");
+    let spots = root.join("spots.png");
+    let clean = root.join("clean.png");
+    write_defect_png(&spots, (64, 64), &[(10, 10), (11, 10), (40, 33)]);
+    write_defect_png(&clean, (64, 64), &[]);
+    let run = |label: &str, mask: Option<&Path>| {
+        let settings = mask.map(|path| DefectSettings {
+            hot_pixel_threshold: None,
+            mask: Some(path.to_path_buf()),
+            grow_radius: 0,
+        });
+        defect_run(label, &frames, &root, settings, &NoopObserver, Some(&cache))
+            .expect("the run completes")
+    };
+    assert!(!run("off", None).align_cached);
+    let on = run("spots", Some(&spots));
+    assert!(!on.align_cached, "a repaired source is another input");
+    assert_eq!(on.defects.map(|d| d.repaired), Some(3));
+    assert!(run("spots-again", Some(&spots)).align_cached);
+    assert!(
+        run("off-again", None).align_cached,
+        "the unrepaired entry is intact"
+    );
+    let empty = run("clean", Some(&clean));
+    assert_eq!(empty.defects.map(|d| d.repaired), Some(0));
+    assert!(
+        empty.align_cached,
+        "an empty union keeps the unrepaired identity"
+    );
 }

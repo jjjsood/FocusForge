@@ -5,18 +5,23 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use memmap2::Mmap;
 
 use super::super::error::TiffError;
-use super::super::frame::{FrameDesc, FrameReader};
+use super::super::frame::{DevelopStore, FrameDesc, FrameError, FrameReader};
 use super::super::orientation::Orientation;
+use super::super::raw::{
+    DecodedStore, FrameBytes, HeldFile, RawError, RawPrecision, SCRATCH_BLOCK, StoredFrame,
+    develop_threads, for_each_frame, write_blocks,
+};
 use super::header::TiffHeader;
 use super::segment::{DecodedSegment, SegmentInfo, SegmentOrigin, decode_segment, segment_layout};
 use super::stack::{check_uniform, frame_paths, map_file};
 use crate::algorithm::{AlgorithmError, TileReader};
-use crate::tile::{HostBudget, MemoryBound, Rect, Tile};
+use crate::tile::{HostBudget, MemoryBound, Rect, ScratchDir, Tile, TileError};
 use crate::timing::{TimingCounter, measurement_scope, record_timing};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,8 +70,6 @@ struct CacheState {
     lru: BTreeMap<u64, Key>,
     stats: CacheStats,
     clock: u64,
-    #[cfg(test)]
-    waiters: usize,
     /// Entries examined while choosing eviction victims.
     #[cfg(test)]
     eviction_probes: u64,
@@ -76,8 +79,53 @@ struct CacheState {
 struct SegmentCache {
     state: Mutex<CacheState>,
     changed: Condvar,
+    /// Readers that are choosing an eviction victim or asleep on `changed`. A
+    /// reader raises it before it first looks at a pin's reference count, so a
+    /// pin dropped afterwards sees it raised and wakes the reader.
+    waiters: AtomicUsize,
     #[cfg(test)]
     before_wait: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+/// A reader's hold on a resident segment. Eviction skips the entry while the
+/// pin lives; dropping it releases the segment and, if a reader waits for
+/// capacity, wakes it.
+struct Pin<'a> {
+    cache: &'a SegmentCache,
+    segment: Option<Arc<DecodedSegment>>,
+}
+
+impl<'a> Pin<'a> {
+    fn new(cache: &'a SegmentCache, segment: Arc<DecodedSegment>) -> Self {
+        Self {
+            cache,
+            segment: Some(segment),
+        }
+    }
+
+    fn segment(&self) -> &Arc<DecodedSegment> {
+        self.segment.as_ref().expect("a pin holds its segment")
+    }
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        drop(self.segment.take());
+        // Pairs with the fence after a waiter raises `waiters`: either that
+        // reader's scan sees the released count, or this load sees the reader.
+        fence(Ordering::SeqCst);
+        if self.cache.waiters.load(Ordering::SeqCst) > 0 {
+            // The reader holds the lock from its scan until it sleeps, so
+            // taking it here puts the notification after the sleep begins.
+            drop(
+                self.cache
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            self.cache.changed.notify_all();
+        }
+    }
 }
 
 impl SegmentCache {
@@ -122,6 +170,12 @@ impl SegmentCache {
         true
     }
 
+    /// Evicts every resident segment no reader holds.
+    fn clear(&self) {
+        let mut state = self.state.lock().expect("cache mutex is not poisoned");
+        while Self::evict_one(&mut state) {}
+    }
+
     /// Returns the segment pinned until the caller drops it.
     #[cfg(test)]
     fn get_or_decode(
@@ -134,9 +188,10 @@ impl SegmentCache {
         self.get_or_decode_with(key, bytes, capacity, decode, Arc::clone)
     }
 
-    /// Runs `use_segment` on the segment while the cache lock is held, so the
-    /// entry is not pinned past the call. A hit takes the lock once, a miss
-    /// twice; the decode runs outside it.
+    /// Runs `use_segment` on the segment with the cache lock released. The
+    /// entry stays pinned, and so is not evicted, until `use_segment` returns;
+    /// dropping the pin wakes a reader waiting for capacity. A hit takes the
+    /// lock once, a miss twice; the decode and `use_segment` run outside it.
     fn get_or_decode_with<R>(
         &self,
         key: Key,
@@ -152,35 +207,35 @@ impl SegmentCache {
             let resident = state.entries.get(&key).map(|entry| entry.segment.is_some());
             if resident == Some(true) {
                 let tick = Self::next_tick(&mut state);
-                let state = &mut *state;
-                let entry = state
+                let locked = &mut *state;
+                let entry = locked
                     .entries
                     .get_mut(&key)
                     .expect("resident cache entry exists");
-                state.lru.remove(&entry.used_at);
+                locked.lru.remove(&entry.used_at);
                 entry.used_at = tick;
-                state.lru.insert(tick, key);
-                state.stats.hits += 1;
+                locked.lru.insert(tick, key);
+                locked.stats.hits += 1;
                 record_timing(TimingCounter::CacheHits, 1);
-                let segment = entry.segment.as_ref().expect("resident segment");
-                return Ok(use_segment.take().expect("one use per call")(segment));
+                let pin = Pin::new(
+                    self,
+                    Arc::clone(entry.segment.as_ref().expect("resident segment")),
+                );
+                drop(state);
+                return Ok(use_segment.take().expect("one use per call")(pin.segment()));
             }
             if resident == Some(false) {
-                #[cfg(test)]
-                {
-                    state.waiters += 1;
-                }
+                self.waiters.fetch_add(1, Ordering::SeqCst);
                 state = self
                     .changed
                     .wait(state)
                     .expect("cache mutex is not poisoned");
-                #[cfg(test)]
-                {
-                    state.waiters -= 1;
-                }
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
                 drop(state);
                 continue 'retry;
             }
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             while state.stats.resident_bytes.saturating_add(bytes) > capacity {
                 if !Self::evict_one(&mut state) {
                     #[cfg(test)]
@@ -193,22 +248,16 @@ impl SegmentCache {
                     {
                         barrier.wait();
                     }
-                    #[cfg(test)]
-                    {
-                        state.waiters += 1;
-                    }
                     state = self
                         .changed
                         .wait(state)
                         .expect("cache mutex is not poisoned");
-                    #[cfg(test)]
-                    {
-                        state.waiters -= 1;
-                    }
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
                     drop(state);
                     continue 'retry;
                 }
             }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
             state.stats.resident_bytes += bytes;
             state.stats.peak_resident_bytes = state
                 .stats
@@ -242,14 +291,15 @@ impl SegmentCache {
                     );
                     let segment = Arc::new(decoded);
                     let tick = Self::next_tick(&mut state);
-                    let state = &mut *state;
-                    let entry = state.entries.get_mut(&key).expect("loading entry exists");
+                    let locked = &mut *state;
+                    let entry = locked.entries.get_mut(&key).expect("loading entry exists");
                     entry.used_at = tick;
                     entry.segment = Some(Arc::clone(&segment));
-                    state.lru.insert(tick, key);
-                    let result = use_segment.take().expect("one use per call")(&segment);
+                    locked.lru.insert(tick, key);
+                    let pin = Pin::new(self, segment);
                     self.changed.notify_all();
-                    return Ok(result);
+                    drop(state);
+                    return Ok(use_segment.take().expect("one use per call")(pin.segment()));
                 }
                 Err(error) => {
                     let entry = state.entries.remove(&key).expect("loading entry exists");
@@ -276,10 +326,7 @@ impl SegmentCache {
 
     #[cfg(test)]
     fn waiter_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("cache mutex is not poisoned")
-            .waiters
+        self.waiters.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -311,7 +358,7 @@ impl SegmentCache {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -398,6 +445,99 @@ mod tests {
         assert!(!cache.is_present(key(0)));
     }
 
+    /// Whether `count` readers wait on the cache within five seconds, read
+    /// without the cache lock so a reader holding it cannot hang the test.
+    fn waiters_reach(cache: &SegmentCache, count: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if cache.waiter_count() == count {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    }
+
+    #[test]
+    fn a_hit_completes_while_another_reader_copies_outside_the_lock() {
+        let cache = Arc::new(SegmentCache::default());
+        cache.get_or_decode(key(0), 1, 4, || Ok(segment())).unwrap();
+        cache.get_or_decode(key(1), 1, 4, || Ok(segment())).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let copying_cache = Arc::clone(&cache);
+        let copier = std::thread::spawn(move || {
+            copying_cache
+                .get_or_decode_with(
+                    key(0),
+                    1,
+                    4,
+                    || Ok(segment()),
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    },
+                )
+                .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let hitting_cache = Arc::clone(&cache);
+        let (done_tx, done_rx) = mpsc::channel();
+        let hitter = std::thread::spawn(move || {
+            let result = hitting_cache.get_or_decode(key(1), 1, 4, || Ok(segment()));
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        let hit = done_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        copier.join().unwrap();
+        hitter.join().unwrap();
+        assert_eq!(
+            hit,
+            Ok(true),
+            "a hit on another segment must not wait for a copy"
+        );
+    }
+
+    #[test]
+    fn waiter_wakes_when_an_outside_copy_releases_its_pin() {
+        let cache = Arc::new(SegmentCache::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let copying_cache = Arc::clone(&cache);
+        let copier = std::thread::spawn(move || {
+            copying_cache
+                .get_or_decode_with(
+                    key(0),
+                    1,
+                    1,
+                    || Ok(segment()),
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    },
+                )
+                .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let waiting_cache = Arc::clone(&cache);
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = waiting_cache.get_or_decode(key(1), 1, 1, || Ok(segment()));
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        let waiting = waiters_reach(&cache, 1);
+        release_tx.send(()).unwrap();
+        let finished = done_rx.recv_timeout(Duration::from_secs(5));
+        copier.join().unwrap();
+        waiter.join().unwrap();
+        assert!(waiting, "the second read must wait for capacity");
+        assert_eq!(
+            finished,
+            Ok(true),
+            "dropping the copy's pin must wake the waiter"
+        );
+    }
+
     #[test]
     fn capacity_waiter_finishes_after_reader_releases_pin() {
         let cache = Arc::new(SegmentCache::default());
@@ -427,11 +567,9 @@ mod tests {
             );
             done_tx.send(result.is_ok()).unwrap();
         });
-        for _ in 0..10_000 {
-            if cache.waiter_count() == 1 {
-                break;
-            }
-            std::thread::yield_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.waiter_count() != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
             cache.waiter_count(),
@@ -521,11 +659,9 @@ mod tests {
             );
             done_tx.send(result.is_ok()).unwrap();
         });
-        for _ in 0..10_000 {
-            if cache.waiter_count() == 1 {
-                break;
-            }
-            std::thread::yield_now();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cache.waiter_count() != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(cache.waiter_count(), 1, "same key must wait for the load");
         fail.wait();
@@ -539,15 +675,21 @@ mod tests {
     }
 }
 
-/// A TIFF frame set that decodes compressed strips and tiles on demand.
+/// A TIFF frame set that decodes compressed strips and tiles on demand into a
+/// bounded cache, or reads them from the store [`FrameReader::develop_once`]
+/// decodes every frame into.
 #[derive(Debug)]
 pub struct DecodedTiffStack {
     frames: Vec<Frame>,
     cache: SegmentCache,
     cache_bytes: u64,
-    /// Heap one segment decode allocates: the decoded byte buffer plus the
-    /// unconverted sample vector, both sized by the largest stored segment.
+    /// The most heap one segment decode holds beyond the segment it returns:
+    /// the codec's output buffer plus the samples an edge segment crops away.
     decode_scratch_bytes: u64,
+    /// Every frame's upright samples, native-endian `u16`.
+    store: OnceLock<DecodedStore>,
+    /// Whole-frame decodes into the store per frame.
+    develops: Vec<AtomicU64>,
 }
 
 impl DecodedTiffStack {
@@ -578,7 +720,7 @@ impl DecodedTiffStack {
         }
         let mut frames: Vec<Frame> = Vec::with_capacity(paths.len());
         let mut required = None;
-        let mut largest_stored = 0u64;
+        let mut decode_scratch_bytes = 0u64;
         for path in paths {
             let file = File::open(path).map_err(|source| TiffError::Io {
                 path: path.clone(),
@@ -590,8 +732,11 @@ impl DecodedTiffStack {
             }
             let segments = segment_layout(&header)?;
             for segment in &segments {
-                largest_stored = largest_stored.max(stored_segment_bytes(&header, *segment)?);
-                let bytes = segment_bytes(&header, *segment)?;
+                decode_scratch_bytes = decode_scratch_bytes
+                    .max(super::segment::decode_scratch_bytes(&header, *segment)?);
+                // The decode buffers a whole stored segment before it crops,
+                // so the cache must be able to hold that much.
+                let bytes = stored_segment_bytes(&header, *segment)?;
                 if required
                     .as_ref()
                     .is_none_or(|(_, largest)| bytes > *largest)
@@ -616,10 +761,12 @@ impl DecodedTiffStack {
             });
         }
         Ok(Self {
+            develops: frames.iter().map(|_| AtomicU64::new(0)).collect(),
             frames,
             cache: SegmentCache::default(),
             cache_bytes,
-            decode_scratch_bytes: 2 * largest_stored + 1,
+            decode_scratch_bytes,
+            store: OnceLock::new(),
         })
     }
 
@@ -684,36 +831,32 @@ impl DecodedTiffStack {
             });
         }
         let header = &frame_data.header;
-        let orientation = Orientation::from_exif(header.orientation);
-        if orientation == Orientation::Upright {
-            return self.read_stored_rect(frame, frame_data, rect, out);
+        if let Some(store) = self.store.get() {
+            let spp = header.samples_per_pixel as usize;
+            let line = rect.width as usize * spp;
+            return store.frames[frame]
+                .read_runs(rect, |row, column, bytes| {
+                    let start = row * line + column * spp;
+                    let run = &mut out[start..start + bytes.len() / 2];
+                    for (sample, pair) in run.iter_mut().zip(bytes.chunks_exact(2)) {
+                        *sample = u16::from_ne_bytes([pair[0], pair[1]]);
+                    }
+                })
+                .map_err(|error| match error {
+                    RawError::Scratch { path, source } => TiffError::Io { path, source },
+                    other => TiffError::Io {
+                        path: header.path.clone(),
+                        source: std::io::Error::other(other),
+                    },
+                });
         }
+        let orientation = Orientation::from_exif(header.orientation);
         let stored_dims = (header.width, header.height);
-        let source = orientation.stored_rect(rect, stored_dims.0, stored_dims.1);
-        let mut stored = vec![0; expected_len(source, header.samples_per_pixel)?];
-        self.read_stored_rect(frame, frame_data, source, &mut stored)?;
-        orientation.fill_upright(
-            &stored,
-            rect,
-            stored_dims,
-            header.samples_per_pixel as usize,
-            out,
-        );
-        Ok(())
-    }
-
-    /// Copies `rect`, in stored coordinates, out of the frame's segments.
-    fn read_stored_rect(
-        &self,
-        frame: usize,
-        frame_data: &Frame,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), TiffError> {
-        let spp = frame_data.header.samples_per_pixel as usize;
+        let stored = orientation.stored_rect(rect, stored_dims.0, stored_dims.1);
+        let spp = header.samples_per_pixel as usize;
         for (index, info) in frame_data.segments.iter().copied().enumerate() {
             let (x, y) = segment_xy(info.origin);
-            if !intersects(rect, x, y, info.valid_width, info.valid_height) {
+            if !intersects(stored, x, y, info.valid_width, info.valid_height) {
                 continue;
             }
             let bytes = segment_bytes(&frame_data.header, info)?;
@@ -728,7 +871,13 @@ impl DecodedTiffStack {
                     let map = Self::mapping(frame_data)?;
                     decode_segment(&frame_data.header, map, info, index)
                 },
-                |segment| copy_intersection(rect, x, y, segment, spp, out),
+                |segment| {
+                    if orientation == Orientation::Upright {
+                        copy_intersection(rect, x, y, segment, spp, out);
+                    } else {
+                        copy_oriented(orientation, rect, stored_dims, (x, y), segment, spp, out);
+                    }
+                },
             )?;
         }
         Ok(())
@@ -748,6 +897,132 @@ impl DecodedTiffStack {
         let map = map_file(&frame.header.path)?;
         Ok(frame.map.get_or_init(|| map))
     }
+
+    /// Bytes one upright frame's `u16` samples take.
+    fn frame_bytes(frame: &Frame) -> Result<u64, TiffError> {
+        let (width, height) = frame.header.upright_dimensions();
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(u64::from(frame.header.samples_per_pixel)))
+            .and_then(|samples| samples.checked_mul(2))
+            .ok_or_else(|| TiffError::SegmentLayout {
+                path: frame.header.path.clone(),
+                detail: "decoded frame byte length overflows",
+            })
+    }
+
+    /// Bytes every frame occupies in the store.
+    fn store_bytes(&self) -> Result<u64, TiffError> {
+        self.frames.iter().try_fold(0u64, |total, frame| {
+            total
+                .checked_add(Self::frame_bytes(frame)?)
+                .ok_or_else(|| TiffError::SegmentLayout {
+                    path: frame.header.path.clone(),
+                    detail: "decoded stack byte length overflows",
+                })
+        })
+    }
+
+    /// Peak bytes one frame's pass into the store holds: the upright frame,
+    /// one block row of its bytes and one segment decode.
+    fn develop_reservation(&self) -> Result<u64, TiffError> {
+        self.frames.iter().try_fold(0u64, |largest, frame| {
+            let bytes = Self::frame_bytes(frame)?;
+            let height = u64::from(frame.header.upright_dimensions().1);
+            let band = bytes / height.max(1) * height.min(SCRATCH_BLOCK as u64);
+            let required = bytes
+                .checked_add(band)
+                .and_then(|sum| sum.checked_add(self.decode_scratch_bytes))
+                .ok_or_else(|| TiffError::SegmentLayout {
+                    path: frame.header.path.clone(),
+                    detail: "decoded frame reservation overflows",
+                })?;
+            Ok(largest.max(required))
+        })
+    }
+
+    /// Reads frame `index` whole and writes its upright samples to
+    /// `<dir>/<index>.u16`, or to an owned buffer when `dir` is `None`.
+    fn store_frame(&self, index: usize, dir: Option<&Path>) -> Result<StoredFrame, TiffError> {
+        let header = &self.frames[index].header;
+        let (width, height) = header.upright_dimensions();
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let spp = header.samples_per_pixel as usize;
+        let mut samples = vec![0u16; expected_len(whole, header.samples_per_pixel)?];
+        self.read_tile_into(index, whole, &mut samples)?;
+        let width = width as usize;
+        let bytes = match dir {
+            Some(dir) => {
+                let path = dir.join(format!("{index}.u16"));
+                let fault = |source| TiffError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                let mut file = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(fault)?;
+                write_upright(&mut file, &samples, width, spp).map_err(fault)?;
+                FrameBytes::File {
+                    file: HeldFile::hold(file),
+                    path,
+                }
+            }
+            None => {
+                let mut buffer = Vec::with_capacity(samples.len() * 2);
+                write_upright(&mut buffer, &samples, width, spp)
+                    .expect("writing to a vector cannot fail");
+                FrameBytes::Memory(buffer.into_boxed_slice())
+            }
+        };
+        self.develops[index].fetch_add(1, Ordering::Relaxed);
+        Ok(StoredFrame {
+            bytes,
+            precision: RawPrecision::default(),
+            pixel_bytes: spp * 2,
+            width,
+            height: height as usize,
+            means: [0.0; 3],
+            monochrome: false,
+        })
+    }
+}
+
+/// Writes `samples`, `width` pixels of `spp` samples per row, to `out` in
+/// store block order, one block row of native-endian bytes at a time.
+fn write_upright(
+    out: &mut impl std::io::Write,
+    samples: &[u16],
+    width: usize,
+    spp: usize,
+) -> std::io::Result<()> {
+    let line = width * spp;
+    let mut band = Vec::with_capacity(line * SCRATCH_BLOCK * 2);
+    for rows in samples.chunks(line * SCRATCH_BLOCK) {
+        band.clear();
+        band.extend(rows.iter().flat_map(|sample| sample.to_ne_bytes()));
+        write_blocks(out, &band, width, spp * 2)?;
+    }
+    Ok(())
+}
+
+/// A scratch directory `root` could not hold, as a TIFF I/O failure.
+fn scratch_error(root: &Path, error: TileError) -> TiffError {
+    match error {
+        TileError::Scratch { path, source } => TiffError::Io { path, source },
+        other => TiffError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::other(other),
+        },
+    }
 }
 
 impl FrameReader for DecodedTiffStack {
@@ -762,20 +1037,115 @@ impl FrameReader for DecodedTiffStack {
     fn frame(&self, index: usize) -> &FrameDesc {
         &self.frames[index].desc
     }
+
+    fn develop_counts(&self) -> Option<Vec<u64>> {
+        Some(
+            self.develops
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .collect(),
+        )
+    }
+
+    fn develop_scratch_bytes(&self) -> Result<u64, AlgorithmError> {
+        Ok(self.store_bytes().map_err(FrameError::from)?)
+    }
+
+    /// `None` when `budget` cannot hold the decoded cache share and one
+    /// frame's pass beside it, so reads stay on the cache.
+    fn develop_store(
+        &self,
+        budget: HostBudget,
+        workers: usize,
+        tile_share: u64,
+    ) -> Result<Option<DevelopStore>, AlgorithmError> {
+        let required = self.develop_reservation().map_err(FrameError::from)?;
+        let Some(room) = budget
+            .bytes()
+            .checked_sub(self.cache_bytes)
+            .filter(|room| *room >= required)
+        else {
+            return Ok(None);
+        };
+        let threads = develop_threads(workers, room, required, self.frames.len());
+        let frames = self.store_bytes().map_err(FrameError::from)?;
+        let peak = (threads as u64)
+            .saturating_mul(required)
+            .saturating_add(self.cache_bytes)
+            .max(tile_share);
+        Ok(Some(
+            if frames
+                .checked_add(peak)
+                .is_some_and(|needed| needed <= budget.bytes())
+            {
+                DevelopStore::Memory
+            } else {
+                DevelopStore::ScratchFile
+            },
+        ))
+    }
+
+    /// Reads every frame once through the segment cache, in parallel, into
+    /// `store`: scratch files in a directory under `scratch_root` that lives
+    /// as long as this reader, or buffers owned by it. At most `workers`
+    /// frames overlap, and no more than what `budget` left after the cache
+    /// share holds reservations for. The frames are published together, the
+    /// cache is emptied, and a reader that already has a store keeps it.
+    fn develop_once(
+        &self,
+        scratch_root: &Path,
+        store: DevelopStore,
+        budget: HostBudget,
+        workers: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        developed: &AtomicUsize,
+    ) -> Result<usize, AlgorithmError> {
+        if self.store.get().is_some() {
+            return Ok(0);
+        }
+        let required = self.develop_reservation().map_err(FrameError::from)?;
+        let threads = develop_threads(
+            workers,
+            budget.bytes().saturating_sub(self.cache_bytes),
+            required,
+            self.frames.len(),
+        );
+        let dir = match store {
+            DevelopStore::Memory => None,
+            DevelopStore::ScratchFile => Some(
+                ScratchDir::create_in(scratch_root)
+                    .map_err(|error| FrameError::from(scratch_error(scratch_root, error)))?,
+            ),
+        };
+        let dir_path = dir.as_ref().map(ScratchDir::path);
+        let slots: Vec<OnceLock<StoredFrame>> =
+            self.frames.iter().map(|_| OnceLock::new()).collect();
+        for_each_frame(slots.len(), threads, cancelled, |index| {
+            let stored = self
+                .store_frame(index, dir_path)
+                .map_err(FrameError::from)?;
+            slots[index]
+                .set(stored)
+                .expect("each frame is taken by one worker");
+            developed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        let frames = slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("a pass that succeeded stored every frame")
+            })
+            .collect();
+        let _ = self.store.set(DecodedStore { frames, _dir: dir });
+        self.cache.clear();
+        Ok(threads)
+    }
 }
 
 impl TileReader for DecodedTiffStack {
-    fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
-        let oriented = self
-            .frames
-            .iter()
-            .any(|frame| frame.header.orientation != 1);
-        if oriented {
-            let samples_per_pixel = u64::from(self.frames[0].header.samples_per_pixel);
-            self.decode_scratch_bytes + u64::from(width) * u64::from(height) * samples_per_pixel * 2
-        } else {
-            self.decode_scratch_bytes
-        }
+    fn read_scratch_bytes(&self, _width: u32, _height: u32) -> u64 {
+        self.decode_scratch_bytes
     }
 
     fn read_tile_into(
@@ -868,6 +1238,7 @@ fn copy_intersection(
     let end_x = (rect.x + rect.width).min(x + segment.valid_width);
     let start_y = rect.y.max(y);
     let end_y = (rect.y + rect.height).min(y + segment.valid_height);
+    let mut copied_bytes = 0u64;
     for source_y in start_y..end_y {
         let source =
             ((source_y - y) as usize * segment.valid_width as usize + (start_x - x) as usize) * spp;
@@ -876,10 +1247,47 @@ fn copy_intersection(
             * spp;
         let len = (end_x - start_x) as usize * spp;
         out[destination..destination + len].copy_from_slice(&segment.samples[source..source + len]);
-        record_timing(
-            TimingCounter::CopyBytes,
-            len.saturating_mul(std::mem::size_of::<u16>()) as u64,
-        );
-        record_timing(TimingCounter::CopyOperations, 1);
+        copied_bytes += len.saturating_mul(std::mem::size_of::<u16>()) as u64;
     }
+    // One record per segment, not per row.
+    if start_y < end_y {
+        record_timing(TimingCounter::CopyBytes, copied_bytes);
+        record_timing(TimingCounter::CopyOperations, u64::from(end_y - start_y));
+    }
+}
+
+/// Writes the part of the `upright` tile that the segment at `origin` holds
+/// into `out`, in display order, and records the stored rows it read the way
+/// [`copy_intersection`] does.
+fn copy_oriented(
+    orientation: Orientation,
+    upright: Rect,
+    stored_dims: (u32, u32),
+    origin: (u32, u32),
+    segment: &DecodedSegment,
+    spp: usize,
+    out: &mut [u16],
+) {
+    let segment_rect = Rect {
+        x: origin.0,
+        y: origin.1,
+        width: segment.valid_width,
+        height: segment.valid_height,
+    };
+    orientation.fill_upright(
+        &segment.samples,
+        segment_rect,
+        upright,
+        stored_dims,
+        spp,
+        out,
+    );
+    let wanted = orientation.stored_rect(upright, stored_dims.0, stored_dims.1);
+    let width =
+        (wanted.x + wanted.width).min(origin.0 + segment.valid_width) - wanted.x.max(origin.0);
+    let height =
+        (wanted.y + wanted.height).min(origin.1 + segment.valid_height) - wanted.y.max(origin.1);
+    let bytes = u64::from(width) * u64::from(height) * (spp * std::mem::size_of::<u16>()) as u64;
+    record_timing(TimingCounter::CopyBytes, bytes);
+    record_timing(TimingCounter::CopyOperations, u64::from(height));
 }

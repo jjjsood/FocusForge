@@ -2,6 +2,7 @@
 
 //! Decode one classic-TIFF strip or tile at a time.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
@@ -252,7 +253,7 @@ pub(crate) fn decode_segment(
         })?;
     let expected = sample_bytes(header, info.stored_width, info.stored_height)?;
     let raw = decode_bytes(header, stored, expected, index)?;
-    let samples = samples_and_crop(header, &raw, info)?;
+    let samples = samples_and_crop(header, raw, info)?;
     Ok(DecodedSegment {
         origin: info.origin,
         stored_width: info.stored_width,
@@ -261,6 +262,38 @@ pub(crate) fn decode_segment(
         valid_height: info.valid_height,
         samples,
     })
+}
+
+/// Heap one decode of `info` needs beyond the segment it returns: the codec's
+/// output buffer (or, for an uncompressed 8-bit predictor segment, the copy
+/// the predictor runs on) plus the decoded samples the crop gives back.
+pub(crate) fn decode_scratch_bytes(
+    header: &TiffHeader,
+    info: SegmentInfo,
+) -> Result<u64, TiffError> {
+    let overflow = || layout_error(header, "decode scratch length overflows");
+    let samples = |width: u32, height: u32| {
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|count| count.checked_mul(u64::from(header.samples_per_pixel)))
+            .ok_or_else(overflow)
+    };
+    let stored = samples(info.stored_width, info.stored_height)?;
+    let valid = samples(info.valid_width, info.valid_height)?;
+    let codec = if header.compression != 1 {
+        stored
+            .checked_mul(u64::from(header.bytes_per_sample()))
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(overflow)?
+    } else if header.bytes_per_sample() == 1 && header.predictor == 2 {
+        stored
+    } else {
+        0
+    };
+    (stored - valid)
+        .checked_mul(2)
+        .and_then(|cropped| cropped.checked_add(codec))
+        .ok_or_else(overflow)
 }
 
 fn validate_class(header: &TiffHeader) -> Result<(), TiffError> {
@@ -328,12 +361,12 @@ fn sample_bytes(header: &TiffHeader, width: u32, height: u32) -> Result<usize, T
     .map_err(|_| layout_error(header, "segment byte length overflows usize"))
 }
 
-fn decode_bytes(
+fn decode_bytes<'a>(
     header: &TiffHeader,
-    stored: &[u8],
+    stored: &'a [u8],
     expected: usize,
     index: usize,
-) -> Result<Vec<u8>, TiffError> {
+) -> Result<Cow<'a, [u8]>, TiffError> {
     if header.compression == 1 {
         if stored.len() != expected {
             return Err(TiffError::SegmentLength {
@@ -343,16 +376,19 @@ fn decode_bytes(
                 expected,
             });
         }
-        return Ok(stored.to_vec());
+        return Ok(Cow::Borrowed(stored));
     }
     let output_len = expected
         .checked_add(1)
         .ok_or_else(|| layout_error(header, "segment output length overflows"))?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(output_len)
-        .map_err(|_| layout_error(header, "segment output allocation is too large"))?;
-    output.resize(output_len, 0);
+    if output_len > isize::MAX as usize {
+        return Err(layout_error(
+            header,
+            "segment output allocation is too large",
+        ));
+    }
+    // `vec![0u8; n]` asks the allocator for zeroed memory; no separate fill pass follows.
+    let mut output = vec![0u8; output_len];
     let written = match header.compression {
         5 => {
             let mut decoder = Decoder::with_tiff_size_switch(BitOrder::Msb, 8);
@@ -418,43 +454,52 @@ fn decode_bytes(
         });
     }
     output.truncate(written);
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
+/// Converts the codec output to native `u16` samples, undoes the predictor and
+/// crops the segment to its valid area in place.
 fn samples_and_crop(
     header: &TiffHeader,
-    raw: &[u8],
+    mut raw: Cow<'_, [u8]>,
     info: SegmentInfo,
 ) -> Result<Vec<u16>, TiffError> {
     let spp = header.samples_per_pixel as usize;
-    let stored_width = info.stored_width as usize;
-    let row_samples = stored_width * spp;
+    let stored_row = info.stored_width as usize * spp;
+    let valid_row = info.valid_width as usize * spp;
     let predictor = header.predictor == 2;
-    let decoded: Vec<u16> = if header.bytes_per_sample() == 1 {
-        let mut bytes = raw.to_vec();
+    let mut samples: Vec<u16> = if header.bytes_per_sample() == 1 {
         if predictor {
-            undo_predictor(&mut bytes, row_samples, spp, u8::wrapping_add);
+            undo_predictor(raw.to_mut(), stored_row, spp, u8::wrapping_add);
         }
-        bytes.into_iter().map(widen_8bit).collect()
+        raw.iter().copied().map(widen_8bit).collect()
     } else {
         let mut samples: Vec<u16> = raw
             .chunks_exact(2)
             .map(|pair| header.byte_order.u16_from([pair[0], pair[1]]))
             .collect();
         if predictor {
-            undo_predictor(&mut samples, row_samples, spp, u16::wrapping_add);
+            undo_predictor(&mut samples, stored_row, spp, u16::wrapping_add);
         }
         samples
     };
-    let mut cropped =
-        Vec::with_capacity(info.valid_width as usize * info.valid_height as usize * spp);
-    for row in decoded
-        .chunks_exact(row_samples)
-        .take(info.valid_height as usize)
-    {
-        cropped.extend_from_slice(&row[..info.valid_width as usize * spp]);
+    drop(raw);
+    if valid_row != stored_row {
+        // Rows move to the front in ascending order, so none is overwritten
+        // before it has moved.
+        for row in 1..info.valid_height as usize {
+            samples.copy_within(
+                row * stored_row..row * stored_row + valid_row,
+                row * valid_row,
+            );
+        }
     }
-    Ok(cropped)
+    let valid_len = valid_row * info.valid_height as usize;
+    if valid_len != samples.len() {
+        samples.truncate(valid_len);
+        samples.shrink_to_fit();
+    }
+    Ok(samples)
 }
 
 /// Undoes TIFF Predictor 2: each sample is stored as the difference from the

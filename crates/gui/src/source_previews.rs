@@ -3,14 +3,20 @@
 //! Bounded, full-source reductions for source-image views.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use focusforge_core::display::{self, Downsampler};
 use focusforge_core::io::open_frame_set;
-use focusforge_core::tile::{HostBudget, Rect};
+use focusforge_core::project::{
+    CheckpointImage, InMemoryCheckpoint, ProjectError, ProjectSnapshot, held_index,
+};
+use focusforge_core::tile::{HostBudget, Rect, SampleFormat};
+
+use crate::job::JobControl;
 
 /// No source preview exceeds this edge.  The UI aspect-fits the resulting
 /// image, so preserving both source edges matters more than filling a card.
@@ -27,13 +33,94 @@ pub struct PreviewPixels {
     pub rgba: Vec<u8>,
 }
 
-/// A source identity never uses its transient virtual-row index. A tab id
-/// plus content generation rejects late work after a replace or tab switch.
+/// The unsaved checkpoints of a tab, copied when a request is built so the
+/// worker never reads the tab. Two snapshots compare equal: a request's
+/// identity is its `key` and `stamp`.
+#[derive(Debug, Clone, Default)]
+pub struct HeldSnapshot(pub Arc<[InMemoryCheckpoint]>);
+
+impl PartialEq for HeldSnapshot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldSnapshot {}
+
+impl std::hash::Hash for HeldSnapshot {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+/// The project a checkpoint preview renders from. Two compare equal when
+/// they name the same file: a request's identity is its `key` and `stamp`.
+#[derive(Debug, Clone)]
+pub struct PreviewProject(pub ProjectSnapshot);
+
+impl PartialEq for PreviewProject {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.path() == other.0.path()
+    }
+}
+
+impl Eq for PreviewProject {}
+
+impl std::hash::Hash for PreviewProject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.path().hash(state);
+    }
+}
+
+/// The scratch root whose plane cache may hold a saved checkpoint's render.
+/// Not part of a request's identity: all compare equal.
+#[derive(Debug, Clone, Default)]
+pub struct PlaneCache(pub Option<PathBuf>);
+
+impl PartialEq for PlaneCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PlaneCache {}
+
+impl std::hash::Hash for PlaneCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+/// What a preview shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PreviewSource {
+    /// An original source frame.
+    Frame(PathBuf),
+    /// The rendered result of one checkpoint of a project.
+    Checkpoint {
+        /// The saved project, `None` for a tab that was never saved.
+        project: Option<PreviewProject>,
+        /// A saved checkpoint's id, or `"held:<index>"` into `held`.
+        key: String,
+        /// Changes whenever the checkpoint's content does, so a cached
+        /// picture of an earlier state is not reused.
+        stamp: u64,
+        held: HeldSnapshot,
+        planes: PlaneCache,
+    },
+}
+
+impl std::fmt::Display for PreviewSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(path) => write!(f, "{}", path.display()),
+            Self::Checkpoint { key, .. } => write!(f, "checkpoint {key}"),
+        }
+    }
+}
+
+/// A source identity never uses its transient virtual-row index: the tab
+/// that shows it and what it shows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreviewRequest {
     pub tab_id: u64,
-    pub generation: u64,
-    pub path: std::path::PathBuf,
+    pub source: PreviewSource,
 }
 
 #[derive(Debug, Clone)]
@@ -43,49 +130,140 @@ pub struct PreviewOutcome {
     pub reservation: Option<PreviewReservation>,
 }
 
-enum WorkerCommand {
-    Idle,
-    Set {
-        requests: Vec<PreviewRequest>,
-        budget: HostBudget,
-        cancel: Arc<AtomicBool>,
-    },
-    Shutdown,
+/// A request refused on less than the whole allowance, and that grant.
+type Refused = (PreviewRequest, u64);
+
+/// What the workers render next, under which allowance, and the renders in
+/// flight.
+struct Queue {
+    requests: VecDeque<PreviewRequest>,
+    /// It starts before `requests`, alone, once nothing else runs and either
+    /// its grant would grow or nothing is parked.
+    waiting: Option<Refused>,
+    budget: HostBudget,
+    running: Vec<Running>,
+    shutdown: bool,
 }
 
-type PreviewRenderer = dyn Fn(&Path, HostBudget, &AtomicBool) -> Result<(PreviewPixels, PreviewReservation), PreviewError>
+/// A render in flight, its cancel flag and the bytes it was granted.
+struct Running {
+    request: PreviewRequest,
+    cancel: Arc<AtomicBool>,
+    grant: u64,
+}
+
+impl Queue {
+    fn cancel_running(&self) {
+        for running in &self.running {
+            running.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// The next request to render and its grant out of the allowance left
+    /// after `parked`. The allowance not held by running renders is shared
+    /// among the free workers that have a request to take. `None` while there
+    /// is nothing to start.
+    fn claim(&mut self, workers: usize, parked: u64) -> Option<(PreviewRequest, u64)> {
+        let held: u64 = self.running.iter().map(|running| running.grant).sum();
+        let left = self
+            .budget
+            .bytes()
+            .saturating_sub(parked)
+            .saturating_sub(held);
+        if let Some((_, refused)) = &self.waiting {
+            if !self.running.is_empty() || (parked > 0 && left <= *refused) {
+                return None;
+            }
+            return self.waiting.take().map(|(request, _)| (request, left));
+        }
+        let request = self.requests.pop_front()?;
+        let shares = workers
+            .saturating_sub(self.running.len())
+            .min(self.requests.len() + 1)
+            .max(1);
+        Some((request, left / shares as u64))
+    }
+}
+
+type PreviewRenderer = dyn Fn(
+        &PreviewSource,
+        HostBudget,
+        &AtomicBool,
+    ) -> Result<(PreviewPixels, PreviewReservation), PreviewError>
     + Send
     + Sync;
 type WorkerExit = dyn Fn() + Send + Sync;
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// One persistent decoder worker. One admitted worker stays within the
-/// product ceiling of two and makes cancellation non-blocking for the UI.
+/// How often a held worker looks again whether its hold has ended.
+const HOLD_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Tells the UI that outcomes are parked, once per drain: `pending` is set by
+/// the first park after a drain and cleared by the next drain.
+#[derive(Default)]
+struct PreviewWake {
+    wake: Mutex<Option<Wake>>,
+    pending: AtomicBool,
+}
+
+impl PreviewWake {
+    fn parked(&self) {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wake = self.wake.lock().expect("preview wake lock").clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Persistent decoder workers: at most two, the product ceiling, and one on
+/// a single-core host. Cancellation stays non-blocking for the UI.
 pub struct PreviewWorker {
-    mailbox: Arc<(Mutex<WorkerCommand>, Condvar)>,
-    current_cancel: Mutex<Arc<AtomicBool>>,
+    mailbox: Arc<(Mutex<Queue>, Condvar)>,
     outcome: Arc<Mutex<Vec<PreviewOutcome>>>,
-    active: Arc<(Mutex<bool>, Condvar)>,
+    /// How many renders are in flight.
+    active: Arc<(Mutex<u64>, Condvar)>,
     peak_workers: Arc<AtomicU64>,
     outcome_bytes: Arc<AtomicU64>,
     peak_outcome_bytes: Arc<AtomicU64>,
+    wake: Arc<PreviewWake>,
+    /// Holds the worker between renders; see [`Self::hold_until`].
+    hold: Arc<JobControl>,
+    counts: Arc<RenderCounts>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Running totals since the worker was created.
+#[derive(Default)]
+struct RenderCounts {
+    started: AtomicU64,
+    finished: AtomicU64,
+    dropped: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreviewMetrics {
     pub active_workers: u64,
     pub peak_workers: u64,
     pub outcome_bytes: u64,
     pub peak_outcome_bytes: u64,
+    /// Renders begun since the worker was created.
+    pub renders_started: u64,
+    /// Renders that returned pixels.
+    pub renders_finished: u64,
+    /// Rendered outcomes discarded before a drain handed them over.
+    pub outcomes_dropped: u64,
 }
 
 /// A background-only wait for a cancelled decoder to leave its bounded read.
-pub struct PreviewQuiescence(Arc<(Mutex<bool>, Condvar)>);
+pub struct PreviewQuiescence(Arc<(Mutex<u64>, Condvar)>);
 
 impl PreviewQuiescence {
     pub fn wait(self) {
         let (active, wake) = &*self.0;
         let mut active = active.lock().expect("preview activity lock");
-        while *active {
+        while *active > 0 {
             active = wake.wait(active).expect("preview activity lock");
         }
     }
@@ -93,107 +271,223 @@ impl PreviewQuiescence {
 
 impl PreviewWorker {
     pub fn new() -> Self {
-        Self::with_renderer(Arc::new(render_cancellable), None)
+        let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(2));
+        Self::with_renderer(Arc::new(render_source), None, workers)
     }
 
-    fn with_renderer(renderer: Arc<PreviewRenderer>, on_exit: Option<Arc<WorkerExit>>) -> Self {
-        let mailbox = Arc::new((Mutex::new(WorkerCommand::Idle), Condvar::new()));
-        let current_cancel = Mutex::new(Arc::new(AtomicBool::new(false)));
+    /// A worker for result previews: one render at a time, each reduced to
+    /// at most `edge` on the long edge.
+    pub fn for_results(edge: u32) -> Self {
+        Self::with_renderer(
+            Arc::new(move |source, budget, cancelled| {
+                render_result(source, edge, budget, cancelled)
+            }),
+            None,
+            1,
+        )
+    }
+
+    /// While `held`, the worker claims its next request and waits before
+    /// rendering it; a cancel ends the wait with nothing parked.
+    pub fn set_held(&self, held: bool) {
+        self.hold.set_held(held);
+    }
+
+    fn with_renderer(
+        renderer: Arc<PreviewRenderer>,
+        on_exit: Option<Arc<WorkerExit>>,
+        workers: usize,
+    ) -> Self {
+        let mailbox = Arc::new((
+            Mutex::new(Queue {
+                requests: VecDeque::new(),
+                waiting: None,
+                budget: HostBudget::explicit(0),
+                running: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
         let outcome = Arc::new(Mutex::new(Vec::new()));
-        let active = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new((Mutex::new(0), Condvar::new()));
         let peak_workers = Arc::new(AtomicU64::new(0));
         let outcome_bytes = Arc::new(AtomicU64::new(0));
         let peak_outcome_bytes = Arc::new(AtomicU64::new(0));
-        std::thread::spawn({
-            let mailbox = Arc::clone(&mailbox);
-            let outcome = Arc::clone(&outcome);
-            let active = Arc::clone(&active);
-            let peak_workers = Arc::clone(&peak_workers);
-            let outcome_bytes = Arc::clone(&outcome_bytes);
-            let peak_outcome_bytes = Arc::clone(&peak_outcome_bytes);
-            move || {
-                worker_loop(
-                    mailbox,
-                    outcome,
-                    active,
-                    peak_workers,
-                    outcome_bytes,
-                    peak_outcome_bytes,
-                    renderer,
-                );
-                if let Some(on_exit) = on_exit {
-                    on_exit();
+        let wake = Arc::new(PreviewWake::default());
+        let hold = JobControl::new();
+        let counts = Arc::new(RenderCounts::default());
+        for _ in 0..workers {
+            std::thread::spawn({
+                let mailbox = Arc::clone(&mailbox);
+                let outcome = Arc::clone(&outcome);
+                let active = Arc::clone(&active);
+                let peak_workers = Arc::clone(&peak_workers);
+                let outcome_bytes = Arc::clone(&outcome_bytes);
+                let peak_outcome_bytes = Arc::clone(&peak_outcome_bytes);
+                let wake = Arc::clone(&wake);
+                let hold = Arc::clone(&hold);
+                let counts = Arc::clone(&counts);
+                let renderer = Arc::clone(&renderer);
+                let on_exit = on_exit.clone();
+                move || {
+                    worker_loop(
+                        mailbox,
+                        outcome,
+                        active,
+                        peak_workers,
+                        outcome_bytes,
+                        peak_outcome_bytes,
+                        renderer,
+                        wake,
+                        hold,
+                        counts,
+                        workers,
+                    );
+                    if let Some(on_exit) = on_exit {
+                        on_exit();
+                    }
                 }
-            }
-        });
+            });
+        }
         Self {
             mailbox,
-            current_cancel,
             outcome,
             active,
             peak_workers,
             outcome_bytes,
             peak_outcome_bytes,
+            wake,
+            hold,
+            counts,
         }
+    }
+
+    /// Installs what the worker runs after it parks outcomes: once per drain,
+    /// however many it parks in between.
+    pub fn set_wake(&self, wake: Wake) {
+        *self.wake.wake.lock().expect("preview wake lock") = Some(wake);
     }
 
     #[cfg(test)]
     pub(crate) fn new_with_renderer(renderer: Arc<PreviewRenderer>) -> Self {
-        Self::with_renderer(renderer, None)
+        Self::with_renderer(renderer, None, 1)
+    }
+
+    #[cfg(test)]
+    fn new_with_workers(renderer: Arc<PreviewRenderer>, workers: usize) -> Self {
+        Self::with_renderer(renderer, None, workers)
     }
 
     #[cfg(test)]
     fn new_with_exit_probe(renderer: Arc<PreviewRenderer>, on_exit: Arc<WorkerExit>) -> Self {
-        Self::with_renderer(renderer, Some(on_exit))
+        Self::with_renderer(renderer, Some(on_exit), 1)
     }
 
-    /// Replaces queued work with current visible identities. This call does
-    /// not open a reader or admit memory.
+    /// Makes `requests` the workers' work, in order. Renders in flight keep
+    /// running and parked outcomes stay while `requests` names them; any
+    /// other render is cancelled and any other outcome dropped. This call
+    /// does not open a reader or admit memory.
     pub fn set_visible(&self, requests: Vec<PreviewRequest>, budget: HostBudget) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut previous = self
-            .current_cancel
-            .lock()
-            .expect("preview cancellation lock");
-        previous.store(true, Ordering::Release);
-        *previous = Arc::clone(&cancel);
-        clear_outcomes(&self.outcome, &self.outcome_bytes);
-        let (state, wake) = &*self.mailbox;
-        *state.lock().expect("preview mailbox lock") = WorkerCommand::Set {
-            requests,
-            budget,
-            cancel,
+        let (state, signal) = &*self.mailbox;
+        let mut queue = state.lock().expect("preview mailbox lock");
+        let mut kept = Vec::new();
+        for running in &queue.running {
+            if !running.cancel.load(Ordering::Acquire) && requests.contains(&running.request) {
+                kept.push(running.request.clone());
+            } else {
+                running.cancel.store(true, Ordering::Release);
+            }
+        }
+        if queue
+            .waiting
+            .as_ref()
+            .is_some_and(|(waiting, _)| !requests.contains(waiting))
+        {
+            queue.waiting = None;
+        }
+        kept.extend(queue.waiting.as_ref().map(|(waiting, _)| waiting.clone()));
+        let parked: Vec<PreviewRequest> = {
+            let mut parked = self.outcome.lock().expect("preview outcome lock");
+            let before = parked.len();
+            parked.retain(|outcome| requests.contains(&outcome.request));
+            self.counts
+                .dropped
+                .fetch_add((before - parked.len()) as u64, Ordering::AcqRel);
+            self.outcome_bytes.store(
+                parked
+                    .iter()
+                    .filter_map(|outcome| outcome.reservation)
+                    .map(|reservation| reservation.total)
+                    .sum(),
+                Ordering::Release,
+            );
+            parked
+                .iter()
+                .map(|outcome| outcome.request.clone())
+                .collect()
         };
-        wake.notify_one();
+        queue.requests = requests
+            .into_iter()
+            .filter(|request| !kept.contains(request) && !parked.contains(request))
+            .collect();
+        queue.budget = budget;
+        signal.notify_all();
+    }
+
+    /// Starts no further render before `deadline`; a render already running
+    /// finishes. A later call moves the deadline, an earlier one does not
+    /// shorten it.
+    pub fn hold_until(&self, deadline: std::time::Instant) {
+        self.hold.hold_until(deadline);
+    }
+
+    /// Whether the worker is held as of `now`; see [`Self::hold_until`].
+    pub fn held_at(&self, now: std::time::Instant) -> bool {
+        self.hold.held_at(now)
     }
 
     /// Every outcome parked since the last drain, in render order.
     pub fn drain(&self) -> Vec<PreviewOutcome> {
-        let mut parked = self.outcome.lock().expect("preview outcome lock");
-        self.outcome_bytes.store(0, Ordering::Release);
-        std::mem::take(&mut *parked)
+        self.wake.pending.store(false, Ordering::Release);
+        let drained = {
+            let mut parked = self.outcome.lock().expect("preview outcome lock");
+            self.outcome_bytes.store(0, Ordering::Release);
+            std::mem::take(&mut *parked)
+        };
+        if !drained.is_empty() {
+            // A request refused while these were parked looks again; the
+            // mailbox lock keeps a worker from missing the notification
+            // between its claim and its wait.
+            let (state, signal) = &*self.mailbox;
+            drop(state.lock().expect("preview mailbox lock"));
+            signal.notify_all();
+        }
+        drained
     }
 
     pub fn metrics(&self) -> PreviewMetrics {
         PreviewMetrics {
-            active_workers: u64::from(*self.active.0.lock().expect("preview activity lock")),
+            active_workers: *self.active.0.lock().expect("preview activity lock"),
             peak_workers: self.peak_workers.load(Ordering::Acquire),
             outcome_bytes: self.outcome_bytes.load(Ordering::Acquire),
             peak_outcome_bytes: self.peak_outcome_bytes.load(Ordering::Acquire),
+            renders_started: self.counts.started.load(Ordering::Acquire),
+            renders_finished: self.counts.finished.load(Ordering::Acquire),
+            outcomes_dropped: self.counts.dropped.load(Ordering::Acquire),
         }
     }
 
     /// Cancels current work and drops any unconsumed result before another
     /// background job begins. The returned wait object is never used on UI.
     pub fn quiesce(&self) -> PreviewQuiescence {
-        self.current_cancel
-            .lock()
-            .expect("preview cancellation lock")
-            .store(true, Ordering::Release);
-        let (state, mailbox_wake) = &*self.mailbox;
-        *state.lock().expect("preview mailbox lock") = WorkerCommand::Idle;
-        mailbox_wake.notify_one();
-        clear_outcomes(&self.outcome, &self.outcome_bytes);
+        let (state, signal) = &*self.mailbox;
+        let mut queue = state.lock().expect("preview mailbox lock");
+        queue.cancel_running();
+        queue.requests.clear();
+        queue.waiting = None;
+        signal.notify_all();
+        drop(queue);
+        clear_outcomes(&self.outcome, &self.outcome_bytes, &self.counts);
         PreviewQuiescence(Arc::clone(&self.active))
     }
 }
@@ -206,101 +500,154 @@ impl Default for PreviewWorker {
 
 impl Drop for PreviewWorker {
     fn drop(&mut self) {
-        self.current_cancel
-            .lock()
-            .expect("preview cancellation lock")
-            .store(true, Ordering::Release);
-        let (state, wake) = &*self.mailbox;
-        *state.lock().expect("preview mailbox lock") = WorkerCommand::Shutdown;
-        wake.notify_one();
-        clear_outcomes(&self.outcome, &self.outcome_bytes);
+        let (state, signal) = &*self.mailbox;
+        let mut queue = state.lock().expect("preview mailbox lock");
+        queue.cancel_running();
+        queue.requests.clear();
+        queue.waiting = None;
+        queue.shutdown = true;
+        signal.notify_all();
+        drop(queue);
+        clear_outcomes(&self.outcome, &self.outcome_bytes, &self.counts);
     }
 }
 
 /// Drops every parked outcome and its byte count under the outcome lock, the
 /// lock the worker holds while it publishes.
-fn clear_outcomes(outcome: &Mutex<Vec<PreviewOutcome>>, outcome_bytes: &AtomicU64) {
+fn clear_outcomes(
+    outcome: &Mutex<Vec<PreviewOutcome>>,
+    outcome_bytes: &AtomicU64,
+    counts: &RenderCounts,
+) {
     let mut parked = outcome.lock().expect("preview outcome lock");
+    counts
+        .dropped
+        .fetch_add(parked.len() as u64, Ordering::AcqRel);
     parked.clear();
     outcome_bytes.store(0, Ordering::Release);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    mailbox: Arc<(Mutex<WorkerCommand>, Condvar)>,
+    mailbox: Arc<(Mutex<Queue>, Condvar)>,
     outcome: Arc<Mutex<Vec<PreviewOutcome>>>,
-    active: Arc<(Mutex<bool>, Condvar)>,
+    active: Arc<(Mutex<u64>, Condvar)>,
     peak_workers: Arc<AtomicU64>,
     outcome_bytes: Arc<AtomicU64>,
     peak_outcome_bytes: Arc<AtomicU64>,
     renderer: Arc<PreviewRenderer>,
+    wake: Arc<PreviewWake>,
+    hold: Arc<JobControl>,
+    counts: Arc<RenderCounts>,
+    workers: usize,
 ) {
+    let publish_active = |queue: &Queue| {
+        let count = queue.running.len() as u64;
+        *active.0.lock().expect("preview activity lock") = count;
+        peak_workers.fetch_max(count, Ordering::AcqRel);
+        if count == 0 {
+            active.1.notify_all();
+        }
+    };
+    let (state, signal) = &*mailbox;
+    // This worker's last render and the request to retry alone with the grant
+    // it was refused on, released under the same lock that claims the next.
+    let mut finished: Option<(Arc<AtomicBool>, Option<Refused>)> = None;
     loop {
-        let command = {
-            let (state, wake) = &*mailbox;
-            let mut state = state.lock().expect("preview mailbox lock");
-            while matches!(&*state, WorkerCommand::Idle) {
-                state = wake.wait(state).expect("preview mailbox lock");
-            }
-            let command = std::mem::replace(&mut *state, WorkerCommand::Idle);
-            if matches!(&command, WorkerCommand::Set { requests, .. } if !requests.is_empty()) {
-                *active.0.lock().expect("preview activity lock") = true;
-                peak_workers.fetch_max(1, Ordering::AcqRel);
-            }
-            command
-        };
-        match command {
-            WorkerCommand::Shutdown => {
-                *active.0.lock().expect("preview activity lock") = false;
-                active.1.notify_all();
-                break;
-            }
-            WorkerCommand::Idle => continue,
-            WorkerCommand::Set {
-                requests,
-                budget,
-                cancel,
-            } => {
-                for request in requests {
-                    if cancel.load(Ordering::Acquire) {
-                        break;
+        let (request, admitted, reduced, cancel) = {
+            let mut queue = state.lock().expect("preview mailbox lock");
+            if let Some((cancel, retry)) = finished.take() {
+                queue
+                    .running
+                    .retain(|running| !Arc::ptr_eq(&running.cancel, &cancel));
+                if let Some(retry) = retry {
+                    match queue.waiting {
+                        None => queue.waiting = Some(retry),
+                        Some(_) => queue.requests.push_front(retry.0),
                     }
-                    // Parked outcomes still count against the allowance.
-                    let admitted = budget.reduced_by(outcome_bytes.load(Ordering::Acquire));
-                    let rendered = renderer(&request.path, admitted, &cancel);
-                    if let Ok((_, reservation)) = &rendered {
-                        tracing::debug!(
-                            path = %request.path.display(),
-                            configured_cap = budget.bytes(),
-                            decoder_cache = reservation.decoder_cache,
-                            read_scratch = reservation.read_scratch,
-                            band = reservation.band,
-                            accumulator = reservation.accumulator,
-                            reduced_samples = reservation.reduced_samples,
-                            result = reservation.result,
-                            resident_and_conversion = reservation.resident_and_conversion,
-                            total = reservation.total,
-                            step = reservation.step,
-                            "source preview render reservation"
-                        );
-                    }
-                    let reservation = rendered.as_ref().ok().map(|(_, reservation)| *reservation);
-                    let result = rendered.map(|(pixels, _)| Arc::new(pixels));
-                    let mut parked = outcome.lock().expect("preview outcome lock");
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let bytes = reservation.map_or(0, |reservation| reservation.total);
-                    let total = outcome_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-                    peak_outcome_bytes.fetch_max(total, Ordering::AcqRel);
-                    parked.push(PreviewOutcome {
-                        request,
-                        result,
-                        reservation,
-                    });
                 }
-                *active.0.lock().expect("preview activity lock") = false;
-                active.1.notify_all();
+                signal.notify_all();
             }
+            let claimed = loop {
+                if queue.shutdown {
+                    break None;
+                }
+                if let Some(claimed) = queue.claim(workers, outcome_bytes.load(Ordering::Acquire)) {
+                    break Some(claimed);
+                }
+                publish_active(&queue);
+                queue = signal.wait(queue).expect("preview mailbox lock");
+            };
+            let Some((request, grant)) = claimed else {
+                publish_active(&queue);
+                break;
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            queue.running.push(Running {
+                request: request.clone(),
+                cancel: Arc::clone(&cancel),
+                grant,
+            });
+            publish_active(&queue);
+            let budget = queue.budget;
+            let admitted = budget.reduced_by(budget.bytes().saturating_sub(grant));
+            (request, admitted, grant < budget.bytes(), cancel)
+        };
+        while hold.held() && !cancel.load(Ordering::Acquire) {
+            std::thread::sleep(HOLD_SLICE);
+        }
+        if cancel.load(Ordering::Acquire) {
+            finished = Some((cancel, None));
+            continue;
+        }
+        counts.started.fetch_add(1, Ordering::AcqRel);
+        let rendered = renderer(&request.source, admitted, &cancel);
+        // Only a refusal on the whole allowance is final; any other runs again
+        // alone once more of it is free.
+        if matches!(rendered, Err(PreviewError::OverBudget))
+            && reduced
+            && !cancel.load(Ordering::Acquire)
+        {
+            finished = Some((cancel, Some((request, admitted.bytes()))));
+            continue;
+        }
+        if let Ok((_, reservation)) = &rendered {
+            counts.finished.fetch_add(1, Ordering::AcqRel);
+            tracing::debug!(
+                source = %request.source,
+                configured_cap = admitted.bytes(),
+                decoder_cache = reservation.decoder_cache,
+                read_scratch = reservation.read_scratch,
+                band = reservation.band,
+                accumulator = reservation.accumulator,
+                reduced_samples = reservation.reduced_samples,
+                result = reservation.result,
+                resident_and_conversion = reservation.resident_and_conversion,
+                total = reservation.total,
+                step = reservation.step,
+                "source preview render reservation"
+            );
+        }
+        let reservation = rendered.as_ref().ok().map(|(_, reservation)| *reservation);
+        let result = rendered.map(|(pixels, _)| Arc::new(pixels));
+        let mut parked = outcome.lock().expect("preview outcome lock");
+        let published = !cancel.load(Ordering::Acquire);
+        if published {
+            let bytes = reservation.map_or(0, |reservation| reservation.total);
+            let total = outcome_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            peak_outcome_bytes.fetch_max(total, Ordering::AcqRel);
+            parked.push(PreviewOutcome {
+                request,
+                result,
+                reservation,
+            });
+        } else if result.is_ok() {
+            counts.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(parked);
+        finished = Some((cancel, None));
+        if published {
+            wake.parked();
         }
     }
 }
@@ -332,9 +679,9 @@ pub enum PreviewError {
     Read(String),
 }
 
-fn target_dimensions(width: u32, height: u32) -> (u32, u32) {
+fn target_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     let longest = width.max(height).max(1);
-    let scale = (MAX_EDGE as f64 / f64::from(longest)).min(1.0);
+    let scale = (f64::from(max_edge) / f64::from(longest)).min(1.0);
     (
         (f64::from(width) * scale).round().max(1.0) as u32,
         (f64::from(height) * scale).round().max(1.0) as u32,
@@ -382,6 +729,187 @@ fn sample_step(width: u32, height: u32, target_width: u32, target_height: u32) -
         .max(1)
 }
 
+/// Bytes of the reduction to `target_width x target_height`: the accumulator,
+/// the reduced samples, the raw result and the resident image plus UI
+/// conversion that coexist with it. One worker owns the raw result while
+/// those two exist, so all are reserved before any read.
+fn reduction_bytes(target_width: u32, target_height: u32, spp: u32) -> (u64, u64, u64, u64) {
+    let target_cells = u64::from(target_width) * u64::from(target_height);
+    let accumulator = target_cells
+        .saturating_mul(u64::from(spp))
+        .saturating_mul(8)
+        .saturating_add(target_cells.saturating_mul(4));
+    let reduced_samples = target_cells
+        .saturating_mul(u64::from(spp))
+        .saturating_mul(2);
+    let result = target_cells.saturating_mul(4);
+    (
+        accumulator,
+        reduced_samples,
+        result,
+        result.saturating_mul(2),
+    )
+}
+
+/// Renders what `source` names on the caller's worker thread.
+pub fn render_source(
+    source: &PreviewSource,
+    host_budget: HostBudget,
+    cancelled: &AtomicBool,
+) -> Result<(PreviewPixels, PreviewReservation), PreviewError> {
+    match source {
+        PreviewSource::Frame(path) => render_cancellable(path, host_budget, cancelled),
+        PreviewSource::Checkpoint {
+            project,
+            key,
+            held,
+            planes,
+            ..
+        } => render_checkpoint_cancellable(
+            project.as_ref().map(|project| &project.0),
+            key,
+            (&held.0, planes.0.as_deref()),
+            (MAX_EDGE, MAX_CACHE_BYTES),
+            host_budget,
+            cancelled,
+        ),
+    }
+}
+
+/// A checkpoint's rendered result reduced to at most `edge` for a result
+/// preview. Only a checkpoint is a result.
+fn render_result(
+    source: &PreviewSource,
+    edge: u32,
+    host_budget: HostBudget,
+    cancelled: &AtomicBool,
+) -> Result<(PreviewPixels, PreviewReservation), PreviewError> {
+    let _scope = crate::diagnostics::measurement_scope("gui_result_preview_render");
+    match source {
+        PreviewSource::Frame(path) => Err(PreviewError::Read(format!(
+            "{} is a frame, not a result",
+            path.display()
+        ))),
+        PreviewSource::Checkpoint {
+            project,
+            key,
+            held,
+            planes,
+            ..
+        } => render_checkpoint_cancellable(
+            project.as_ref().map(|project| &project.0),
+            key,
+            (&held.0, planes.0.as_deref()),
+            (edge, u64::MAX),
+            host_budget,
+            cancelled,
+        ),
+    }
+}
+
+/// A checkpoint's rendered result reduced to at most `max_edge` on the long
+/// edge, keeping its aspect, and refused past `cache_cap` bytes of result.
+/// A held row renders from `held` over its saved or held base; a saved row
+/// whose render the plane cache under `planes` holds streams from that TIFF.
+/// Bands stream into the reduction, so the full image is never held; source
+/// frames open under what remains of `host_budget`, and cancellation is
+/// checked between bands.
+fn render_checkpoint_cancellable(
+    project: Option<&ProjectSnapshot>,
+    key: &str,
+    (held, planes): (&[InMemoryCheckpoint], Option<&Path>),
+    (max_edge, cache_cap): (u32, u64),
+    host_budget: HostBudget,
+    cancelled: &AtomicBool,
+) -> Result<(PreviewPixels, PreviewReservation), PreviewError> {
+    let read = |error: ProjectError| PreviewError::Read(error.to_string());
+    if cancelled.load(Ordering::Acquire) {
+        return Err(PreviewError::Cancelled);
+    }
+    let mut project = project
+        .map(ProjectSnapshot::open)
+        .transpose()
+        .map_err(read)?;
+    let image = match held_index(key) {
+        Some(index) => CheckpointImage::prepare_unsaved(held, index, project.as_ref()),
+        None => match project.as_ref() {
+            Some(project) => {
+                let cached = planes.and_then(|root| {
+                    match crate::job::cached_checkpoint_planes(project, root, key) {
+                        Ok(crate::job::CheckpointPlanes::Ready(composite, _)) => {
+                            CheckpointImage::prepare_materialized(project, key, &composite).ok()
+                        }
+                        _ => None,
+                    }
+                });
+                cached.map_or_else(|| CheckpointImage::prepare(project, key), Ok)
+            }
+            None => {
+                return Err(PreviewError::Read(format!(
+                    "checkpoint {key} is not in an open project"
+                )));
+            }
+        },
+    }
+    .map_err(read)?;
+    let spp = image.samples_per_pixel;
+    let (target_width, target_height) = target_dimensions(image.width, image.height, max_edge);
+    let (accumulator, reduced_samples, result, resident_and_conversion) =
+        reduction_bytes(target_width, target_height, spp);
+    if result.saturating_add(resident_and_conversion) > cache_cap {
+        return Err(PreviewError::CacheLimit);
+    }
+    let total = accumulator
+        .saturating_add(reduced_samples)
+        .saturating_add(result)
+        .saturating_add(resident_and_conversion);
+    if total > host_budget.bytes() {
+        return Err(PreviewError::OverBudget);
+    }
+    let image = image
+        .with_memory_cap(Some(host_budget.reduced_by(total).bytes()))
+        .with_develop_root(planes.map(|root| root.join("developed")));
+    let mut reducer =
+        Downsampler::new_full_source(image.width, image.height, spp, target_width, target_height);
+    let rendered = image.render(project.as_mut(), image.full(), &mut |band, rect| {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ProjectError::Io {
+                path: PathBuf::new(),
+                source: std::io::ErrorKind::Interrupted.into(),
+            });
+        }
+        reducer.add_band(band, rect);
+        Ok(())
+    });
+    match rendered {
+        Err(_) if cancelled.load(Ordering::Acquire) => return Err(PreviewError::Cancelled),
+        Err(error) => return Err(read(error)),
+        Ok(()) => {}
+    }
+    let samples = reducer.finish();
+    let mut rgba = vec![0; result as usize];
+    tonemap_source(&samples, target_width, target_height, spp, &mut rgba);
+    Ok((
+        PreviewPixels {
+            width: target_width,
+            height: target_height,
+            rgba,
+        },
+        PreviewReservation {
+            decoder_cache: 0,
+            read_scratch: 0,
+            band: 0,
+            accumulator,
+            reduced_samples,
+            result,
+            resident_and_conversion,
+            total,
+            band_rows: 0,
+            step: 1,
+        },
+    ))
+}
+
 /// Renders one original source on the caller's worker thread.  This function
 /// opens and reads only here; callers on the UI thread only enqueue identities.
 pub fn render(
@@ -401,6 +929,63 @@ pub fn render_cancellable(
     render_with_max_step(path, host_budget, cancelled, u32::MAX)
 }
 
+/// Where a preview reads its source samples.
+enum Samples {
+    /// A RAW frame's 2 x 2-binned read and the plan it was admitted on.
+    Binned {
+        plan: focusforge_core::io::raw::BinnedReadPlan,
+        frame: focusforge_core::io::raw::BinnedFrame,
+    },
+    /// The frame set's reader, with the share of the budget its decoded-frame
+    /// cache takes.
+    Reader {
+        reader: Box<dyn focusforge_core::io::FrameReader>,
+        decoder_share: u64,
+    },
+}
+
+/// The binned read of a RAW source more than twice the preview size, when
+/// its own peak and the reduction fit `cap`. It is admitted before any
+/// frame-set open, whose reservation covers the full develop. `None` takes
+/// the full read: another file, a smaller source, a refusal or a peak over
+/// `cap`.
+fn binned_samples(
+    path: &Path,
+    cap: u64,
+    cancelled: &AtomicBool,
+    max_step: u32,
+) -> Result<Option<Samples>, PreviewError> {
+    if !crate::canvas::is_raw_frame(path) {
+        return Ok(None);
+    }
+    let Ok(plan) = focusforge_core::io::raw::binned_read_plan(path) else {
+        return Ok(None);
+    };
+    let (target_width, target_height) = target_dimensions(plan.width, plan.height, MAX_EDGE);
+    let (accumulator, reduced_samples, result, resident_and_conversion) =
+        reduction_bytes(target_width, target_height, 3);
+    let reduction = accumulator
+        .saturating_add(reduced_samples)
+        .saturating_add(result)
+        .saturating_add(resident_and_conversion);
+    let step =
+        sample_step(plan.width, plan.height, target_width, target_height).min(max_step.max(1));
+    if step < 2
+        || result.saturating_add(resident_and_conversion) > MAX_CACHE_BYTES
+        || plan.peak_bytes.saturating_add(reduction) > cap
+    {
+        return Ok(None);
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(PreviewError::Cancelled);
+    }
+    match focusforge_core::io::raw::read_binned(path) {
+        Ok(frame) => Ok(Some(Samples::Binned { plan, frame })),
+        Err(focusforge_core::io::raw::RawError::Unsupported { .. }) => Ok(None),
+        Err(error) => Err(PreviewError::Read(error.to_string())),
+    }
+}
+
 fn render_with_max_step(
     path: &Path,
     host_budget: HostBudget,
@@ -408,64 +993,89 @@ fn render_with_max_step(
     max_step: u32,
 ) -> Result<(PreviewPixels, PreviewReservation), PreviewError> {
     let cap = host_budget.bytes();
-    let frame_set = open_frame_set(&[path.to_path_buf()], host_budget)
-        .map_err(|error| PreviewError::Read(error.to_string()))?;
-    let kind = frame_set.kind;
-    let reader = frame_set.reader;
-    let frame = reader.frame(0);
-    let spp = frame.samples_per_pixel;
-    let (target_width, target_height) = target_dimensions(frame.width, frame.height);
-    let target_cells = u64::from(target_width) * u64::from(target_height);
-    let accumulator = target_cells
-        .saturating_mul(u64::from(spp))
-        .saturating_mul(8)
-        .saturating_add(target_cells.saturating_mul(4));
-    let reduced_samples = target_cells
-        .saturating_mul(u64::from(spp))
-        .saturating_mul(2);
-    let result = target_cells.saturating_mul(4);
-    // One worker owns the raw result while the UI conversion and resident
-    // image coexist, so reserve all three before decoding.
-    let resident_and_conversion = result.saturating_mul(2);
+    let input = match binned_samples(path, cap, cancelled, max_step)? {
+        Some(binned) => binned,
+        None => {
+            let frame_set = open_frame_set(&[path.to_path_buf()], host_budget).map_err(
+                |error| match error {
+                    // The RAW open refuses a budget below one frame's decode reservation.
+                    focusforge_core::io::FrameError::Raw(
+                        focusforge_core::io::RawError::CacheTooSmall { .. },
+                    ) => PreviewError::OverBudget,
+                    error => PreviewError::Read(error.to_string()),
+                },
+            )?;
+            Samples::Reader {
+                decoder_share: cap.saturating_sub(frame_set.scheduler_budget.bytes()),
+                reader: frame_set.reader,
+            }
+        }
+    };
+    let (width, height, spp, format) = match &input {
+        Samples::Binned { plan, .. } => (plan.width, plan.height, 3, SampleFormat::F32),
+        Samples::Reader { reader, .. } => {
+            let frame = reader.frame(0);
+            let format = reader.sample_format();
+            (frame.width, frame.height, frame.samples_per_pixel, format)
+        }
+    };
+    // A RAW frame is read as f32 and narrowed through the highlight clip, so a
+    // saturated highlight shows neutral; any other frame reads plain u16.
+    let clip = focusforge_core::io::raw::document_clip(Some(path), &[], format, spp);
+    let (target_width, target_height) = target_dimensions(width, height, MAX_EDGE);
+    let (accumulator, reduced_samples, result, resident_and_conversion) =
+        reduction_bytes(target_width, target_height, spp);
     if result.saturating_add(resident_and_conversion) > MAX_CACHE_BYTES {
         return Err(PreviewError::CacheLimit);
     }
-    let decoder_cache = match kind {
-        focusforge_core::io::ReaderKind::Mmap => 0,
-        focusforge_core::io::ReaderKind::Decoded
-        | focusforge_core::io::ReaderKind::Raw
-        | focusforge_core::io::ReaderKind::Jpeg => cap / 4,
-    };
-    let base = decoder_cache
-        .saturating_add(accumulator)
+    let reduction = accumulator
         .saturating_add(reduced_samples)
         .saturating_add(result)
         .saturating_add(resident_and_conversion);
-    let step =
-        sample_step(frame.width, frame.height, target_width, target_height).min(max_step.max(1));
+    let (decoder_cache, step, source_width, source_height, bin) = match &input {
+        Samples::Binned { plan, frame } => (
+            plan.peak_bytes,
+            sample_step(frame.width, frame.height, target_width, target_height),
+            frame.width,
+            frame.height,
+            2,
+        ),
+        Samples::Reader { decoder_share, .. } => (
+            *decoder_share,
+            sample_step(width, height, target_width, target_height).min(max_step.max(1)),
+            width,
+            height,
+            1,
+        ),
+    };
+    let base = decoder_cache.saturating_add(reduction);
     let nz_step = NonZeroU32::new(step).expect("the sampling step is at least 1");
-    let grid_width = frame.width.div_ceil(step);
-    let grid_height = frame.height.div_ceil(step);
-    let bytes_per_row = u64::from(grid_width)
-        .saturating_mul(u64::from(spp))
-        .saturating_mul(2);
-    // A stepped read of a row-at-a-time reader holds one full-width source row.
-    let step_row = if step > 1 {
-        u64::from(frame.width)
+    let grid_width = source_width.div_ceil(step);
+    let grid_height = source_height.div_ceil(step);
+    // A clip, or the binned read's f32 samples, add the f32 band the u16 band
+    // is narrowed from.
+    let wide_band = clip.is_some() || matches!(input, Samples::Binned { .. });
+    let sample_bytes: u64 = if wide_band { 2 + 4 } else { 2 };
+    let band_samples_per_row = u64::from(grid_width).saturating_mul(u64::from(spp));
+    let bytes_per_row = band_samples_per_row.saturating_mul(sample_bytes);
+    // A stepped read of a row-at-a-time reader holds one full-width source row,
+    // in f32 when a clip is applied.
+    let step_row = if step > 1 && matches!(input, Samples::Reader { .. }) {
+        u64::from(width)
             .saturating_mul(u64::from(spp))
-            .saturating_mul(2)
+            .saturating_mul(if clip.is_some() { 4 } else { 2 })
     } else {
         0
     };
     let mut band_rows = 64u32.min(grid_height.max(1));
     let reservation = loop {
         let band = bytes_per_row.saturating_mul(u64::from(band_rows));
-        let read_scratch = if step > 1 {
-            reader
-                .read_scratch_bytes(frame.width, 1)
-                .saturating_add(step_row)
-        } else {
-            reader.read_scratch_bytes(frame.width, band_rows)
+        let read_scratch = match &input {
+            Samples::Binned { .. } => 0,
+            Samples::Reader { reader, .. } if step > 1 => {
+                reader.read_scratch_bytes(width, 1).saturating_add(step_row)
+            }
+            Samples::Reader { reader, .. } => reader.read_scratch_bytes(width, band_rows),
         };
         let total = base.saturating_add(band).saturating_add(read_scratch);
         if total <= cap {
@@ -479,7 +1089,7 @@ fn render_with_max_step(
                 resident_and_conversion,
                 total,
                 band_rows,
-                step,
+                step: step * bin,
             };
         }
         if band_rows == 1 {
@@ -490,8 +1100,11 @@ fn render_with_max_step(
 
     let mut reducer =
         Downsampler::new_full_source(grid_width, grid_height, spp, target_width, target_height);
-    let mut band = vec![0u16; (bytes_per_row / 2 * u64::from(reservation.band_rows)) as usize];
+    let band_samples = (band_samples_per_row * u64::from(reservation.band_rows)) as usize;
+    let mut band = vec![0u16; band_samples];
+    let mut wide = vec![0f32; if wide_band { band_samples } else { 0 }];
     let mut grid_row = 0;
+    let bands = crate::diagnostics::measurement_scope("source_preview_bands");
     while grid_row < grid_height {
         if cancelled.load(Ordering::Acquire) {
             return Err(PreviewError::Cancelled);
@@ -501,8 +1114,8 @@ fn render_with_max_step(
         let source = Rect {
             x: 0,
             y: source_y,
-            width: frame.width,
-            height: (rows * step).min(frame.height - source_y),
+            width: source_width,
+            height: (rows * step).min(source_height - source_y),
         };
         let grid = Rect {
             x: 0,
@@ -511,12 +1124,42 @@ fn render_with_max_step(
             height: rows,
         };
         let samples = grid.width as usize * grid.height as usize * spp as usize;
-        reader
-            .read_tile_step_into(0, source, nz_step, spp, &mut band[..samples])
-            .map_err(|error| PreviewError::Read(error.to_string()))?;
+        match (&input, &clip) {
+            (Samples::Binned { frame, .. }, clip) => {
+                let row_len = source_width as usize * 3;
+                let grid_rows = wide[..samples].chunks_exact_mut(grid_width as usize * 3);
+                for (row, target) in grid_rows.enumerate() {
+                    let line = (source_y as usize + row * step as usize) * row_len;
+                    for (column, pixel) in target.chunks_exact_mut(3).enumerate() {
+                        let at = line + column * step as usize * 3;
+                        pixel.copy_from_slice(&frame.samples[at..at + 3]);
+                    }
+                }
+                match clip {
+                    Some(clip) => clip.narrow_band(&wide[..samples], &mut band[..samples]),
+                    None => {
+                        for (sample, value) in band.iter_mut().zip(&wide[..samples]) {
+                            *sample = focusforge_core::tile::Sample::narrow(*value);
+                        }
+                    }
+                }
+            }
+            (Samples::Reader { reader, .. }, Some(clip)) => {
+                reader
+                    .read_tile_step_f32_into(0, source, nz_step, spp, &mut wide[..samples])
+                    .map_err(|error| PreviewError::Read(error.to_string()))?;
+                clip.narrow_band(&wide[..samples], &mut band[..samples]);
+            }
+            (Samples::Reader { reader, .. }, None) => {
+                reader
+                    .read_tile_step_into(0, source, nz_step, spp, &mut band[..samples])
+                    .map_err(|error| PreviewError::Read(error.to_string()))?;
+            }
+        }
         reducer.add_band(&band[..samples], grid);
         grid_row += rows;
     }
+    drop(bands);
     let samples = reducer.finish();
     let mut rgba = vec![0; result as usize];
     tonemap_source(&samples, target_width, target_height, spp, &mut rgba);
@@ -547,15 +1190,18 @@ mod tests {
     use focusforge_core::tile::HostBudget;
 
     use super::{
-        PreviewError, PreviewOutcome, PreviewPixels, PreviewRequest, PreviewReservation,
-        PreviewWorker, target_dimensions, tonemap_source,
+        MAX_EDGE, PreviewError, PreviewOutcome, PreviewPixels, PreviewRequest, PreviewReservation,
+        PreviewSource, PreviewWorker, target_dimensions, tonemap_source,
     };
+
+    fn frame(name: &str) -> PreviewSource {
+        PreviewSource::Frame(PathBuf::from(name))
+    }
 
     fn request(name: &str) -> PreviewRequest {
         PreviewRequest {
             tab_id: 1,
-            generation: 1,
-            path: PathBuf::from(name),
+            source: frame(name),
         }
     }
 
@@ -591,9 +1237,9 @@ mod tests {
 
     #[test]
     fn target_dimensions_keep_original_aspect_under_the_edge_limit() {
-        assert_eq!(target_dimensions(800, 200), (256, 64));
-        assert_eq!(target_dimensions(200, 800), (64, 256));
-        assert_eq!(target_dimensions(1, 1), (1, 1));
+        assert_eq!(target_dimensions(800, 200, MAX_EDGE), (256, 64));
+        assert_eq!(target_dimensions(200, 800, MAX_EDGE), (64, 256));
+        assert_eq!(target_dimensions(1, 1, MAX_EDGE), (1, 1));
     }
 
     #[test]
@@ -683,6 +1329,14 @@ mod tests {
                     assert_eq!(&preview.rgba[center..center + 4], &[0, 0, 0, 255]);
                 }
                 assert!(reservation.total <= cap);
+                assert_eq!(
+                    reservation.band,
+                    u64::from(width.div_ceil(reservation.step))
+                        * u64::from(spp)
+                        * 2
+                        * u64::from(reservation.band_rows),
+                    "a plain read reserves no f32 band"
+                );
                 assert_eq!(reservation.decoder_cache == 0, kind == ReaderKind::Mmap);
                 if width == 513 && kind == ReaderKind::Mmap {
                     let (smaller_band, smaller_reservation) =
@@ -782,7 +1436,7 @@ mod tests {
                         super::render(&path, HostBudget::explicit(cap)).expect(&label);
                     assert_eq!(
                         (preview.width, preview.height),
-                        target_dimensions(width, height),
+                        target_dimensions(width, height, MAX_EDGE),
                         "{label}"
                     );
                     assert_eq!(reservation.step, step, "{label}");
@@ -891,15 +1545,7 @@ mod tests {
 
     #[test]
     fn supported_raw_preview_is_bounded_colored_and_leaves_original_untouched() {
-        use super::raw_dng_fixture::{DngSpec, write_dng};
-
-        let mut spec = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], Vec::new());
-        spec.width = 32;
-        spec.height = 16;
-        spec.samples = (0..16)
-            .flat_map(|y| (0..32).map(move |x| [2048, 1024, 1024, 512][(y % 2) * 2 + x % 2]))
-            .collect();
-        let source = write_dng(&spec, false);
+        let source = unsaturated_dng();
         let original = std::fs::read(source.path()).unwrap();
         let cap = 4 * 1024 * 1024;
         let (preview, reservation) = super::render(source.path(), HostBudget::explicit(cap))
@@ -919,6 +1565,275 @@ mod tests {
         assert!(reservation.decoder_cache > 0);
         assert!(reservation.total <= cap);
         assert_eq!(std::fs::read(source.path()).unwrap(), original);
+    }
+
+    /// A 32 x 16 DNG with no saturated sample.
+    fn unsaturated_dng() -> tempfile::NamedTempFile {
+        use super::raw_dng_fixture::{DngSpec, write_dng};
+
+        let mut spec = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], Vec::new());
+        spec.width = 32;
+        spec.height = 16;
+        spec.samples = (0..16)
+            .flat_map(|y| (0..32).map(move |x| [2048, 1024, 1024, 512][(y % 2) * 2 + x % 2]))
+            .collect();
+        write_dng(&spec, false)
+    }
+
+    #[test]
+    fn raw_preview_without_highlights_matches_the_plain_read() {
+        let source = unsaturated_dng();
+        let (preview, _) = super::render(source.path(), HostBudget::explicit(4 * 1024 * 1024))
+            .expect("the RAW frame renders");
+        let reader = focusforge_core::io::open_frame_set(
+            &[source.path().to_path_buf()],
+            HostBudget::explicit(4 * 1024 * 1024),
+        )
+        .unwrap()
+        .reader;
+        let whole = focusforge_core::tile::Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 16,
+        };
+        let mut plain = vec![0u16; 32 * 16 * 3];
+        reader.read_tile_into(0, whole, &mut plain).unwrap();
+        let mut reducer = focusforge_core::display::Downsampler::new_full_source(32, 16, 3, 32, 16);
+        reducer.add_band(&plain, whole);
+        let mut expected = vec![0u8; 32 * 16 * 4];
+        tonemap_source(&reducer.finish(), 32, 16, 3, &mut expected);
+        assert_eq!(preview.rgba, expected);
+    }
+
+    /// A 600 x 300 DNG whose body is a checker around 2700 with a saturated
+    /// patch over x 200..400, y 100..200.
+    fn saturated_patch_dng() -> tempfile::NamedTempFile {
+        use super::raw_dng_fixture::{DngSpec, write_dng};
+
+        let mut spec = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], Vec::new());
+        spec.width = 600;
+        spec.height = 300;
+        spec.as_shot_neutral = Some([0.5, 1.0, 0.625]);
+        spec.samples = (0..300u32)
+            .flat_map(|y| {
+                (0..600u32).map(move |x| {
+                    if (200..400).contains(&x) && (100..200).contains(&y) {
+                        4095
+                    } else {
+                        2700 + 380 * ((x / 2 + y / 2) % 2) as u16
+                    }
+                })
+            })
+            .collect();
+        write_dng(&spec, false)
+    }
+
+    #[test]
+    fn raw_preview_of_a_saturated_patch_is_neutral() {
+        let source = saturated_patch_dng();
+        let reader = focusforge_core::io::open_frame_set(
+            &[source.path().to_path_buf()],
+            HostBudget::explicit(64 * 1024 * 1024),
+        )
+        .unwrap()
+        .reader;
+        let clip = focusforge_core::io::raw::highlight_clip(source.path(), &[])
+            .unwrap()
+            .expect("a three-channel RAW frame has a highlight clip");
+        let mut wide = [0f32; 3];
+        let centre = focusforge_core::tile::Rect {
+            x: 300,
+            y: 150,
+            width: 1,
+            height: 1,
+        };
+        reader.read_tile_f32_into(0, centre, &mut wide).unwrap();
+        let mut expected = [0u8; 4];
+        tonemap_source(&clip.narrow(wide), 1, 1, 3, &mut expected);
+        assert!(
+            expected[..3].iter().all(|&c| c.abs_diff(expected[0]) <= 1),
+            "the clip narrows the patch to a neutral colour: {expected:?}"
+        );
+
+        let cap = 8 * 1024 * 1024;
+        for max_step in [u32::MAX, 1] {
+            let (preview, reservation) = super::render_with_max_step(
+                source.path(),
+                HostBudget::explicit(cap),
+                &AtomicBool::new(false),
+                max_step,
+            )
+            .unwrap();
+            assert_eq!(reservation.step, if max_step == 1 { 1 } else { 2 });
+            let at = ((preview.height / 2 * preview.width + preview.width / 2) * 4) as usize;
+            let pixel = &preview.rgba[at..at + 3];
+            assert!(
+                pixel.iter().all(|&c| c.abs_diff(pixel[0]) <= 1),
+                "step {}: the patch interior is neutral, got {pixel:?}",
+                reservation.step
+            );
+            assert_eq!(pixel, &expected[..3], "step {}", reservation.step);
+            let grid_width = u64::from(600u32.div_ceil(reservation.step));
+            assert_eq!(
+                reservation.band,
+                grid_width * 3 * 6 * u64::from(reservation.band_rows)
+            );
+            assert!(reservation.total <= cap);
+        }
+    }
+
+    #[test]
+    fn large_bayer_raw_previews_from_the_binned_read() {
+        use super::raw_dng_fixture::{DngSpec, write_dng};
+
+        let cap = 8 * 1024 * 1024;
+        let decoder_cache = |path: &Path| {
+            super::render(path, HostBudget::explicit(cap))
+                .expect("the RAW frame renders")
+                .1
+                .decoder_cache
+        };
+        let large = saturated_patch_dng();
+        let plan = focusforge_core::io::raw::binned_read_plan(large.path())
+            .expect("a Bayer DNG plans a binned read");
+        assert_eq!(decoder_cache(large.path()), plan.peak_bytes);
+        let grant = below_the_open_reservation(large.path(), 600 * 300);
+        let (_, reservation) = super::render(large.path(), HostBudget::explicit(grant))
+            .expect("the binned read fits below the full read's open reservation");
+        assert_eq!(reservation.decoder_cache, plan.peak_bytes);
+        assert!(reservation.total <= grant);
+        let small = unsaturated_dng();
+        assert_eq!(decoder_cache(small.path()), cap / 4);
+        let mut mono = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], vec![1500; 600 * 300]);
+        (mono.width, mono.height, mono.monochrome) = (600, 300, true);
+        let mono = write_dng(&mono, false);
+        // The full read refuses this monochrome DNG; the preview keeps that
+        // read and its outcome.
+        let outcome = |max_step| {
+            super::render_with_max_step(
+                mono.path(),
+                HostBudget::explicit(cap),
+                &AtomicBool::new(false),
+                max_step,
+            )
+            .map(|(_, reservation)| reservation.decoder_cache)
+        };
+        assert_eq!(
+            format!("{:?}", outcome(u32::MAX)),
+            format!("{:?}", outcome(1))
+        );
+    }
+
+    /// One byte below the reservation the full read's open takes for a RAW
+    /// file of `raw_pixels`: 30 bytes per raw pixel plus the file.
+    fn below_the_open_reservation(path: &Path, raw_pixels: u64) -> u64 {
+        let file_size = std::fs::metadata(path).expect("RAW file size").len();
+        let grant = raw_pixels * 30 + file_size - 1;
+        assert!(
+            matches!(
+                focusforge_core::io::open_frame_set(
+                    &[path.to_path_buf()],
+                    HostBudget::explicit(grant)
+                ),
+                Err(focusforge_core::io::FrameError::Raw(
+                    focusforge_core::io::RawError::CacheTooSmall { .. }
+                ))
+            ),
+            "the open refuses {grant} bytes"
+        );
+        grant
+    }
+
+    /// A `width x height` LinearRaw DNG of one flat colour, three 16-bit
+    /// samples per pixel.
+    fn flat_linear_dng(width: u32, height: u32, truncate: bool) -> tempfile::NamedTempFile {
+        use super::raw_dng_fixture::{DngSpec, write_dng};
+
+        let pixels = (width * height) as usize;
+        let mut spec = DngSpec::linear(3, 256, 65535, [20000, 30000, 12000].repeat(pixels));
+        (spec.width, spec.height) = (width, height);
+        write_dng(&spec, truncate)
+    }
+
+    #[test]
+    fn linear_dng_preview_reads_reduced() {
+        let cap = 16 * 1024 * 1024;
+        let large = flat_linear_dng(600, 300, false);
+        let plan = focusforge_core::io::raw::binned_read_plan(large.path())
+            .expect("a LinearRaw DNG plans a binned read");
+        let (reduced, reservation) = super::render(large.path(), HostBudget::explicit(cap))
+            .expect("the LinearRaw frame renders");
+        assert_eq!(reservation.decoder_cache, plan.peak_bytes);
+        assert_eq!(reservation.step, 2);
+        let (full, full_reservation) = super::render_with_max_step(
+            large.path(),
+            HostBudget::explicit(cap),
+            &AtomicBool::new(false),
+            1,
+        )
+        .expect("the full read renders");
+        assert_eq!(full_reservation.step, 1);
+        assert_eq!(
+            (reduced.width, reduced.height),
+            (full.width, full.height),
+            "the reduced read keeps the preview size"
+        );
+        assert_eq!(reduced.rgba, full.rgba, "a flat colour previews alike");
+
+        let grant = below_the_open_reservation(large.path(), 600 * 300);
+        let (_, reservation) = super::render(large.path(), HostBudget::explicit(grant))
+            .expect("the reduced read fits below the full read's open reservation");
+        assert_eq!(reservation.decoder_cache, plan.peak_bytes);
+        assert!(reservation.total <= grant);
+
+        // At most twice the preview size, the full read and its decode share.
+        let small = flat_linear_dng(32, 16, false);
+        let budget = HostBudget::explicit(cap);
+        let held = cap
+            - focusforge_core::io::open_frame_set(&[small.path().to_path_buf()], budget)
+                .expect("the small DNG opens")
+                .scheduler_budget
+                .bytes();
+        let (_, reservation) = super::render(small.path(), budget).expect("the small DNG renders");
+        assert_eq!((reservation.step, reservation.decoder_cache), (1, held));
+
+        let truncated = flat_linear_dng(600, 300, true);
+        let failed = super::render(truncated.path(), budget);
+        assert!(
+            matches!(failed, Err(PreviewError::Read(_))),
+            "a truncated LinearRaw DNG fails the row: {failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_raw_source_below_its_decode_reservation_is_refused_as_over_budget() {
+        let source = unsaturated_dng();
+        let refused = super::render(source.path(), HostBudget::explicit(1024)).err();
+        assert!(
+            matches!(refused, Some(PreviewError::OverBudget)),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn raw_preview_reserves_the_decode_share_the_open_holds() {
+        let source = saturated_patch_dng();
+        let budget = HostBudget::explicit(8 * 1024 * 1024);
+        let held = budget.bytes()
+            - focusforge_core::io::open_frame_set(&[source.path().to_path_buf()], budget)
+                .unwrap()
+                .scheduler_budget
+                .bytes();
+        assert!(
+            held > budget.bytes() / 4,
+            "one frame's decode takes more than a quarter of the budget"
+        );
+        let (_, reservation) =
+            super::render_with_max_step(source.path(), budget, &AtomicBool::new(false), 1)
+                .expect("the full read fits the budget");
+        assert_eq!(reservation.decoder_cache, held);
+        assert!(reservation.total <= budget.bytes());
     }
 
     fn one_pixel() -> PreviewPixels {
@@ -967,12 +1882,39 @@ mod tests {
     }
 
     #[test]
+    fn a_held_worker_starts_no_render_before_the_deadline_and_then_starts_it_unprompted() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker = PreviewWorker::new_with_renderer(Arc::new(move |_, _, _| {
+            started_tx
+                .send(std::time::Instant::now())
+                .expect("the test waits for renderer entry");
+            Ok((one_pixel(), reservation()))
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        worker.hold_until(deadline);
+        worker.set_visible(vec![request("held")], HostBudget::explicit(1024));
+
+        let started = started_rx
+            .recv_timeout(WAIT_BOUND)
+            .expect("the render starts once the interval has passed");
+        assert!(started >= deadline, "no render starts inside the interval");
+        assert_eq!(collect_outcomes(&worker, 1).len(), 1);
+
+        let later = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        worker.hold_until(later);
+        worker.hold_until(std::time::Instant::now());
+        worker.set_visible(vec![request("a")], HostBudget::explicit(1024));
+        let again = started_rx.recv_timeout(WAIT_BOUND).expect("a starts");
+        assert!(again >= later, "an earlier deadline does not shorten it");
+    }
+
+    #[test]
     fn one_request_renders_visible_rows_first() {
         let rendered = Arc::new(std::sync::Mutex::new(Vec::new()));
         let worker = PreviewWorker::new_with_renderer(Arc::new({
             let rendered = Arc::clone(&rendered);
             move |path, _, _| {
-                rendered.lock().unwrap().push(path.to_path_buf());
+                rendered.lock().unwrap().push(path.clone());
                 Ok((one_pixel(), reservation()))
             }
         }));
@@ -999,10 +1941,279 @@ mod tests {
         );
         assert_eq!(
             *rendered.lock().unwrap(),
-            names.iter().map(PathBuf::from).collect::<Vec<_>>()
+            names.iter().map(|name| frame(name)).collect::<Vec<_>>()
         );
         assert_eq!(worker.metrics().peak_workers, 1);
         assert!(worker.metrics().peak_outcome_bytes >= 12);
+    }
+
+    #[test]
+    fn visible_requests_render_concurrently_in_order_within_the_bound() {
+        use std::sync::atomic::AtomicUsize;
+
+        for workers in [1, 2] {
+            for count in [1, 3] {
+                let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let live = Arc::new(AtomicUsize::new(0));
+                let worker = PreviewWorker::new_with_workers(
+                    Arc::new({
+                        let (started, live) = (Arc::clone(&started), Arc::clone(&live));
+                        move |path, _, _| {
+                            started.lock().unwrap().push(path.clone());
+                            live.fetch_add(1, Ordering::AcqRel);
+                            // Each render holds its worker until the bound is
+                            // reached or every request has started.
+                            let deadline = std::time::Instant::now() + WAIT_BOUND;
+                            while live.load(Ordering::Acquire) < workers
+                                && started.lock().unwrap().len() < count
+                            {
+                                assert!(std::time::Instant::now() < deadline, "renders overlap");
+                                std::thread::yield_now();
+                            }
+                            live.fetch_sub(1, Ordering::AcqRel);
+                            Ok((one_pixel(), reservation()))
+                        }
+                    }),
+                    workers,
+                );
+                let names: Vec<String> = (0..count).map(|index| format!("row-{index}")).collect();
+                worker.set_visible(
+                    names.iter().map(|name| request(name)).collect(),
+                    HostBudget::explicit(1024),
+                );
+                assert_eq!(collect_outcomes(&worker, count).len(), count);
+                let mut started = started.lock().unwrap().clone();
+                let bound = count.min(workers);
+                started[..bound].sort_by_key(|source| source.to_string());
+                assert_eq!(
+                    started,
+                    names.iter().map(|name| frame(name)).collect::<Vec<_>>(),
+                    "{workers} workers, {count} requests: the first {bound} start together, \
+                     the rest after them in request order"
+                );
+                assert_eq!(worker.metrics().peak_workers, bound as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_waits_for_budget_held_by_running_renders() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let a_done = Arc::new(AtomicBool::new(false));
+        let worker = PreviewWorker::new_with_workers(
+            Arc::new({
+                let a_done = Arc::clone(&a_done);
+                move |path, budget: HostBudget, _| {
+                    let needs = if *path == frame("a") { 30 } else { 60 };
+                    if *path == frame("a") {
+                        release_rx.lock().unwrap().recv_timeout(WAIT_BOUND).unwrap();
+                        a_done.store(true, Ordering::Release);
+                    } else {
+                        attempt_tx
+                            .send((budget.bytes(), a_done.load(Ordering::Acquire)))
+                            .unwrap();
+                    }
+                    if needs > budget.bytes() {
+                        return Err(PreviewError::OverBudget);
+                    }
+                    Ok((
+                        one_pixel(),
+                        PreviewReservation {
+                            total: needs,
+                            ..reservation()
+                        },
+                    ))
+                }
+            }),
+            2,
+        );
+        worker.set_visible(["a", "b"].map(request).to_vec(), HostBudget::explicit(100));
+
+        let (first_budget, a_finished) = attempt_rx.recv_timeout(WAIT_BOUND).unwrap();
+        assert_eq!(first_budget, 50, "two renders share the allowance");
+        assert!(!a_finished);
+        assert!(
+            attempt_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the refused render waits while the other runs"
+        );
+        release_tx.send(()).unwrap();
+        let (second_budget, a_finished) = attempt_rx.recv_timeout(WAIT_BOUND).unwrap();
+        assert!(
+            a_finished,
+            "the waiting render starts once the other finishes"
+        );
+        assert_eq!(second_budget, 100 - 30, "the parked outcome still counts");
+
+        let outcomes = collect_outcomes(&worker, 2);
+        assert!(outcomes.iter().all(|outcome| outcome.result.is_ok()));
+        assert!(worker.metrics().peak_outcome_bytes <= 100);
+    }
+
+    /// Refuses a grant below 60 bytes, as a RAW open refuses one below its
+    /// frame's decode reservation, and reports 50 bytes for each render. Sends
+    /// every attempt's source and grant.
+    fn refusing_below_60(
+        attempts: mpsc::Sender<(PreviewSource, u64)>,
+    ) -> Arc<super::PreviewRenderer> {
+        Arc::new(move |source, budget: HostBudget, _| {
+            let _ = attempts.send((source.clone(), budget.bytes()));
+            if budget.bytes() < 60 {
+                return Err(PreviewError::OverBudget);
+            }
+            Ok((
+                one_pixel(),
+                PreviewReservation {
+                    total: 50,
+                    ..reservation()
+                },
+            ))
+        })
+    }
+
+    #[test]
+    fn split_grant_refusals_render_once_the_whole_budget_is_free() {
+        let (attempts, _seen) = mpsc::channel();
+        let worker = PreviewWorker::new_with_workers(refusing_below_60(attempts), 2);
+        let names = ["a", "b", "c", "d"];
+        worker.set_visible(names.map(request).to_vec(), HostBudget::explicit(100));
+        // Drained a poll at a time, as the UI does, never in a spin.
+        let deadline = std::time::Instant::now() + WAIT_BOUND;
+        let mut outcomes = Vec::new();
+        while outcomes.len() < names.len() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            outcomes.extend(worker.drain());
+        }
+        assert_eq!(outcomes.len(), names.len(), "every request settles");
+        for outcome in &outcomes {
+            assert!(
+                outcome.result.is_ok(),
+                "{}: {:?}",
+                outcome.request.source,
+                outcome.result.as_ref().err()
+            );
+        }
+    }
+
+    #[test]
+    fn parked_outcomes_hold_back_a_refused_retry_until_taken() {
+        let (attempts, seen) = mpsc::channel();
+        let worker = PreviewWorker::new_with_workers(refusing_below_60(attempts), 2);
+        worker.set_visible(["a", "b"].map(request).to_vec(), HostBudget::explicit(100));
+        // Both 50-byte shares are refused; one source then renders alone and
+        // parks 50 bytes, and the other is refused on the 50 left.
+        let rendered = loop {
+            let (source, grant) = seen.recv_timeout(WAIT_BOUND).unwrap();
+            if grant >= 60 {
+                break source;
+            }
+        };
+        let other = if rendered == frame("a") {
+            frame("b")
+        } else {
+            frame("a")
+        };
+        while seen.recv_timeout(WAIT_BOUND).unwrap() != (other.clone(), 50) {}
+        assert!(
+            seen.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the refused source waits while 50 bytes are parked"
+        );
+        let parked: Vec<_> = worker
+            .drain()
+            .into_iter()
+            .map(|outcome| (outcome.request.source, outcome.result.is_ok()))
+            .collect();
+        assert_eq!(
+            parked,
+            vec![(rendered, true)],
+            "a refusal on less than the whole budget is not final"
+        );
+        assert_eq!(
+            seen.recv_timeout(WAIT_BOUND).unwrap(),
+            (other, 100),
+            "taking the parked outcome frees the whole budget"
+        );
+        let last = collect_outcomes(&worker, 1);
+        assert!(last.len() == 1 && last[0].result.is_ok());
+    }
+
+    #[test]
+    fn concurrent_renders_match_the_single_render_bytes() {
+        let tiff =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames/00.tif");
+        let raw = saturated_patch_dng();
+        let budget = HostBudget::explicit(64 * 1024 * 1024);
+        let worker = PreviewWorker::new_with_workers(Arc::new(super::render_source), 2);
+        let sources = [tiff, raw.path().to_path_buf()];
+        worker.set_visible(
+            sources
+                .iter()
+                .map(|path| PreviewRequest {
+                    tab_id: 1,
+                    source: PreviewSource::Frame(path.clone()),
+                })
+                .collect(),
+            budget,
+        );
+        let outcomes = collect_outcomes(&worker, sources.len());
+        for path in &sources {
+            let alone = super::render(path, budget).expect("the source renders").0;
+            let outcome = outcomes
+                .iter()
+                .find(|outcome| outcome.request.source == PreviewSource::Frame(path.clone()))
+                .expect("every source has an outcome");
+            let concurrent = outcome.result.as_ref().expect("the source renders");
+            assert_eq!(concurrent.rgba, alone.rgba, "{}", path.display());
+        }
+        assert_eq!(worker.metrics().peak_workers, 2);
+    }
+
+    #[test]
+    fn parked_outcomes_wake_once_per_drain() {
+        let wakes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker =
+            PreviewWorker::new_with_renderer(Arc::new(|_, _, _| Ok((one_pixel(), reservation()))));
+        worker.set_wake(Arc::new({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }));
+        let parked = |count: usize| {
+            let deadline = std::time::Instant::now() + WAIT_BOUND;
+            while worker.outcome.lock().unwrap().len() < count {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{count} outcomes park"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        worker.set_visible(["a", "b"].map(request).to_vec(), HostBudget::explicit(1024));
+        parked(2);
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "two parks, one wake"
+        );
+        assert_eq!(worker.drain().len(), 2);
+
+        worker.set_visible(["c"].map(request).to_vec(), HostBudget::explicit(1024));
+        parked(1);
+        let deadline = std::time::Instant::now() + WAIT_BOUND;
+        while wakes.load(std::sync::atomic::Ordering::Acquire) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a park after a drain wakes again"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 
     #[test]
@@ -1011,10 +2222,10 @@ mod tests {
         let (slow_release_tx, slow_release_rx) = mpsc::channel();
         let slow_release_rx = Arc::new(std::sync::Mutex::new(slow_release_rx));
         let worker = PreviewWorker::new_with_renderer(Arc::new(move |path, _, _| {
-            if path == Path::new("bad") {
+            if *path == frame("bad") {
                 return Err(PreviewError::Read("unreadable".to_string()));
             }
-            if path == Path::new("slow") {
+            if *path == frame("slow") {
                 slow_started_tx
                     .send(())
                     .expect("test waits for the slow row");
@@ -1131,7 +2342,7 @@ mod tests {
         let (second_release_tx, second_release_rx) = mpsc::channel();
         let second_release_rx = Arc::new(std::sync::Mutex::new(second_release_rx));
         let worker = PreviewWorker::new_with_renderer(Arc::new(move |path, _, _| {
-            if path == Path::new("first") {
+            if *path == frame("first") {
                 first_published_tx.send(()).expect("first renderer entered");
             } else {
                 second_started_tx.send(()).expect("second renderer entered");
@@ -1209,5 +2420,85 @@ mod tests {
         exited_rx
             .recv_timeout(WAIT_BOUND)
             .expect("drop releases the worker thread");
+    }
+
+    #[test]
+    fn set_visible_keeps_the_running_render_and_wanted_outcomes() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let renders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = PreviewWorker::new_with_renderer(Arc::new({
+            let renders = Arc::clone(&renders);
+            move |source, _, cancelled| {
+                renders.lock().unwrap().push(source.clone());
+                if source.to_string().starts_with("slow") {
+                    started_tx
+                        .send(source.clone())
+                        .expect("the test waits for the slow row");
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(WAIT_BOUND)
+                        .expect("the test releases the slow row");
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(PreviewError::Cancelled);
+                }
+                Ok((one_pixel(), reservation()))
+            }
+        }));
+        let budget = HostBudget::explicit(1024);
+
+        worker.set_visible(["parked", "slow", "dropped"].map(request).to_vec(), budget);
+        assert_eq!(started_rx.recv_timeout(WAIT_BOUND).unwrap(), frame("slow"));
+        wait_until(&worker, "the first row to park", |metrics| {
+            metrics.outcome_bytes != 0
+        });
+        worker.set_visible(["new", "slow", "parked"].map(request).to_vec(), budget);
+        release_tx.send(()).expect("release the slow row");
+        let mut outcomes = collect_outcomes(&worker, 3);
+        wait_until_idle(&worker);
+        outcomes.extend(worker.drain());
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| outcome.request.clone())
+                .collect::<Vec<_>>(),
+            ["parked", "slow", "new"].map(request).to_vec(),
+            "the parked outcome and the running render stay, the new row queues behind"
+        );
+        assert!(outcomes.iter().all(|outcome| outcome.result.is_ok()));
+        assert_eq!(
+            *renders.lock().unwrap(),
+            ["parked", "slow", "new"].map(frame).to_vec(),
+            "nothing renders twice and the row the new list left out never renders"
+        );
+        assert_eq!(worker.metrics().outcomes_dropped, 0);
+
+        worker.set_visible(vec![request("slow-gone")], budget);
+        assert_eq!(
+            started_rx.recv_timeout(WAIT_BOUND).unwrap(),
+            frame("slow-gone")
+        );
+        worker.set_visible(vec![request("after")], budget);
+        release_tx.send(()).expect("release the dropped row");
+        let mut outcomes = collect_outcomes(&worker, 1);
+        wait_until_idle(&worker);
+        outcomes.extend(worker.drain());
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| outcome.request.clone())
+                .collect::<Vec<_>>(),
+            vec![request("after")],
+            "a list without the running request cancels it"
+        );
+        let metrics = worker.metrics();
+        assert_eq!(
+            (metrics.renders_started, metrics.renders_finished),
+            (5, 4),
+            "the cancelled render returned no pixels"
+        );
     }
 }

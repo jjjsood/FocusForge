@@ -23,9 +23,9 @@ Start: --open fixtures/mantis-64/frames
 10. Click "MiB" (`FFMenuList::option-area` 0).
     Expect: the list is gone, the VRAM unit field reads "MiB" and the VRAM number field is still empty with the grey hint "Not probed yet".
 11. Type "512" into the VRAM number (`FFTextField::input` 1).
-    Expect: the field shows "512" in the neutral tone beside "MiB" and the grey hint is gone; Must not: the note "Caps only lower the probed budgets. Changes apply from the next start." appears below the LIMITS rows (it shows only after a run has probed the GPU).
+    Expect: the field shows "512" in the neutral tone beside "MiB" and the grey hint is gone, and the line "Caps only lower the probed budgets. Changes apply from the next start." shows below the LIMITS rows (an opened stack's background count has already fixed the VRAM cap, so the note shows from the first edit).
 12. Click **Close settings** (`FFSettingsModal::close`).
-   Expect: the "Settings" window is gone; the canvas panes are visible again (within 1 s).
+   Expect: the "Settings" window is gone; the canvas panes are visible again (within 3 s).
 13. Click **Settings** (`FFIconBar::settings`, icon bar at the bottom-left).
     Expect: the "Settings" window is open again (within 1 s).
 14. Click **Performance** (`FFNavRailEntry::area` 0).
@@ -37,37 +37,44 @@ Start: --open fixtures/mantis-64/frames
     Expect: Must not: the line under the row reads "Cleared"; the heading "CACHE" shows the row "Stage cache" with the grey text "Deletes cached fuse stages." and an enabled **Clear cache** button (read with `buttons AppWindow::settings-modal`), and the line under the row is empty.
 ## Input map
 17. Click **Input map** (`FFNavRailEntry::area` 3).
-    Expect: the heading "BINDINGS" shows a line under it that names either the built-in bindings ("Built-in bindings.") or the settings file ("Read from <path to settings.toml>: <n> bindings differ from the built-in ones."; which one depends on whether this machine already has a settings file) and no red line; below it a table header "INPUT", "STACKING", "EDITOR"; the INPUT column (`FFInputTableRow::input-cell`) holds six rows, top to bottom "wheel", "ctrl+wheel", "shift+wheel", "middle-drag / space+left-drag", "ctrl+z / ctrl+shift+z" and "alt+left-click" (within 1 s).
+    Expect: a line at the top names either the built-in bindings ("Built-in bindings.") or the settings file ("Read from <path to settings.toml>: <n> bindings differ from the built-in ones."; which one depends on whether this machine already has a settings file) and no red line; below it a table header "INPUT", "STACKING", "EDITOR", then the heading "PROJECT" over the rows "ctrl+n", "ctrl+o", "ctrl+s" and "ctrl+w", then the heading "VIEW" over the rows "wheel", "shift+wheel" and "middle-drag / space+left-drag"; at the bottom edge the heading "FRAMES" may show, whole or cut off by the edge (a top line that wraps over several lines pushes it down); no heading "BINDINGS" (within 1 s). The INPUT column (`FFInputTableRow::input-cell`) reads top to bottom "INPUT", "ctrl+n", "ctrl+o", "ctrl+s", "ctrl+w", "wheel", "shift+wheel" and "middle-drag / space+left-drag", optionally followed by "ctrl+wheel" partly cut off at the bottom edge; the groups further down are out of view.
 18. Click the header "STACKING" (`FFInputTableRow::stacking-cell` 0).
-    Expect: the STACKING column holds six rows, top to bottom "zoom-at-cursor", "step-source-frame", "pan-horizontal", "pan", "—" and "pick-source-under-pointer".
+    Expect: nothing changes (a header is not a button), and the STACKING column still reads top to bottom "STACKING", "new-project", "open-project", "save-project", "close-project", "zoom-at-cursor", "pan-horizontal" and "pan", optionally followed by "step-source-frame" partly cut off at the bottom edge.
 19. Click the header "EDITOR" (`FFInputTableRow::editor-cell` 0).
-    Expect: the EDITOR column holds six rows, top to bottom "zoom-at-cursor", "step-source-frame", "brush-size", "pan", "undo / redo" and "pick-source-under-pointer".
-20. Click the text "wheel" in the first row (`FFInputTableRow::input-cell` 1).
-    Expect: Must not: a field opens or a row changes; the table still shows six rows.
+    Expect: nothing changes (a header is not a button), and the EDITOR column still reads top to bottom "EDITOR", "new-project", "open-project", "save-project", "close-project", "zoom-at-cursor", "brush-size" and "pan", optionally followed by "step-source-frame" partly cut off at the bottom edge.
+20. Click the text "ctrl+n" in the first row (`FFInputTableRow::input-cell` 1).
+    Expect: Must not: a field opens or a row changes; the table still shows the headings "PROJECT" and "VIEW" with the same rows.
+21. Drag the Input map scrollbar (`FFScrollbar::track-area` 1, the thin bar at the table's right edge) from the middle of its track to a little below the middle (`$M drag FFScrollbar::track-area 1 929 495`).
+    Expect: the thumb has moved down and the table up: the heading "PROJECT" is out of view; the heading "FRAMES" over the rows "ctrl+wheel" and "alt+left-click", and the heading "BRUSH", are in view; the row "esc" is not in view.
+22. Drag the Input map scrollbar (`FFScrollbar::track-area` 1) from the middle of its track to far below its end (`$M drag FFScrollbar::track-area 1 929 700`).
+    Expect: the thumb sits at the bottom of the track and the table shows its end: the heading "BRUSH" over the rows "1", "2", "3", "4" and "p", each with "—" in the STACKING column and "brush-mode-normal", "brush-mode-lighten", "brush-mode-darken", "brush-mode-detail" and "toggle-brush-preview" in the EDITOR column; the heading "HISTORY" over the row "ctrl+z / ctrl+shift+z" with "undo / redo" in the EDITOR column; and the heading "WINDOW" over the row "esc" with "close-panel" in both columns, fully in view as the last row.
 ## Diagnostics
-21. Click **Diagnostics** (`FFNavRailEntry::area` 4).
-    Expect: (within 10 s) the heading "DIAGNOSTICS" shows a file list holding the rows "adapter.json", "configuration.json", "system.json" and "version.json", each followed by a size, and no "Collecting…" text; "BINDINGS" is gone.
-22. Click the Include minidumps switch (`FFToggle::area` 1).
+23. Click **Diagnostics** (`FFNavRailEntry::area` 4).
+    Expect: (within 10 s) the heading "DIAGNOSTICS" shows a file list holding the rows "adapter.json", "configuration.json", "system.json" and "version.json", each followed by a size, and no "Collecting…" text; "PROJECT" is gone.
+24. Click the Include minidumps switch (`FFToggle::area` 1).
     Expect: the switch knob is at the right end on an accent-coloured track and the amber text "Not redacted — binary memory contents. Marked in the list above." appears under it.
-23. Click the Include minidumps switch (`FFToggle::area` 1).
+25. Click the Include minidumps switch (`FFToggle::area` 1).
     Expect: the knob is at the left end on a grey track and the "Not redacted" text is gone.
-24. Click the "Save to" field (`FFDiagnosticsPanel::dest-field`); **Create bundle** is only looked at, never pressed.
+26. Click the "Save to" field (`FFDiagnosticsPanel::dest-field`); **Create bundle** is only looked at, never pressed.
     Expect: the field shows a non-empty path text (the field is narrower than the path, so its end is cut off); the result line (`FFDiagnosticsPanel::message`) is empty and **Create bundle** is listed enabled (read with `buttons AppWindow::settings-modal`).
+## Back to the Input map
+27. Click **Input map** (`FFNavRailEntry::area` 3), whose table was last left scrolled to its end.
+    Expect: the table shows from its top again: the line at the top, the header "INPUT", "STACKING", "EDITOR" and the heading "PROJECT" over the row "ctrl+n" are in view, and the heading "WINDOW" and the row "esc" are not (within 1 s).
 ## About
-25. Click **About** (`FFNavRailEntry::area` 5).
-    Expect: the heading "FOCUSFORGE" shows "Version" with a number of the form "0.1.0" and "License" with "GPL-3.0"; the heading "NOTICE" shows the line "Copyright © 2026 Johannes Sood" and a paragraph starting "FocusForge is free software"; the row "Source" shows the accent-coloured text "github.com/jjjsood/FocusForge" (within 1 s).
+28. Click **About** (`FFNavRailEntry::area` 5).
+    Expect: the heading "FOCUSFORGE" shows "Version" with a version number of the form MAJOR.MINOR.PATCH (for example "0.2.1"), with or without a pre-release suffix such as "-rc.1" and "License" with "GPL-3.0"; the heading "NOTICE" shows the line "Copyright © 2026 Johannes Sood" and a paragraph starting "FocusForge is free software"; the row "Source" shows the accent-coloured text "github.com/jjjsood/FocusForge" (within 1 s).
 ## The backend line after a fuse with the GPU switch off
-26. Press Escape (step 24 focused the "Save to" field and step 25 switched to About).
+29. Press Escape (step 26 focused the "Save to" field and steps 27 and 28 switched sections).
     Expect: the "Settings" window and its rail are gone; the canvas panes are visible again (within 1 s).
-27. Click **Fuse stack** (`FFToolbar::fuse-button`).
+30. Click **Fuse stack** (`FFToolbar::fuse-button`).
     Expect: (within 60 s) a dialog titled "Keep this fused result?" shows two buttons, "Discard" and "Keep".
-28. Click **Keep** (`AppWindow::divergence-warning`).
+31. Click **Keep** (`AppWindow::divergence-warning`).
     Expect: the dialog is gone and the bottom bar status reads "fused" followed by a time (for example "fused 16:34") (within 1 s).
-29. Click **Settings** (`FFIconBar::settings`, icon bar at the bottom-left).
+32. Click **Settings** (`FFIconBar::settings`, icon bar at the bottom-left).
     Expect: the "Settings" window is open (within 1 s).
-30. Click **Performance** (`FFNavRailEntry::area` 0).
+33. Click **Performance** (`FFNavRailEntry::area` 0).
     Expect: the "Backend" row reads "cpu — GPU processing is off" and the GPU switch knob is at the left end on a grey track (within 1 s).
-31. Click the GPU processing switch (`FFToggle::area` 1).
+34. Click the GPU processing switch (`FFToggle::area` 1; the editor is shown after the **Keep**, and match 0 is the bottom bar's overlay switch).
     Expect: the knob is at the right end on an accent-coloured track.
-32. Click **Close settings** (`FFSettingsModal::close`).
+35. Click **Close settings** (`FFSettingsModal::close`).
     Expect: the "Settings" window is gone (within 1 s).

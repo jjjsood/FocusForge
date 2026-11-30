@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
 use focusforge_core::params::ParamValue;
 use focusforge_gui::job::Op;
 use focusforge_gui::{AppController, OpenAs, OpenOutcome, ShellEvent, ShellMode};
@@ -247,6 +248,28 @@ pub fn tab(
         .unwrap_or_else(|| panic!("no tab labelled {label:?}"))
 }
 
+/// Pushes the images panel again once the list has measured itself or moved,
+/// which the bridge does on `ImagesScrolled` and a headless window never
+/// runs.
+#[allow(dead_code)]
+pub fn republish_after_layout(
+    app: &focusforge_gui::AppWindow,
+    controller: &Arc<Mutex<AppController>>,
+) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+    focusforge_gui::bridge::push_images_panel(app, &controller.lock().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+}
+
+/// Advances mock time by `Theme.motion-fast` (150 ms), so an overlay that
+/// slides in on opening sits at its settled place: until then its content is
+/// clipped and neither found by a query nor hit by a click.
+#[allow(dead_code)]
+pub fn settle_slide() {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(150));
+    slint::platform::update_timers_and_animations();
+}
+
 /// The `index`-th image row of the images pane, counted from the top.
 #[allow(dead_code)]
 pub fn image_row(
@@ -282,6 +305,22 @@ pub fn plus_button(app: &focusforge_gui::AppWindow) -> i_slint_backend_testing::
         .expect("the tab strip has a plus button")
 }
 
+/// Whether `outer`'s rectangle contains `inner`'s entirely, in window
+/// coordinates.
+#[allow(dead_code)]
+pub fn covers(
+    outer: &i_slint_backend_testing::ElementHandle,
+    inner: &i_slint_backend_testing::ElementHandle,
+) -> bool {
+    const EPSILON: f32 = 0.01;
+    let (outer_at, outer_size) = (outer.absolute_position(), outer.size());
+    let (inner_at, inner_size) = (inner.absolute_position(), inner.size());
+    outer_at.x <= inner_at.x + EPSILON
+        && outer_at.y <= inner_at.y + EPSILON
+        && inner_at.x + inner_size.width <= outer_at.x + outer_size.width + EPSILON
+        && inner_at.y + inner_size.height <= outer_at.y + outer_size.height + EPSILON
+}
+
 /// A controller with one unsaved project open over `count` copied
 /// `mantis-64` frames (`00.tif`, `01.tif`, ... in fixture order), its own
 /// scratch root under `CARGO_TARGET_TMPDIR`, aligning with `dummy-align`,
@@ -300,6 +339,78 @@ pub fn controller_with_frames_from(set: &str, name: &str, count: usize) -> AppCo
     let mut controller = AppController::new();
     open_frames_from(&mut controller, set, name, count);
     controller.set_scratch_root_for_test(tree(&format!("{name}_scratch")));
+    controller
+}
+
+/// Writes `count` frames of 1024 x 1024 px under `root`, each a 2 x 2 tiling
+/// of a fixture frame, so a run has more than one tile.
+#[allow(dead_code)]
+fn write_tiled_frames(root: &Path, count: usize) {
+    use focusforge_core::io::TiffStack;
+    const SIDE: u32 = 512;
+    for i in 0..count {
+        let source = TiffStack::open_files(&[fixture_frame("mantis-512", i)])
+            .expect("the fixture frame opens");
+        let tile = source
+            .read_tile(
+                0,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: SIDE,
+                    height: SIDE,
+                },
+            )
+            .expect("the fixture frame reads")
+            .samples;
+        let row = SIDE as usize * 3;
+        let mut samples = Vec::with_capacity(4 * tile.len());
+        for _ in 0..2 {
+            for line in tile.chunks(row) {
+                samples.extend_from_slice(line);
+                samples.extend_from_slice(line);
+            }
+        }
+        let mut writer = TiffWriter::create(
+            &root.join(format!("{i:02}.tif")),
+            TiffSpec {
+                width: 2 * SIDE,
+                height: 2 * SIDE,
+                samples_per_pixel: 3,
+                description: None,
+            },
+        )
+        .expect("the tiled frame is created");
+        writer
+            .write_tile(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2 * SIDE,
+                    height: 2 * SIDE,
+                },
+                &samples,
+            )
+            .expect("the tiled frame is written");
+        writer.finish().expect("the tiled frame is finished");
+    }
+}
+
+/// A controller over `count` tiled frames (four tiles each) on `dummy-align`,
+/// with a memory cap that keeps one tile in flight so a poll or a cancel
+/// catches the result half grown.
+#[allow(dead_code)]
+pub fn tiled_controller(name: &str, count: usize) -> AppController {
+    let root = tree(&format!("{name}_frames"));
+    write_tiled_frames(&root, count);
+    let mut controller = AppController::new();
+    assert!(matches!(
+        open_and_settle(&mut controller, &[root]),
+        OpenOutcome::Opened(_)
+    ));
+    controller.set_scratch_root_for_test(tree(&format!("{name}_scratch")));
+    controller.set_align_algorithm("dummy-align");
+    controller.set_host_memory_cap("64MiB");
     controller
 }
 
@@ -334,6 +445,16 @@ pub fn open_mantis64_tab(controller: &mut AppController, name: &str, count: usiz
     root
 }
 
+/// [`open_mantis64_tab`] over two frames, then overwrites the
+/// second with bytes the TIFF reader refuses, so a fuse of it fails inside the
+/// pipeline.
+#[allow(dead_code)]
+pub fn open_unreadable_frames(controller: &mut AppController, name: &str) -> PathBuf {
+    let root = open_mantis64_tab(controller, name, 2);
+    std::fs::write(root.join("01.tif"), b"not a tiff").unwrap();
+    root
+}
+
 /// [`open_frames_from`] over `set` into `{name}_{set}_frames`, then
 /// `dummy-align`. The set is part of the directory so one `name` opens on two
 /// sets.
@@ -350,7 +471,8 @@ pub fn open_fixture_tab(
 }
 
 /// An unsaved tab over three copied `mantis-64` frames with `fuses` in-memory
-/// fused checkpoints, the newest one current.
+/// fused checkpoints, the newest one current. The fuse leaves the tab in the
+/// editor.
 #[allow(dead_code)]
 pub fn fused_tab(name: &str, fuses: usize) -> AppController {
     let mut controller = controller_with_frames(name, 3);
@@ -359,6 +481,22 @@ pub fn fused_tab(name: &str, fuses: usize) -> AppController {
         settle_all(&mut controller);
     }
     assert_eq!(controller.checkpoint_count(), Some(fuses));
+    controller
+}
+
+/// A controller in editor mode over a tab with a finished stack.
+#[allow(dead_code)]
+pub fn editor_controller(name: &str) -> AppController {
+    let mut controller = fused_tab(name, 1);
+    assert!(controller.set_mode(ShellMode::Editor));
+    controller
+}
+
+/// [`editor_controller`] with the function search turned on.
+#[allow(dead_code)]
+pub fn searchable_editor_controller(name: &str) -> AppController {
+    let mut controller = editor_controller(name);
+    controller.set_function_bar_capacity(1);
     controller
 }
 
@@ -816,6 +954,20 @@ pub fn settle_thumbnails(controller: &mut AppController) {
     }
 }
 
+/// Polls until no result preview is being made.
+#[allow(dead_code)]
+pub fn settle_result_previews(controller: &mut AppController) {
+    let start = Instant::now();
+    while controller.result_preview_rendering().is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the result previews never settled"
+        );
+        controller.poll_source_previews();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `set_mode(Editor)`, then waits out the render an op-bearing row needs and
 /// the session's open.
 #[allow(dead_code)]
@@ -847,4 +999,240 @@ pub fn element_center(handle: &i_slint_backend_testing::ElementHandle) -> slint:
     let pos = handle.absolute_position();
     let size = handle.size();
     slint::LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0)
+}
+
+/// Settles every run, fuses once and leaves the tab in whichever mode the
+/// fuse chose.
+#[allow(dead_code)]
+pub fn fuse(controller: &mut AppController) {
+    assert!(controller.start_fuse());
+    settle_all(controller);
+}
+
+/// Enters the editor if needed and waits for the edit session.
+#[allow(dead_code)]
+pub fn open_session(controller: &mut AppController) {
+    if controller.mode() != ShellMode::Editor {
+        assert!(controller.set_mode(ShellMode::Editor));
+    }
+    let start = Instant::now();
+    while controller.edit_session().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the editor session did not open"
+        );
+        controller.settle_checkpoint_render();
+        controller.settle_edit_session();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Leaves the editor.
+#[allow(dead_code)]
+pub fn stop_editing(controller: &mut AppController) {
+    if controller.mode() != ShellMode::Stacking {
+        assert!(controller.set_mode(ShellMode::Stacking));
+    }
+}
+
+/// A stroke at column `x` that changes the map there.
+#[allow(dead_code)]
+pub fn stroke_at(controller: &mut AppController, x: i32) {
+    let session = controller
+        .edit_session_mut()
+        .expect("the tab has an edit session");
+    let shown = session
+        .stored_source(x as u32, 20)
+        .expect("the column lies inside the map");
+    session
+        .append(Op::frame_stroke(
+            u16::from(shown == 0),
+            vec![focusforge_core::project::Point { x, y: 20 }],
+            4.0,
+            0.0,
+        ))
+        .expect("a dab inside the map applies");
+}
+
+/// One in-memory retouch checkpoint holding a stroke at each of `columns`.
+#[allow(dead_code)]
+pub fn retouch(controller: &mut AppController, columns: &[i32]) {
+    for &x in columns {
+        stroke_at(controller, x);
+    }
+    assert!(controller.save_checkpoint());
+}
+
+/// The ids of the checkpoint panel's rows, in its order.
+#[allow(dead_code)]
+pub fn panel_ids(controller: &AppController) -> Vec<String> {
+    controller
+        .checkpoints_panel()
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.id)
+        .collect()
+}
+
+/// The id of the checkpoint panel's selected row.
+#[allow(dead_code)]
+pub fn panel_selected(controller: &AppController) -> Option<String> {
+    controller
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .find(|entry| entry.selected)
+        .and_then(|entry| entry.id.clone())
+}
+
+/// Clicks the checkpoint panel's row `id`.
+#[allow(dead_code)]
+pub fn select_panel_row(controller: &mut AppController, id: &str) {
+    let index = controller
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("no checkpoint row for {id}"));
+    controller.select_checkpoint_row(index);
+}
+
+/// The image list's frame rows, without group headings, checkpoint rows or
+/// the hidden line.
+#[allow(dead_code)]
+pub fn frame_rows(controller: &AppController) -> Vec<focusforge_gui::images::ImageRow> {
+    controller
+        .images_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.frame.is_some())
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// A RAW project: an f32 document over three DNG frames.
+// ---------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[path = "../../../core/tests/common/raw_dng.rs"]
+pub mod raw_dng;
+
+#[allow(dead_code)]
+pub const RAW_W: u32 = 37;
+#[allow(dead_code)]
+pub const RAW_H: u32 = 23;
+
+/// The whole `RAW_W` x `RAW_H` plane.
+#[allow(dead_code)]
+pub fn raw_whole() -> focusforge_core::io::Rect {
+    focusforge_core::io::Rect {
+        x: 0,
+        y: 0,
+        width: RAW_W,
+        height: RAW_H,
+    }
+}
+
+/// Three DNG frames of `RAW_W` x `RAW_H`, an f32 staged composite holding
+/// samples above 65535, below 0 and inside, and a Z-Map over them.
+#[allow(dead_code)]
+pub struct RawFiles {
+    pub dir: PathBuf,
+    pub _frames: Vec<tempfile::NamedTempFile>,
+    pub sources: Vec<PathBuf>,
+    pub composite: PathBuf,
+    pub zmap: PathBuf,
+    pub stored: Vec<f32>,
+}
+
+#[allow(dead_code)]
+pub fn raw_files(name: &str) -> RawFiles {
+    raw_files_with_patch(name, None)
+}
+
+/// [`raw_files`] with the raw samples inside `patch` at the white level in
+/// every frame, a saturated highlight.
+#[allow(dead_code)]
+pub fn raw_files_with_patch(name: &str, patch: Option<focusforge_core::io::Rect>) -> RawFiles {
+    use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
+
+    let dir = tree(name);
+    let frames: Vec<_> = (0..3u32)
+        .map(|frame| {
+            let samples = (0..RAW_W * RAW_H)
+                .map(|i| {
+                    let (x, y) = (i % RAW_W, i / RAW_W);
+                    let checker = if (x / 2 + y / 2) % 2 == 0 { 0 } else { 380 };
+                    let in_patch = patch.is_some_and(|p| {
+                        (p.x..p.x + p.width).contains(&x) && (p.y..p.y + p.height).contains(&y)
+                    });
+                    if in_patch {
+                        return 4_095;
+                    }
+                    (2_700 + frame * 40 + checker) as u16
+                })
+                .collect();
+            let mut spec = raw_dng::DngSpec::new(12, 64, 4095, [0, 1, 1, 2], samples);
+            spec.width = RAW_W;
+            spec.height = RAW_H;
+            spec.as_shot_neutral = Some([0.5, 1.0, 0.625]);
+            raw_dng::write_dng(&spec, false)
+        })
+        .collect();
+    let sources = frames.iter().map(|f| f.path().to_path_buf()).collect();
+    let stored: Vec<f32> = (0..(RAW_W * RAW_H * 3) as usize)
+        .map(|i| (i * 7919 % 120_000) as f32 * 0.9 - 20_000.0)
+        .collect();
+    let composite = dir.join("composite.tif");
+    write_float_composite(&composite, &stored);
+    let zmap = dir.join("zmap.tif");
+    let mut map = ZMapWriter::create(&zmap, ZMapInfo::new(RAW_W, RAW_H, 3).unwrap()).unwrap();
+    map.write_tile(raw_whole(), &vec![0u16; (RAW_W * RAW_H) as usize])
+        .unwrap();
+    map.finish().unwrap();
+    RawFiles {
+        dir,
+        _frames: frames,
+        sources,
+        composite,
+        zmap,
+        stored,
+    }
+}
+
+/// An f32 three-sample `RAW_W` x `RAW_H` TIFF of `samples`.
+#[allow(dead_code)]
+pub fn write_float_composite(path: &Path, samples: &[f32]) {
+    use focusforge_core::io::{TiffSpec, TiffWriter};
+
+    let mut writer = TiffWriter::create_f32(
+        path,
+        TiffSpec {
+            width: RAW_W,
+            height: RAW_H,
+            samples_per_pixel: 3,
+            description: Some("staged composite".to_string()),
+        },
+    )
+    .unwrap();
+    writer.write_tile_f32(raw_whole(), samples).unwrap();
+    writer.finish().unwrap();
+}
+
+/// The pending state of `files`' composite under `ops`.
+#[allow(dead_code)]
+pub fn raw_pending(
+    files: &RawFiles,
+    ops: Vec<focusforge_core::project::Op>,
+) -> focusforge_core::project::PendingState {
+    focusforge_core::project::PendingState {
+        held: Vec::new(),
+        composite: files.composite.clone(),
+        ops,
+        sources: files.sources.clone(),
+        registration: focusforge_core::align::Registration::default(),
+        reference: 0,
+        description: "staged composite".to_string(),
+        raw_precision: Default::default(),
+    }
 }

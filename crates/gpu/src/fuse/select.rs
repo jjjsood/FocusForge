@@ -114,7 +114,10 @@ pub fn select(
     frame: u32,
 ) {
     let pipeline = pipelines.select_main(batch.device());
-    let params_buffer = batch.params_once(&select_params(width, height, spp, frame));
+    let params_buffer = batch.uniform(
+        &select_params(width, height, spp, frame),
+        "focusforge-gpu-fuse-select-params",
+    );
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,

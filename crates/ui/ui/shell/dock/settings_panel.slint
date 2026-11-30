@@ -16,6 +16,7 @@ import { FFResetAll } from "../../components/ff_reset_all.slint";
 import { FFMoreToggle } from "../../components/ff_more_toggle.slint";
 import { FFRowLabel } from "../../components/ff_row_label.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
+import { FFDisabledScrim } from "../../components/ff_disabled_scrim.slint";
 
 /// One row of the panel's flat list -- the `.slint` twin of
 /// `crate::settings_panel::SettingsRow`. `kind` is one of `"heading"`,
@@ -76,8 +77,8 @@ export component FFSettingsPanel inherits Rectangle {
     callback scrollbar-pointer(int, length);
     callback scrollbar-dragged(length);
     callback viewport-height-changed(length);
-
-    opacity: root.enabled ? 1.0 : 0.5;
+    callback slider-other-key-pressed(KeyEvent) -> EventResult;
+    callback slider-other-key-released(KeyEvent) -> EventResult;
 
     clip-area := Rectangle {
         x: -ShellGeometry.dock-content-inset;
@@ -179,6 +180,8 @@ export component FFSettingsPanel inherits Rectangle {
                         recessed: row.nested;
                         fraction-changed(f) => { root.param-changed(row.section, row.id, f); }
                         stepped(direction) => { root.param-stepped(row.section, row.id, direction); }
+                        other-key-pressed(event) => { return root.slider-other-key-pressed(event); }
+                        other-key-released(event) => { return root.slider-other-key-released(event); }
                     }
                 }
 
@@ -194,6 +197,8 @@ export component FFSettingsPanel inherits Rectangle {
                         disabled: !root.enabled || row.disabled;
                         recessed: row.nested;
                         fraction-changed(f) => { root.param-changed(row.section, row.id, f); }
+                        other-key-pressed(event) => { return root.slider-other-key-pressed(event); }
+                        other-key-released(event) => { return root.slider-other-key-released(event); }
                     }
                 }
 
@@ -300,5 +305,11 @@ export component FFSettingsPanel inherits Rectangle {
         offset: root.scroll-y;
         pointer(kind, y) => { root.scrollbar-pointer(kind, y); }
         dragged(y) => { root.scrollbar-dragged(y); }
+    }
+
+    if !root.enabled: disabled-scrim := FFDisabledScrim {
+        x: -ShellGeometry.dock-content-inset;
+        width: ShellGeometry.dock-width;
+        height: 100%;
     }
 }

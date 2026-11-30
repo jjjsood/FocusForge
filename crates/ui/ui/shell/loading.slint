@@ -41,6 +41,9 @@ export component FFLoadingIndicator inherits Rectangle {
         y: (root.height - self.height) / 2;
         caption: root.caption;
         opacity: (root.load-active && gate.shown) ? 1.0 : 0.0;
+        // A fully faded panel leaves the render tree: its spinner would
+        // otherwise read the animation clock and keep the window redrawing.
+        visible: self.opacity > 0;
         animate opacity { duration: Theme.motion-slow; easing: ease-in-out; }
     }
 }

@@ -5,9 +5,6 @@
 
 mod common;
 
-#[path = "../../core/tests/common/raw_dng.rs"]
-mod raw_dng;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,14 +16,15 @@ use focusforge_core::project::export::{
     ExportFormat, ExportOptions, MetadataOptions, export_checkpoint,
 };
 use focusforge_core::project::{
-    Metrics, Op, Plane, Point, Project, SealRequest, append_ops_onto, materialize_plane, seal_at,
+    BrushMode, Metrics, Op, Plane, Point, Project, SealRequest, StrokeSource, append_ops_onto,
+    materialize_plane, seal_at,
 };
 use focusforge_core::retouch::blend;
 use focusforge_core::zmap::ZMapInfo;
-use focusforge_gui::AppController;
 use focusforge_gui::checkpoints::local_date_and_time;
+use focusforge_gui::{AppController, ShellEvent};
 
-use common::{open_mantis64_tab, save_to_proposed, scratch_controller, settle_all};
+use common::{open_mantis64_tab, raw_dng, save_to_proposed, scratch_controller, settle_all};
 
 const SETTLE: Duration = Duration::from_secs(60);
 
@@ -75,13 +73,57 @@ fn save_folder_receives_the_export_under_its_proposed_name() {
     );
 }
 
+/// Closing while a confirmed export writes waits for it; a refused write
+/// drops the waiting close and leaves its refusal shown.
+#[test]
+fn quit_waits_for_the_export_in_flight() {
+    let out = common::tree("quit_waits_for_export_out");
+    let mut controller = scratch_controller("quit_waits_for_export");
+    open_fused_tab(&mut controller, "quit_waits_for_export", 3);
+    // A saved tab: the quit has no unsaved work to ask about.
+    save_to_proposed(&mut controller);
+    let events = common::record_events(&mut controller);
+    let closes = || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ShellEvent::WindowCloseRequested))
+            .count()
+    };
+    let start_export = |controller: &mut AppController, path: PathBuf| {
+        controller.checkpoint_export_requested();
+        controller.export_select_format("PNG");
+        controller.export_confirmed(|_| Some(path));
+        assert!(controller.take_export_started(), "the export must start");
+    };
+
+    let exported = out.join("waited.png");
+    start_export(&mut controller, exported.clone());
+    controller.window_close();
+    assert_eq!(closes(), 0, "no close while the write is in flight");
+    assert!(controller.close_waits_for_export());
+    controller.window_close();
+    assert_eq!(closes(), 0, "a second close request adds nothing");
+    wait_export(&mut controller);
+    assert!(exported.is_file(), "the export sits under its final name");
+    assert_eq!(closes(), 1, "the close goes through once the write settled");
+    assert!(!controller.close_waits_for_export());
+
+    start_export(
+        &mut controller,
+        out.join("missing-folder").join("refused.png"),
+    );
+    controller.window_close();
+    assert!(controller.close_waits_for_export());
+    wait_export(&mut controller);
+    assert_eq!(controller.export_stage(), "refused");
+    assert_eq!(closes(), 1, "a refused export drops the waiting close");
+    assert!(!controller.close_waits_for_export());
+}
+
 fn dab() -> Op {
-    Op::BrushStroke {
-        source_id: 0,
-        path: vec![Point { x: 1, y: 1 }],
-        radius: 0.5,
-        softness: 0.0,
-    }
+    Op::frame_stroke(0, vec![Point { x: 1, y: 1 }], 0.5, 0.0)
 }
 
 const MW: u32 = 5;
@@ -184,12 +226,7 @@ fn build_edited_with_samples(name: &str, samples_per_pixel: u32) -> Edited {
     let edited = append_ops_onto(
         &project,
         &root,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 2, y: 1 }],
-            radius: 1.5,
-            softness: 0.0,
-        }],
+        vec![Op::frame_stroke(1, vec![Point { x: 2, y: 1 }], 1.5, 0.0)],
         None,
         t0 + 60,
     )
@@ -411,6 +448,7 @@ fn gui_export_equals_cli_export_and_cancel_writes_nothing() {
         &cli_out,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .expect("the CLI export must succeed");
 
@@ -508,6 +546,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
         &cli_out,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .unwrap();
     assert_eq!(fs::read(&held_out).unwrap(), fs::read(&cli_out).unwrap());
@@ -523,12 +562,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
     let root_row = row_index(&controller, &edited.root);
     controller.select_checkpoint_row(root_row);
     common::enter_editor(&mut controller);
-    let first = Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x: 1, y: 1 }],
-        radius: 0.5,
-        softness: 0.0,
-    };
+    let first = Op::frame_stroke(1, vec![Point { x: 1, y: 1 }], 0.5, 0.0);
     controller
         .edit_session_mut()
         .unwrap()
@@ -542,12 +576,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
     controller.export_confirmed(move |_proposed| Some(picked.clone()));
     wait_export(&mut controller);
 
-    let repaint = Op::BrushStroke {
-        source_id: 2,
-        path: vec![Point { x: 1, y: 1 }],
-        radius: 0.5,
-        softness: 0.0,
-    };
+    let repaint = Op::frame_stroke(2, vec![Point { x: 1, y: 1 }], 0.5, 0.0);
     controller
         .edit_session_mut()
         .unwrap()
@@ -631,6 +660,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
         &appended_out,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -649,12 +679,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
     controller
         .edit_session_mut()
         .unwrap()
-        .append(Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 30, y: 30 }],
-            radius: 8.0,
-            softness: 0.5,
-        })
+        .append(Op::frame_stroke(1, vec![Point { x: 30, y: 30 }], 8.0, 0.5))
         .expect("the stroke inside the map applies");
     let before: std::collections::BTreeSet<PathBuf> = fs::read_dir(&frames)
         .unwrap()
@@ -697,6 +722,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
         &saved_out,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .unwrap();
     assert_eq!(samples(&unsaved_out), samples(&saved_out));
@@ -786,6 +812,7 @@ fn held_row_exports_from_a_never_saved_tab_without_its_sources() {
         &cli_out,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .unwrap();
     assert_eq!(samples(&held_out), samples(&cli_out));
@@ -1035,12 +1062,7 @@ fn build_raw_edited(name: &str) -> (Edited, Vec<tempfile::NamedTempFile>) {
     let edited = append_ops_onto(
         &project,
         &root,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 20, y: 10 }],
-            radius: 4.0,
-            softness: 0.0,
-        }],
+        vec![Op::frame_stroke(1, vec![Point { x: 20, y: 10 }], 4.0, 0.0)],
         None,
         t0 + 60,
     )
@@ -1078,8 +1100,15 @@ fn dng_cases_equal_the_core_export() {
         };
         let core = |name: &str, project: &mut Project| {
             let out = dir.join(name);
-            export_checkpoint(project, &raw.edited, &out, &ExportOptions::Dng, &options)
-                .unwrap_or_else(|e| panic!("core DNG export: {e}"));
+            export_checkpoint(
+                project,
+                &raw.edited,
+                &out,
+                &ExportOptions::Dng,
+                &options,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("core DNG export: {e}"));
             fs::read(out).unwrap()
         };
         let before = core(&format!("core-before-{metadata_on}.dng"), &mut project);
@@ -1208,6 +1237,7 @@ fn modal_export_equals_cli_export_for_every_format() {
             &core_out,
             &case.literal,
             &metadata,
+            None,
         )
         .unwrap_or_else(|e| panic!("case {i} {:?}: {e}", case.literal));
         assert_eq!(
@@ -1350,6 +1380,7 @@ fn retry_after_locate_exports_the_dialogs_choice_and_a_refusal_stores_nothing() 
             subsampling: JpegSubsampling::S420,
         },
         &MetadataOptions::default(),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -1532,4 +1563,85 @@ fn stale_dialog_answer_is_dropped_for_export() {
     assert_eq!(controller.export_stage(), "ready");
     assert!(!controller.take_export_started());
     assert!(controller.export_destination_request().is_some());
+}
+
+#[test]
+fn pending_strokes_are_no_source() {
+    let mut controller = scratch_controller("export_pending_no_source");
+    open_fused_tab(&mut controller, "export_pending_no_source", 2);
+    common::enter_editor(&mut controller);
+    let brush = |source: StrokeSource| Op::BrushStroke {
+        source,
+        path: vec![Point { x: 20, y: 20 }],
+        radius: 6.0,
+        softness: 0.0,
+        mode: BrushMode::Normal,
+        opacity: 1.0,
+    };
+    let paint = |controller: &mut AppController, op: Op| {
+        controller
+            .edit_session_mut()
+            .unwrap()
+            .append(op)
+            .expect("the stroke inside the map applies");
+    };
+
+    // Entry 1 holds one stroke from frame 0; the session then paints frame 1
+    // and, over the same spot, entry 1.
+    paint(&mut controller, brush(StrokeSource::Frame(0)));
+    assert!(controller.save_checkpoint(), "the stroke becomes an entry");
+    paint(&mut controller, brush(StrokeSource::Frame(1)));
+    paint(
+        &mut controller,
+        brush(StrokeSource::Checkpoint("held:1".to_string())),
+    );
+
+    let dir = common::tree("export_pending_no_source_out");
+    controller.checkpoint_export_requested();
+    let pending = dir.join("pending.tif");
+    let picked = pending.clone();
+    controller.export_confirmed(move |_| Some(picked.clone()));
+    wait_export(&mut controller);
+
+    // Once saved, the entry's own render and the whole unsaved state are
+    // checkpoints to export.
+    let saved = save_to_proposed(&mut controller);
+    let mut project = Project::open(&saved).unwrap();
+    let rows: Vec<focusforge_core::project::Checkpoint> =
+        project.history().all().into_iter().cloned().collect();
+    let entry = rows.iter().find(|c| c.ops.len() == 1).unwrap().id.clone();
+    let session = rows.iter().find(|c| c.ops.len() == 2).unwrap().clone();
+    assert_eq!(
+        session.ops[1].checkpoint_source(),
+        Some(entry.as_str()),
+        "the reference is written with the entry's id"
+    );
+    let export = |project: &mut Project, id: &str, name: &str| {
+        let out = dir.join(name);
+        export_checkpoint(
+            project,
+            id,
+            &out,
+            &ExportOptions::default(),
+            &MetadataOptions::default(),
+            None,
+        )
+        .unwrap();
+        samples(&out)
+    };
+    let entry_render = export(&mut project, &entry, "entry.tif");
+    let whole = export(&mut project, &session.id, "session.tif");
+    let exported = samples(&pending);
+    assert_eq!(exported, whole, "the unsaved export is the saved one");
+    let (width, _) = TiffStack::open_files(std::slice::from_ref(&pending))
+        .unwrap()
+        .dimensions();
+    for (x, y) in [(20, 20), (17, 20), (23, 21), (20, 24)] {
+        let at = ((y * width + x) * 3) as usize;
+        assert_eq!(
+            exported[at..at + 3],
+            entry_render[at..at + 3],
+            "({x}, {y}) shows the entry as it was taken, not the session's frame 1 stroke"
+        );
+    }
 }

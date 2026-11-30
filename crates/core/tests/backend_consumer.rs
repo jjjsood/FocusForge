@@ -567,6 +567,18 @@ fn device_loss_finishes_the_run_on_the_host() {
             .run(&focusforge_core::tile::NoopPreprocess, &consumer)
             .expect("a lost device must not fail the run");
         let fallback_tiles = consumer.fallback_tiles();
+        assert_eq!(
+            consumer.device_tiles(),
+            HEALTHY_TILES,
+            "the tiles the backend served count as device tiles"
+        );
+        let first = consumer
+            .first_host_tile()
+            .expect("a lost device leaves a first host tile");
+        assert!(
+            first <= HEALTHY_TILES,
+            "tiles finish out of plan order, yet one of plan indices 0..={HEALTHY_TILES} went to the host, got {first}"
+        );
         drop(consumer);
         sink.finish().expect("finish must succeed");
         fallback_tiles
@@ -655,6 +667,12 @@ fn tiles_with_a_clamped_footprint_reach_the_backend() {
         consumer.fallback_tiles(),
         0,
         "a healthy device leaves no tile to the host"
+    );
+    assert_eq!(consumer.first_host_tile(), None);
+    assert_eq!(
+        consumer.device_tiles(),
+        planned,
+        "every planned tile fused on the device"
     );
     drop(consumer);
     sink.finish().expect("finish must succeed");
@@ -753,13 +771,22 @@ impl TileReader for Frames {
 
 const F32_LEVELS: u32 = 2;
 
+/// What a [`BackendFusionConsumer`] counted over one run.
+#[derive(Default)]
+struct Counters {
+    host: usize,
+    first_host: Option<usize>,
+    device: usize,
+}
+
 /// Fuses `reader` into a TIFF at `path`, on the host or through `backend`.
-/// Returns the tiles planned and the tiles the consumer finished on the host.
+/// Returns the tiles planned and the consumer's counters (all zero without a
+/// backend).
 fn fuse_frames(
     reader: &Frames,
     label: &str,
     backend: Option<&dyn TileBackend>,
-) -> (PathBuf, usize, usize) {
+) -> (PathBuf, usize, Counters) {
     let (width, height) = (reader.width, reader.height);
     let frame_count = reader.frames.len();
     let stack_ctx = StackContext::new(frame_count, width, height, 1);
@@ -794,7 +821,7 @@ fn fuse_frames(
             scheduler
                 .run(&NoopPreprocess, &sink)
                 .expect("run must succeed");
-            0
+            Counters::default()
         }
         Some(backend) => {
             let consumer = BackendFusionConsumer::new(
@@ -809,7 +836,11 @@ fn fuse_frames(
             scheduler
                 .run(&NoopPreprocess, &consumer)
                 .expect("a lost device must not fail the run");
-            consumer.fallback_tiles()
+            Counters {
+                host: consumer.fallback_tiles(),
+                first_host: consumer.first_host_tile(),
+                device: consumer.device_tiles(),
+            }
         }
     };
     sink.finish().expect("finish must succeed");
@@ -822,7 +853,9 @@ fn dummy_backend_f32_matches_host_fusion() {
     let (host, planned, _) = fuse_frames(&reader, "f32_host", None);
     assert!(planned >= 3, "tile seams must be crossed: {planned} tiles");
     let (via_backend, _, fallback) = fuse_frames(&reader, "f32_backend", Some(&DummyBackend));
-    assert_eq!(fallback, 0);
+    assert_eq!(fallback.host, 0);
+    assert_eq!(fallback.first_host, None);
+    assert_eq!(fallback.device, planned, "every tile fused on the device");
     let staged = TiffStack::open_staged(&host).expect("the composite reopens");
     assert_eq!(staged.sample_format(), SampleFormat::F32);
     let host_bytes = std::fs::read(&host).expect("read host composite");
@@ -848,9 +881,17 @@ fn dummy_backend_f32_device_loss_finishes_on_the_host() {
     let backend = LosingBackend::new(1);
     let (lossy, _, fallback) = fuse_frames(&reader, "f32_loss_backend", Some(&backend));
     assert_eq!(
-        fallback,
+        fallback.host,
         planned - 1,
         "every tile after the first finishes on the host"
+    );
+    assert_eq!(fallback.device, 1);
+    let first = fallback
+        .first_host
+        .expect("a lost device leaves a first host tile");
+    assert!(
+        first <= 1,
+        "one tile was served, so plan index 0 or 1 went to the host first, got {first}"
     );
     assert_eq!(
         std::fs::read(&host).expect("read host composite"),

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// One segment per neighbour pair, a tick under every boundary with image
+// numbers on some, the selected boundary's marker, the hovered pair's or
+// boundary's tooltip above, one loading band while pending.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFOverlapSegment } from "ff_overlap_segment.slint";
+import { FFTooltip } from "ff_tooltip.slint";
+
+export struct OverlapSegmentView {
+    scale: float,
+    has-data: bool,
+    dimmed: bool,
+    percent: string,
+    tooltip: string,
+}
+
+export component FFOverlapBar inherits Rectangle {
+    in property <[OverlapSegmentView]> segments;
+    in property <bool> pending: false;
+    in property <bool> entered: true;
+    // The field the loading band crosses and where the bar's left edge sits
+    // in it, as for `FFProgressBar`.
+    in property <length> sweep-offset: 0px;
+    in property <length> sweep-span: root.width;
+    // Per boundary (1-based `k` at index `k - 1`), shown while it is hovered.
+    in property <[string]> boundary-tooltips;
+    // A boundary drawn hovered or pressed whatever the pointer does; 0 is none.
+    in property <int> hovered-boundary: 0;
+    in property <int> pressed-boundary: 0;
+    // The boundary that carries the marker; 0 is none.
+    in property <int> selected-boundary: 0;
+
+    // A click on a boundary's number, tick or gap reports its image (`k - 1`);
+    // a click anywhere else, or on a pending bar, reports -1.
+    callback frame-chosen(int);
+
+    property <int> frames: root.segments.length + 1;
+    property <length> pitch: (root.width + ShellGeometry.overlap-segment-gap) / max(1, root.segments.length);
+    // The smallest of 1, 2, 5, 10, 20 that keeps shown numbers apart.
+    property <int> step: root.pitch >= ShellGeometry.overlap-number-spacing ? 1
+        : root.pitch * 2 >= ShellGeometry.overlap-number-spacing ? 2
+        : root.pitch * 5 >= ShellGeometry.overlap-number-spacing ? 5
+        : root.pitch * 10 >= ShellGeometry.overlap-number-spacing ? 10
+        : 20;
+    property <length> number-top: ShellGeometry.overlap-number-y - ShellGeometry.overlap-bar-y;
+    property <length> sweep-width: root.sweep-span * ShellGeometry.sweep-band-share;
+    // Reads the clock only while pending or fading out; a segment reads it
+    // only while its band shows.
+    property <length> sweep-x: root.pending || !root.entered
+        ? Theme.sweep-x(0ms, root.sweep-offset, root.sweep-span, root.sweep-width)
+        : 0px;
+    property <int> pointer-boundary: !root.pending && root.entered && area.has-hover
+        ? root.boundary-at(area.mouse-x, area.mouse-y)
+        : 0;
+    property <int> hover-look: root.hovered-boundary > 0 ? root.hovered-boundary : root.pointer-boundary;
+    property <int> press-look: root.pressed-boundary > 0 ? root.pressed-boundary
+        : area.pressed ? root.pointer-boundary
+        : 0;
+    property <int> hover-index: !root.pending && root.entered && area.has-hover
+            && root.pointer-boundary == 0 && area.mouse-y < ShellGeometry.overlap-bar-height
+        ? clamp(floor(area.mouse-x / root.pitch), 0, root.segments.length - 1)
+        : -1;
+
+    height: ShellGeometry.overlap-block-height - ShellGeometry.overlap-bar-y;
+
+    // The boundary between the segments before and after image `k` (1-based):
+    // the first and last numbers always show, the others every `step`-th with
+    // room to both ends.
+    pure function shown(k: int) -> bool {
+        return k == 1 || k == root.frames
+            || (mod(k, root.step) == 0
+                && (k - 1) * root.pitch >= ShellGeometry.overlap-number-spacing
+                && (root.frames - k) * root.pitch >= ShellGeometry.overlap-number-spacing);
+    }
+    // A boundary whose number shows: the selected one always, and the shown
+    // ones that keep `overlap-number-spacing` from it.
+    pure function labelled(k: int) -> bool {
+        return k == root.selected-boundary
+            || (root.shown(k)
+                && (root.selected-boundary == 0
+                    || abs(root.tick-x(k) - root.tick-x(root.selected-boundary)) >= ShellGeometry.overlap-number-spacing));
+    }
+    pure function tick-x(k: int) -> length {
+        return k == 1 ? 0px
+            : k == root.frames ? root.width - ShellGeometry.overlap-tick-width
+            : (k - 1) * root.pitch - ShellGeometry.overlap-segment-gap;
+    }
+    pure function number-x(k: int) -> length {
+        return root.tick-x(k) + (ShellGeometry.overlap-tick-width - ShellGeometry.overlap-number-width) / 2;
+    }
+    // A boundary's click column: centred on its tick, kept inside the bar.
+    pure function column-x(k: int) -> length {
+        return clamp(root.tick-x(k) + (ShellGeometry.overlap-tick-width - ShellGeometry.overlap-boundary-target-width) / 2,
+            0px, root.width - ShellGeometry.overlap-boundary-target-width);
+    }
+    pure function nearest-boundary(x: length) -> int {
+        return clamp(round((x + ShellGeometry.overlap-segment-gap / 2) / root.pitch) + 1, 1, root.frames);
+    }
+    pure function in-column(k: int, x: length) -> bool {
+        return x >= root.column-x(k) && x < root.column-x(k) + ShellGeometry.overlap-boundary-target-width;
+    }
+    pure function in-number(k: int, x: length, y: length) -> bool {
+        return k >= 1 && k <= root.frames && root.labelled(k)
+            && y >= root.number-top && x >= root.number-x(k) && x < root.number-x(k) + ShellGeometry.overlap-number-width;
+    }
+    // The boundary whose column or shown number holds the point, else 0.
+    // Shown numbers lie at least `overlap-number-spacing` apart, so only the
+    // nearest boundary and its two neighbours can hold it.
+    pure function boundary-at(x: length, y: length) -> int {
+        return root.in-column(root.nearest-boundary(x), x) ? root.nearest-boundary(x)
+            : root.in-number(root.nearest-boundary(x), x, y) ? root.nearest-boundary(x)
+            : root.in-number(root.nearest-boundary(x) - 1, x, y) ? root.nearest-boundary(x) - 1
+            : root.in-number(root.nearest-boundary(x) + 1, x, y) ? root.nearest-boundary(x) + 1
+            : 0;
+    }
+
+    for segment[i] in root.segments: FFOverlapSegment {
+        x: i * root.pitch;
+        y: 0px;
+        width: root.pitch - ShellGeometry.overlap-segment-gap;
+        scale: segment.scale;
+        has-data: segment.has-data;
+        dimmed: segment.dimmed;
+        percent: segment.percent;
+        pending: root.pending;
+        hovered: root.hover-index == i;
+        sweep-x: root.sweep-x;
+        sweep-width: root.sweep-width;
+        entered: root.entered;
+        entry-delay: min(Theme.entry-zoom-stagger,
+            (Theme.entry-zoom-span - Theme.entry-zoom) / max(1, root.segments.length - 1)) * i;
+    }
+    for k in root.frames: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        if root.shown(k + 1): Rectangle {
+            x: root.tick-x(k + 1);
+            y: ShellGeometry.overlap-bar-height;
+            width: ShellGeometry.overlap-tick-width;
+            height: ShellGeometry.overlap-tick-height;
+            background: Theme.text-disabled;
+        }
+        if !root.shown(k + 1): Rectangle {
+            x: root.tick-x(k + 1);
+            y: ShellGeometry.overlap-bar-height;
+            width: ShellGeometry.overlap-tick-width;
+            height: ShellGeometry.overlap-plain-tick-height;
+            background: Theme.border-strong;
+        }
+        if root.labelled(k + 1): Text {
+            x: root.number-x(k + 1);
+            y: root.number-top;
+            width: ShellGeometry.overlap-number-width;
+            height: ShellGeometry.overlap-block-height - ShellGeometry.overlap-number-y;
+            text: k + 1;
+            color: root.hover-look == k + 1 || root.press-look == k + 1 || root.selected-boundary == k + 1
+                ? Theme.text-primary
+                : Theme.text-muted;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            horizontal-alignment: center;
+        }
+    }
+    if root.press-look > 0: Rectangle {
+        x: clamp(root.tick-x(root.press-look) + (ShellGeometry.overlap-tick-width - ShellGeometry.overlap-boundary-line-width) / 2,
+            0px, root.width - ShellGeometry.overlap-boundary-line-width);
+        y: 0px;
+        width: ShellGeometry.overlap-boundary-line-width;
+        height: ShellGeometry.overlap-bar-height + ShellGeometry.overlap-tick-height;
+        background: Theme.text-secondary;
+    }
+    if root.press-look == 0 && root.hover-look > 0 && root.hover-look != root.selected-boundary: Rectangle {
+        x: root.tick-x(root.hover-look);
+        y: 0px;
+        width: ShellGeometry.overlap-tick-width;
+        height: ShellGeometry.overlap-bar-height + ShellGeometry.overlap-tick-height;
+        background: Theme.text-muted;
+    }
+    if root.selected-boundary > 0: Rectangle {
+        property <length> line-x: clamp(root.tick-x(root.selected-boundary) + (ShellGeometry.overlap-tick-width - ShellGeometry.overlap-boundary-line-width) / 2,
+            0px, root.width - ShellGeometry.overlap-boundary-line-width);
+        // A move between boundaries slides; the marker appears and goes in
+        // place, as a new element takes its first value unanimated.
+        animate line-x { duration: Theme.motion-fast; easing: ease-out; }
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        Rectangle {
+            x: parent.line-x;
+            y: 0px;
+            width: ShellGeometry.overlap-boundary-line-width;
+            height: ShellGeometry.overlap-bar-height + ShellGeometry.overlap-tick-height;
+            background: Theme.text-primary;
+        }
+        Path {
+            x: parent.line-x + (ShellGeometry.overlap-boundary-line-width - ShellGeometry.overlap-marker-width) / 2;
+            y: -ShellGeometry.overlap-marker-gap - ShellGeometry.overlap-marker-height;
+            width: ShellGeometry.overlap-marker-width;
+            height: ShellGeometry.overlap-marker-height;
+            viewbox-width: ShellGeometry.overlap-marker-width / 1px;
+            viewbox-height: ShellGeometry.overlap-marker-height / 1px;
+            fill: Theme.text-primary;
+            MoveTo { x: 0; y: 0; }
+            LineTo { x: ShellGeometry.overlap-marker-width / 1px; y: 0; }
+            LineTo { x: ShellGeometry.overlap-marker-width / 2px; y: ShellGeometry.overlap-marker-height / 1px; }
+            Close { }
+        }
+    }
+    area := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        clicked => { root.frame-chosen(root.pointer-boundary - 1); }
+    }
+    if root.hover-index >= 0 && root.segments[root.hover-index].tooltip != "": FFTooltip {
+        x: clamp(root.hover-index * root.pitch + (root.pitch - ShellGeometry.overlap-segment-gap - self.width) / 2,
+            0px, max(0px, root.width - self.width));
+        y: -Theme.space-1 - self.height;
+        text: root.segments[root.hover-index].tooltip;
+    }
+    if root.hover-look > 0 && root.boundary-tooltips[root.hover-look - 1] != "": FFTooltip {
+        x: clamp(root.tick-x(root.hover-look) + (ShellGeometry.overlap-tick-width - self.width) / 2,
+            0px, max(0px, root.width - self.width));
+        y: -Theme.space-1 - self.height;
+        text: root.boundary-tooltips[root.hover-look - 1];
+    }
+}

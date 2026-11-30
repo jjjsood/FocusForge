@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { Theme } from "../theme.slint";
+
+// Dims what it covers like opacity 0.5 over the dock surface, without a layer.
+export component FFDisabledScrim inherits Rectangle {
+    background: Theme.surface-raised.with-alpha(0.5);
+}

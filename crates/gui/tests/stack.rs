@@ -27,13 +27,13 @@ fn pinned_slint_and_wgpu_versions_resolve() {
 
     assert_eq!(
         locked_version(&lock, "slint").as_deref(),
-        Some("1.17.1"),
-        "slint must resolve to 1.17.1"
+        Some("1.19.1"),
+        "slint must resolve to 1.19.1"
     );
     assert_eq!(
         locked_version(&lock, "wgpu").as_deref(),
-        Some("29.0.4"),
-        "wgpu must resolve to 29.0.4"
+        Some("30.0.2"),
+        "wgpu must resolve to 30.0.2"
     );
 }
 
@@ -52,7 +52,7 @@ fn slint_feature_set_is_pinned() {
         "\"compat-1-2\"",
         "\"backend-winit\"",
         "\"renderer-femtovg-wgpu\"",
-        "\"unstable-wgpu-29\"",
+        "\"unstable-wgpu-30\"",
         "\"unstable-winit-030\"",
     ] {
         assert!(

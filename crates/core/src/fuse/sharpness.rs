@@ -59,17 +59,16 @@ pub(crate) fn eligible(covered: &[bool], width: u32, height: u32, reach: u32) ->
 /// The level-0 Laplacian detail plane of one frame's tile: `build(samples,
 /// width, height, spp, 1).levels()[0]`. `L_0 = base - expand(reduce(base))`
 /// is the whole detail plane, with reach [`DETAIL_REACH`], so one level
-/// suffices. The level is cloned out of the pyramid (`Plane` has no cheaper
-/// move out of a [`crate::fuse::pyramid::Pyramid`]) and the pyramid,
-/// residual included, is dropped immediately after.
+/// suffices. The level is moved out of the pyramid and the residual is
+/// dropped.
 pub(crate) fn detail_plane<S: Sample>(
     samples: &[S],
     width: u32,
     height: u32,
     spp: u32,
 ) -> Result<Plane, PyramidError> {
-    let pyramid = crate::fuse::build(samples, width, height, spp, 1)?;
-    Ok(pyramid.levels()[0].clone())
+    let mut levels = crate::fuse::build(samples, width, height, spp, 1)?.into_levels();
+    Ok(levels.swap_remove(0))
 }
 
 #[cfg(test)]
@@ -129,6 +128,20 @@ mod tests {
         let plane = detail_plane(&samples, width, height, spp).unwrap();
         let direct = crate::fuse::build(&samples, width, height, spp, 1).unwrap();
         assert_eq!(plane.data(), direct.levels()[0].data());
+    }
+
+    #[test]
+    fn detail_plane_matches_a_direct_one_level_build_on_odd_multichannel_input() {
+        let (width, height, spp) = (21u32, 13u32, 3u32);
+        let samples: Vec<u16> = (0..(width * height * spp))
+            .map(|i| (i * 7919) as u16)
+            .collect();
+        let plane = detail_plane(&samples, width, height, spp).unwrap();
+        let direct = crate::fuse::build(&samples, width, height, spp, 1).unwrap();
+        let moved = direct.clone().into_levels();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(plane, direct.levels()[0]);
+        assert_eq!(plane, moved[0]);
     }
 
     #[test]

@@ -6,22 +6,31 @@
 
 mod common;
 
+use std::f32::consts::FRAC_1_SQRT_2;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
 use focusforge_core::align::Registration;
 use focusforge_core::io::Rect;
-use focusforge_core::project::{self, Op, Point, Project};
+use focusforge_core::project::{self, BrushMode, Op, Point, Project, StrokeSource};
 use focusforge_core::zmap::ZMapReader;
 use focusforge_gpu::blend::Blender;
 use focusforge_gpu::device::SharedDevice;
 #[cfg(feature = "gpu-tests")]
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gui::appearance_settings::{AppearanceSettings, SourcePresentation};
-use focusforge_gui::canvas::PaneSource;
-use focusforge_gui::{AppController, DockTab, ShellEvent, ShellMode, performance_settings};
+use focusforge_gui::canvas::{FrameSource, PaneSource};
+use focusforge_gui::editor_settings;
+use focusforge_gui::function_registry::FunctionId;
+use focusforge_gui::source_previews::PreviewSource;
+use focusforge_gui::{
+    AppController, DockTab, FramePane, LabelMark, ShellEvent, ShellMode, performance_settings,
+};
 
-use common::{open_mantis64_tab, record_events, save_to_proposed, scratch_controller, settle_all};
+use common::{
+    open_mantis64_tab, record_events, save_to_proposed, scratch_controller, settle_all,
+    settle_result_previews,
+};
 
 /// True when `body` (already trimmed) is exactly one statement of the form
 /// `root.<ident>(...)` (optionally behind a leading `return `), an optional
@@ -327,10 +336,19 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("ff_menu.slint"), "key-pressed(event)")
             | (Some("ff_slider.slint"), "pointer-event(event)")
             | (Some("ff_slider.slint"), "key-pressed(event)")
+            | (Some("ff_slider.slint"), "changed pressed")
+            | (Some("analytics_overlay.slint"), "changed state")
+            | (Some("ff_slider.slint"), "focus-changed-event(reason)")
             | (Some("ff_image_row.slint"), "pointer-event(event)")
             | (Some("ff_image_row.slint"), "moved")
+            | (Some("ff_image_row.slint"), "scroll-event(event)")
             | (Some("images_panel.slint"), "clicked")
+            | (Some("images_panel.slint"), "toggled")
             | (Some("images_panel.slint"), "key-pressed(event)")
+            | (
+                Some("ff_search_palette.slint"),
+                "capture-key-pressed(event)"
+            )
             | (Some("appearance_tab.slint"), "changed menu-open")
             | (Some("appearance_tab.slint"), "previous-requested")
             | (Some("appearance_tab.slint"), "next-requested")
@@ -351,6 +369,8 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("app.slint"), "changed dialog-open")
             | (Some("app.slint"), "changed notification-center-open")
             | (Some("app.slint"), "changed calculator-open")
+            | (Some("app.slint"), "changed function-search-open")
+            | (Some("app.slint"), "changed function-flyout-open")
             | (Some("app.slint"), "changed settings-open")
             | (Some("app.slint"), "close-requested")
             | (Some("app.slint"), "key-pressed(event)")
@@ -463,7 +483,13 @@ fn open_fused_tab_on(
     if let Some(method) = method {
         controller.set_fuse_algorithm(method);
     }
-    // `Sealed`'s reference reads the raw frames, so the run applies no gains.
+    fuse_to_one_checkpoint(controller, name);
+    root
+}
+
+/// Runs one fuse over the open tab's frames with no gains, since `Sealed`'s
+/// reference reads the raw frames, and settles it into one held checkpoint.
+fn fuse_to_one_checkpoint(controller: &mut AppController, name: &str) {
     controller.set_param_value(
         "prepare",
         "equalize",
@@ -472,7 +498,6 @@ fn open_fused_tab_on(
     assert!(controller.start_fuse());
     settle_all(controller);
     assert_eq!(controller.checkpoint_count(), Some(1), "{name} must fuse");
-    root
 }
 
 #[test]
@@ -575,12 +600,7 @@ fn read_whole_zmap(path: &Path) -> Vec<u16> {
 }
 
 fn one_dab(source_id: u16) -> Op {
-    Op::BrushStroke {
-        source_id,
-        path: vec![Point { x: 20, y: 20 }],
-        radius: 4.0,
-        softness: 0.0,
-    }
+    Op::frame_stroke(source_id, vec![Point { x: 20, y: 20 }], 4.0, 0.0)
 }
 
 /// `set_mode(Editor)` refused: `false`, nothing emitted, still stacking.
@@ -636,6 +656,40 @@ fn fuse_auto_enters_editor_on_the_viewed_tab() {
         ShellMode::Editor,
         "a fuse on the viewed tab enters Editor"
     );
+}
+
+#[test]
+fn function_registry_state_agrees_with_editor_enabled() {
+    use focusforge_gui::function_registry::{Availability, FUNCTIONS};
+
+    fn assert_agrees(controller: &AppController, case: &str) {
+        let state = controller.editor_state();
+        assert_eq!(state.can_edit, controller.editor_enabled(), "{case}");
+        for f in &FUNCTIONS {
+            let expected = if state.can_edit {
+                Availability::Available
+            } else {
+                Availability::Unavailable {
+                    reason: "Needs a finished stack",
+                    remedy: "Fuse the stack to get a result image, then retouch it here.",
+                }
+            };
+            assert_eq!(f.availability(&state), expected, "{case}: {}", f.id);
+        }
+    }
+
+    let mut controller = scratch_controller("function_registry_state");
+    assert_agrees(&controller, "no active tab");
+    assert!(!controller.editor_state().can_edit);
+
+    open_mantis64_tab(&mut controller, "function_registry_unsaved", 3);
+    assert_agrees(&controller, "an opened tab with no checkpoint");
+    assert!(!controller.editor_state().can_edit);
+
+    let mut fused = scratch_controller("function_registry_fused");
+    open_fused_tab(&mut fused, "function_registry_fused_held", 2);
+    assert_agrees(&fused, "a tab with a fused result");
+    assert!(fused.editor_state().can_edit);
 }
 
 #[test]
@@ -818,6 +872,38 @@ fn edit_session_is_per_tab_and_survives_mode_switches() {
         "a save keeps the session, rebased onto the checkpoint it wrote"
     );
     assert!(controller.editor_enabled(), "a saved tab stays editable");
+}
+
+#[test]
+fn brush_preview_state_is_window_wide() {
+    let mut controller = scratch_controller("brush_preview_window_wide");
+    open_fused_tab(&mut controller, "brush_preview_a", 2);
+    assert!(controller.set_mode(ShellMode::Editor));
+    assert!(!controller.brush_preview(), "off until switched on");
+
+    // The switch's callback path.
+    controller.toggle_brush_preview();
+    assert!(controller.brush_preview());
+    assert!(controller.brush_toolbar_view().preview);
+
+    controller.set_mode(ShellMode::Stacking);
+    open_fused_tab(&mut controller, "brush_preview_b", 3);
+    controller.set_mode(ShellMode::Stacking);
+    assert!(controller.set_mode(ShellMode::Editor));
+    assert!(controller.brush_preview(), "a newly opened tab shares it");
+
+    controller.select_project(0);
+    assert!(controller.brush_preview(), "switching tabs keeps it");
+
+    // The key's path flips the same state.
+    controller.key(true, "p", focusforge_gui::input_map::Modifiers::NONE);
+    assert!(!controller.brush_preview());
+    controller.select_project(1);
+    assert!(!controller.brush_preview(), "the other tab sees the flip");
+    controller.toggle_brush_preview();
+    controller.select_project(0);
+    assert!(controller.brush_preview());
+    assert!(controller.brush_toolbar_view().preview);
 }
 
 #[test]
@@ -1672,6 +1758,146 @@ fn editor_requires_a_real_unequal_composite_hit_before_painting() {
     ));
 }
 
+/// The Input map scrollbar thumb's `(top, height)` for a scroll offset, the
+/// same formula `FFScrollbar` draws with.
+fn input_map_thumb(offset: f32, content_height: f32, viewport_height: f32) -> (f32, f32) {
+    (
+        offset * viewport_height / content_height,
+        (viewport_height * viewport_height / content_height).max(16.0),
+    )
+}
+
+fn assert_offset(actual: Option<f32>, expected: f32, what: &str) {
+    let actual = actual.unwrap_or_else(|| panic!("{what}: expected an offset, got None"));
+    assert!(
+        (actual - expected).abs() < 1e-3,
+        "{what}: offset {actual}, expected {expected}"
+    );
+}
+
+/// A press on the Input map thumb grabs it where it is drawn (no jump), and
+/// the drag that follows moves the table by the dragged distance scaled by
+/// content over viewport height; a release ends the drag.
+#[test]
+fn input_map_scrollbar_drag_tracks_the_thumb() {
+    for (content_height, viewport_height, start) in [(930.0, 460.0, 0.0), (2000.0, 300.0, 500.0)] {
+        let mut controller = AppController::new();
+        let (top, height) = input_map_thumb(start, content_height, viewport_height);
+        let press = top + height / 2.0;
+        assert_eq!(
+            controller.input_map_scrollbar_pointer(
+                PointerKind::Down,
+                press,
+                -start,
+                content_height,
+                viewport_height
+            ),
+            None,
+            "{content_height}/{viewport_height}: a thumb press must not jump"
+        );
+        assert_offset(
+            controller.input_map_scrollbar_dragged(press + 40.0, content_height, viewport_height),
+            start + 40.0 * content_height / viewport_height,
+            "drag",
+        );
+        assert_eq!(
+            controller.input_map_scrollbar_pointer(
+                PointerKind::Up,
+                press + 40.0,
+                -start,
+                content_height,
+                viewport_height
+            ),
+            None
+        );
+        assert_eq!(
+            controller.input_map_scrollbar_dragged(press + 80.0, content_height, viewport_height),
+            None,
+            "a drag after the release must not scroll"
+        );
+    }
+}
+
+/// A press on the bare track centres the thumb on the press and grabs its
+/// centre, so the drag that follows moves it from there.
+#[test]
+fn input_map_scrollbar_track_press_jumps() {
+    let (content_height, viewport_height) = (930.0, 460.0);
+    let max = content_height - viewport_height;
+    for (start, press) in [(0.0, 300.0), (max, 150.0)] {
+        let mut controller = AppController::new();
+        let (_, height) = input_map_thumb(start, content_height, viewport_height);
+        let expected = (press - height / 2.0) * content_height / viewport_height;
+        assert_offset(
+            controller.input_map_scrollbar_pointer(
+                PointerKind::Down,
+                press,
+                -start,
+                content_height,
+                viewport_height,
+            ),
+            expected,
+            "track press",
+        );
+        assert_offset(
+            controller.input_map_scrollbar_dragged(press + 10.0, content_height, viewport_height),
+            expected + 10.0 * content_height / viewport_height,
+            "drag after the track press",
+        );
+    }
+}
+
+/// A drag past either end of the track clamps the offset to the table's
+/// range, and a table that fits the tab neither jumps nor grabs.
+#[test]
+fn input_map_scrollbar_drag_clamps() {
+    let (content_height, viewport_height) = (930.0, 460.0);
+    let mut controller = AppController::new();
+    let (_, height) = input_map_thumb(0.0, content_height, viewport_height);
+    controller.input_map_scrollbar_pointer(
+        PointerKind::Down,
+        height / 2.0,
+        0.0,
+        content_height,
+        viewport_height,
+    );
+    assert_offset(
+        controller.input_map_scrollbar_dragged(-500.0, content_height, viewport_height),
+        0.0,
+        "above the track",
+    );
+    assert_offset(
+        controller.input_map_scrollbar_dragged(5000.0, content_height, viewport_height),
+        content_height - viewport_height,
+        "below the track",
+    );
+
+    for fitting in [viewport_height, 300.0] {
+        let mut controller = AppController::new();
+        assert_eq!(
+            controller.input_map_scrollbar_pointer(
+                PointerKind::Down,
+                10.0,
+                0.0,
+                fitting,
+                viewport_height
+            ),
+            None,
+            "content {fitting}: a press must not scroll"
+        );
+        assert_eq!(
+            controller.input_map_scrollbar_dragged(200.0, fitting, viewport_height),
+            None,
+            "content {fitting}: a drag must not scroll"
+        );
+        assert_eq!(
+            controller.input_map_scrollbar_dragged(200.0, content_height, viewport_height),
+            None,
+            "content {fitting}: the press must leave no grab"
+        );
+    }
+}
+
 /// A press on the drawn `Checkpoints` scrollbar thumb grabs it at the press
 /// offset instead of jumping the list: the thumb math reads the content
 /// height `checkpoints_panel()` builds, the same number the list draws
@@ -1730,12 +1956,7 @@ fn pressing_the_checkpoints_scrollbar_thumb_grabs_it_without_jumping() {
     )
     .unwrap();
     for i in 1..10i64 {
-        let op = Op::BrushStroke {
-            source_id: 0,
-            path: vec![Point { x: 1, y: 1 }],
-            radius: 0.5,
-            softness: 0.0,
-        };
+        let op = Op::frame_stroke(0, vec![Point { x: 1, y: 1 }], 0.5, 0.0);
         append_ops_at(&project_path, vec![op], None, noon + i * 60)
             .unwrap_or_else(|err| panic!("checkpoint {i} must append: {err}"));
     }
@@ -2454,7 +2675,11 @@ fn run_write(
 ) -> DiagnosticsStatus {
     let before = events.lock().unwrap().len();
     controller.start_bundle_write().join().unwrap();
-    let got = events.lock().unwrap()[before..].to_vec();
+    let got: Vec<ShellEvent> = events.lock().unwrap()[before..]
+        .iter()
+        .filter(|event| matches!(event, ShellEvent::DiagnosticsWriteFinished(_)))
+        .cloned()
+        .collect();
     let [ShellEvent::DiagnosticsWriteFinished(status)] = got.as_slice() else {
         panic!("expected exactly one DiagnosticsWriteFinished event, got {got:?}");
     };
@@ -2717,7 +2942,7 @@ fn diagnostics_bundle_destination() {
     let mut controller = AppController::new();
     let events = install_recording_sink(&mut controller);
     controller.set_diagnostics_dirs(Some(data_dir.clone()));
-    controller.set_destination(existing.to_str().unwrap());
+    settle_destination(&mut controller, &events, existing.to_str().unwrap());
     assert_eq!(
         controller.diagnostics_status(),
         DiagnosticsStatus::ExistingFile,
@@ -2746,6 +2971,121 @@ fn diagnostics_bundle_destination() {
     assert!(
         !unwritable.with_file_name("bundle.zip.partial").exists(),
         "no .partial must be left behind"
+    );
+}
+
+/// The destination check's answers recorded by `events`, as
+/// `(generation, exists)`.
+fn destination_answers(events: &Arc<Mutex<Vec<ShellEvent>>>) -> Vec<(u64, bool)> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            ShellEvent::DiagnosticsDestinationChecked { generation, exists } => {
+                Some((*generation, *exists))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sets the destination and applies its existence check's answer, as the
+/// event loop does once the sink delivers it.
+fn settle_destination(
+    controller: &mut AppController,
+    events: &Arc<Mutex<Vec<ShellEvent>>>,
+    text: &str,
+) {
+    controller.set_destination(text).join().unwrap();
+    for (generation, exists) in destination_answers(events) {
+        controller.finish_destination_check(generation, exists);
+    }
+}
+
+/// Typing a destination stats no path on the calling thread: the status
+/// stays `Idle` until a check on another thread answers through the sink,
+/// an answer for an earlier text is dropped, and a write started before the
+/// answer lands is refused instead of overwriting the existing file.
+#[test]
+fn diagnostics_destination_check_runs_off_the_ui_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let existing = root.path().join("existing.zip");
+    fs::write(&existing, b"placeholder").unwrap();
+    let missing = root.path().join("missing.zip");
+    let typing_thread = std::thread::current().id();
+
+    for (earlier, current, settled) in [
+        (&existing, &missing, DiagnosticsStatus::Idle),
+        (&missing, &existing, DiagnosticsStatus::ExistingFile),
+    ] {
+        let mut controller = AppController::new();
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let sink_answers = answers.clone();
+        controller.set_sink(Arc::new(move |event| {
+            if let ShellEvent::DiagnosticsDestinationChecked { generation, exists } = event {
+                let thread = std::thread::current().id();
+                sink_answers
+                    .lock()
+                    .unwrap()
+                    .push((generation, exists, thread));
+            }
+        }));
+        let first = controller.set_destination(earlier.to_str().unwrap());
+        let second = controller.set_destination(current.to_str().unwrap());
+        let name = current.display();
+        assert_eq!(
+            controller.diagnostics_status(),
+            DiagnosticsStatus::Idle,
+            "{name}: no path is stat'ed on the typing thread"
+        );
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let mut answers = answers.lock().unwrap().clone();
+        assert_eq!(answers.len(), 2, "{name}: one answer per destination");
+        assert!(
+            answers
+                .iter()
+                .all(|(_, _, thread)| *thread != typing_thread),
+            "{name}: the checks answer from another thread"
+        );
+        // The current answer first, the earlier one last, where applying it
+        // would flip the status.
+        answers.sort_by_key(|(generation, _, _)| std::cmp::Reverse(*generation));
+        for (generation, exists, _) in answers {
+            controller.finish_destination_check(generation, exists);
+        }
+        assert_eq!(
+            controller.diagnostics_status(),
+            settled,
+            "{name}: the status settles on the current destination's answer"
+        );
+    }
+
+    let mut controller = AppController::new();
+    let events = install_recording_sink(&mut controller);
+    controller
+        .set_destination(existing.to_str().unwrap())
+        .join()
+        .unwrap();
+    assert_eq!(
+        run_write(&mut controller, &events),
+        DiagnosticsStatus::Failed,
+        "a write started before the answer lands is refused"
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        b"placeholder",
+        "the existing file is kept"
+    );
+    for (generation, exists) in destination_answers(&events) {
+        controller.finish_destination_check(generation, exists);
+    }
+    assert_eq!(
+        controller.diagnostics_status(),
+        DiagnosticsStatus::Failed,
+        "an answer landing after the write started changes nothing"
     );
 }
 
@@ -2915,8 +3255,9 @@ fn diagnostics_rescan_on_minidump_choice() {
     let data_dir = seed_diagnostics_dir(root.path());
 
     let mut controller = AppController::new();
-    let events = install_recording_sink(&mut controller);
     controller.set_diagnostics_dirs(Some(data_dir.clone()));
+    // Installed second, so the destination check spawned above never reports here.
+    let events = install_recording_sink(&mut controller);
     run_scan(&mut controller, &events);
     assert!(
         !controller.diagnostics_view().entries.is_empty(),
@@ -3007,7 +3348,14 @@ fn diagnostics_scan_outlives_its_controller() {
     handle
         .join()
         .expect("the scan thread must not panic once its controller is gone");
-    let got = events.lock().unwrap().clone();
+    // `set_diagnostics_dirs` also checks its default destination.
+    let got: Vec<ShellEvent> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| !matches!(event, ShellEvent::DiagnosticsDestinationChecked { .. }))
+        .cloned()
+        .collect();
     assert!(
         got.len() <= 1,
         "the sink must hold at most the one scan event, never a second, got {got:?}"
@@ -3826,7 +4174,6 @@ use focusforge_core::io::{TiffSpec, TiffStack, TiffWriter};
 use focusforge_core::retouch::blend;
 use focusforge_core::retouch::footprint;
 use focusforge_core::zmap::{NO_SOURCE, ZMapInfo, ZMapWriter};
-use focusforge_gui::brush::LiveStroke;
 use focusforge_gui::canvas::overlay_edited;
 use focusforge_gui::input_map::{Button, Modifiers, PointerKind};
 use focusforge_gui::viewport::{PaneDraw, PaneRect};
@@ -4002,6 +4349,8 @@ fn read_plane(path: &Path, rect: Rect) -> Vec<u16> {
 /// registration a stroke's own region render reads each raw frame through.
 struct Sealed {
     map: Rect,
+    /// The raw frames' width, the stride of `frames`.
+    frame_width: u32,
     indices: Vec<u16>,
     composite: Vec<u16>,
     frames: Vec<Vec<u16>>,
@@ -4027,18 +4376,21 @@ impl Sealed {
         registration: job::Registration,
     ) -> Self {
         let map = map_rect(controller);
+        let stack = TiffStack::open(root).expect("the tab root holds the frames");
+        let (frame_width, frame_height) = stack.dimensions();
         let frame = Rect {
             x: 0,
             y: 0,
-            width: FRAME,
-            height: FRAME,
+            width: frame_width,
+            height: frame_height,
         };
         let (composite, zmap) = controller.materialize_active_tab_planes().unwrap();
         Sealed {
             map,
+            frame_width,
             indices: read_whole_zmap(&zmap),
             composite: read_plane(&composite, map),
-            frames: (0..3)
+            frames: (0..stack.len())
                 .map(|i| read_plane(&root.join(format!("{i:02}.tif")), frame))
                 .collect(),
             registration,
@@ -4050,7 +4402,7 @@ impl Sealed {
     fn displayed(&self, controller: &AppController) -> Vec<u16> {
         let view = controller.edited_view().unwrap();
         let mut samples = self.composite.clone();
-        overlay_edited(&mut samples, self.map, NonZeroU32::MIN, 3, view.tiles);
+        overlay_edited(&mut samples, self.map, NonZeroU32::MIN, 3, view.tiles, None);
         samples
     }
 
@@ -4069,7 +4421,7 @@ impl Sealed {
                 .transform(frame)
                 .map_point(rx, ry)
                 .expect("dummy-align's integer shifts never cross the horizon");
-            let f = ((fy.round() as u32 * FRAME + fx.round() as u32) * 3) as usize;
+            let f = ((fy.round() as u32 * self.frame_width + fx.round() as u32) * 3) as usize;
             out[i * 3..i * 3 + 3].copy_from_slice(&self.frames[frame][f..f + 3]);
         }
         out
@@ -4077,10 +4429,8 @@ impl Sealed {
 
     /// `op` blended over `out`, a whole-map composite, from its frame.
     fn blend_over(&self, out: &mut [u16], op: &Op, info: ZMapInfo) {
-        let Op::BrushStroke { source_id, .. } = op else {
-            panic!("only brush strokes are blended");
-        };
-        let src = self.frame_view(usize::from(*source_id));
+        let frame = blend::source_frame(op).expect("only frame strokes are blended");
+        let src = self.frame_view(usize::from(frame));
         blend::apply(op, info, self.map, out, self.map, &src, 3).unwrap();
     }
 
@@ -4110,16 +4460,20 @@ fn displayed_whole(controller: &mut AppController) -> Vec<u16> {
     let (composite, _) = controller.materialize_active_tab_planes().unwrap();
     let mut samples = read_plane(&composite, map);
     let view = controller.edited_view().unwrap();
-    overlay_edited(&mut samples, map, NonZeroU32::MIN, 3, view.tiles);
+    overlay_edited(&mut samples, map, NonZeroU32::MIN, 3, view.tiles, None);
     samples
 }
 
 /// The head checkpoint of the saved project at `path`, rendered whole by the
 /// one function every export and view goes through.
 fn saved_render(path: &Path) -> Vec<u16> {
+    saved_render_at(path, &saved(path).checkpoint().id.clone())
+}
+
+/// Checkpoint `id` of the saved project at `path`, rendered whole.
+fn saved_render_at(path: &Path, id: &str) -> Vec<u16> {
     let mut project = saved(path);
-    let id = project.checkpoint().id.clone();
-    let image = project::CheckpointImage::prepare(&project, &id).expect("the checkpoint prepares");
+    let image = project::CheckpointImage::prepare(&project, id).expect("the checkpoint prepares");
     let full = image.full();
     let mut out = vec![0u16; (full.width * full.height * 3) as usize];
     image
@@ -4164,32 +4518,6 @@ fn rounded(points: &[(f32, f32)]) -> Vec<Point> {
     out
 }
 
-/// `corners` joined by straight runs, as `events` motion events spread
-/// evenly over the whole length; every corner is delivered exactly.
-fn polyline(corners: &[(f32, f32)], events: usize) -> Vec<(f32, f32)> {
-    let lengths: Vec<f32> = corners
-        .windows(2)
-        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
-        .collect();
-    let total: f32 = lengths.iter().sum();
-    let mut out = vec![corners[0]];
-    for (w, len) in corners.windows(2).zip(&lengths) {
-        let n = ((len / total) * events as f32).round().max(1.0) as usize;
-        for k in 1..=n {
-            let t = k as f32 / n as f32;
-            out.push(if k == n {
-                w[1]
-            } else {
-                (
-                    w[0].0 + (w[1].0 - w[0].0) * t,
-                    w[0].1 + (w[1].1 - w[0].1) * t,
-                )
-            });
-        }
-    }
-    out
-}
-
 #[test]
 fn drag_produces_one_brush_stroke() {
     let (mut c, _) = open_editor("brush_one_stroke");
@@ -4204,24 +4532,19 @@ fn drag_produces_one_brush_stroke() {
     drag(&mut c, &line);
     assert_eq!(
         ops(&c),
-        vec![Op::BrushStroke {
-            source_id: 2,
-            path: vec![Point { x: 10, y: 10 }, Point { x: 40, y: 30 }],
-            radius,
-            softness: 0.25,
-        }],
-        "one op, its straight path resampled down to its two ends"
+        vec![Op::frame_stroke(2, rounded(&line), radius, 0.25)],
+        "one op, its path the rounded trace, one point per event"
     );
 
     drag(&mut c, &[(20.0, 21.0)]);
     assert_eq!(
         ops(&c).last(),
-        Some(&Op::BrushStroke {
-            source_id: 2,
-            path: vec![Point { x: 20, y: 21 }],
+        Some(&Op::frame_stroke(
+            2,
+            vec![Point { x: 20, y: 21 }],
             radius,
-            softness: 0.25,
-        }),
+            0.25
+        )),
         "a press-release with no motion is a one-point op"
     );
     assert_eq!(ops(&c).len(), 2);
@@ -4233,71 +4556,15 @@ fn drag_produces_one_brush_stroke() {
     common::settle_region_renders(&mut c);
     assert_eq!(ops(&c).len(), 3, "a drag starting on the left pane");
     assert!(
-        matches!(ops(&c).last(), Some(Op::BrushStroke { source_id: 2, .. })),
+        matches!(
+            ops(&c).last(),
+            Some(Op::BrushStroke {
+                source: StrokeSource::Frame(2),
+                ..
+            })
+        ),
         "it paints the selected source"
     );
-    common::settle_region_renders(&mut c);
-    let before = displayed_whole(&mut c);
-
-    // In the band above the image, with a 1 px brush.
-    set_size(&mut c, 1.0);
-    press(&mut c, (RIGHT.x + 100.0, 8.0));
-    c.pointer_moved(RIGHT.x + 140.0, 20.0);
-    c.flush_live_stroke();
-    release(&mut c, (RIGHT.x + 140.0, 20.0));
-    common::settle_region_renders(&mut c);
-    assert_eq!(ops(&c).len(), 3, "a stroke wholly off the image");
-    assert_eq!(displayed_whole(&mut c), before);
-}
-
-#[test]
-fn path_is_resampled_not_event_rate_dependent() {
-    let (mut c, _) = open_editor("brush_event_rate");
-    let corners = [(8.25, 9.0), (40.75, 12.5), (22.5, 50.25), (55.0, 44.75)];
-    for size in [6.0f32, 13.0] {
-        set_size(&mut c, size);
-        drag(&mut c, &polyline(&corners, 40));
-        drag(&mut c, &polyline(&corners, 4000));
-        let ops = ops(&c);
-        let [.., coarse, fine] = ops.as_slice() else {
-            panic!("two strokes");
-        };
-        assert_eq!(coarse, fine, "size {size}: 40 and 4000 events");
-        let Op::BrushStroke { path, .. } = fine else {
-            panic!("a brush stroke");
-        };
-        assert!(path.len() < 40, "size {size}: {path:?}");
-        assert_eq!(path.first(), Some(&Point { x: 8, y: 9 }));
-        assert_eq!(path.last(), Some(&Point { x: 55, y: 45 }));
-    }
-}
-
-#[test]
-fn resampled_path_is_bounded_by_length() {
-    let (mut c, _) = open_editor("brush_bounded");
-    set_size(&mut c, 8.0);
-    let radius = c.brush_toolbar_view().size / 2.0;
-    let wobble: Vec<(f32, f32)> = (0..=4000)
-        .map(|i| {
-            let x = 5.0 + 53.0 * i as f32 / 4000.0;
-            (x, 32.0 + 10.0 * (x / 6.0).sin() + 0.3 * (x * 7.0).sin())
-        })
-        .collect();
-    let length: f32 = wobble
-        .windows(2)
-        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
-        .sum();
-    drag(&mut c, &wobble);
-    let Some(Op::BrushStroke { path, .. }) = ops(&c).pop() else {
-        panic!("one stroke");
-    };
-    let bound = length / (radius / 4.0) + 2.0;
-    assert!(
-        path.len() as f32 <= bound,
-        "{} points over a {length} px trace",
-        path.len()
-    );
-    assert!(path.len() < 100, "{} points", path.len());
 }
 
 /// Opens the first two mantis-64 frames cropped to `width` x `height` as a
@@ -4397,12 +4664,12 @@ fn brush_controls_convert_to_storage_units() {
         drag(&mut c, &[press_at]);
         assert_eq!(
             ops(&c).last(),
-            Some(&Op::BrushStroke {
-                source_id: c.brush_source().unwrap(),
-                path: vec![Point { x: 17, y: 42 }],
-                radius: view.size / 2.0,
-                softness: view.soft / 100.0,
-            }),
+            Some(&Op::frame_stroke(
+                c.brush_source().unwrap(),
+                vec![Point { x: 17, y: 42 }],
+                view.size / 2.0,
+                view.soft / 100.0
+            )),
             "pressed at {press_at:?}"
         );
     }
@@ -4411,7 +4678,12 @@ fn brush_controls_convert_to_storage_units() {
     c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
     assert_eq!(c.brush_source(), Some(1), "Ctrl + Wheel steps the source");
     c.wheel(0.0, 120.0, 0.0, 0.0, CTRL);
-    assert_eq!(c.brush_source(), Some(0), "clamped to the frame list");
+    assert_eq!(
+        c.source_checkpoint().as_deref(),
+        Some("held:0"),
+        "two rows up from frame 1 passes frame 0 and lands on the Results row"
+    );
+    assert_eq!(c.brush_source(), Some(1), "the frame selection is kept");
 
     let mut narrow = scratch_controller("brush_units_narrow");
     open_cropped_tab(&mut narrow, "brush_units_narrow", 40, 24);
@@ -4439,14 +4711,14 @@ fn plain_wheel_over_the_images_list_steps_the_source_frame_in_both_modes() {
     let mut stacking = scratch_controller("images_wheel_stacking");
     open_mantis64_tab(&mut stacking, "images_wheel_stacking", 3);
     stacking.select_frame(2);
-    stacking.images_list_wheel(60.0);
+    assert!(stacking.images_list_wheel(2, 60.0));
     assert_eq!(
         stacking.frame_pane_label(),
         "01.tif",
         "plain wheel over the list steps the source in stacking mode, matching \
          Ctrl + Wheel's own direction"
     );
-    stacking.images_list_wheel(120.0);
+    assert!(stacking.images_list_wheel(1, 120.0));
     assert_eq!(
         stacking.frame_pane_label(),
         "00.tif",
@@ -4455,11 +4727,236 @@ fn plain_wheel_over_the_images_list_steps_the_source_frame_in_both_modes() {
 
     let (mut editor, _) = open_editor("images_wheel_editor");
     editor.select_frame(2);
-    editor.images_list_wheel(60.0);
+    let row = frame_row(&editor, 2);
+    assert!(editor.images_list_wheel(row, 60.0));
     assert_eq!(
         editor.frame_pane_label(),
         "01.tif",
         "the same wheel steps the source in editor mode too, with no Ctrl needed"
+    );
+}
+
+#[test]
+fn list_stepping_crosses_between_frames_and_the_results_group() {
+    let (mut c, _) = open_editor("list_step_cross");
+    let edited = common::panel_selected(&c);
+    let events = record_events(&mut c);
+    let ckpt = [(RowKind::Checkpoint, Some("held:0".to_string()), None)];
+
+    c.select_frame(0);
+    c.select_adjacent_image_row(-1);
+    assert_eq!(c.source_checkpoint().as_deref(), Some("held:0"));
+    assert_eq!(
+        selected_rows(&c),
+        ckpt,
+        "up from frame 0 lands on the Results row"
+    );
+    assert!(
+        ops(&c).is_empty(),
+        "choosing the source records no frame stroke"
+    );
+    assert_eq!(common::panel_selected(&c), edited, "no restore");
+    assert!(!checkpoints_changed(&events));
+
+    c.select_adjacent_image_row(-1);
+    assert_eq!(selected_rows(&c), ckpt, "the first row up is a no-op");
+
+    c.select_adjacent_image_row(1);
+    assert_eq!(c.source_checkpoint(), None);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+
+    c.select_frame(2);
+    c.select_adjacent_image_row(1);
+    assert_eq!(
+        selected_rows(&c),
+        [(RowKind::Frame, None, Some(2))],
+        "last row down"
+    );
+
+    // A checkpoint source steps from its own row, not from the selected frame.
+    c.select_image_row(checkpoint_row(&c, "held:0"));
+    c.select_adjacent_image_row(1);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+}
+
+#[test]
+fn list_stepping_reaches_every_held_row_and_skips_headings() {
+    let mut c = common::controller_with_frames("list_step_held", 3);
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    common::retouch(&mut c, &[20]);
+    let keys: Vec<String> = c
+        .images_panel()
+        .rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Checkpoint)
+        .map(|row| row.key.clone().unwrap())
+        .collect();
+    assert!(keys.contains(&"held:0".to_string()) && keys.contains(&"held:1".to_string()));
+
+    c.select_frame(0);
+    for key in keys.iter().rev() {
+        c.select_adjacent_image_row(-1);
+        assert_eq!(c.source_checkpoint().as_ref(), Some(key));
+    }
+    c.select_adjacent_image_row(-1);
+    assert_eq!(
+        c.source_checkpoint().as_ref(),
+        keys.first(),
+        "Results heading is no stop"
+    );
+    for key in keys.iter().skip(1) {
+        c.select_adjacent_image_row(1);
+        assert_eq!(c.source_checkpoint().as_ref(), Some(key));
+    }
+    c.select_adjacent_image_row(1);
+    assert_eq!(
+        selected_rows(&c),
+        [(RowKind::Frame, None, Some(0))],
+        "Frames heading is no stop"
+    );
+}
+
+#[test]
+fn collapsed_results_gives_no_checkpoint_stop() {
+    let (mut c, _) = open_editor("list_step_collapsed");
+    c.select_frame(0);
+    c.select_image_row(0);
+    assert!(c.images_panel().rows[0].collapsed);
+    c.select_adjacent_image_row(-1);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+    assert_eq!(c.source_checkpoint(), None);
+    let first = frame_row(&c, 0);
+    assert!(
+        !c.images_list_wheel(first, 60.0),
+        "no row above: the list scrolls"
+    );
+
+    // A checkpoint source hidden by the fold steps from the selected frame.
+    c.select_image_row(0);
+    c.select_frame(1);
+    c.select_image_row(checkpoint_row(&c, "held:0"));
+    c.select_image_row(0);
+    assert!(c.images_panel().rows[0].collapsed);
+    c.select_adjacent_image_row(1);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(2))]);
+    assert_eq!(c.source_checkpoint(), None);
+}
+
+#[test]
+fn plain_wheel_steps_the_one_list_and_defers_to_scrolling_at_its_ends() {
+    let (mut c, _) = open_editor("list_wheel_groups");
+    let events = record_events(&mut c);
+    let ckpt = [(RowKind::Checkpoint, Some("held:0".to_string()), None)];
+    c.select_frame(0);
+    let first_frame = frame_row(&c, 0);
+    assert!(c.images_list_wheel(first_frame, 60.0));
+    assert_eq!(selected_rows(&c), ckpt, "wheel up from frame 0");
+    assert!(ops(&c).is_empty());
+    assert!(!checkpoints_changed(&events));
+
+    let at = checkpoint_row(&c, "held:0");
+    assert!(
+        !c.images_list_wheel(at, 60.0),
+        "first row up scrolls the list"
+    );
+    assert_eq!(selected_rows(&c), ckpt);
+    assert!(
+        c.images_list_wheel(at, -30.0),
+        "a sub-detent tick is consumed"
+    );
+    assert_eq!(selected_rows(&c), ckpt, "without stepping");
+    assert!(c.images_list_wheel(at, -30.0));
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+
+    let rows = c.images_panel().rows;
+    let frames_heading = rows
+        .iter()
+        .position(|row| row.kind == RowKind::FramesHeading)
+        .unwrap();
+    for over in [0, frames_heading, rows.len()] {
+        assert!(
+            !c.images_list_wheel(over, 60.0),
+            "row {over} scrolls natively"
+        );
+        assert!(
+            !c.images_list_wheel(over, -60.0),
+            "row {over} scrolls natively"
+        );
+    }
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+
+    c.select_frame(2);
+    let last = frame_row(&c, 2);
+    assert!(
+        !c.images_list_wheel(last, -60.0),
+        "last row down scrolls the list"
+    );
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(2))]);
+
+    // A checkpoint source steps from its own row.
+    c.select_image_row(at);
+    assert!(c.images_list_wheel(at, -60.0));
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+    assert_eq!(c.source_checkpoint(), None);
+}
+
+#[test]
+fn plain_wheel_skips_unresolved_frames_in_stacking() {
+    let mut c = scratch_controller("list_wheel_unresolved");
+    let root = open_mantis64_tab(&mut c, "list_wheel_unresolved", 3);
+    fs::remove_file(root.join("01.tif")).unwrap();
+    assert!(!c.start_fuse(), "the missing source is refused");
+    assert!(c.images_panel().rows[1].unresolved);
+    assert!(
+        c.images_panel()
+            .rows
+            .iter()
+            .all(|row| row.kind == RowKind::Frame)
+    );
+
+    c.select_frame(2);
+    assert!(c.images_list_wheel(2, 60.0));
+    assert_eq!(
+        c.frame_pane_label(),
+        "00.tif",
+        "the unresolved frame is no stop"
+    );
+    assert!(!c.images_list_wheel(0, 60.0), "first row up");
+    c.select_frame(2);
+    assert!(!c.images_list_wheel(2, -60.0), "last row down");
+}
+
+#[test]
+fn ctrl_wheel_over_the_canvas_steps_the_one_list() {
+    let (mut c, _) = open_editor("ctrl_wheel_list");
+    let events = record_events(&mut c);
+    let ckpt = [(RowKind::Checkpoint, Some("held:0".to_string()), None)];
+
+    c.select_frame(0);
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    assert_eq!(
+        selected_rows(&c),
+        ckpt,
+        "up from frame 0 lands on the Results row"
+    );
+    assert!(ops(&c).is_empty());
+    assert!(!checkpoints_changed(&events));
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    assert_eq!(selected_rows(&c), ckpt, "first row: no-op");
+
+    c.wheel(0.0, -30.0, 0.0, 0.0, CTRL);
+    assert_eq!(selected_rows(&c), ckpt, "a sub-detent tick does not step");
+    c.wheel(0.0, -30.0, 0.0, 0.0, CTRL);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(0))]);
+    assert_eq!(c.source_checkpoint(), None);
+
+    c.select_frame(2);
+    c.wheel(0.0, -60.0, 0.0, 0.0, CTRL);
+    assert_eq!(
+        selected_rows(&c),
+        [(RowKind::Frame, None, Some(2))],
+        "last row: no-op"
     );
 }
 
@@ -4534,7 +5031,18 @@ fn tab_switches_and_active_closes_reanchor_image_preview_windows() {
 // ---------------------------------------------------------------------
 
 use focusforge_gui::canvas::OverlayDraw;
-use focusforge_gui::images::FrameSort;
+use focusforge_gui::images::{FrameSort, ImageRow, RowKind};
+
+/// The frame rows of the editor list, in frame order: the Results and Frames
+/// headings and the checkpoint rows between them are left out.
+fn frame_rows(controller: &AppController) -> Vec<ImageRow> {
+    controller
+        .images_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.kind == RowKind::Frame)
+        .collect()
+}
 
 #[test]
 fn legend_rows_carry_the_z_map_palette() {
@@ -4545,9 +5053,10 @@ fn legend_rows_carry_the_z_map_palette() {
     c.toggle_frame_excluded(1);
     assert!(c.set_mode(ShellMode::Editor));
 
-    let panel = c.images_panel();
+    let rows = frame_rows(&c);
+    assert_eq!(rows.len(), 3);
     let table = focusforge_core::zmap::overlay_table(3, None);
-    for (i, row) in panel.rows.iter().enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         assert_eq!(
             row.chip, table[i],
             "row {i}'s colour must come from the Z-Map palette"
@@ -4560,7 +5069,7 @@ fn legend_rows_carry_the_z_map_palette() {
         assert_eq!(row.trailing_text, (i + 1).to_string());
     }
     assert!(
-        !panel.rows[1].excluded,
+        !rows[1].excluded,
         "an exclusion made after the fuse changes no Z-Map source"
     );
 }
@@ -4594,6 +5103,8 @@ fn legend_header_states() {
         None,
         true,
         &std::collections::HashMap::new(),
+        focusforge_gui::images::ROW_HEIGHT,
+        None,
     );
     assert_eq!(one.header_text, "1 frame");
 }
@@ -4604,8 +5115,11 @@ fn legend_lists_only_frames_and_rejects_a_position_past_them() {
     open_fused_tab(&mut c, "legend_no_source", 3);
     c.set_mode(ShellMode::Stacking);
     assert!(c.set_mode(ShellMode::Editor));
-    let panel = c.images_panel();
-    assert_eq!(panel.rows.len(), 3, "the legend holds one row per frame");
+    assert_eq!(
+        frame_rows(&c).len(),
+        3,
+        "the legend holds one row per frame"
+    );
 
     let before = c.brush_source();
     c.select_frame(3);
@@ -4623,20 +5137,16 @@ fn legend_current_source_row_follows_all_inputs() {
     let (mut c, _) = open_editor("legend_wash");
     let selected_row = |c: &AppController| {
         let panel = c.images_panel();
-        let selected: Vec<usize> = panel
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.selected)
-            .map(|(i, _)| i)
-            .collect();
+        let selected: Vec<_> = panel.rows.iter().filter(|row| row.selected).collect();
         assert_eq!(selected.len(), 1, "exactly one row carries the wash");
+        assert_eq!(selected[0].kind, RowKind::Frame);
+        let frame = selected[0].frame.expect("a frame row names its frame");
         assert_eq!(
-            Some(selected[0] as u16),
+            Some(frame as u16),
             c.brush_source(),
             "the washed row is always the brush source"
         );
-        selected[0]
+        frame
     };
 
     c.select_frame(2);
@@ -4720,7 +5230,11 @@ fn overlay_for(sources: u32, opacity: f32) -> OverlayDraw {
     OverlayDraw {
         table: focusforge_core::zmap::overlay_table(sources, None),
         ops: Arc::from([]),
+        checkpoint_colors: Arc::default(),
         alpha: focusforge_core::display::alpha_from_opacity(opacity),
+        origin: None,
+        checkpoint_sources: Default::default(),
+        ops_key: Default::default(),
     }
 }
 
@@ -4798,7 +5312,7 @@ fn overlay_counts_fused_sources_not_frames() {
         .expect("the add must not refuse");
     assert!(c.pending_frame_change().is_some(), "a checkpoint exists");
     assert!(c.confirm_frame_change());
-    assert_eq!(c.images_panel().rows.len(), 3, "the frame was added");
+    assert_eq!(common::frame_rows(&c).len(), 3, "the frame was added");
     assert_eq!(
         c.overlay_draw(),
         Some(overlay_for(2, 0.65)),
@@ -4839,7 +5353,11 @@ fn overlay_controls_match_the_render_parameters() {
         Some(OverlayDraw {
             table: focusforge_core::zmap::overlay_table(3, None),
             ops: Arc::from([]),
+            checkpoint_colors: Arc::default(),
             alpha: focusforge_core::display::alpha_from_opacity(0.3),
+            origin: None,
+            checkpoint_sources: Default::default(),
+            ops_key: Default::default(),
         }),
         "matches display::overlay_cpu's own blend, with no solo source"
     );
@@ -4863,7 +5381,10 @@ fn cursor_geometry_follows_radius_softness_and_zoom() {
         let view = c.brush_cursor_view().unwrap();
         let ring = radius * scale;
         let core = radius * 0.75 * scale;
-        assert_eq!(view.extent, 2.0 * ring + 2.0);
+        assert_eq!(
+            view.extent,
+            2.0 * (ring + 1.0).max(FRAC_1_SQRT_2 * ring + 18.0)
+        );
         assert!(
             view.ring_commands
                 .contains(&format!("A {ring:.2} {ring:.2}")),
@@ -4910,6 +5431,128 @@ fn cursor_geometry_follows_radius_softness_and_zoom() {
     assert_eq!(moved.ring_commands, here.ring_commands);
     assert_eq!(moved.core_commands, here.core_commands);
     assert_ne!(moved.composite_position, here.composite_position);
+}
+
+/// The tag each `BrushMode` shows on the cursor.
+const MODE_TAGS: [(BrushMode, &str); 4] = [
+    (BrushMode::Normal, "N"),
+    (BrushMode::Lighten, "L"),
+    (BrushMode::Darken, "D"),
+    (BrushMode::Detail, "T"),
+];
+
+fn cursor_tag(c: &AppController) -> &'static str {
+    c.brush_cursor_view().unwrap().mode_tag
+}
+
+#[test]
+fn brush_cursor_view_carries_the_mode_tag() {
+    use focusforge_gui::input_map::{Action, InputTable};
+    let (mut c, _) = open_editor("brush_cursor_tag");
+
+    for (mode, tag) in MODE_TAGS {
+        c.set_brush_mode(mode);
+        assert_eq!(cursor_tag(&c), tag, "set_brush_mode({mode:?})");
+    }
+    for (key, (mode, tag)) in ["1", "2", "3", "4"].into_iter().zip(MODE_TAGS) {
+        c.key(true, key, NO_MODS);
+        assert_eq!(c.brush_toolbar_view().mode, mode, "key {key}");
+        assert_eq!(cursor_tag(&c), tag, "key {key}");
+    }
+
+    // Rebinding key 1 moves the tag with it.
+    let mut table = InputTable::default();
+    let row = table
+        .bindings
+        .iter_mut()
+        .find(|b| b.editor == Some(Action::BrushModeNormal))
+        .unwrap();
+    row.editor = Some(Action::BrushModeDarken);
+    c.install_input_table(table);
+    c.key(true, "1", NO_MODS);
+    assert_eq!(cursor_tag(&c), "D", "key 1 rebound to Darken");
+
+    // No tag while the pipette is armed or Alt is held.
+    c.toggle_pipette();
+    assert_eq!(cursor_tag(&c), "", "pipette armed");
+    c.toggle_pipette();
+    assert_eq!(cursor_tag(&c), "D");
+    let (x, y) = at(20.0, 30.0);
+    c.pointer(PointerKind::Move, Button::Left, x, y, ALT);
+    assert_eq!(cursor_tag(&c), "", "Alt held");
+    c.pointer(PointerKind::Move, Button::Left, x, y, NO_MODS);
+    assert_eq!(cursor_tag(&c), "D", "Alt released");
+
+    // The chip sits outside the ring's 45 degree point, at two radii (chip
+    // bound and ring bound) and two zooms.
+    for size in [4.0f32, 120.0] {
+        set_size(&mut c, size);
+        let radius = c.brush_toolbar_view().size / 2.0;
+        for scale in [4.0f32, 5.0] {
+            if scale == 5.0 {
+                c.zoom_in();
+            }
+            let view = c.brush_cursor_view().unwrap();
+            let ring = radius * scale;
+            let expected = view.extent / 2.0 + FRAC_1_SQRT_2 * ring + 2.0;
+            assert!(
+                (view.tag_origin - expected).abs() < 1e-3,
+                "size {size} scale {scale}: {} vs {expected}",
+                view.tag_origin
+            );
+        }
+        c.zoom_out();
+    }
+}
+
+#[test]
+fn mode_keys_drive_the_next_stroke_but_not_the_live_one() {
+    let (mut c, _) = open_editor("brush_mode_keys");
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    c.set_overlay_on(true);
+    let opacity = c.brush_toolbar_view().opacity / 100.0;
+
+    c.key(true, "2", NO_MODS);
+    press(&mut c, at(10.0, 10.0));
+    let (x, y) = at(14.0, 16.0);
+    c.pointer_moved(x, y);
+
+    c.key(true, "3", NO_MODS);
+    let (x, y) = at(20.0, 20.0);
+    c.pointer_moved(x, y);
+    c.flush_live_stroke();
+
+    assert_eq!(c.brush_toolbar_view().mode, BrushMode::Darken);
+    assert_eq!(cursor_tag(&c), "D", "the tag follows the key mid-stroke");
+    let live = c
+        .edit_session()
+        .unwrap()
+        .stroke
+        .as_ref()
+        .expect("a live stroke");
+    assert_eq!(
+        live.mode(),
+        BrushMode::Lighten,
+        "the live stroke keeps its mode"
+    );
+    let drawn = c.overlay_draw().expect("the overlay is on").ops;
+    assert_eq!(
+        looks(&drawn[drawn.len() - 1..]),
+        vec![(BrushMode::Lighten, opacity)],
+        "the overlay op"
+    );
+
+    release(&mut c, at(20.0, 20.0));
+    common::settle_region_renders(&mut c);
+    assert_eq!(looks(&ops(&c)), vec![(BrushMode::Lighten, opacity)]);
+
+    drag(&mut c, &[(40.0, 10.0), (40.0, 20.0)]);
+    assert_eq!(
+        looks(&ops(&c)),
+        vec![(BrushMode::Lighten, opacity), (BrushMode::Darken, opacity)],
+        "the next stroke carries the key-selected mode"
+    );
 }
 
 #[test]
@@ -5037,7 +5680,10 @@ fn pipette_reads_and_appends_nothing() {
     assert!(
         matches!(
             ops(&c)[..],
-            [Op::BrushStroke { source_id, .. }] if source_id == picked
+            [Op::BrushStroke {
+                source: StrokeSource::Frame(source_id),
+                ..
+            }] if source_id == picked
         ),
         "the next drag paints with the picked source: {:?}",
         ops(&c)
@@ -5080,12 +5726,7 @@ fn zmap_unreadable_leaves_the_image_working() {
     c.select_frame(1);
     common::paint(
         &mut c,
-        Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 20, y: 20 }],
-            radius: 4.0,
-            softness: 0.0,
-        },
+        Op::frame_stroke(1, vec![Point { x: 20, y: 20 }], 4.0, 0.0),
     );
     assert_eq!(ops(&c).len(), 1, "a stroke appends");
     let (sx, sy) = at(50.0, 50.0);
@@ -5121,7 +5762,10 @@ fn pipette_reads_the_overlay() {
     assert!(
         matches!(
             ops(&c)[..],
-            [Op::BrushStroke { source_id, .. }] if source_id == painter
+            [Op::BrushStroke {
+                source: StrokeSource::Frame(source_id),
+                ..
+            }] if source_id == painter
         ),
         "a stroke from another frame covers the pixel"
     );
@@ -5179,6 +5823,50 @@ fn pipette_reads_the_overlay() {
     assert_eq!(ops(&c).len(), 1, "picking appends nothing");
 }
 
+#[test]
+fn pipette_reads_beneath_a_checkpoint_stroke_without_a_colour() {
+    let (mut c, _) = open_editor("pipette_checkpoint_source");
+    let zmap = c.held_checkpoints().last().unwrap().zmap.clone();
+    let stored = read_whole_zmap(&zmap);
+    let info = ZMapReader::open(&zmap).unwrap().info();
+    let (x, y, under) = (8..info.height() - 8)
+        .flat_map(|y| (8..info.width() - 8).map(move |x| (x, y)))
+        .find_map(|(x, y)| {
+            let source = stored[(y * info.width() + x) as usize];
+            (source != NO_SOURCE).then_some((x, y, source))
+        })
+        .expect("the fused map names a source away from its edge");
+    let held = (under + 1) % 3;
+    let stroke = Op::BrushStroke {
+        source: StrokeSource::Checkpoint("0123456789abcdef0123456789abcdef".to_string()),
+        path: vec![Point {
+            x: x as i32,
+            y: y as i32,
+        }],
+        radius: 8.0,
+        softness: 0.0,
+        mode: BrushMode::Normal,
+        opacity: 1.0,
+    };
+    c.edit_session_mut()
+        .unwrap()
+        .append(stroke)
+        .expect("a checkpoint stroke records as geometry");
+
+    let alt_click = |c: &mut AppController| {
+        let (sx, sy) = at(x as f32, y as f32);
+        c.pointer(PointerKind::Down, Button::Left, sx, sy, ALT);
+        c.pointer(PointerKind::Up, Button::Left, sx, sy, ALT);
+    };
+    c.select_frame(usize::from(held));
+    alt_click(&mut c);
+    assert_eq!(
+        c.brush_source(),
+        Some(under),
+        "the pick reads the stored map beneath a checkpoint stroke it has no colour for"
+    );
+}
+
 /// The overlay's colour at every pixel of the map: the active tab's
 /// `overlay_draw()` over the stored indices at `zmap`.
 fn overlay_pixels(c: &AppController, zmap: &Path) -> Vec<[u8; 3]> {
@@ -5190,18 +5878,748 @@ fn overlay_pixels(c: &AppController, zmap: &Path) -> Vec<[u8; 3]> {
         width: info.width(),
         height: info.height(),
     };
-    let stored = read_whole_zmap(zmap);
-    let mut colors = vec![[0u8; 3]; stored.len()];
-    focusforge_core::retouch::overlay_colors(
-        &draw.ops,
-        info,
-        whole,
-        NonZeroU32::MIN,
-        &draw.table,
-        &stored,
-        &mut colors,
+    draw.colors(info, whole, NonZeroU32::MIN, &read_whole_zmap(zmap))
+}
+
+/// Polls until the active tab's origin readers are open, have failed to
+/// open, or are not wanted.
+fn settle_origin_readers(c: &mut AppController) {
+    let start = Instant::now();
+    loop {
+        c.ensure_origin_readers();
+        if c.settle_origin_readers() {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the origin readers did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn alt_click_at(c: &mut AppController, (x, y): (u32, u32)) {
+    let (sx, sy) = at(x as f32, y as f32);
+    c.pointer(PointerKind::Down, Button::Left, sx, sy, ALT);
+    c.pointer(PointerKind::Up, Button::Left, sx, sy, ALT);
+}
+
+/// A frame other than `not`, so a pick that changes nothing is told apart
+/// from one that lands on `not`.
+fn frame_other_than(not: &[u16]) -> usize {
+    (0..3)
+        .find(|f| !not.contains(&(*f as u16)))
+        .expect("a frame outside the excluded ones")
+}
+
+/// A hard-edged single dab.
+fn dab(source_id: u16, centre: (u32, u32), radius: f32, mode: BrushMode, opacity: f32) -> Op {
+    Op::BrushStroke {
+        source: StrokeSource::Frame(source_id),
+        path: vec![Point {
+            x: centre.0 as i32,
+            y: centre.1 as i32,
+        }],
+        radius,
+        softness: 0.0,
+        mode,
+        opacity,
+    }
+}
+
+/// Whether `(x, y)` lies at least `margin` px inside the disc of `radius`
+/// around `centre`.
+fn deep_inside(centre: (u32, u32), radius: f32, margin: f32, (x, y): (u32, u32)) -> bool {
+    let (dx, dy) = (x as f32 - centre.0 as f32, y as f32 - centre.1 as f32);
+    (dx * dx + dy * dy).sqrt() <= radius - margin
+}
+
+/// The map pixels in row-major order.
+fn map_pixels() -> impl Iterator<Item = (u32, u32)> {
+    (0..MAP_HEIGHT).flat_map(|y| (0..MAP_WIDTH).map(move |x| (x, y)))
+}
+
+fn map_index((x, y): (u32, u32)) -> usize {
+    (y * MAP_WIDTH + x) as usize
+}
+
+/// An editor holding one Lighten dab, with pixels deep inside it where it
+/// changes the sealed composite and where it does not, each over a stored
+/// source other than the stroke's.
+struct LightenCase {
+    zmap: PathBuf,
+    stroke_source: u16,
+    acts: ((u32, u32), u16),
+    idle: ((u32, u32), u16),
+}
+
+fn lighten_case(name: &str, opacity: f32) -> (AppController, LightenCase) {
+    const RADIUS: f32 = 10.0;
+    let (mut c, root) = open_editor(name);
+    let sealed = Sealed::read(&mut c, &root);
+    let (composite, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    // The first source and place where the stroke is brighter than the
+    // composite in some pixels and not in others.
+    let candidates = (0..3)
+        .flat_map(|source| [(16, 18), (29, 30), (42, 42)].map(move |centre| (source, centre)));
+    for (stroke_source, centre) in candidates {
+        let op = dab(stroke_source, centre, RADIUS, BrushMode::Lighten, opacity);
+        let rendered = pending_render(&composite, &root, &sealed, vec![op.clone()]);
+        let (mut acts, mut idle) = (None, None);
+        for p in map_pixels() {
+            let (i, source) = (map_index(p), stored[map_index(p)]);
+            if !deep_inside(centre, RADIUS, 2.0, p)
+                || source == NO_SOURCE
+                || source == stroke_source
+            {
+                continue;
+            }
+            let changed = rendered[i * 3..i * 3 + 3] != sealed.composite[i * 3..i * 3 + 3];
+            let slot = if changed { &mut acts } else { &mut idle };
+            slot.get_or_insert((p, source));
+        }
+        if let (Some(acts), Some(idle)) = (acts, idle) {
+            common::paint(&mut c, op);
+            common::settle_region_renders(&mut c);
+            return (
+                c,
+                LightenCase {
+                    zmap,
+                    stroke_source,
+                    acts,
+                    idle,
+                },
+            );
+        }
+    }
+    panic!("no Lighten dab acts at some of its pixels and not at others");
+}
+
+#[test]
+fn overlay_and_pipette_skip_a_lighten_stroke_where_it_does_not_act() {
+    for (index, (opacity, overlay_on)) in [(1.0, true), (0.6, false)].into_iter().enumerate() {
+        let (mut c, case) = lighten_case(&format!("lighten_skips_{index}"), opacity);
+        let frames = c.frame_count().unwrap();
+        c.set_overlay_on(overlay_on);
+        if !overlay_on {
+            // A pick requests the readers when the overlay is off.
+            alt_click_at(&mut c, case.idle.0);
+        }
+        settle_origin_readers(&mut c);
+        let expected = [
+            (case.idle.0, case.idle.1),
+            (case.acts.0, case.stroke_source),
+        ];
+        if overlay_on {
+            let table = focusforge_core::zmap::overlay_table(frames, None);
+            let pixels = overlay_pixels(&c, &case.zmap);
+            for (p, shown) in expected {
+                assert_eq!(
+                    pixels[map_index(p)],
+                    table[usize::from(shown)],
+                    "opacity {opacity}: the overlay at {p:?}"
+                );
+            }
+        }
+        for (p, shown) in expected {
+            c.select_frame(frame_other_than(&[shown]));
+            alt_click_at(&mut c, p);
+            assert_eq!(
+                c.brush_source(),
+                Some(shown),
+                "opacity {opacity}: Alt + click at {p:?}"
+            );
+        }
+        c.toggle_pipette();
+        for ((x, y), shown) in expected {
+            let (sx, sy) = at(x as f32, y as f32);
+            c.pointer(PointerKind::Move, Button::Left, sx, sy, NO_MODS);
+            assert_eq!(
+                c.brush_cursor_view().unwrap().pick_color,
+                job::source_color(shown, frames),
+                "opacity {opacity}: the armed cursor at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn pipette_keeps_source_when_condition_read_fails() {
+    let (mut c, _root) = open_editor("origin_read_fails");
+    let zmap = c.held_checkpoints().last().unwrap().zmap.clone();
+    let stored = read_whole_zmap(&zmap);
+    let table = focusforge_core::zmap::overlay_table(c.frame_count().unwrap(), None);
+    c.set_overlay_on(true);
+    let (normal_at, lighten_at) = ((14, 14), (40, 40));
+    common::paint(&mut c, dab(2, normal_at, 5.0, BrushMode::Normal, 1.0));
+    common::paint(&mut c, dab(1, lighten_at, 5.0, BrushMode::Lighten, 1.0));
+    common::settle_region_renders(&mut c);
+    // The session's mapped composite outlives the file; the readers open it again.
+    let composite = c.materialize_active_tab_planes().unwrap().0;
+    fs::remove_file(composite).unwrap();
+
+    c.ensure_origin_readers();
+    assert!(c.take_origin_started(), "the readers start opening");
+    settle_origin_readers(&mut c);
+    assert!(
+        c.overlay_draw().unwrap().origin.is_none(),
+        "the failed open leaves no readers"
     );
-    colors
+    let pixels = overlay_pixels(&c, &zmap);
+    assert_eq!(
+        pixels[map_index(lighten_at)],
+        table[usize::from(stored[map_index(lighten_at)])],
+        "the stored colour stays under the Lighten stroke"
+    );
+    assert_eq!(
+        pixels[map_index(normal_at)],
+        table[2],
+        "a Normal stroke still shows its source"
+    );
+
+    let selected = frame_other_than(&[1, stored[map_index(lighten_at)]]);
+    c.select_frame(selected);
+    alt_click_at(&mut c, lighten_at);
+    assert_eq!(
+        c.brush_source(),
+        Some(selected as u16),
+        "a pick under the Lighten stroke changes nothing"
+    );
+    for _ in 0..3 {
+        settle_origin_readers(&mut c);
+        assert!(!c.take_origin_started(), "a failed open is not retried");
+    }
+}
+
+/// Whether the active tab's origin readers read through `session`'s frames.
+fn readers_share_sources(c: &AppController) -> bool {
+    let origin = c
+        .overlay_draw()
+        .and_then(|draw| draw.origin)
+        .expect("the origin readers are open");
+    Arc::ptr_eq(
+        &c.edit_session().expect("a session is open").sources,
+        origin.0.sources(),
+    )
+}
+
+#[test]
+fn origin_readers_share_the_session_frame_reader() {
+    let (mut c, _case) = lighten_case("origin_shares_reader", 1.0);
+    c.set_overlay_on(true);
+    settle_origin_readers(&mut c);
+    assert!(c.take_origin_started(), "the readers opened once");
+    assert!(readers_share_sources(&c), "after the Lighten dab");
+
+    common::paint(&mut c, dab(0, (30, 30), 6.0, BrushMode::Darken, 0.6));
+    common::settle_region_renders(&mut c);
+    settle_origin_readers(&mut c);
+    assert!(!c.take_origin_started(), "no second open");
+    assert!(readers_share_sources(&c), "after the Darken dab");
+}
+
+/// A saved project over three `set` frames holding one Lighten dab over its
+/// fuse.
+fn saved_lighten_row(name: &str, set: &str) -> PathBuf {
+    let mut c = scratch_controller(name);
+    common::open_fixture_tab(&mut c, name, set, 3);
+    c.set_param_value(
+        "prepare",
+        "equalize",
+        focusforge_core::params::ParamValue::Bool(false),
+    );
+    assert!(c.start_fuse());
+    settle_all(&mut c);
+    common::enter_editor(&mut c);
+    let path = save_to_proposed(&mut c);
+    common::paint(&mut c, dab(1, (30, 30), 10.0, BrushMode::Lighten, 1.0));
+    assert!(c.save_active_project(|_| None));
+    path
+}
+
+/// [`saved_lighten_row`] reopened with its overlay on and its planes rendered.
+fn reopened_lighten_row(path: &Path, name: &str) -> AppController {
+    let mut r = reopen(path, name);
+    r.set_overlay_on(true);
+    assert_eq!(r.materialize_active_tab_planes(), None, "the row renders");
+    common::settle_render(&mut r);
+    r
+}
+
+#[test]
+fn session_adopts_the_origin_readers_frame_reader() {
+    let path = saved_lighten_row("origin_adopted", "mantis-64");
+
+    let mut early = reopened_lighten_row(&path, "origin_adopted_early");
+    settle_origin_readers(&mut early);
+    assert!(early.overlay_draw().unwrap().origin.is_some());
+    common::enter_editor(&mut early);
+    assert!(readers_share_sources(&early), "readers settled first");
+
+    let mut racing = reopened_lighten_row(&path, "origin_adopted_racing");
+    racing.ensure_origin_readers();
+    assert!(racing.take_origin_started(), "the readers start opening");
+    assert!(racing.set_mode(ShellMode::Editor));
+    assert!(
+        !racing.take_session_started(),
+        "the session waits for the readers instead of opening frames of its own"
+    );
+    settle_origin_readers(&mut racing);
+    common::settle_session(&mut racing);
+    assert!(racing.edit_session().is_some(), "the session opened");
+    assert!(
+        readers_share_sources(&racing),
+        "session opened while the readers were opening"
+    );
+}
+
+fn memory_cap(text: &str) -> performance_settings::PerformanceSettings {
+    performance_settings::PerformanceSettings {
+        max_host_memory: performance_settings::parse_cap(text).unwrap(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn edit_session_frame_set_budget_honours_the_memory_cap() {
+    let set = "mantis-64-deflate-p1-strip-ii";
+    let path = saved_lighten_row("origin_capped", set);
+
+    let mut tight = reopened_lighten_row(&path, "origin_capped_1b");
+    tight.install_performance(memory_cap("1"));
+    settle_origin_readers(&mut tight);
+    assert!(tight.take_origin_started(), "the open was tried once");
+    assert!(
+        tight.overlay_draw().unwrap().origin.is_none(),
+        "1 B holds no decoded segment"
+    );
+    for _ in 0..3 {
+        settle_origin_readers(&mut tight);
+        assert!(
+            !tight.take_origin_started(),
+            "a refused open is not retried"
+        );
+    }
+
+    let mut roomy = reopened_lighten_row(&path, "origin_capped_1mib");
+    roomy.install_performance(memory_cap("1048576"));
+    settle_origin_readers(&mut roomy);
+    assert!(
+        roomy.overlay_draw().unwrap().origin.is_some(),
+        "1 MiB opens the readers"
+    );
+}
+
+#[test]
+fn edit_session_below_the_memory_cap_drops_to_stacking() {
+    let path = saved_lighten_row("session_capped", "mantis-64-deflate-p1-strip-ii");
+    let mut c = reopened_lighten_row(&path, "session_capped_reopened");
+    assert!(
+        c.edit_session().is_none(),
+        "a reopened row holds no session"
+    );
+
+    c.install_performance(memory_cap("1"));
+    assert!(c.set_mode(ShellMode::Editor));
+    let start = Instant::now();
+    while c.mode() == ShellMode::Editor && c.edit_session().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the session open did not settle"
+        );
+        c.settle_checkpoint_render();
+        c.settle_edit_session();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(c.mode(), ShellMode::Stacking, "the open was refused");
+    assert!(c.edit_session().is_none());
+
+    c.install_performance(memory_cap("1048576"));
+    common::enter_editor(&mut c);
+}
+
+const DEFLATE_SET: &str = "mantis-64-deflate-p1-strip-ii";
+
+/// Fuses a new tab over three decoded-TIFF frames and opens its editor
+/// session; `cap` is the limit it opens under.
+fn open_capped_session(c: &mut AppController, name: &str, cap: &str) {
+    c.install_performance(memory_cap(cap));
+    common::open_fixture_tab(c, name, DEFLATE_SET, 3);
+    c.set_param_value(
+        "prepare",
+        "equalize",
+        focusforge_core::params::ParamValue::Bool(false),
+    );
+    assert!(c.start_fuse());
+    settle_all(c);
+    common::enter_editor(c);
+}
+
+/// The active tab's session reader.
+fn session_reader(c: &AppController) -> Arc<dyn focusforge_core::io::FrameReader> {
+    Arc::clone(&c.edit_session().expect("a session is open").sources)
+}
+
+/// Every resident display sample of the active tab's session.
+fn resident_samples(c: &AppController) -> Vec<u16> {
+    let map = map_rect(c);
+    let mut out = vec![0u16; (map.width * map.height * 3) as usize];
+    c.edit_session().unwrap().tiles.overlay_into(map, &mut out);
+    out
+}
+
+fn memory_warnings(c: &AppController) -> Vec<String> {
+    c.notifications()
+        .iter()
+        .filter(|n| n.kind == focusforge_gui::notifications::Kind::Warning)
+        .map(|n| n.message.clone())
+        .collect()
+}
+
+#[test]
+fn changed_memory_limit_reopens_the_session_frames() {
+    let mut c = scratch_controller("limit_reopens");
+    c.set_resident_tile_size_for_test(16);
+    open_capped_session(&mut c, "limit_reopens_a", "1048576");
+    common::paint(&mut c, dab(1, (20, 20), 8.0, BrushMode::Normal, 1.0));
+    common::paint(&mut c, dab(2, (40, 40), 8.0, BrushMode::Normal, 1.0));
+    c.undo();
+    common::settle_region_renders(&mut c);
+    let with_one = resident_samples(&c);
+    c.redo();
+    common::settle_region_renders(&mut c);
+    let with_both = resident_samples(&c);
+    assert_ne!(with_one, with_both, "the redone stroke is visible");
+    c.undo();
+    common::settle_region_renders(&mut c);
+    assert_eq!(resident_samples(&c), with_one);
+    let old_a = session_reader(&c);
+
+    c.set_mode(ShellMode::Stacking);
+    open_capped_session(&mut c, "limit_reopens_b", "1048576");
+    let old_b = session_reader(&c);
+
+    c.set_host_memory_cap("2MiB");
+    assert!(c.take_session_started(), "the re-opens started");
+    common::settle_session(&mut c);
+
+    assert!(!Arc::ptr_eq(&old_b, &session_reader(&c)), "tab B re-opened");
+    c.select_project(0);
+    let new_a = session_reader(&c);
+    assert!(!Arc::ptr_eq(&old_a, &new_a), "tab A re-opened");
+    let session = c.edit_session().unwrap();
+    assert_eq!(session.op_count(), 1);
+    assert!(session.can_undo() && session.can_redo());
+    assert_eq!(resident_samples(&c), with_one, "resident tiles kept");
+    c.redo();
+    common::settle_region_renders(&mut c);
+    assert_eq!(
+        resident_samples(&c),
+        with_both,
+        "the new reader renders the same samples"
+    );
+
+    c.set_host_memory_cap("2MiB");
+    assert!(!c.take_session_started(), "the same limit starts nothing");
+    assert!(Arc::ptr_eq(&new_a, &session_reader(&c)));
+}
+
+#[test]
+fn changed_memory_limit_keeps_origin_readers_shared() {
+    let path = saved_lighten_row("limit_origin", DEFLATE_SET);
+    let mut r = reopened_lighten_row(&path, "limit_origin_session");
+    r.install_performance(memory_cap("1048576"));
+    settle_origin_readers(&mut r);
+    common::enter_editor(&mut r);
+    assert!(readers_share_sources(&r));
+    let (_, zmap) = r.materialize_active_tab_planes().unwrap();
+    let before = overlay_pixels(&r, &zmap);
+    let old = session_reader(&r);
+
+    r.set_host_memory_cap("2MiB");
+    common::settle_session(&mut r);
+    assert!(
+        !Arc::ptr_eq(&old, &session_reader(&r)),
+        "the session re-opened"
+    );
+    assert!(readers_share_sources(&r), "the readers follow the swap");
+    assert_eq!(overlay_pixels(&r, &zmap), before);
+
+    let mut v = reopened_lighten_row(&path, "limit_origin_view");
+    v.install_performance(memory_cap("1048576"));
+    settle_origin_readers(&mut v);
+    let (_, zmap) = v.materialize_active_tab_planes().unwrap();
+    let before = overlay_pixels(&v, &zmap);
+    let old = Arc::clone(v.overlay_draw().unwrap().origin.unwrap().0.sources());
+    assert!(v.edit_session().is_none(), "readers without a session");
+    v.set_host_memory_cap("2MiB");
+    assert!(v.take_session_started());
+    common::settle_session(&mut v);
+    let new = Arc::clone(v.overlay_draw().unwrap().origin.unwrap().0.sources());
+    assert!(!Arc::ptr_eq(&old, &new), "the readers' frames re-opened");
+    assert_eq!(overlay_pixels(&v, &zmap), before);
+}
+
+/// Polls `settle_edit_session` to rest and returns how many different
+/// readers the active tab's session held on the way, counting the first.
+fn readers_installed(c: &mut AppController) -> usize {
+    let mut last = c.edit_session().map(|_| session_reader(c));
+    let mut changes = 0;
+    let start = Instant::now();
+    loop {
+        let done = c.settle_edit_session();
+        if c.edit_session().is_some() {
+            let now = session_reader(c);
+            if last.as_ref().is_none_or(|last| !Arc::ptr_eq(last, &now)) {
+                changes += 1;
+            }
+            last = Some(now);
+        }
+        if done {
+            return changes;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn memory_limit_reopen_drops_stale_results() {
+    // Changed while the session is still opening: it lands, then re-opens.
+    let path = saved_lighten_row("limit_stale", DEFLATE_SET);
+    let mut c = reopened_lighten_row(&path, "limit_stale_reopened");
+    c.install_performance(memory_cap("1048576"));
+    assert!(c.set_mode(ShellMode::Editor));
+    assert!(c.take_session_started(), "the session is opening");
+    c.set_host_memory_cap("2MiB");
+    assert_eq!(readers_installed(&mut c), 2, "opened, then re-opened");
+    c.take_session_started();
+    c.set_host_memory_cap("2MiB");
+    assert!(
+        !c.take_session_started(),
+        "now opened at the limit in force"
+    );
+
+    // Changed twice while the first re-open runs: only the second installs.
+    c.set_host_memory_cap("3MiB");
+    c.set_host_memory_cap("4MiB");
+    assert_eq!(readers_installed(&mut c), 1);
+    c.take_session_started();
+    c.set_host_memory_cap("4MiB");
+    assert!(!c.take_session_started());
+
+    // A row change while a refused re-open runs: its result is dropped
+    // without a warning.
+    c.set_host_memory_cap("1");
+    c.select_checkpoint_row(0);
+    c.select_checkpoint_row(1);
+    common::settle_session(&mut c);
+    assert!(
+        memory_warnings(&c).is_empty(),
+        "a re-open from before the row change warned"
+    );
+}
+
+#[test]
+fn memory_limit_reopen_holds_back_the_session_open() {
+    let path = saved_lighten_row("limit_holds", DEFLATE_SET);
+    let mut r = reopened_lighten_row(&path, "limit_holds_reopened");
+    r.install_performance(memory_cap("1048576"));
+    settle_origin_readers(&mut r);
+    r.set_host_memory_cap("2MiB");
+    assert!(r.take_session_started());
+    assert!(r.set_mode(ShellMode::Editor));
+    assert!(
+        !r.take_session_started(),
+        "no session open beside the re-open"
+    );
+    common::enter_editor(&mut r);
+    assert!(
+        readers_share_sources(&r),
+        "the session adopted the new frames"
+    );
+}
+
+#[test]
+fn refused_memory_limit_reopen_keeps_the_session() {
+    let mut c = scratch_controller("limit_refused");
+    c.set_resident_tile_size_for_test(16);
+    open_capped_session(&mut c, "limit_refused", "1048576");
+    common::paint(&mut c, dab(1, (20, 20), 8.0, BrushMode::Normal, 1.0));
+    common::settle_region_renders(&mut c);
+    let old = session_reader(&c);
+
+    c.set_host_memory_cap("1");
+    assert!(c.take_session_started());
+    common::settle_session(&mut c);
+    assert!(
+        Arc::ptr_eq(&old, &session_reader(&c)),
+        "the old reader stays"
+    );
+    assert_eq!(c.edit_session().unwrap().op_count(), 1);
+    assert_eq!(c.mode(), ShellMode::Editor);
+    let warnings = memory_warnings(&c);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("limit of 1 "), "{}", warnings[0]);
+
+    c.set_host_memory_cap("1");
+    assert!(!c.take_session_started(), "the same limit starts nothing");
+    assert_eq!(memory_warnings(&c).len(), 1);
+
+    c.set_host_memory_cap("1048576");
+    assert!(c.take_session_started());
+    common::settle_session(&mut c);
+    assert!(!Arc::ptr_eq(&old, &session_reader(&c)), "raised: re-opened");
+    assert_eq!(memory_warnings(&c).len(), 1);
+}
+
+#[test]
+fn overlay_waits_for_lighten_darken_samples() {
+    // Open session: stored colours until the readers settle.
+    let (mut c, case) = lighten_case("origin_waits", 1.0);
+    let table = focusforge_core::zmap::overlay_table(c.frame_count().unwrap(), None);
+    c.set_overlay_on(true);
+    let (acts, acts_stored) = case.acts;
+    let waiting = c.overlay_draw().unwrap();
+    assert!(waiting.origin.is_none());
+    assert_eq!(
+        overlay_pixels(&c, &case.zmap)[map_index(acts)],
+        table[usize::from(acts_stored)],
+        "the stored colour shows while the readers are not open"
+    );
+    let selected = frame_other_than(&[case.stroke_source]);
+    c.select_frame(selected);
+    alt_click_at(&mut c, acts);
+    assert_eq!(
+        c.brush_source(),
+        Some(selected as u16),
+        "a pick waits for the readers too"
+    );
+    settle_origin_readers(&mut c);
+    let ready = c.overlay_draw().unwrap();
+    assert!(ready.origin.is_some());
+    assert_ne!(ready, waiting, "the readers' arrival changes the draw");
+    assert_eq!(
+        overlay_pixels(&c, &case.zmap)[map_index(acts)],
+        table[usize::from(case.stroke_source)],
+        "the replayed origin shows once they are open"
+    );
+
+    // Only Normal strokes: no readers.
+    let (mut normal, _) = open_editor("origin_normal_only");
+    normal.set_overlay_on(true);
+    common::paint(&mut normal, dab(2, (20, 20), 5.0, BrushMode::Normal, 1.0));
+    normal.ensure_origin_readers();
+    alt_click_at(&mut normal, (20, 20));
+    assert!(!normal.take_origin_started(), "no Lighten or Darken stroke");
+    assert!(normal.overlay_draw().unwrap().origin.is_none());
+
+    saved_lighten_replays_from_the_fused_ancestor();
+}
+
+/// A saved Lighten stroke over a saved Normal one, reopened with no session
+/// and no cached planes: the overlay shows its source exactly where the
+/// row's render differs from its parent's.
+fn saved_lighten_replays_from_the_fused_ancestor() {
+    const NORMAL: ((u32, u32), f32) = ((20, 30), 14.0);
+    const LIGHTEN: ((u32, u32), f32) = ((36, 30), 14.0);
+    let name = "origin_saved_checkpoint";
+    let mut c = scratch_controller(name);
+    let root = open_fused_tab(&mut c, &format!("{name}_frames"), 3);
+    common::enter_editor(&mut c);
+    // Sources for which Lighten acts over the Normal stroke in some pixels
+    // and rests in others.
+    let sealed = Sealed::read(&mut c, &root);
+    let composite = c.materialize_active_tab_planes().unwrap().0;
+    let (normal_source, lighten_source) = (0..3)
+        .flat_map(|n| (0..3).map(move |l| (n, l)))
+        .filter(|(n, l)| n != l)
+        .find(|&(n, l)| {
+            let normal = dab(n, NORMAL.0, NORMAL.1, BrushMode::Normal, 0.8);
+            let lighten = dab(l, LIGHTEN.0, LIGHTEN.1, BrushMode::Lighten, 1.0);
+            let below = pending_render(&composite, &root, &sealed, vec![normal.clone()]);
+            let above = pending_render(&composite, &root, &sealed, vec![normal, lighten]);
+            let (mut acts, mut rests) = (false, false);
+            for p in map_pixels().filter(|&p| deep_inside(LIGHTEN.0, LIGHTEN.1, 2.0, p)) {
+                let i = map_index(p) * 3;
+                let acted = above[i..i + 3] != below[i..i + 3];
+                let in_normal = deep_inside(NORMAL.0, NORMAL.1, 2.0, p);
+                if !in_normal && deep_inside(NORMAL.0, NORMAL.1 + 2.0, 0.0, p) {
+                    continue;
+                }
+                match (acted, in_normal) {
+                    (_, false) => {}
+                    (true, true) => acts = true,
+                    (false, true) => rests = true,
+                }
+            }
+            acts && rests
+        })
+        .expect("sources whose Lighten stroke acts over a Normal one in some pixels and rests in others");
+    let path = save_to_proposed(&mut c);
+    let normal = dab(normal_source, NORMAL.0, NORMAL.1, BrushMode::Normal, 0.8);
+    common::paint(&mut c, normal);
+    assert!(c.save_active_project(|_| None));
+    let parent = saved(&path).checkpoint().id.clone();
+    let lighten = dab(
+        lighten_source,
+        LIGHTEN.0,
+        LIGHTEN.1,
+        BrushMode::Lighten,
+        1.0,
+    );
+    common::paint(&mut c, lighten);
+    assert!(c.save_active_project(|_| None));
+    let row = saved(&path).checkpoint().id.clone();
+    let row_render = saved_render_at(&path, &row);
+    let parent_render = saved_render_at(&path, &parent);
+
+    let mut r = reopen(&path, "origin_saved_checkpoint_reopened");
+    r.set_overlay_on(true);
+    assert!(r.edit_session().is_none(), "no session");
+    assert_eq!(r.materialize_active_tab_planes(), None, "the row renders");
+    common::settle_render(&mut r);
+    let (_, zmap) = r.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    let table = focusforge_core::zmap::overlay_table(3, None);
+    let waiting = overlay_pixels(&r, &zmap);
+    settle_origin_readers(&mut r);
+    assert!(r.overlay_draw().unwrap().origin.is_some());
+    let ready = overlay_pixels(&r, &zmap);
+
+    let (mut acts_inside, mut idle_inside) = (0, 0);
+    for p in map_pixels().filter(|&p| deep_inside(LIGHTEN.0, LIGHTEN.1, 2.0, p)) {
+        let i = map_index(p);
+        let in_normal = deep_inside(NORMAL.0, NORMAL.1, 2.0, p);
+        let near_normal = deep_inside(NORMAL.0, NORMAL.1 + 2.0, 0.0, p);
+        let below = match (in_normal, near_normal) {
+            (true, _) => table[usize::from(normal_source)],
+            (false, false) => table[usize::from(stored[i])],
+            (false, true) => continue,
+        };
+        let acted = row_render[i * 3..i * 3 + 3] != parent_render[i * 3..i * 3 + 3];
+        assert_eq!(
+            waiting[i], below,
+            "stored colours before the readers: {p:?}"
+        );
+        assert_eq!(
+            ready[i],
+            if acted {
+                table[usize::from(lighten_source)]
+            } else {
+                below
+            },
+            "the replayed origin at {p:?}"
+        );
+        match (acted, in_normal) {
+            (_, false) => {}
+            (true, true) => acts_inside += 1,
+            (false, true) => idle_inside += 1,
+        }
+    }
+    assert!(acts_inside > 0, "Lighten acts over the Normal stroke");
+    assert!(idle_inside > 0, "Lighten rests over the Normal stroke");
 }
 
 #[test]
@@ -5230,7 +6648,9 @@ fn live_overlay_follows_the_drag() {
     assert!(ops(&c).is_empty(), "the stroke is not an op while held");
     let [
         Op::BrushStroke {
-            source_id, path, ..
+            source: StrokeSource::Frame(source_id),
+            path,
+            ..
         },
     ] = &held[..]
     else {
@@ -5274,6 +6694,156 @@ fn live_overlay_follows_the_drag() {
     );
     c.redo();
     assert_eq!(overlay_pixels(&c, &zmap), both, "redo restores it");
+}
+
+/// What the overlay lists for a tab with a session: its drawn ops, then the
+/// stroke being dragged.
+fn session_overlay_ops(c: &AppController) -> Vec<Op> {
+    let session = c.edit_session().expect("the tab has a session");
+    let mut ops = session.drawn_ops();
+    if let Some(stroke) = &session.stroke {
+        ops.push(Op::BrushStroke {
+            source: stroke.source().clone(),
+            path: stroke.path_so_far().to_vec(),
+            radius: stroke.radius(),
+            softness: stroke.softness(),
+            mode: stroke.mode(),
+            opacity: stroke.opacity(),
+        });
+    }
+    ops
+}
+
+#[test]
+fn overlay_draw_shares_ops_until_they_change() {
+    let (mut c, _) = open_editor("overlay_shares_ops");
+    c.set_overlay_on(true);
+    set_size(&mut c, 8.0);
+    c.set_brush_softness_fraction(0.0);
+    assert_eq!(
+        c.overlay_draw(),
+        Some(OverlayDraw::for_opacity(3, 0.65)),
+        "a draw of a tab with no strokes is the plain draw"
+    );
+
+    // Two draws with nothing between them share one list; `expected` is what
+    // the list holds.
+    let shown = |c: &AppController, label: &str, expected: &[Op]| -> OverlayDraw {
+        let first = c.overlay_draw().expect("the overlay is on");
+        let again = c.overlay_draw().expect("the overlay is on");
+        assert!(
+            Arc::ptr_eq(&first.ops, &again.ops),
+            "{label}: the op list is shared"
+        );
+        assert!(
+            Arc::ptr_eq(&first.checkpoint_colors, &again.checkpoint_colors),
+            "{label}: the checkpoint colours are shared"
+        );
+        assert_eq!(first, again, "{label}: the draws are equal");
+        assert_eq!(&first.ops[..], expected, "{label}: the listed ops");
+        first
+    };
+    let in_session = |c: &AppController, label: &str| {
+        let expected = session_overlay_ops(c);
+        shown(c, label, &expected)
+    };
+    let stroke = |x: i32, y: i32| {
+        Op::frame_stroke(1, vec![Point { x, y }, Point { x: x + 20, y }], 6.0, 0.0)
+    };
+
+    let empty = in_session(&c, "no strokes");
+    common::paint(&mut c, stroke(10, 20));
+    let one = in_session(&c, "a pending op");
+    assert_ne!(empty, one, "a landed op");
+    common::paint(&mut c, stroke(10, 30));
+    let two = in_session(&c, "two pending ops");
+    assert_ne!(one, two, "another landed op");
+
+    c.undo();
+    common::settle_region_renders(&mut c);
+    let undone = in_session(&c, "after an undo");
+    assert_ne!(two, undone, "an undo");
+    c.redo();
+    common::settle_region_renders(&mut c);
+    let redone = in_session(&c, "after a redo");
+    assert_ne!(undone, redone, "a redo");
+
+    // The same count of ops as before the undo, a different last op.
+    c.undo();
+    common::paint(&mut c, stroke(10, 44));
+    let swapped = in_session(&c, "a different op in place of the undone one");
+    assert_eq!(swapped.ops.len(), redone.ops.len(), "the count is equal");
+    assert_ne!(redone, swapped, "an equal count is not an equal list");
+
+    press(&mut c, at(12.0, 20.0));
+    let (x, y) = at(30.0, 20.0);
+    c.pointer_moved(x, y);
+    c.flush_live_stroke();
+    common::settle_region_renders(&mut c);
+    let dragged = in_session(&c, "a dragged stroke");
+    assert_ne!(swapped, dragged, "a stroke begins");
+    let (x, y) = at(30.0, 34.0);
+    c.pointer_moved(x, y);
+    c.flush_live_stroke();
+    common::settle_region_renders(&mut c);
+    let grown = in_session(&c, "the dragged stroke grown");
+    assert_ne!(dragged, grown, "the dragged stroke grows");
+    release(&mut c, at(30.0, 34.0));
+    common::settle_region_renders(&mut c);
+    let landed = in_session(&c, "the stroke landed");
+    assert_ne!(grown, landed, "the stroke lands as an op");
+    let (id, len) = grown.ops_key.live.expect("a stroke is dragged");
+    assert_eq!(
+        landed.ops_key.landed,
+        Some(focusforge_gui::canvas::LandedStroke {
+            from: grown.ops_key.base,
+            id,
+            len
+        }),
+        "the landing names the stroke and the list it was dragged over"
+    );
+    assert!(
+        landed.extends(&grown) && landed.lands_exactly_on(&grown),
+        "the landed stroke is the dragged one on the path it drew"
+    );
+    c.undo();
+    common::settle_region_renders(&mut c);
+    let after_undo = c.overlay_draw().expect("the overlay is on");
+    assert!(
+        after_undo.ops_key.landed.is_none() && !after_undo.extends(&grown),
+        "an undo right after the landing is not an extension"
+    );
+    c.redo();
+    common::settle_region_renders(&mut c);
+
+    // Rows with no session: the row's own chain.
+    let chain = ops(&c);
+    assert!(c.save_checkpoint());
+    let ops_row = row_index(&c, "held:1");
+    c.select_checkpoint_row(row_index(&c, "held:0"));
+    let root = shown(&c, "the unedited row", &[]);
+    c.select_checkpoint_row(ops_row);
+    let with_ops = shown(&c, "a held row with no session", &chain);
+    assert_ne!(root, with_ops, "a checkpoint is selected");
+
+    // A held checkpoint added in a session, the same row selected again with
+    // no session: no draw is taken in between.
+    common::enter_editor(&mut c);
+    common::paint(&mut c, stroke(10, 52));
+    assert!(c.save_checkpoint());
+    c.select_checkpoint_row(row_index(&c, "held:1"));
+    let with_held = shown(&c, "a held checkpoint added", &chain);
+    assert_ne!(with_ops, with_held, "a held checkpoint is added");
+    assert!(
+        !Arc::ptr_eq(&with_ops.ops, &with_held.ops),
+        "the list is built again"
+    );
+
+    // A session over that row carries the chain's ops as its base.
+    common::enter_editor(&mut c);
+    let over_chain = in_session(&c, "a session holding chain ops");
+    assert_eq!(&over_chain.ops[..], &chain[..], "the chain is the base");
+    assert_ne!(with_held, over_chain, "a session replaces the row's list");
 }
 
 #[test]
@@ -5827,18 +7397,31 @@ fn undo_redo_bindings_and_silent_discard() {
     assert_eq!(ops(&c), both[..1]);
     assert!(c.edit_session().unwrap().can_redo());
 
+    common::settle_thumbnails(&mut c);
+    c.take_thumbnails_started();
     let events = record_events(&mut c);
     drag(&mut c, &[(12.0, 50.0), (20.0, 54.0)]);
+    assert!(
+        !c.take_thumbnails_started(),
+        "a new stroke starts no picture decode"
+    );
     assert!(
         !c.edit_session().unwrap().can_redo(),
         "a new stroke drops redo"
     );
     assert!(!c.brush_toolbar_view().can_redo);
+    // A worker wakes after parking its picture, so the wake of a decode
+    // started before recording may still arrive.
     let said: Vec<ShellEvent> = events
         .lock()
         .unwrap()
         .iter()
-        .filter(|event| !matches!(event, ShellEvent::Input(_) | ShellEvent::RegionRenderReady))
+        .filter(|event| {
+            !matches!(
+                event,
+                ShellEvent::Input(_) | ShellEvent::RegionRenderReady | ShellEvent::ThumbnailsReady
+            )
+        })
         .cloned()
         .collect();
     assert_eq!(
@@ -5854,53 +7437,27 @@ fn undo_redo_bindings_and_silent_discard() {
     sealed.assert_shown(&c, "after the new stroke");
 }
 
-#[test]
-fn stroke_commit_renders_its_tick_rects() {
-    let (mut c, root) = open_editor("brush_commit");
-    let sealed = Sealed::read(&mut c, &root);
-    set_size(&mut c, 20.0);
-    c.set_brush_softness_fraction(0.3);
-    c.select_frame(1);
-    let info = c.edit_session().unwrap().info();
+/// Whether the open session holds no pre-drag samples.
+fn snapshot_is_empty(controller: &AppController) -> bool {
+    let none = focusforge_gui::canvas::ResidentTiles::new(16, 1, 1, 3);
+    controller
+        .edit_session()
+        .unwrap()
+        .drag_snapshot()
+        .shares_tiles_with(&none)
+}
 
-    // Zig-zag runs of about 1.7 px, shorter than the resample spacing
-    // (radius / 4 = 2.5 px), so the stored path cuts every corner, drifting
-    // diagonally across several 16 px tiles.
-    let zigzag: Vec<(f32, f32)> = (0..60)
-        .map(|i| {
-            let t = i as f32;
-            (6.0 + 0.6 * t, 20.0 + 0.4 * t + (i % 2) as f32 * 1.6)
-        })
-        .collect();
-    let screen: Vec<(f32, f32)> = zigzag.iter().map(|&(x, y)| at(x, y)).collect();
-    press(&mut c, screen[0]);
-    let mut ticks = Vec::new();
-    for chunk in screen[1..].chunks(7) {
-        for &(x, y) in chunk {
-            c.pointer_moved(x, y);
-        }
-        c.flush_live_stroke();
-        common::settle_region_renders(&mut c);
-        let tick = c.take_rendered_regions();
-        assert_eq!(tick.len(), 1, "one region render per flush");
-        ticks.extend(tick);
-    }
-    release(&mut c, *screen.last().unwrap());
-    common::settle_region_renders(&mut c);
-
-    let commit = c.take_rendered_regions();
-    let map = map_rect(&c);
-    let op = ops(&c).pop().unwrap();
-    let bbox = footprint(&op, info).unwrap().unwrap();
+/// The 16 px tiles of `map` that any of `rects` meets, by position.
+fn tiles_meeting(rects: &[Rect], map: Rect) -> Vec<Rect> {
     let mut cells = std::collections::BTreeSet::new();
-    for r in ticks.iter().chain([&bbox]) {
+    for r in rects {
         for tx in r.x / 16..=(r.x + r.width - 1) / 16 {
             for ty in r.y / 16..=(r.y + r.height - 1) / 16 {
                 cells.insert((tx, ty));
             }
         }
     }
-    let expected: Vec<Rect> = cells
+    cells
         .into_iter()
         .map(|(tx, ty)| Rect {
             x: tx * 16,
@@ -5908,11 +7465,57 @@ fn stroke_commit_renders_its_tick_rects() {
             width: 16.min(map.width - tx * 16),
             height: 16.min(map.height - ty * 16),
         })
-        .collect();
-    assert_eq!(commit, expected, "one pass over the touched 16 px tiles");
-    assert!(!commit.contains(&bbox), "never the stroke's bounding box");
-    sealed.assert_shown(&c, "after release");
+        .collect()
+}
 
+/// Presses at the first of `screen`, moves through the rest with a flush and a
+/// settle after each, and returns the regions those ticks rendered. The
+/// button stays down.
+fn press_and_tick(c: &mut AppController, screen: &[(f32, f32)]) -> Vec<Rect> {
+    press(c, screen[0]);
+    for &(x, y) in &screen[1..] {
+        c.pointer_moved(x, y);
+        c.flush_live_stroke();
+        common::settle_region_renders(c);
+    }
+    c.take_rendered_regions()
+}
+
+#[test]
+fn settle_render_area_does_not_grow_with_stroke_length() {
+    let (mut c, root) = open_editor("brush_settle_area");
+    let sealed = Sealed::read(&mut c, &root);
+    set_size(&mut c, 20.0);
+    c.set_brush_softness_fraction(0.3);
+    c.select_frame(1);
+    let info = c.edit_session().unwrap().info();
+
+    // Zig-zag runs of about 1.7 px, drifting diagonally across several 16 px
+    // tiles: 6 ticks, then 60 of the same brush.
+    let zigzag = |ticks: usize| -> Vec<(f32, f32)> {
+        (0..=ticks)
+            .map(|i| {
+                let t = i as f32;
+                at(6.0 + 0.6 * t, 20.0 + 0.4 * t + (i % 2) as f32 * 1.6)
+            })
+            .collect()
+    };
+    for ticks in [6, 60] {
+        let screen = zigzag(ticks);
+        let painted = press_and_tick(&mut c, &screen);
+        assert_eq!(painted.len(), ticks, "one region render per flush");
+        release(&mut c, *screen.last().unwrap());
+        common::settle_region_renders(&mut c);
+        assert!(
+            c.take_rendered_regions().is_empty(),
+            "{ticks} ticks: the release renders no region"
+        );
+        assert!(snapshot_is_empty(&c), "{ticks} ticks: the snapshot drops");
+        sealed.assert_shown(&c, &format!("{ticks} ticks, after release"));
+    }
+
+    // Undo and redo of the long stroke each render its footprint.
+    let bbox = footprint(&ops(&c).pop().unwrap(), info).unwrap().unwrap();
     c.undo();
     common::settle_region_renders(&mut c);
     assert_eq!(
@@ -5921,7 +7524,6 @@ fn stroke_commit_renders_its_tick_rects() {
         "undo renders its region"
     );
     sealed.assert_shown(&c, "after undo");
-    assert!(sealed.displayed(&c) == sealed.composite);
     c.redo();
     common::settle_region_renders(&mut c);
     assert_eq!(
@@ -5930,6 +7532,131 @@ fn stroke_commit_renders_its_tick_rects() {
         "redo renders its region"
     );
     sealed.assert_shown(&c, "after redo");
+
+    // A press with no motion paints no tick: its footprint is all the
+    // release renders, not the tiles around it.
+    set_size(&mut c, 9.0);
+    drag(&mut c, &[(50.0, 50.0)]);
+    let dab = footprint(&ops(&c).pop().unwrap(), info).unwrap().unwrap();
+    assert_eq!(
+        c.take_rendered_regions(),
+        vec![dab],
+        "the dab's footprint alone"
+    );
+    assert!(snapshot_is_empty(&c), "the dab drops the snapshot");
+    sealed.assert_shown(&c, "after the dab");
+}
+
+#[test]
+fn released_without_footprint_restores_pre_drag_samples() {
+    let (mut c, root) = open_editor("brush_no_footprint");
+    let sealed = Sealed::read(&mut c, &root);
+    let map = map_rect(&c);
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    // A stroke first, so the samples to come back to are not the composite.
+    drag(&mut c, &[(30.0, 30.0), (42.0, 38.0)]);
+    let before = displayed_whole(&mut c);
+    let held = ops(&c);
+    c.take_rendered_regions();
+
+    // Wholly off the image, in the band above it: one run inside the pane and
+    // a long one across it.
+    set_size(&mut c, 1.0);
+    for off in [
+        vec![(RIGHT.x + 100.0, 8.0), (RIGHT.x + 140.0, 20.0)],
+        vec![
+            (RIGHT.x + 10.0, 5.0),
+            (RIGHT.x + 60.0, 30.0),
+            (RIGHT.x + 200.0, 12.0),
+            (RIGHT.x + 20.0, 25.0),
+        ],
+    ] {
+        let ticked = press_and_tick(&mut c, &off);
+        release(&mut c, *off.last().unwrap());
+        common::settle_region_renders(&mut c);
+        assert!(ticked.is_empty(), "{off:?}: no tick paints");
+        assert!(
+            c.take_rendered_regions().is_empty(),
+            "{off:?}: nothing renders"
+        );
+        assert_eq!(ops(&c), held, "{off:?}: no op");
+        assert!(snapshot_is_empty(&c), "{off:?}: no snapshot");
+        assert!(
+            displayed_whole(&mut c) == before,
+            "{off:?}: display as before"
+        );
+    }
+
+    // Painted by ticks, then discarded by leaving the editor mid-drag: inside
+    // one tile, then across tile borders. Each touched tile is restored.
+    set_size(&mut c, 6.0);
+    for trace in [
+        vec![(22.0, 22.0), (24.0, 23.0), (26.0, 24.0)],
+        vec![(10.0, 10.0), (20.0, 18.0), (30.0, 30.0), (42.0, 44.0)],
+    ] {
+        let screen: Vec<(f32, f32)> = trace.iter().map(|&(x, y)| at(x, y)).collect();
+        let ticks = press_and_tick(&mut c, &screen);
+        assert_eq!(
+            ticks.len(),
+            trace.len() - 1,
+            "{trace:?}: every segment ticks"
+        );
+        assert!(
+            displayed_whole(&mut c) != before,
+            "{trace:?}: the ticks painted"
+        );
+        assert!(c.set_mode(ShellMode::Stacking));
+        common::settle_region_renders(&mut c);
+        let mut restored = c.take_rendered_regions();
+        restored.sort_by_key(|r| (r.x, r.y));
+        assert_eq!(
+            restored,
+            tiles_meeting(&ticks, map),
+            "{trace:?}: the touched tiles"
+        );
+        assert!(
+            displayed_whole(&mut c) == before,
+            "{trace:?}: restored sample for sample"
+        );
+        assert_eq!(ops(&c), held, "{trace:?}: no op");
+        assert!(snapshot_is_empty(&c), "{trace:?}: no snapshot");
+        assert!(c.set_mode(ShellMode::Editor));
+    }
+    sealed.assert_shown(&c, "at the end");
+}
+
+#[test]
+fn queuing_a_region_render_leaves_the_generation_unchanged() {
+    let (mut c, _root) = open_editor("region_queue_generation");
+    let gate = Gate::install(&mut c);
+    set_size(&mut c, 12.0);
+    c.select_frame(1);
+    let generation =
+        |c: &AppController| c.edited_view().expect("an edit session").tiles.generation();
+    let start = generation(&c);
+
+    let screen: Vec<(f32, f32)> = (0..12)
+        .map(|i| at(8.0 + 3.0 * i as f32, 20.0 + i as f32))
+        .collect();
+    press(&mut c, screen[0]);
+    for &(x, y) in &screen[1..] {
+        c.pointer_moved(x, y);
+    }
+    c.flush_live_stroke();
+    assert_eq!(generation(&c), start, "a queued live tick");
+    release(&mut c, *screen.last().unwrap());
+    assert_eq!(generation(&c), start, "a release queuing its snapshot drop");
+    assert!(c.take_rendered_regions().is_empty(), "nothing is logged");
+
+    gate.open();
+    common::settle_region_renders(&mut c);
+    assert_eq!(
+        c.take_rendered_regions().len(),
+        1,
+        "the tick installed, the release installs nothing"
+    );
+    assert_eq!(generation(&c), start + 1, "one bump, the tick's");
 }
 
 #[test]
@@ -5986,12 +7713,7 @@ fn live_stroke_previews_each_new_segment() {
     let view = c.brush_toolbar_view();
     let (source, radius, softness) = (1u16, view.size / 2.0, view.soft / 100.0);
     let info = c.edit_session().unwrap().info();
-    let stroke = |path: Vec<Point>| Op::BrushStroke {
-        source_id: source,
-        path,
-        radius,
-        softness,
-    };
+    let stroke = |path: Vec<Point>| Op::frame_stroke(source, path, radius, softness);
 
     // A quarter-pixel trace, some steps sub-pixel, wandering across tiles.
     let trace: Vec<(f32, f32)> = (0..45)
@@ -6062,11 +7784,7 @@ fn live_stroke_previews_each_new_segment() {
 
     release(&mut c, at(trace[44].0, trace[44].1));
     common::settle_region_renders(&mut c);
-    let mut live = LiveStroke::new(source, radius, softness, trace[0].0, trace[0].1);
-    for w in trace.windows(2) {
-        live.push(w[1].0 - w[0].0, w[1].1 - w[0].1);
-    }
-    let committed = stroke(live.finish());
+    let committed = stroke(rounded(&trace));
     let (count, ops, can_redo) = session(&c);
     assert_eq!(count, before.0 + 1, "exactly one op on release");
     assert!(!can_redo);
@@ -6187,6 +7905,33 @@ fn equalize_rows_reach_the_run() {
     assert_eq!(recorded.max_gain, 1.5);
     assert_eq!(recorded.target_stops, 0.3, "the target reaches the run");
     assert_eq!(recorded.gains.len(), 3, "one gain per frame");
+}
+
+/// The job request carries defect settings only while `defect-removal` is on,
+/// with the panel's threshold and grow radius and no mask file.
+#[test]
+fn job_request_carries_defect_removal() {
+    use focusforge_core::defect_repair::DefectSettings;
+    use focusforge_core::params::ParamValue;
+
+    let mut controller = common::controller_with_frames("defect_removal_request", 3);
+    let defects = |controller: &AppController| controller.job_request_for(0).unwrap().defects;
+    assert_eq!(defects(&controller), None, "off by default");
+
+    controller.set_param_value("prepare", "defect-removal", ParamValue::Bool(true));
+    controller.set_param_value("prepare", "hot-pixel-threshold", ParamValue::Float(9.5));
+    controller.set_param_value("prepare", "defect-grow-radius", ParamValue::Int(3));
+    assert_eq!(
+        defects(&controller),
+        Some(DefectSettings {
+            hot_pixel_threshold: Some(9.5),
+            mask: None,
+            grow_radius: 3,
+        })
+    );
+
+    controller.set_param_value("prepare", "defect-removal", ParamValue::Bool(false));
+    assert_eq!(defects(&controller), None, "off again");
 }
 
 /// A frame the equalization bound clamps is reported as a record naming its
@@ -6518,14 +8263,39 @@ fn drag_unsettled(controller: &mut AppController, path: &[(f32, f32)]) {
     release(controller, *screen.last().unwrap());
 }
 
-/// Waits until `events` holds a `RegionRenderReady`, i.e. a worker parked.
-fn wait_for_region_render_ready(events: &Mutex<Vec<ShellEvent>>) {
+/// The thread rendering the open session's regions.
+fn session_worker(controller: &AppController) -> std::sync::Weak<()> {
+    controller
+        .edit_session()
+        .unwrap()
+        .region_worker()
+        .expect("a worker serves the session")
+}
+
+/// Waits until a replaced session's region worker has exited, whether it
+/// parked its batch first or found the session gone on waking.
+fn wait_for_exit(worker: &std::sync::Weak<()>) {
     let start = Instant::now();
-    while !events
+    while worker.upgrade().is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the worker outlived its session"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until `events` holds `parks` `RegionRenderReady` events, i.e. a
+/// worker has parked that many batches.
+fn wait_for_region_render_ready(events: &Mutex<Vec<ShellEvent>>, parks: usize) {
+    let start = Instant::now();
+    while events
         .lock()
         .unwrap()
         .iter()
-        .any(|event| matches!(event, ShellEvent::RegionRenderReady))
+        .filter(|event| matches!(event, ShellEvent::RegionRenderReady))
+        .count()
+        < parks
     {
         assert!(
             start.elapsed() < Duration::from_secs(30),
@@ -6533,6 +8303,45 @@ fn wait_for_region_render_ready(events: &Mutex<Vec<ShellEvent>>) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Waits until a worker has begun reading frames through `gate`, so the job
+/// it took is running and holds there.
+fn wait_for_worker_read(gate: &Gate) {
+    let start = Instant::now();
+    while gate.off_thread_reads() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no worker began a render"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One live tick of the stroke in progress: motion to image point `to`, then
+/// the repaint's flush.
+fn tick_to(controller: &mut AppController, to: (f32, f32)) {
+    let (x, y) = at(to.0, to.1);
+    controller.pointer_moved(x, y);
+    controller.flush_live_stroke();
+}
+
+/// Whether no two of `rects` share a pixel.
+fn pairwise_disjoint(rects: &[Rect]) -> bool {
+    rects
+        .iter()
+        .enumerate()
+        .all(|(i, a)| rects[i + 1..].iter().all(|b| a.intersect(*b).is_none()))
+}
+
+/// Every pixel any of `rects` covers.
+fn pixels_of(rects: &[Rect]) -> std::collections::BTreeSet<(u32, u32)> {
+    rects
+        .iter()
+        .flat_map(|r| {
+            (r.y..r.y + r.height).flat_map(move |y| (r.x..r.x + r.width).map(move |x| (x, y)))
+        })
+        .collect()
 }
 
 #[test]
@@ -6583,30 +8392,8 @@ fn a_stroke_renders_off_the_ui_thread() {
     gate.open();
     common::settle_region_renders(&mut c);
     let log = c.take_rendered_regions();
-    // The tick's region, then the release's re-render of each 16 px tile the
-    // tick and the stroke meet (tile column by tile column), then the undo.
-    let tick = log[0];
-    let (width, height) = (info.width(), info.height());
-    let tiles_of = |regions: [Rect; 2]| {
-        let mut keys = std::collections::BTreeSet::new();
-        for r in regions {
-            for ty in r.y / 16..=(r.y + r.height - 1) / 16 {
-                for tx in r.x / 16..=(r.x + r.width - 1) / 16 {
-                    keys.insert((tx, ty));
-                }
-            }
-        }
-        keys.into_iter().map(|(tx, ty)| Rect {
-            x: tx * 16,
-            y: ty * 16,
-            width: 16.min(width - tx * 16),
-            height: 16.min(height - ty * 16),
-        })
-    };
-    let mut expected = vec![tick];
-    expected.extend(tiles_of([tick, bbox]));
-    expected.push(bbox);
-    assert_eq!(log, expected, "tick, the touched tiles, undo");
+    // The tick's region, then the undo's: the release renders no region.
+    assert_eq!(log, vec![log[0], bbox], "tick, undo");
     assert!(gate.off_thread_reads() > 0, "the worker read the frames");
     assert_eq!(
         gate.off_thread_reads(),
@@ -6702,14 +8489,16 @@ fn background_region_render_matches_the_synchronous_one() {
     let mut fresh = job::open_edit_session(
         Some(&zmap),
         &composite,
-        &(0..3)
-            .map(|i| root.join(format!("{i:02}.tif")))
-            .collect::<Vec<_>>(),
+        job::FrameSource::Open {
+            frames: (0..3).map(|i| root.join(format!("{i:02}.tif"))).collect(),
+            budget: job::host_budget(),
+            precision: Default::default(),
+        },
         registration,
         16,
-        job::host_budget(),
         Vec::new(),
         ops(&c),
+        std::collections::HashMap::new(),
     )
     .expect("a second session over the same frames opens");
     assert_eq!(fresh.stack_ops(), ops(&c), "the same op list");
@@ -6718,7 +8507,7 @@ fn background_region_render_matches_the_synchronous_one() {
     let view = c.edited_view().unwrap();
     let shown = |tiles: &focusforge_gui::canvas::ResidentTiles| {
         let mut samples = sealed.composite.clone();
-        overlay_edited(&mut samples, sealed.map, NonZeroU32::MIN, 3, tiles);
+        overlay_edited(&mut samples, sealed.map, NonZeroU32::MIN, 3, tiles, None);
         samples
     };
     assert!(
@@ -6733,11 +8522,11 @@ fn a_region_render_for_a_replaced_session_is_dropped() {
     let name = "region_render_restored";
     let (mut c, root) = open_editor(name);
     let sealed = Sealed::read(&mut c, &root);
-    let events = record_events(&mut c);
     let gate = Gate::install(&mut c);
     set_size(&mut c, 8.0);
     c.select_frame(2);
     drag_unsettled(&mut c, &[(40.0, 30.0), (50.0, 44.0)]);
+    let worker = session_worker(&c);
     assert!(c.save_checkpoint());
     c.select_checkpoint_row(row_index(&c, "held:0"));
     common::settle_session(&mut c);
@@ -6746,7 +8535,7 @@ fn a_region_render_for_a_replaced_session_is_dropped() {
         "the restored row's own chain"
     );
     gate.open();
-    wait_for_region_render_ready(&events);
+    wait_for_exit(&worker);
     common::settle_region_renders(&mut c);
     assert!(
         c.take_rendered_regions().is_empty(),
@@ -6757,14 +8546,14 @@ fn a_region_render_for_a_replaced_session_is_dropped() {
     // (b) A tab closed while its regions are in flight.
     let name = "region_render_closed";
     let (mut c, _) = open_editor(name);
-    let events = record_events(&mut c);
     let gate = Gate::install(&mut c);
     set_size(&mut c, 8.0);
     c.select_frame(1);
     drag_unsettled(&mut c, &[(10.0, 10.0), (30.0, 20.0)]);
+    let worker = session_worker(&c);
     c.close_project(0);
     gate.open();
-    wait_for_region_render_ready(&events);
+    wait_for_exit(&worker);
     common::settle_region_renders(&mut c);
     assert!(c.edit_session().is_none());
 
@@ -6794,7 +8583,7 @@ fn a_region_render_for_a_replaced_session_is_dropped() {
     drag_unsettled(&mut c, &[(10.0, 10.0), (30.0, 20.0)]);
     open_mantis64_tab(&mut c, &format!("{name}_other"), 2);
     gate.open();
-    wait_for_region_render_ready(&events);
+    wait_for_region_render_ready(&events, 1);
     common::settle_region_renders(&mut c);
     assert!(
         c.take_rendered_regions().is_empty(),
@@ -6849,6 +8638,384 @@ fn a_failed_background_region_render_keeps_the_edit() {
     c.undo();
     common::settle_region_renders(&mut c);
     sealed.assert_shown(&c, "after the history unwinds");
+
+    let workers: std::collections::HashSet<_> = gate.read_threads().into_iter().collect();
+    assert_eq!(
+        workers.len(),
+        1,
+        "the faulted strokes and the clean ones render on one worker thread"
+    );
+}
+
+/// Ticks queued while a worker holds an earlier one render as one pass over
+/// the union of their footprints: disjoint regions, each pixel once.
+#[test]
+fn queued_live_ticks_render_once_over_their_union() {
+    let (mut c, root) = open_editor("queued_ticks_union");
+    let sealed = Sealed::read(&mut c, &root);
+    let events = record_events(&mut c);
+    let gate = Gate::install(&mut c);
+    set_size(&mut c, 8.0);
+    c.select_frame(1);
+    let view = c.brush_toolbar_view();
+    let (radius, softness) = (view.size / 2.0, view.soft / 100.0);
+    let info = c.edit_session().unwrap().info();
+
+    // The worker holds the first tick at the closed gate; four more queue
+    // behind it. Neighbouring ticks overlap; the second and fourth leave a
+    // gap, the second and fifth touch along an edge.
+    let trace = [
+        (8.0, 10.0),
+        (14.0, 10.0),
+        (24.0, 10.0),
+        (34.0, 24.0),
+        (24.0, 38.0),
+        (24.0, 20.0),
+    ];
+    press(&mut c, at(trace[0].0, trace[0].1));
+    tick_to(&mut c, trace[1]);
+    wait_for_worker_read(&gate);
+    for &point in &trace[2..] {
+        tick_to(&mut c, point);
+    }
+    let ticks = c
+        .edit_session()
+        .unwrap()
+        .stroke
+        .as_ref()
+        .expect("the stroke is live")
+        .tick_rects
+        .clone();
+    assert_eq!(ticks.len(), 5);
+    assert!(ticks[1].intersect(ticks[2]).is_some());
+    assert!(ticks[2].intersect(ticks[3]).is_some());
+    assert!(ticks[3].intersect(ticks[4]).is_some());
+    assert!(ticks[1].intersect(ticks[3]).is_none());
+    assert!(ticks[1].intersect(ticks[4]).is_none());
+    assert_eq!(ticks[1].y + ticks[1].height, ticks[4].y, "adjacent");
+
+    gate.open();
+    wait_for_region_render_ready(&events, 2);
+    assert!(c.settle_region_renders(), "both batches installed at once");
+    let log = c.take_rendered_regions();
+    assert_eq!(log[0], ticks[0], "the first tick renders alone");
+    let merged = &log[1..];
+    assert!(pairwise_disjoint(merged), "regions overlap: {merged:?}");
+    assert!(
+        pixels_of(merged) == pixels_of(&ticks[1..]),
+        "the merged regions cover the four footprints and nothing else: {merged:?}"
+    );
+
+    let stroke = Op::frame_stroke(1, rounded(&trace), radius, softness);
+    assert!(
+        sealed.displayed(&c) == sealed.expected(&[stroke], info),
+        "the trace so far over the pre-stroke samples"
+    );
+}
+
+/// A bound the worker meets however slowly a debug build renders.
+const AMPLE_BOUND: Duration = Duration::from_secs(10);
+
+/// A live tick's result is installed by the bounded settle that follows its
+/// flush, with no wake served: a segment of each length, in a mode that
+/// replaces and one that compares, so a fixed region cannot pass.
+#[test]
+fn live_tick_result_is_settled_before_the_next_frame() {
+    for (mode, percent) in [(BrushMode::Normal, 100), (BrushMode::Lighten, 60)] {
+        let (mut c, root) = open_editor(&format!("live_tick_settled_{mode:?}"));
+        let sealed = Sealed::read(&mut c, &root);
+        set_size(&mut c, 10.0);
+        c.select_frame(1);
+        set_look(&mut c, mode, percent);
+        press(&mut c, at(8.0, 20.0));
+        let mut generation = c.edit_session().unwrap().tiles.generation();
+        let mut regions = Vec::new();
+        for to in [(16.0, 20.0), (44.0, 34.0)] {
+            let (x, y) = at(to.0, to.1);
+            c.pointer_moved(x, y);
+            assert!(c.flush_live_stroke(), "{mode:?}: the motion queues a tick");
+            assert!(
+                c.settle_live_tick(AMPLE_BOUND),
+                "{mode:?}: the tick is the only render and it is installed"
+            );
+            let tick = *c
+                .edit_session()
+                .unwrap()
+                .stroke
+                .as_ref()
+                .expect("the stroke is live")
+                .tick_rects
+                .last()
+                .unwrap();
+            assert_eq!(
+                c.take_rendered_regions(),
+                vec![tick],
+                "{mode:?}: the install log holds the tick's region"
+            );
+            generation += 1;
+            assert_eq!(
+                c.edit_session().unwrap().tiles.generation(),
+                generation,
+                "{mode:?}: the install bumped the generation once"
+            );
+            regions.push(tick);
+        }
+        assert_ne!(
+            (regions[0].width, regions[0].height),
+            (regions[1].width, regions[1].height),
+            "{mode:?}: the segments differ in length"
+        );
+        assert!(
+            sealed.displayed(&c) != sealed.composite,
+            "{mode:?}: the pane shows the tick"
+        );
+    }
+}
+
+/// A worker that has not parked within the bound leaves the settle empty
+/// handed and returning; the tick lands through the wake once the worker
+/// parks, and a second wake finds nothing to install. A worker that panics
+/// fails its tick alone.
+#[test]
+fn live_tick_slower_than_the_bound_lands_on_the_next_wake() {
+    let (mut c, root) = open_editor("live_tick_slower_than_the_bound");
+    let sealed = Sealed::read(&mut c, &root);
+    let events = record_events(&mut c);
+    let gate = Gate::install(&mut c);
+    set_size(&mut c, 10.0);
+    c.select_frame(1);
+    let trace = [(8.0, 20.0), (20.0, 24.0), (30.0, 40.0)];
+    press(&mut c, at(trace[0].0, trace[0].1));
+    tick_to(&mut c, trace[1]);
+    wait_for_worker_read(&gate);
+
+    let start = Instant::now();
+    assert!(
+        !c.settle_live_tick(Duration::from_millis(20)),
+        "the held worker has parked nothing"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the settle waits for the bound, not for the worker"
+    );
+    assert!(c.take_rendered_regions().is_empty(), "nothing installed");
+    assert!(sealed.displayed(&c) == sealed.composite, "nothing shown");
+
+    gate.open();
+    wait_for_region_render_ready(&events, 1);
+    assert!(
+        c.install_parked_region_renders(),
+        "the wake finds the batch"
+    );
+    assert_eq!(c.take_rendered_regions().len(), 1, "the tick landed");
+    assert!(
+        !c.install_parked_region_renders(),
+        "a wake whose batch is settled finds nothing"
+    );
+    assert!(
+        c.take_rendered_regions().is_empty(),
+        "nothing installed twice"
+    );
+
+    // The rest of the stroke lands; the released view is the saved render.
+    tick_to(&mut c, trace[2]);
+    assert!(c.settle_live_tick(AMPLE_BOUND), "the next tick lands");
+    release(&mut c, at(trace[2].0, trace[2].1));
+    common::settle_region_renders(&mut c);
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    assert!(
+        shown == saved_render(&path),
+        "the view differs from the save"
+    );
+
+    // A tick that panics fails alone; the next tick and the release land.
+    c.take_rendered_regions();
+    gate.set_fault(Fault::Panic);
+    press(&mut c, at(8.0, 52.0));
+    tick_to(&mut c, (20.0, 52.0));
+    assert!(
+        c.settle_live_tick(AMPLE_BOUND),
+        "the failed batch is parked and taken"
+    );
+    assert!(
+        c.take_rendered_regions().is_empty(),
+        "the panicked tick installed nothing"
+    );
+    gate.set_fault(Fault::None);
+    tick_to(&mut c, (34.0, 56.0));
+    assert!(c.settle_live_tick(AMPLE_BOUND), "the next tick lands");
+    assert_eq!(
+        c.take_rendered_regions().len(),
+        1,
+        "the next tick installed"
+    );
+    release(&mut c, at(34.0, 56.0));
+    common::settle_region_renders(&mut c);
+    assert_eq!(ops(&c).len(), 1, "the release kept the second stroke");
+}
+
+/// A pass over merged ticks installs the samples that rendering them one at
+/// a time does, in every blend mode, and both show the whole path so far over
+/// the pre-stroke samples. The trace returns to its start across segments that
+/// do not reach it, so the late ticks overlap early paint.
+#[test]
+fn merged_live_ticks_match_in_order_rendering() {
+    let trace = [
+        (8.0, 14.0),
+        (16.0, 14.0),
+        (26.0, 16.0),
+        (36.0, 26.0),
+        (28.0, 38.0),
+        (18.0, 44.0),
+        (8.0, 36.0),
+        (6.0, 22.0),
+        (12.0, 15.0),
+    ];
+    for mode in [
+        BrushMode::Normal,
+        BrushMode::Lighten,
+        BrushMode::Darken,
+        BrushMode::Detail,
+    ] {
+        let case = format!("{mode:?}");
+        let (mut ordered, ordered_root) = open_editor(&format!("merged_ticks_{case}_ordered"));
+        let (mut merged, merged_root) = open_editor(&format!("merged_ticks_{case}_merged"));
+        let sealed = [
+            Sealed::read(&mut ordered, &ordered_root),
+            Sealed::read(&mut merged, &merged_root),
+        ];
+        let info = ordered.edit_session().unwrap().info();
+        let events = record_events(&mut merged);
+        let gate = Gate::install(&mut merged);
+        for c in [&mut ordered, &mut merged] {
+            set_size(c, 8.0);
+            set_look(c, mode, 60);
+            c.select_frame(1);
+            press(c, at(trace[0].0, trace[0].1));
+        }
+        let view = ordered.brush_toolbar_view();
+        let path_to = |end: usize| Op::BrushStroke {
+            source: StrokeSource::Frame(1),
+            path: rounded(&trace[..=end]),
+            radius: view.size / 2.0,
+            softness: view.soft / 100.0,
+            mode,
+            opacity: view.opacity / 100.0,
+        };
+
+        for (end, &point) in trace.iter().enumerate().skip(1) {
+            tick_to(&mut ordered, point);
+            common::settle_region_renders(&mut ordered);
+            assert!(
+                sealed[0].displayed(&ordered) == sealed[0].expected(&[path_to(end)], info),
+                "{case} tick {end}: the path so far over the pre-stroke samples"
+            );
+        }
+        tick_to(&mut merged, trace[1]);
+        wait_for_worker_read(&gate);
+        for &point in &trace[2..] {
+            tick_to(&mut merged, point);
+        }
+        gate.open();
+        wait_for_region_render_ready(&events, 2);
+        common::settle_region_renders(&mut merged);
+        let log = merged.take_rendered_regions();
+        assert!(
+            pairwise_disjoint(&log[1..]),
+            "{case}: the queued ticks overlap: {log:?}"
+        );
+        assert!(
+            displayed_whole(&mut merged) == displayed_whole(&mut ordered),
+            "{case}: the live view of merged ticks differs from in-order rendering"
+        );
+        assert!(
+            sealed[1].displayed(&merged) == sealed[1].expected(&[path_to(trace.len() - 1)], info),
+            "{case}: the merged ticks show the whole path over the pre-stroke samples"
+        );
+
+        let last = trace[trace.len() - 1];
+        for c in [&mut ordered, &mut merged] {
+            release(c, at(last.0, last.1));
+            common::settle_region_renders(c);
+        }
+        let shown = displayed_whole(&mut merged);
+        assert!(
+            shown == displayed_whole(&mut ordered),
+            "{case}: the released views differ"
+        );
+        let saved = saved_render(&save_to_proposed(&mut merged));
+        assert!(
+            shown == saved,
+            "{case}: the released view differs from the saved render"
+        );
+    }
+}
+
+/// The worker starts the next batch while the previous one waits to be
+/// installed, and that batch reads what the previous one rendered.
+#[test]
+fn next_region_batch_starts_before_the_previous_is_installed() {
+    let (mut c, root) = open_editor("next_batch_before_install");
+    let sealed = Sealed::read(&mut c, &root);
+    let events = record_events(&mut c);
+    set_size(&mut c, 10.0);
+    set_look(&mut c, BrushMode::Normal, 50);
+    c.select_frame(1);
+    drag(&mut c, &[(10.0, 12.0), (34.0, 20.0)]);
+    sealed.assert_shown(&c, "the settled stroke");
+    c.take_rendered_regions();
+    events.lock().unwrap().clear();
+
+    c.undo();
+    wait_for_region_render_ready(&events, 1);
+    c.redo();
+    wait_for_region_render_ready(&events, 2);
+    assert!(
+        c.take_rendered_regions().is_empty(),
+        "both batches wait to be installed"
+    );
+    common::settle_region_renders(&mut c);
+    sealed.assert_shown(&c, "after one settle");
+    assert_eq!(ops(&c).len(), 1);
+}
+
+/// One worker thread serves a session from its first render until the tab
+/// closes.
+#[test]
+fn one_region_worker_serves_a_session() {
+    let (mut c, _root) = open_editor("one_region_worker");
+    let gate = Gate::install(&mut c);
+    gate.open();
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    let path: Vec<(f32, f32)> = (0..40)
+        .map(|i| (6.0 + 1.2 * i as f32, 14.0 + 0.8 * i as f32))
+        .collect();
+    drag_ticked(&mut c, &path);
+
+    let threads: std::collections::HashSet<_> = gate.read_threads().into_iter().collect();
+    assert_eq!(threads.len(), 1, "every read ran on one thread");
+    assert!(!threads.contains(&std::thread::current().id()));
+    let worker = c
+        .edit_session()
+        .unwrap()
+        .region_worker()
+        .expect("a worker serves the session");
+    assert!(
+        worker.upgrade().is_some(),
+        "the worker runs while the tab is open"
+    );
+
+    c.close_project(0);
+    let start = Instant::now();
+    while worker.upgrade().is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the worker outlived its session"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -7061,12 +9228,20 @@ fn assert_wheel_key_pipette_blocked(c: &mut AppController, case: &str) {
         "{case}: Ctrl + Z / Ctrl + Shift + Z must step nothing"
     );
 
+    // The pipette arms only while the editor is enabled; a pending
+    // divergence leaves it muted.
     c.toggle_pipette();
-    assert!(c.brush_toolbar_view().picking);
+    let armed = c.brush_toolbar_view().picking;
+    assert_eq!(
+        armed,
+        c.editor_enabled(),
+        "{case}: the pipette arms or is muted"
+    );
     press(c, at(30.0, 30.0));
     release(c, at(30.0, 30.0));
-    assert!(
+    assert_eq!(
         c.brush_toolbar_view().picking,
+        armed,
         "{case}: a blocked click must not disarm the pipette"
     );
     c.toggle_pipette();
@@ -7168,12 +9343,12 @@ fn modal_opening_mid_stroke_leaves_no_live_drag() {
     release(&mut c, at(50.0, 40.0));
     assert_eq!(
         ops(&c),
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 10, y: 10 }, Point { x: 20, y: 15 }],
-            radius: c.brush_toolbar_view().size / 2.0,
-            softness: c.brush_toolbar_view().soft_fraction,
-        }],
+        vec![Op::frame_stroke(
+            1,
+            vec![Point { x: 10, y: 10 }, Point { x: 20, y: 15 }],
+            c.brush_toolbar_view().size / 2.0,
+            c.brush_toolbar_view().soft_fraction
+        )],
         "the stroke ends on the next pointer-up, with nothing added after the modal opened"
     );
 
@@ -7285,12 +9460,12 @@ fn paint(controller: &mut AppController, x: i32) {
         .stored_source(x as u32, 20)
         .expect("the column lies inside the map");
     session
-        .append(Op::BrushStroke {
-            source_id: u16::from(shown == 0),
-            path: vec![Point { x, y: 20 }],
-            radius: 4.0,
-            softness: 0.0,
-        })
+        .append(Op::frame_stroke(
+            u16::from(shown == 0),
+            vec![Point { x, y: 20 }],
+            4.0,
+            0.0,
+        ))
         .expect("a dab inside the map applies");
 }
 
@@ -7977,15 +10152,48 @@ fn duplicated_tab_keeps_crop_and_remembered_values() {
 // never paints what the canvas shows.
 // ---------------------------------------------------------------------
 
+/// The blend mode and opacity percentage of each scripted stroke, in
+/// drawing order: every mode, every opacity below 100 %.
+const SCRIPTED_LOOKS: [(BrushMode, u32); 6] = [
+    (BrushMode::Lighten, 70),
+    (BrushMode::Darken, 40),
+    (BrushMode::Detail, 55),
+    (BrushMode::Normal, 85),
+    (BrushMode::Lighten, 25),
+    (BrushMode::Detail, 60),
+];
+
+/// Picks the brush's mode and an opacity of `percent` through the toolbar's
+/// own setters.
+fn set_look(c: &mut AppController, mode: BrushMode, percent: u32) {
+    c.set_brush_mode(mode);
+    c.set_brush_opacity_fraction(percent as f32 / 100.0);
+}
+
+/// The mode and opacity each op of `ops` carries.
+fn looks(ops: &[Op]) -> Vec<(BrushMode, f32)> {
+    ops.iter()
+        .map(|op| match op {
+            Op::BrushStroke { mode, opacity, .. } => (*mode, *opacity),
+            other => panic!("a brush stroke, got {other:?}"),
+        })
+        .collect()
+}
+
 /// The strokes the live-view tests paint: three softness classes, each a
-/// press-and-release dab then a ticked drag from another frame.
+/// press-and-release dab then a ticked drag from another frame, every
+/// stroke in its own mode and opacity.
 fn paint_scripted_strokes(c: &mut AppController) {
     set_size(c, 10.0);
     for (i, softness) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
         c.set_brush_softness_fraction(softness);
         c.select_frame((i + 1) % 3);
         let x = 8.0 + 16.0 * i as f32;
+        let (mode, percent) = SCRIPTED_LOOKS[2 * i];
+        set_look(c, mode, percent);
         drag(c, &[(x, 10.0)]);
+        let (mode, percent) = SCRIPTED_LOOKS[2 * i + 1];
+        set_look(c, mode, percent);
         drag_ticked(
             c,
             &[
@@ -7997,6 +10205,11 @@ fn paint_scripted_strokes(c: &mut AppController) {
         );
     }
     assert_eq!(ops(c).len(), 6);
+    let expected: Vec<(BrushMode, f32)> = SCRIPTED_LOOKS
+        .iter()
+        .map(|&(mode, percent)| (mode, percent as f32 / 100.0))
+        .collect();
+    assert_eq!(looks(&ops(c)), expected, "each stroke carries its own look");
 }
 
 /// Gives `c` the blend kernel on `device`, when there is one.
@@ -8006,8 +10219,28 @@ fn attach_blend_device(c: &mut AppController, device: Option<&SharedDevice>) {
     }
 }
 
+/// The head checkpoint exported as a TIFF under `name`, read back whole.
+fn exported_render(c: &mut AppController, name: &str) -> Vec<u16> {
+    c.checkpoint_export_requested();
+    c.export_select_format("TIFF");
+    let target = common::tree(&format!("{name}_export")).join("out.tif");
+    c.export_confirmed(|_| Some(target.clone()));
+    assert!(c.take_export_started(), "{name}: the export starts");
+    let start = Instant::now();
+    while !c.settle_export() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{name}: the export did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    read_plane(&target, map_rect(c))
+}
+
 /// Paints [`paint_scripted_strokes`] in an editor over three frames, equalized
-/// or not, and checks the released live view against the saved render.
+/// or not, and checks the released live view against the saved render and the
+/// export; then paints a stroke from the saved base checkpoint and checks
+/// the same again.
 fn live_view_matches_saved_render(prefix: &str, device: Option<&SharedDevice>) {
     for equalized in [false, true] {
         let name = format!("{prefix}{}", if equalized { "_equalized" } else { "" });
@@ -8024,6 +10257,34 @@ fn live_view_matches_saved_render(prefix: &str, device: Option<&SharedDevice>) {
             shown == saved_render(&path),
             "equalized {equalized}: the live view differs from the saved render"
         );
+        assert!(
+            shown == exported_render(&mut c, &name),
+            "equalized {equalized}: the live view differs from the export"
+        );
+
+        common::open_session(&mut c);
+        let base = checkpoint_keys(&c)[0].clone();
+        select_checkpoint_source(&mut c, &base);
+        set_size(&mut c, 12.0);
+        c.set_brush_softness_fraction(0.5);
+        set_look(&mut c, BrushMode::Normal, 90);
+        drag_ticked(
+            &mut c,
+            &[(10.0, 20.0), (40.0, 26.0), (14.0, 30.0), (44.0, 40.0)],
+        );
+        let shown = session_view(&c);
+        assert!(
+            common::save_and_settle(&mut c, |_| None),
+            "a saved tab saves again"
+        );
+        assert!(
+            shown == saved_render(&path),
+            "equalized {equalized}: a checkpoint-source stroke differs from the saved render"
+        );
+        assert!(
+            shown == exported_render(&mut c, &format!("{name}_checkpoint")),
+            "equalized {equalized}: a checkpoint-source stroke differs from the export"
+        );
     }
 }
 
@@ -8039,6 +10300,629 @@ fn live_stroke_on_the_device_matches_the_saved_render() {
         return;
     };
     live_view_matches_saved_render("live_equals_saved_device", Some(shared));
+}
+
+/// Rows above and below the map in the `mantis-512` editor's panes.
+const MANTIS_512_BAND: f32 = 16.0;
+
+/// A fused three-frame `mantis-512` tab in editor mode with 128 px resident
+/// tiles. Both panes draw the whole map at exactly 100 % with a band above and
+/// below, so image point `(x, y)` is screen point [`at_512`].
+///
+/// The fuse runs on `dummy-align`: the claim under test is real content across
+/// tile edges, not registration, and the default aligner parks on this fixture.
+fn open_mantis512_editor(name: &str) -> (AppController, PathBuf) {
+    let mut c = scratch_controller(name);
+    c.set_resident_tile_size_for_test(128);
+    let root = common::open_fixture_tab(&mut c, name, "mantis-512", 3);
+    fuse_to_one_checkpoint(&mut c, name);
+    // The map's size is known once the editor opens, so the panes start at
+    // the frame's size and are set again to the map's.
+    let probe = PaneRect {
+        x: 0.0,
+        y: 0.0,
+        width: 512.0,
+        height: 512.0 + 2.0 * MANTIS_512_BAND,
+        scale_factor: 1.0,
+    };
+    c.set_pane_geometry(probe, probe);
+    assert!(c.set_mode(ShellMode::Editor));
+    let map = map_rect(&c);
+    let left = PaneRect {
+        width: map.width as f32,
+        height: map.height as f32 + 2.0 * MANTIS_512_BAND,
+        ..probe
+    };
+    let right = PaneRect {
+        x: map.width as f32 + 8.0,
+        ..left
+    };
+    c.set_pane_geometry(left, right);
+    let draw = c.plane_draw().expect("the fused tab draws");
+    assert_eq!(draw.src, (0, 0, map.width, map.height));
+    assert_eq!(
+        draw.dst,
+        (0.0, MANTIS_512_BAND, map.width as f32, map.height as f32),
+        "the whole map at 100 %"
+    );
+    (c, root)
+}
+
+/// The screen point over the right pane of [`open_mantis512_editor`] whose
+/// paint point is image `(x, y)`.
+fn at_512(map: Rect, (x, y): (f32, f32)) -> (f32, f32) {
+    (map.width as f32 + 8.0 + x + 0.5, MANTIS_512_BAND + y + 0.5)
+}
+
+/// One frame stroke of [`live_view_matches_saved_and_export`].
+struct Mantis512Stroke {
+    name: &'static str,
+    mode: BrushMode,
+    percent: u32,
+    size: f32,
+    path: Vec<(f32, f32)>,
+}
+
+/// On `mantis-512`, every ticked frame stroke shows the pre-stroke samples
+/// under the path so far; after release the display, the saved render and the
+/// export are the same samples. Strokes cross the 128 px tile edges, run past
+/// the right and bottom edges, and, at size 300, cover regions of at least
+/// `job::DEVICE_BLEND_MIN_SAMPLES` samples: that size is what sends an attached
+/// device's tick down the device path (the size filter in `job::render_samples`).
+fn live_view_matches_saved_and_export(prefix: &str, device: Option<&SharedDevice>) {
+    let (mut c, root) = open_mantis512_editor(prefix);
+    attach_blend_device(&mut c, device);
+    let sealed = Sealed::read(&mut c, &root);
+    let info = c.edit_session().unwrap().info();
+    let map = sealed.map;
+    let (w, h) = (map.width as f32, map.height as f32);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+
+    let mut strokes: Vec<Mantis512Stroke> = [
+        ("lighten", BrushMode::Lighten, 70),
+        ("darken", BrushMode::Darken, 40),
+        ("detail", BrushMode::Detail, 55),
+        ("normal", BrushMode::Normal, 85),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, mode, percent))| {
+        let y = 40.0 * i as f32;
+        Mantis512Stroke {
+            name,
+            mode,
+            percent,
+            size: 24.0,
+            path: along(
+                &[
+                    (60.0, 100.0 + y),
+                    (200.0, 140.0 + y),
+                    (330.0, 200.0 + y),
+                    (420.0, 260.0 + y),
+                    (300.0, 330.0 + y),
+                ],
+                20.0,
+            ),
+        }
+    })
+    .collect();
+    strokes.push(Mantis512Stroke {
+        name: "off the right and bottom edges",
+        mode: BrushMode::Darken,
+        percent: 60,
+        size: 24.0,
+        path: along(
+            &[
+                (w - 60.0, h / 3.0),
+                (w + 30.0, h / 3.0 + 10.0),
+                (w + 26.0, h + 30.0),
+                (w - 90.0, h - 50.0),
+            ],
+            20.0,
+        ),
+    });
+    for (name, mode, percent, dx) in [
+        ("large normal", BrushMode::Normal, 85, 0.0),
+        ("large detail", BrushMode::Detail, 60, 25.0),
+    ] {
+        strokes.push(Mantis512Stroke {
+            name,
+            mode,
+            percent,
+            size: 300.0,
+            path: along(
+                &[
+                    (cx - 30.0 + dx, cy - 20.0),
+                    (cx + 30.0 + dx, cy + 10.0),
+                    (cx + 5.0 + dx, cy + 35.0),
+                    (cx - 25.0 + dx, cy + 5.0),
+                ],
+                15.0,
+            ),
+        });
+    }
+
+    for (i, s) in strokes.iter().enumerate() {
+        set_size(&mut c, s.size);
+        c.set_brush_softness_fraction(0.5);
+        set_look(&mut c, s.mode, s.percent);
+        let frame = ((i + 1) % 3) as u16;
+        c.select_frame(usize::from(frame));
+        let toolbar = c.brush_toolbar_view();
+        let stroke = |path: Vec<Point>| Op::BrushStroke {
+            source: StrokeSource::Frame(frame),
+            path,
+            radius: toolbar.size / 2.0,
+            softness: toolbar.soft / 100.0,
+            mode: s.mode,
+            opacity: toolbar.opacity / 100.0,
+        };
+
+        let pre = sealed.expected(&ops(&c), info);
+        c.take_rendered_regions();
+        let mut largest = 0usize;
+        press(&mut c, at_512(map, s.path[0]));
+        for end in 1..s.path.len() {
+            let (sx, sy) = at_512(map, s.path[end]);
+            c.pointer_moved(sx, sy);
+            c.flush_live_stroke();
+            common::settle_region_renders(&mut c);
+            for r in c.take_rendered_regions() {
+                largest = largest.max(r.width as usize * r.height as usize * 3);
+            }
+            let mut expected = pre.clone();
+            sealed.blend_over(&mut expected, &stroke(rounded(&s.path[..=end])), info);
+            assert!(
+                sealed.displayed(&c) == expected,
+                "{} tick {end}: the path so far over the pre-stroke samples",
+                s.name
+            );
+        }
+        let (lx, ly) = at_512(map, s.path[s.path.len() - 1]);
+        release(&mut c, (lx, ly));
+        common::settle_region_renders(&mut c);
+        sealed.assert_shown(&c, s.name);
+        if s.size >= 300.0 {
+            assert!(
+                largest >= job::DEVICE_BLEND_MIN_SAMPLES,
+                "{}: its largest tick region holds {largest} samples, under the device threshold",
+                s.name
+            );
+        }
+    }
+    assert_eq!(ops(&c).len(), strokes.len(), "one op per stroke");
+
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    assert!(
+        shown == saved_render(&path),
+        "the live view differs from the saved render"
+    );
+    assert!(
+        shown == exported_render(&mut c, prefix),
+        "the live view differs from the export"
+    );
+}
+
+#[test]
+fn live_view_matches_saved_and_export_on_mantis_512() {
+    live_view_matches_saved_and_export("live_equals_saved_512", None);
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn live_stroke_on_the_device_matches_saved_and_export_on_mantis_512() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    live_view_matches_saved_and_export("live_equals_saved_512_device", Some(shared));
+}
+
+#[cfg(feature = "gpu-tests")]
+use slint::wgpu_30::wgpu;
+
+/// A device of its own on the shared adapter, so a test can lose it without
+/// taking the shared one with it, with its limits as `adjust` leaves them.
+#[cfg(feature = "gpu-tests")]
+fn spare_device(
+    shared: &SharedDevice,
+    adjust: impl FnOnce(&mut wgpu::Limits),
+) -> (wgpu::Device, wgpu::Queue) {
+    let mut limits = focusforge_gpu::limits::device_limits(&shared.adapter().limits());
+    adjust(&mut limits);
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    let mut request = std::pin::pin!(shared.adapter().request_device(&wgpu::DeviceDescriptor {
+        label: Some("spare device"),
+        required_features: focusforge_gpu::limits::REQUIRED_FEATURES,
+        required_limits: limits,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::default(),
+    }));
+    loop {
+        if let std::task::Poll::Ready(device) = request.as_mut().poll(&mut context) {
+            return device.expect("the adapter serves a second device");
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A device destroyed between two ticks of a stroke with a blender attached:
+/// the later ticks still land through the worker's wake, and the released view
+/// is the saved render. A region of fewer than `job::DEVICE_BLEND_MIN_SAMPLES`
+/// samples, every region of this image, blends on the CPU either way.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn live_tick_on_a_lost_device_lands_on_the_next_wake() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let (mut c, _root) = open_editor("live_tick_on_a_lost_device");
+    let events = record_events(&mut c);
+    let (device, queue) = spare_device(shared, |_| {});
+    c.attach_blender(Blender::new(&device, &queue));
+    set_size(&mut c, 12.0);
+    c.select_frame(1);
+    let trace = [(8.0, 20.0), (24.0, 26.0), (40.0, 40.0), (14.0, 44.0)];
+    press(&mut c, at(trace[0].0, trace[0].1));
+    tick_to(&mut c, trace[1]);
+    assert!(
+        c.settle_live_tick(AMPLE_BOUND),
+        "the first tick is installed"
+    );
+    c.take_rendered_regions();
+
+    device.destroy();
+    for (at_tick, &to) in trace[2..].iter().enumerate() {
+        tick_to(&mut c, to);
+        wait_for_region_render_ready(&events, at_tick + 2);
+        common::settle_region_renders(&mut c);
+        assert_eq!(
+            c.take_rendered_regions().len(),
+            1,
+            "the tick landed on a lost device"
+        );
+    }
+    let last = trace[trace.len() - 1];
+    release(&mut c, at(last.0, last.1));
+    common::settle_region_renders(&mut c);
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    assert!(
+        shown == saved_render(&path),
+        "the view differs from the save"
+    );
+}
+
+/// Three large overlapping strokes on mantis-512, then an undo and a redo of
+/// the second through its retained image and of the third, kept without one,
+/// through the render from the base, which blends regions past
+/// `job::DEVICE_BLEND_MIN_SAMPLES`. Returns the whole view after each stroke,
+/// undo and redo, and the readbacks the fallback made.
+#[cfg(feature = "gpu-tests")]
+fn undo_redo_views(name: &str, blender: Option<Blender>) -> (Vec<Vec<u16>>, u64) {
+    let (mut c, _root) = open_mantis512_editor(name);
+    if let Some(blender) = blender {
+        c.attach_blender(blender);
+    }
+    let map = map_rect(&c);
+    let mut views = Vec::new();
+    let mut step = |c: &mut AppController, undo: Option<bool>| {
+        match undo {
+            Some(true) => c.undo(),
+            Some(false) => c.redo(),
+            None => {}
+        }
+        common::settle_region_renders(c);
+        views.push(displayed_whole(c));
+    };
+    set_size(&mut c, 300.0);
+    for (frame, path) in [
+        (1, [(150.0, 200.0), (300.0, 260.0)]),
+        (2, [(200.0, 300.0), (330.0, 220.0)]),
+        (0, [(180.0, 240.0), (340.0, 300.0)]),
+    ] {
+        if frame == 0 {
+            c.edit_session_mut().unwrap().set_retained_budget(0);
+        }
+        c.select_frame(frame);
+        let screen: Vec<(f32, f32)> = along(&path, 20.0)
+            .into_iter()
+            .map(|point| at_512(map, point))
+            .collect();
+        drag_screen(&mut c, &screen);
+        step(&mut c, None);
+        if frame == 2 {
+            step(&mut c, Some(true));
+            step(&mut c, Some(false));
+        }
+    }
+    let before = focusforge_gpu::transfer::readback_count();
+    step(&mut c, Some(true));
+    step(&mut c, Some(false));
+    (views, focusforge_gpu::transfer::readback_count() - before)
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn undo_and_redo_on_the_device() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let (cpu, _) = undo_redo_views("undo_redo_cpu", None);
+    let (device, readbacks) = undo_redo_views(
+        "undo_redo_device",
+        Some(Blender::new(shared.device(), shared.queue())),
+    );
+    assert!(readbacks > 0, "the fallback blended on the device");
+    // A device whose storage bindings hold 64 KiB refuses every large blend,
+    // and each lands through the CPU.
+    let (spare, queue) = spare_device(shared, |limits| {
+        limits.max_storage_buffer_binding_size = 1 << 16;
+    });
+    let (refused, readbacks) =
+        undo_redo_views("undo_redo_refused", Some(Blender::new(&spare, &queue)));
+    assert_eq!(readbacks, 0, "the device refused the fallback's blends");
+    for (at, ((cpu, device), refused)) in cpu.iter().zip(&device).zip(&refused).enumerate() {
+        assert!(cpu == device, "step {at}: the device's samples differ");
+        assert!(
+            cpu == refused,
+            "step {at}: the refused blends' samples differ"
+        );
+    }
+    assert_eq!((cpu.len(), device.len(), refused.len()), (7, 7, 7));
+}
+
+/// One undo of [`fallback_undo_runs`]: the strokes its render from the base
+/// blends, the region jobs it ran, the readbacks they made, the readback wait
+/// and the wall time from the undo until its jobs are installed.
+#[cfg(feature = "gpu-tests")]
+struct FallbackUndo {
+    strokes: usize,
+    jobs: usize,
+    readbacks: u64,
+    wait: Duration,
+    wall: Duration,
+}
+
+/// Overlapping size-300 strokes on mantis-512 under a zero retained budget,
+/// so every undo renders its region from the base. Once 1, 5 and 20 strokes
+/// lie under one more, that last stroke is undone and redone five times; each
+/// undo's job blends every stroke under it, each over a region past
+/// `job::DEVICE_BLEND_MIN_SAMPLES`. Returns the whole view after each undo and
+/// its figures.
+#[cfg(feature = "gpu-tests")]
+fn fallback_undo_runs(name: &str, blender: Option<Blender>) -> (Vec<Vec<u16>>, Vec<FallbackUndo>) {
+    let (mut c, _root) = open_mantis512_editor(name);
+    if let Some(blender) = blender {
+        c.attach_blender(blender);
+    }
+    c.edit_session_mut().unwrap().set_retained_budget(0);
+    let map = map_rect(&c);
+    set_size(&mut c, 300.0);
+    let wait_ns = || READBACK_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut views, mut figures) = (Vec::new(), Vec::new());
+    let mut painted = 0usize;
+    for strokes in [1, 5, 20] {
+        while painted <= strokes {
+            let i = painted as f32;
+            c.select_frame((painted + 1) % 3);
+            let path = [
+                (150.0 + 4.0 * i, 200.0 + 3.0 * i),
+                (330.0 - 3.0 * i, 300.0 - 4.0 * i),
+            ];
+            let screen: Vec<(f32, f32)> = along(&path, 20.0)
+                .into_iter()
+                .map(|point| at_512(map, point))
+                .collect();
+            drag_screen(&mut c, &screen);
+            painted += 1;
+        }
+        for _ in 0..5 {
+            c.take_rendered_regions();
+            let (readbacks, wait) = (focusforge_gpu::transfer::readback_count(), wait_ns());
+            let start = Instant::now();
+            c.undo();
+            common::settle_region_renders(&mut c);
+            let wall = start.elapsed();
+            figures.push(FallbackUndo {
+                strokes,
+                jobs: c.take_rendered_regions().len(),
+                readbacks: focusforge_gpu::transfer::readback_count() - readbacks,
+                wait: Duration::from_nanos(wait_ns() - wait),
+                wall,
+            });
+            views.push(displayed_whole(&mut c));
+            c.redo();
+            common::settle_region_renders(&mut c);
+        }
+    }
+    (views, figures)
+}
+
+/// Sums the time spent inside `gpu_readback_wait` measurement spans, on any
+/// thread, into [`READBACK_WAIT_NS`].
+#[cfg(feature = "gpu-tests")]
+struct ReadbackWaitClock;
+
+#[cfg(feature = "gpu-tests")]
+static READBACK_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "gpu-tests")]
+thread_local! {
+    static READBACK_WAIT_SINCE: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The span id of a readback wait; every other span shares id 1.
+#[cfg(feature = "gpu-tests")]
+const READBACK_WAIT_SPAN: u64 = 2;
+
+#[cfg(feature = "gpu-tests")]
+impl tracing::Subscriber for ReadbackWaitClock {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        struct Kind(bool);
+        impl tracing::field::Visit for Kind {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0 |= field.name() == "kind" && value == "gpu_readback_wait";
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut kind = Kind(false);
+        attributes.record(&mut kind);
+        tracing::span::Id::from_u64(if kind.0 { READBACK_WAIT_SPAN } else { 1 })
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, id: &tracing::span::Id) {
+        if id.into_u64() == READBACK_WAIT_SPAN {
+            READBACK_WAIT_SINCE.set(Some(Instant::now()));
+        }
+    }
+
+    fn exit(&self, id: &tracing::span::Id) {
+        if let (READBACK_WAIT_SPAN, Some(since)) = (id.into_u64(), READBACK_WAIT_SINCE.take()) {
+            let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            READBACK_WAIT_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The median and the spread (largest less smallest) of `values`.
+#[cfg(feature = "gpu-tests")]
+fn median_and_spread(mut values: Vec<Duration>) -> (Duration, Duration) {
+    values.sort();
+    (
+        values[values.len() / 2],
+        values[values.len() - 1] - values[0],
+    )
+}
+
+/// On a Linux workstation in a release build, for 1, 5 and 20 strokes, the
+/// readback wait is 0.14–0.21, 0.66–0.86 and 2.2–3.2 ms of undos of 5.1, 30.5
+/// and 86.1 ms, which take as long with no blender.
+#[cfg(feature = "gpu-tests")]
+#[test]
+#[ignore = "measurement: readbacks per job, readback wait and undo wall time of fallback undos over 1, 5 and 20 strokes"]
+fn fallback_undo_readbacks_on_the_device() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    tracing::subscriber::set_global_default(ReadbackWaitClock)
+        .expect("no subscriber is installed in this process yet");
+    focusforge_core::timing::enable_trace_accounting();
+    let (cpu, cpu_figures) = fallback_undo_runs("fallback_undo_cpu", None);
+    let (device, figures) = fallback_undo_runs(
+        "fallback_undo_device",
+        Some(Blender::new(shared.device(), shared.queue())),
+    );
+    for strokes in [1, 5, 20] {
+        let undos: Vec<&FallbackUndo> = figures.iter().filter(|f| f.strokes == strokes).collect();
+        let (wall, wall_spread) = median_and_spread(undos.iter().map(|f| f.wall).collect());
+        let (wait, wait_spread) = median_and_spread(undos.iter().map(|f| f.wait).collect());
+        let (cpu_wall, _) = median_and_spread(
+            cpu_figures
+                .iter()
+                .filter(|f| f.strokes == strokes)
+                .map(|f| f.wall)
+                .collect(),
+        );
+        println!(
+            "{strokes} strokes: readbacks/jobs {:?}; readback wait median {wait:?} spread \
+             {wait_spread:?}; undo wall median {wall:?} spread {wall_spread:?}; \
+             no-blender undo wall median {cpu_wall:?}",
+            undos
+                .iter()
+                .map(|f| (f.readbacks, f.jobs))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!((cpu.len(), device.len()), (15, 15));
+    for (at, (cpu, device)) in cpu.iter().zip(&device).enumerate() {
+        assert!(cpu == device, "undo {at}: the device's samples differ");
+    }
+    for f in &figures {
+        assert!(f.jobs > 0, "{} strokes: the undo ran a job", f.strokes);
+        assert_eq!(
+            f.readbacks,
+            (f.strokes * f.jobs) as u64,
+            "{} strokes: one readback per blended stroke",
+            f.strokes
+        );
+    }
+}
+
+/// Large strokes on mantis-512 with `device`, when given, blending and
+/// destroyed after the first: a stroke, an undo through the render from the
+/// base and a later stroke, each over regions past
+/// `job::DEVICE_BLEND_MIN_SAMPLES`. Returns the whole view after each step.
+#[cfg(feature = "gpu-tests")]
+fn lost_device_views(name: &str, device: Option<(&wgpu::Device, &wgpu::Queue)>) -> Vec<Vec<u16>> {
+    let (mut c, _root) = open_mantis512_editor(name);
+    if let Some((device, queue)) = device {
+        c.attach_blender(Blender::new(device, queue));
+    }
+    let map = map_rect(&c);
+    let stroke = |c: &mut AppController, frame: usize, path: [(f32, f32); 2]| {
+        c.select_frame(frame);
+        let screen: Vec<(f32, f32)> = along(&path, 20.0)
+            .into_iter()
+            .map(|point| at_512(map, point))
+            .collect();
+        drag_screen(c, &screen);
+        common::settle_region_renders(c);
+        displayed_whole(c)
+    };
+    set_size(&mut c, 300.0);
+    let before = focusforge_gpu::transfer::readback_count();
+    // The first stroke's region is the largest, so the blends after the loss
+    // reuse the buffers it left on the device and reach the readback.
+    let mut views = vec![stroke(&mut c, 1, [(150.0, 200.0), (330.0, 300.0)])];
+    if let Some((device, _)) = device {
+        assert!(
+            focusforge_gpu::transfer::readback_count() > before,
+            "the first stroke blended on the device"
+        );
+        device.destroy();
+    }
+    views.push(stroke(&mut c, 2, [(200.0, 300.0), (330.0, 220.0)]));
+    assert!(retained_bytes(&c) > 0, "the stroke's job did not fail");
+    // A stroke installed under a zero budget keeps no image, so its undo
+    // renders from the base.
+    c.edit_session_mut().unwrap().set_retained_budget(0);
+    views.push(stroke(&mut c, 0, [(180.0, 240.0), (340.0, 300.0)]));
+    c.undo();
+    common::settle_region_renders(&mut c);
+    views.push(displayed_whole(&mut c));
+    c.edit_session_mut().unwrap().set_retained_budget(u64::MAX);
+    views.push(stroke(&mut c, 1, [(160.0, 320.0), (320.0, 180.0)]));
+    assert!(retained_bytes(&c) > 0, "no job failed");
+    views
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn blend_past_the_device_threshold_on_a_lost_device_gives_the_cpu_samples() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let cpu = lost_device_views("lost_device_cpu", None);
+    let (device, queue) = spare_device(shared, |_| {});
+    let lost = lost_device_views("lost_device_blend", Some((&device, &queue)));
+    assert_eq!((cpu.len(), lost.len()), (5, 5));
+    for (at, (cpu, lost)) in cpu.iter().zip(&lost).enumerate() {
+        assert!(cpu == lost, "step {at}: the lost device's samples differ");
+    }
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -8080,12 +10964,7 @@ fn live_soft_edge_is_a_blend_not_a_dither() {
     c.select_frame(1);
     let radius = c.brush_toolbar_view().size / 2.0;
     let softness = c.brush_toolbar_view().soft / 100.0;
-    let stroke = Op::BrushStroke {
-        source_id: 1,
-        path: rounded(&[(20.0, 30.0), (36.0, 30.0)]),
-        radius,
-        softness,
-    };
+    let stroke = Op::frame_stroke(1, rounded(&[(20.0, 30.0), (36.0, 30.0)]), radius, softness);
     let source = sealed.frame_view(1);
 
     let check = |c: &AppController, case: &str| {
@@ -8130,9 +11009,19 @@ fn live_soft_edge_is_a_blend_not_a_dither() {
     check(&c, "after release");
 }
 
+/// The mode and opacity percentage each live-tick pass paints in.
+const LIVE_TICK_LOOKS: [(BrushMode, u32); 4] = [
+    (BrushMode::Normal, 100),
+    (BrushMode::Lighten, 90),
+    (BrushMode::Darken, 80),
+    (BrushMode::Detail, 70),
+];
+
 #[test]
 fn live_tick_reblends_only_its_segment_footprint() {
-    live_tick_reblends_only_its_footprint("live_tick", None);
+    for (i, (mode, percent)) in LIVE_TICK_LOOKS.into_iter().enumerate() {
+        live_tick_reblends_only_its_footprint(&format!("live_tick_{i}"), None, mode, percent);
+    }
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -8141,38 +11030,57 @@ fn live_tick_on_the_device_reblends_only_its_segment_footprint() {
     let Some(shared) = shared_device_or_skip() else {
         return;
     };
-    live_tick_reblends_only_its_footprint("live_tick_device", Some(shared));
+    for (i, (mode, percent)) in LIVE_TICK_LOOKS.into_iter().enumerate() {
+        let name = format!("live_tick_device_{i}");
+        live_tick_reblends_only_its_footprint(&name, Some(shared), mode, percent);
+    }
 }
 
-/// Drags a path that doubles back, a tick at a time: each tick renders one
-/// region, the newest segment's footprint, and shows the path so far over the
-/// pre-stroke samples.
-fn live_tick_reblends_only_its_footprint(name: &str, device: Option<&SharedDevice>) {
+/// Drags a path in `mode` that leaves its first cell, doubles back over
+/// earlier segments and touches every image edge, a tick at a time: each tick
+/// renders one region, the newest segment's footprint, and shows the whole
+/// path so far over the pre-stroke samples. The release then renders nothing
+/// and stores that path.
+fn live_tick_reblends_only_its_footprint(
+    name: &str,
+    device: Option<&SharedDevice>,
+    mode: BrushMode,
+    percent: u32,
+) {
     let (mut c, root) = open_editor(name);
     attach_blend_device(&mut c, device);
     let sealed = Sealed::read(&mut c, &root);
     let info = c.edit_session().unwrap().info();
-    set_size(&mut c, 12.0);
+    set_size(&mut c, 8.0);
     c.set_brush_softness_fraction(0.5);
+    set_look(&mut c, mode, percent);
     c.select_frame(2);
     let radius = c.brush_toolbar_view().size / 2.0;
     let softness = c.brush_toolbar_view().soft / 100.0;
+    let opacity = c.brush_toolbar_view().opacity / 100.0;
     let stroke = |path: Vec<Point>| Op::BrushStroke {
-        source_id: 2,
+        source: StrokeSource::Frame(2),
         path,
         radius,
         softness,
+        mode,
+        opacity,
     };
 
-    // Segments that double back over each other, so alpha would compound
-    // were each segment blended on its own.
+    // Long segments that cross the 16 px cells and come back over the first
+    // ones, so alpha would compound were each segment blended on its own and
+    // later ticks reach early segments past ones that do not.
     let trace = [
-        (10.0, 20.0),
-        (30.0, 24.0),
-        (14.0, 28.0),
-        (34.0, 32.0),
-        (12.0, 36.0),
-        (40.0, 40.0),
+        (6.0, 6.0),
+        (10.0, 10.0),
+        (50.0, 10.0),
+        (52.0, 40.0),
+        (60.0, 62.0),
+        (30.0, 61.0),
+        (8.0, 56.0),
+        (3.0, 30.0),
+        (2.0, 2.0),
+        (8.0, 8.0),
     ];
     let pre = sealed.composite.clone();
     press(&mut c, at(trace[0].0, trace[0].1));
@@ -8188,18 +11096,304 @@ fn live_tick_reblends_only_its_footprint(name: &str, device: Option<&SharedDevic
                 .unwrap()
                 .into_iter()
                 .collect::<Vec<_>>(),
-            "tick {end}: one region, the new segment's footprint"
+            "{mode:?} tick {end}: one region, the new segment's footprint"
         );
         let mut expected = pre.clone();
         sealed.blend_over(&mut expected, &stroke(rounded(&trace[..=end])), info);
         assert!(
             sealed.displayed(&c) == expected,
-            "tick {end}: the path so far over the pre-stroke samples"
+            "{mode:?} tick {end}: the path so far over the pre-stroke samples"
         );
     }
-    release(&mut c, at(trace[5].0, trace[5].1));
+    let last = trace[trace.len() - 1];
+    release(&mut c, at(last.0, last.1));
     common::settle_region_renders(&mut c);
+    assert!(
+        c.take_rendered_regions().is_empty(),
+        "{mode:?}: the release renders no region"
+    );
+    assert!(
+        snapshot_is_empty(&c),
+        "{mode:?}: the release drops the snapshot"
+    );
+    assert_eq!(
+        ops(&c),
+        vec![stroke(rounded(&trace))],
+        "{mode:?}: the stored path is the rounded trace"
+    );
     sealed.assert_shown(&c, "after release");
+}
+
+/// Integer image points along `waypoints`, about `step` px apart.
+fn along(waypoints: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let mut out = vec![waypoints[0]];
+    for pair in waypoints.windows(2) {
+        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+        let n = ((x1 - x0).hypot(y1 - y0) / step).ceil().max(1.0);
+        for i in 1..=n as usize {
+            let t = i as f32 / n;
+            out.push(((x0 + (x1 - x0) * t).round(), (y0 + (y1 - y0) * t).round()));
+        }
+    }
+    out
+}
+
+/// A frame-2 stroke of the editor's current brush over `path`.
+fn brush_over(c: &AppController, mode: BrushMode, path: Vec<Point>) -> Op {
+    let toolbar = c.brush_toolbar_view();
+    Op::BrushStroke {
+        source: StrokeSource::Frame(2),
+        path,
+        radius: toolbar.size / 2.0,
+        softness: toolbar.soft / 100.0,
+        mode,
+        opacity: toolbar.opacity / 100.0,
+    }
+}
+
+/// Drags `trace` with a flush after every `moves` motion events and a settle
+/// after every `flushes` flushes. After each settle the image equals `prior`
+/// with the whole rounded trace so far blended over it by `blend::apply`. The
+/// stroke is released, checked once more and undone. Returns whether the
+/// stroke changed any pixel.
+fn drag_and_compare_whole_path(
+    c: &mut AppController,
+    sealed: &Sealed,
+    prior: &[Op],
+    mode: BrushMode,
+    trace: &[(f32, f32)],
+    (moves, flushes): (usize, usize),
+    case: &str,
+) -> bool {
+    let info = c.edit_session().unwrap().info();
+    let before = sealed.expected(prior, info);
+    let check = |c: &AppController, end: usize| {
+        let mut expected = before.clone();
+        sealed.blend_over(
+            &mut expected,
+            &brush_over(c, mode, rounded(&trace[..=end])),
+            info,
+        );
+        assert!(
+            sealed.displayed(c) == expected,
+            "{case}: the path up to point {end} over the pre-stroke samples"
+        );
+    };
+    press(c, at(trace[0].0, trace[0].1));
+    let mut flushed = 0;
+    for (i, &(x, y)) in trace.iter().enumerate().skip(1) {
+        let (sx, sy) = at(x, y);
+        c.pointer_moved(sx, sy);
+        let last = i == trace.len() - 1;
+        if i % moves == 0 || last {
+            c.flush_live_stroke();
+            flushed += 1;
+            if flushed % flushes == 0 || last {
+                common::settle_region_renders(c);
+                check(c, i);
+            }
+        }
+    }
+    let last = trace[trace.len() - 1];
+    release(c, at(last.0, last.1));
+    common::settle_region_renders(c);
+    check(c, trace.len() - 1);
+    let changed = sealed.displayed(c) != before;
+    c.undo();
+    common::settle_region_renders(c);
+    assert!(sealed.displayed(c) == before, "{case}: undo");
+    changed
+}
+
+#[test]
+fn live_running_buffer_equals_whole_path() {
+    let sweep = along(
+        &[
+            (1.0, 1.0),
+            (62.0, 1.0),
+            (62.0, 62.0),
+            (1.0, 62.0),
+            (1.0, 1.0),
+        ],
+        9.0,
+    );
+    let scrub = along(
+        &[
+            (3.0, 24.0),
+            (60.0, 24.0),
+            (3.0, 24.0),
+            (60.0, 24.0),
+            (3.0, 24.0),
+            (60.0, 24.0),
+        ],
+        9.0,
+    );
+    let crossing = along(
+        &[
+            (6.0, 6.0),
+            (58.0, 58.0),
+            (58.0, 6.0),
+            (6.0, 58.0),
+            (6.0, 6.0),
+            (58.0, 32.0),
+            (6.0, 32.0),
+        ],
+        9.0,
+    );
+    for (i, (mode, percent)) in LIVE_TICK_LOOKS.into_iter().enumerate() {
+        let (mut c, root) = open_editor(&format!("live_running_buffer_{i}"));
+        let sealed = Sealed::read(&mut c, &root);
+        set_size(&mut c, 8.0);
+        c.set_brush_softness_fraction(0.5);
+        set_look(&mut c, mode, percent);
+        c.select_frame(2);
+        let mut changed = false;
+        for (name, trace) in [
+            ("sweep", &sweep),
+            ("scrub", &scrub),
+            ("crossing", &crossing),
+        ] {
+            // One tick a flush; three motions a tick; four ticks folded into
+            // one pass.
+            for cadence in [(1, 1), (3, 1), (1, 4)] {
+                let case = format!("{mode:?} {name} {cadence:?}");
+                changed |=
+                    drag_and_compare_whole_path(&mut c, &sealed, &[], mode, trace, cadence, &case);
+            }
+        }
+        assert!(changed, "{mode:?}: some stroke changes pixels");
+    }
+}
+
+#[test]
+fn live_running_buffer_lifecycle() {
+    let (mut c, root) = open_editor("live_running_buffer_lifecycle");
+    let sealed = Sealed::read(&mut c, &root);
+    let info = c.edit_session().unwrap().info();
+    set_size(&mut c, 12.0);
+    c.set_brush_softness_fraction(0.5);
+    set_look(&mut c, BrushMode::Normal, 80);
+    c.select_frame(2);
+
+    // A second stroke over the first starts from the first's result.
+    let first = along(&[(8.0, 24.0), (56.0, 24.0)], 8.0);
+    drag_ticked(&mut c, &first);
+    let first_op = ops(&c).pop().expect("the first stroke landed");
+    let second = along(&[(10.0, 20.0), (54.0, 30.0), (12.0, 28.0)], 8.0);
+    let changed = drag_and_compare_whole_path(
+        &mut c,
+        &sealed,
+        std::slice::from_ref(&first_op),
+        BrushMode::Normal,
+        &second,
+        (1, 1),
+        "a second stroke over the first",
+    );
+    assert!(changed, "the second stroke changes pixels");
+    c.undo();
+    common::settle_region_renders(&mut c);
+    assert!(
+        sealed.displayed(&c) == sealed.composite,
+        "back to the start"
+    );
+
+    // A stroke after a drag discarded by leaving the editor.
+    press_and_tick(&mut c, &at_all(&first));
+    assert!(c.set_mode(ShellMode::Stacking));
+    common::settle_region_renders(&mut c);
+    assert!(c.set_mode(ShellMode::Editor));
+    assert!(
+        sealed.displayed(&c) == sealed.composite,
+        "the discard restores"
+    );
+    let changed = drag_and_compare_whole_path(
+        &mut c,
+        &sealed,
+        &[],
+        BrushMode::Normal,
+        &second,
+        (1, 1),
+        "a stroke after a discarded drag",
+    );
+    assert!(changed, "the stroke after the discard changes pixels");
+
+    // A tick after a failed job renders over the same pixels from the whole
+    // path, whether the failed one erred or panicked.
+    let gate = Gate::install(&mut c);
+    gate.open();
+    let trace = [(10.0, 30.0), (30.0, 30.0), (30.0, 50.0), (34.0, 30.0)];
+    for (fault, case) in [(Fault::Error, "a failed read"), (Fault::Panic, "a panic")] {
+        press(&mut c, at(trace[0].0, trace[0].1));
+        for (end, &(x, y)) in trace.iter().enumerate().skip(1) {
+            gate.set_fault(if end == 2 { fault } else { Fault::None });
+            let (sx, sy) = at(x, y);
+            c.pointer_moved(sx, sy);
+            c.flush_live_stroke();
+            common::settle_region_renders(&mut c);
+        }
+        let whole = brush_over(&c, BrushMode::Normal, rounded(&trace));
+        let mut expected = sealed.composite.clone();
+        sealed.blend_over(&mut expected, &whole, info);
+        let tick = brush_over(&c, BrushMode::Normal, rounded(&trace[2..]));
+        let region = footprint(&tick, info).unwrap().unwrap();
+        let shown = sealed.displayed(&c);
+        for y in region.y..region.y + region.height {
+            for x in region.x..region.x + region.width {
+                let at = ((y * sealed.map.width + x) * 3) as usize;
+                assert_eq!(
+                    shown[at..at + 3],
+                    expected[at..at + 3],
+                    "{case}: ({x}, {y}) after the tick that followed the failure"
+                );
+            }
+        }
+        let last = trace[trace.len() - 1];
+        release(&mut c, at(last.0, last.1));
+        common::settle_region_renders(&mut c);
+        c.undo();
+        common::settle_region_renders(&mut c);
+    }
+}
+
+/// Screen points for image points `path`.
+fn at_all(path: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    path.iter().map(|&(x, y)| at(x, y)).collect()
+}
+
+#[test]
+fn live_stroke_settles_exactly() {
+    let (mut c, root) = open_editor("live_stroke_settles_exactly");
+    let sealed = Sealed::read(&mut c, &root);
+    set_size(&mut c, 10.0);
+    c.set_brush_softness_fraction(0.6);
+    c.select_frame(1);
+
+    // Off the right and bottom edges and back.
+    let off_map = along(
+        &[(40.0, 20.0), (74.0, 26.0), (70.0, 80.0), (30.0, 44.0)],
+        9.0,
+    );
+    drag_ticked(&mut c, &off_map);
+    sealed.assert_shown(&c, "a stroke that ran off the map");
+    assert!(snapshot_is_empty(&c), "the release drops the snapshot");
+
+    // A press and release with no motion.
+    drag(&mut c, &[(12.0, 12.0)]);
+    sealed.assert_shown(&c, "a one-point stroke");
+
+    // A drag discarded half way gives back the pre-drag samples exactly.
+    let before = displayed_whole(&mut c);
+    let held = ops(&c);
+    press_and_tick(&mut c, &at_all(&along(&[(4.0, 40.0), (50.0, 56.0)], 9.0)));
+    assert!(displayed_whole(&mut c) != before, "the ticks painted");
+    assert!(c.set_mode(ShellMode::Stacking));
+    common::settle_region_renders(&mut c);
+    assert!(c.set_mode(ShellMode::Editor));
+    assert!(
+        displayed_whole(&mut c) == before,
+        "restored sample for sample"
+    );
+    assert_eq!(ops(&c), held, "no op");
 }
 
 #[test]
@@ -8248,6 +11442,321 @@ fn undo_redo_restore_the_blended_samples() {
         shown == saved_render(&path),
         "the saved render of two strokes"
     );
+}
+
+/// Undoes then redoes the last op, returning the regions each step logged.
+fn undo_redo_logs(c: &mut AppController) -> (Vec<Rect>, Vec<Rect>) {
+    c.undo();
+    common::settle_region_renders(c);
+    let undo = c.take_rendered_regions();
+    c.redo();
+    common::settle_region_renders(c);
+    (undo, c.take_rendered_regions())
+}
+
+#[test]
+fn undo_and_redo_install_only_the_footprint() {
+    // Resident tiles are 16 px here.
+    let (mut c, _) = open_editor("undo_redo_footprint");
+    let info = c.edit_session().unwrap().info();
+    c.select_frame(1);
+    for (case, size, path) in [
+        ("a tile corner", 4.0, vec![(14.0, 14.0), (15.0, 15.0)]),
+        ("a tile edge", 6.0, vec![(26.0, 40.0), (38.0, 41.0)]),
+        ("many tiles", 6.0, vec![(4.0, 4.0), (58.0, 58.0)]),
+    ] {
+        set_size(&mut c, size);
+        drag(&mut c, &path);
+        c.take_rendered_regions();
+        let region = footprint(ops(&c).last().unwrap(), info).unwrap().unwrap();
+        let (undo, redo) = undo_redo_logs(&mut c);
+        assert_eq!(undo, vec![region], "{case}: undo installs the footprint");
+        assert_eq!(redo, vec![region], "{case}: redo installs the footprint");
+    }
+}
+
+#[test]
+fn undo_and_redo_dispatch_copies_no_tile_buffer() {
+    let (mut c, _) = open_editor("undo_redo_no_copy");
+    let info = c.edit_session().unwrap().info();
+    set_size(&mut c, 4.0);
+    c.select_frame(1);
+    drag(&mut c, &[(4.0, 52.0), (8.0, 58.0)]);
+    let aside = footprint(&ops(&c)[0], info).unwrap().unwrap();
+    c.select_frame(2);
+    drag(&mut c, &[(20.0, 4.0), (60.0, 30.0)]);
+    let long = footprint(&ops(&c)[1], info).unwrap().unwrap();
+    let before = c.edit_session().unwrap().tiles.clone();
+    let outside = before.subset(&[aside]);
+    assert!(
+        before
+            .tile_rects(&[aside])
+            .iter()
+            .all(|t| t.intersect(long).is_none()),
+        "the strokes share no tile"
+    );
+
+    undo_redo_logs(&mut c);
+    assert!(
+        outside.shares_tiles_with(&c.edit_session().unwrap().tiles),
+        "no tile outside the footprint's tiles was copied"
+    );
+}
+
+#[test]
+fn undo_and_redo_restore_without_reading_sources() {
+    let (mut c, root) = open_editor("undo_redo_no_reads");
+    let sealed = Sealed::read(&mut c, &root);
+    let gate = Gate::install(&mut c);
+    gate.open();
+    let reads = || gate.read_threads().len();
+    set_size(&mut c, 10.0);
+    c.select_frame(1);
+    drag(&mut c, &[(8.0, 20.0), (40.0, 30.0)]);
+    // A Detail stroke reads past its footprint.
+    c.select_frame(2);
+    c.set_brush_mode(BrushMode::Detail);
+    drag(&mut c, &[(20.0, 26.0), (44.0, 18.0)]);
+    c.set_brush_mode(BrushMode::Normal);
+    // A press with no motion.
+    c.select_frame(0);
+    drag(&mut c, &[(30.0, 44.0)]);
+    assert_eq!(ops(&c).len(), 3);
+
+    let held = reads();
+    for step in 0..3 {
+        c.undo();
+        common::settle_region_renders(&mut c);
+        sealed.assert_shown(&c, &format!("undo {step}"));
+    }
+    for step in 0..3 {
+        c.redo();
+        common::settle_region_renders(&mut c);
+        sealed.assert_shown(&c, &format!("redo {step}"));
+    }
+    assert_eq!(reads(), held, "three undos and three redos read no frame");
+
+    // An undo queued behind a stroke whose drag-end render has not settled:
+    // the whole sequence reads what drawing the stroke alone reads.
+    let path = [(10.0, 50.0), (50.0, 56.0)];
+    let before = reads();
+    drag_unsettled(&mut c, &path);
+    c.undo();
+    common::settle_region_renders(&mut c);
+    sealed.assert_shown(&c, "undo behind an unsettled stroke");
+    let with_undo = reads() - before;
+    let before = reads();
+    drag(&mut c, &path);
+    assert_eq!(
+        with_undo,
+        reads() - before,
+        "the undo behind the stroke read no frame"
+    );
+}
+
+#[test]
+fn undo_redo_from_retained_images_matches_the_render_from_base() {
+    let (mut c, root) = open_editor("undo_redo_retained_identity");
+    let sealed = Sealed::read(&mut c, &root);
+    let info = c.edit_session().unwrap().info();
+    let shown = |c: &AppController, case: &str| {
+        let ops = c.edit_session().unwrap().stack_ops();
+        assert!(
+            sealed.displayed(c) == sealed.expected(&ops, info),
+            "{case}: the displayed composite differs from the render from the base"
+        );
+    };
+    let step = |c: &mut AppController, redo: bool, case: &str| {
+        if redo {
+            c.redo();
+        } else {
+            c.undo();
+        }
+        common::settle_region_renders(c);
+        shown(c, case);
+    };
+    set_size(&mut c, 12.0);
+    c.set_brush_softness_fraction(0.6);
+    for (frame, mode, opacity, from, to) in [
+        (1, BrushMode::Normal, 1.0, (8.0, 20.0), (44.0, 30.0)),
+        (2, BrushMode::Lighten, 0.6, (12.0, 34.0), (40.0, 16.0)),
+        (0, BrushMode::Darken, 0.8, (20.0, 12.0), (30.0, 44.0)),
+        (2, BrushMode::Detail, 0.5, (16.0, 24.0), (48.0, 28.0)),
+    ] {
+        c.select_frame(frame);
+        c.set_brush_mode(mode);
+        c.set_brush_opacity_fraction(opacity);
+        drag(&mut c, &[from, to]);
+        shown(&c, &format!("{mode:?} stroke"));
+    }
+    for case in ["undo 4", "undo 3", "undo 2", "undo 1"] {
+        step(&mut c, false, case);
+    }
+    for case in ["redo 1", "redo 2"] {
+        step(&mut c, true, case);
+    }
+    c.set_brush_mode(BrushMode::Normal);
+    c.select_frame(1);
+    drag(&mut c, &[(30.0, 50.0), (34.0, 8.0)]);
+    shown(&c, "a new stroke after an undo");
+    step(&mut c, false, "undo of the new stroke");
+    step(&mut c, true, "redo of the new stroke");
+
+    let whole = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    assert!(whole == saved_render(&path), "the saved render");
+    assert!(
+        whole == exported_render(&mut c, "undo_redo_retained_identity"),
+        "the export"
+    );
+    drag(&mut c, &[(6.0, 40.0), (50.0, 46.0)]);
+    shown(&c, "a stroke after the save");
+    step(&mut c, false, "undo after the save");
+    step(&mut c, true, "redo after the save");
+}
+
+/// Undoes then redoes the last op, asserting the display after each, and
+/// returns how many frame reads each step took.
+fn undo_redo_reads(c: &mut AppController, sealed: &Sealed, gate: &Gate) -> (usize, usize) {
+    let before = gate.read_threads().len();
+    c.undo();
+    common::settle_region_renders(c);
+    sealed.assert_shown(c, "undo");
+    let undone = gate.read_threads().len();
+    c.redo();
+    common::settle_region_renders(c);
+    sealed.assert_shown(c, "redo");
+    (undone - before, gate.read_threads().len() - undone)
+}
+
+fn retained_bytes(c: &AppController) -> u64 {
+    c.edit_session().unwrap().retained_bytes()
+}
+
+#[test]
+fn retained_undo_images_respect_the_budget_and_fall_back() {
+    let (mut c, root) = open_editor("retained_budget");
+    let sealed = Sealed::read(&mut c, &root);
+    let gate = Gate::install(&mut c);
+    gate.open();
+    set_size(&mut c, 4.0);
+    c.select_frame(1);
+    // A stroke under the faulted ones at the end, so their fallback undo
+    // blends it.
+    drag(&mut c, &[(4.0, 10.0), (10.0, 4.0)]);
+    c.select_frame(2);
+
+    // Each stroke below keeps one 16 px tile: three f32 samples and a mask
+    // byte per texel.
+    let tile = 16 * 16 * (3 * 4 + 1);
+    c.edit_session_mut().unwrap().set_retained_budget(2 * tile);
+    // The first overlaps the stroke under the faulted ones.
+    for x in [4.0, 20.0, 36.0] {
+        drag(&mut c, &[(x, 4.0), (x + 6.0, 10.0)]);
+        assert!(retained_bytes(&c) <= 2 * tile, "within the budget");
+    }
+    assert_eq!(retained_bytes(&c), 2 * tile, "the newest two are held");
+    let mut reads = Vec::new();
+    for _ in 0..3 {
+        // Counted before the undo: its job may read frames before `undo`
+        // returns.
+        let before = gate.read_threads().len();
+        c.undo();
+        common::settle_region_renders(&mut c);
+        sealed.assert_shown(&c, "undo under the budget");
+        reads.push(gate.read_threads().len() - before);
+    }
+    assert!(
+        reads[0] == 0 && reads[1] == 0 && reads[2] > 0,
+        "the oldest image was dropped first: {reads:?}"
+    );
+
+    // A new stroke after two redos and an undo frees the redo side.
+    c.edit_session_mut().unwrap().set_retained_budget(u64::MAX);
+    for _ in 0..3 {
+        c.redo();
+        common::settle_region_renders(&mut c);
+    }
+    sealed.assert_shown(&c, "three redos");
+    c.undo();
+    c.undo();
+    common::settle_region_renders(&mut c);
+    assert_eq!(retained_bytes(&c), 2 * tile, "one held per side");
+    drag(&mut c, &[(36.0, 36.0), (42.0, 42.0)]);
+    assert_eq!(retained_bytes(&c), tile, "the redo images are freed");
+
+    // A budget of zero keeps nothing; every undo and redo falls back. The
+    // stroke overlaps the last one, which the undo blends again.
+    c.edit_session_mut().unwrap().set_retained_budget(0);
+    drag(&mut c, &[(38.0, 38.0), (44.0, 44.0)]);
+    assert_eq!(retained_bytes(&c), 0);
+    let (undo, redo) = undo_redo_reads(&mut c, &sealed, &gate);
+    assert!(undo > 0 && redo > 0, "both fell back");
+
+    // A save frees every image.
+    c.edit_session_mut().unwrap().set_retained_budget(u64::MAX);
+    drag(&mut c, &[(4.0, 52.0), (10.0, 58.0)]);
+    assert!(retained_bytes(&c) > 0);
+    save_to_proposed(&mut c);
+    assert_eq!(retained_bytes(&c), 0, "the save freed the images");
+
+    // A settle that failed, then one that panicked: both fall back. A failed
+    // render keeps nothing retained for the rest of the session. The saved
+    // ops are no longer pending, so the reference blends every op.
+    let info = c.edit_session().unwrap().info();
+    let shown = |c: &AppController, case: &str| {
+        let ops = c.edit_session().unwrap().stack_ops();
+        assert!(sealed.displayed(c) == sealed.expected(&ops, info), "{case}");
+    };
+    for fault in [Fault::Error, Fault::Panic] {
+        gate.set_fault(fault);
+        drag(&mut c, &[(4.0, 4.0), (10.0, 10.0)]);
+        gate.set_fault(Fault::None);
+        assert_eq!(retained_bytes(&c), 0, "a failed settle keeps nothing");
+        let before = gate.read_threads().len();
+        c.undo();
+        common::settle_region_renders(&mut c);
+        shown(&c, "undo of a failed settle");
+        assert!(gate.read_threads().len() > before, "the undo fell back");
+        c.redo();
+        common::settle_region_renders(&mut c);
+        shown(&c, "redo of a failed settle");
+        c.undo();
+        common::settle_region_renders(&mut c);
+    }
+}
+
+#[test]
+fn a_failed_render_drops_the_retained_images() {
+    let (mut c, root) = open_editor("retained_after_failure");
+    let sealed = Sealed::read(&mut c, &root);
+    let gate = Gate::install(&mut c);
+    gate.open();
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    // A stroke the fallback undo below blends, so that undo reads a frame.
+    drag(&mut c, &[(8.0, 8.0), (32.0, 32.0)]);
+    let path = [(12.0, 12.0), (28.0, 28.0)];
+    c.select_frame(2);
+    c.edit_session_mut().unwrap().set_retained_budget(0);
+    drag(&mut c, &path);
+    c.edit_session_mut().unwrap().set_retained_budget(u64::MAX);
+    gate.set_fault(Fault::Error);
+    c.undo();
+    common::settle_region_renders(&mut c);
+    gate.set_fault(Fault::None);
+    // A stroke elsewhere settles cleanly in between.
+    drag(&mut c, &[(40.0, 50.0), (56.0, 54.0)]);
+
+    // The failed undo left the undone stroke's samples; a wider stroke over
+    // them must not keep them as what its undo puts back.
+    set_size(&mut c, 12.0);
+    c.select_frame(0);
+    drag(&mut c, &path);
+    assert_eq!(retained_bytes(&c), 0, "nothing is retained after a failure");
+    c.undo();
+    common::settle_region_renders(&mut c);
+    sealed.assert_shown(&c, "undo after a failed render");
 }
 
 #[test]
@@ -8308,6 +11817,15 @@ fn live_stroke_at_the_image_edge_matches_the_saved_render() {
 #[test]
 fn brush_stroke_appends_soft_op() {
     let (mut c, _) = open_editor("brush_soft_op");
+    let fresh = c.brush_toolbar_view();
+    assert_eq!(
+        fresh.mode,
+        BrushMode::Normal,
+        "a fresh window starts at Normal"
+    );
+    assert_eq!(fresh.opacity, 100.0);
+    assert_eq!(fresh.opacity_fraction, 1.0);
+    assert!(c.open_flyout().is_none());
     set_size(&mut c, 14.0);
     c.select_frame(2);
     let view = c.brush_toolbar_view();
@@ -8321,34 +11839,358 @@ fn brush_stroke_appends_soft_op() {
     assert_eq!(
         ops(&c),
         vec![
-            Op::BrushStroke {
-                source_id: 2,
-                path: vec![Point { x: 12, y: 20 }, Point { x: 18, y: 30 }],
+            Op::frame_stroke(
+                2,
+                vec![Point { x: 12, y: 20 }, Point { x: 18, y: 30 }],
                 radius,
-                softness: 0.0,
-            },
-            Op::BrushStroke {
-                source_id: 2,
-                path: vec![Point { x: 36, y: 20 }, Point { x: 42, y: 30 }],
+                0.0
+            ),
+            Op::frame_stroke(
+                2,
+                vec![Point { x: 36, y: 20 }, Point { x: 42, y: 30 }],
                 radius,
-                softness: 1.0,
-            },
+                1.0
+            ),
         ]
     );
+}
+
+#[test]
+fn brush_stroke_appends_mode_and_opacity() {
+    let (mut c, _) = open_editor("brush_mode_opacity");
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    let mut expected = Vec::new();
+    for (m, mode) in [
+        BrushMode::Normal,
+        BrushMode::Lighten,
+        BrushMode::Darken,
+        BrushMode::Detail,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (p, percent) in [1u32, 37, 50, 99, 100].into_iter().enumerate() {
+            set_look(&mut c, mode, percent);
+            let view = c.brush_toolbar_view();
+            assert_eq!((view.mode, view.opacity), (mode, percent as f32));
+            let i = 5 * m + p;
+            let (x, y) = (4.0 + 5.0 * (i % 10) as f32, 8.0 + 24.0 * (i / 10) as f32);
+            drag(&mut c, &[(x, y), (x, y + 8.0)]);
+            expected.push((mode, percent as f32 / 100.0));
+        }
+    }
+    assert_eq!(looks(&ops(&c)), expected);
+}
+
+#[test]
+fn mode_and_opacity_freeze_at_stroke_start() {
+    let (mut c, _) = open_editor("brush_look_freeze");
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    c.set_overlay_on(true);
+    set_look(&mut c, BrushMode::Darken, 40);
+    press(&mut c, at(10.0, 10.0));
+    let (x, y) = at(14.0, 16.0);
+    c.pointer_moved(x, y);
+
+    set_look(&mut c, BrushMode::Lighten, 90);
+    let (x, y) = at(20.0, 20.0);
+    c.pointer_moved(x, y);
+    c.flush_live_stroke();
+
+    let frozen = (BrushMode::Darken, 0.4);
+    let live = c
+        .edit_session()
+        .unwrap()
+        .stroke
+        .as_ref()
+        .expect("a live stroke");
+    assert_eq!(
+        (live.mode(), live.opacity()),
+        frozen,
+        "the tick ops' source"
+    );
+    let drawn = c.overlay_draw().expect("the overlay is on").ops;
+    assert_eq!(
+        looks(&drawn[drawn.len() - 1..]),
+        vec![frozen],
+        "the overlay op"
+    );
+
+    release(&mut c, at(20.0, 20.0));
+    common::settle_region_renders(&mut c);
+    assert_eq!(looks(&ops(&c)), vec![frozen], "the appended op");
+
+    drag(&mut c, &[(40.0, 10.0), (40.0, 20.0)]);
+    assert_eq!(
+        looks(&ops(&c)),
+        vec![frozen, (BrushMode::Lighten, 0.9)],
+        "the next stroke takes the new look"
+    );
+}
+
+#[test]
+fn opacity_slider_clamps_to_one_percent() {
+    let (mut c, _) = open_editor("opacity_slider_clamp");
+    for (fraction, percent) in [
+        (-0.3f32, 1.0f32),
+        (0.0, 1.0),
+        (0.004, 1.0),
+        (0.504, 50.0),
+        (1.0, 100.0),
+        (1.7, 100.0),
+    ] {
+        c.set_brush_opacity_fraction(fraction);
+        let view = c.brush_toolbar_view();
+        assert_eq!(view.opacity, percent, "fraction {fraction}");
+        assert_eq!(
+            view.opacity_fraction,
+            percent / 100.0,
+            "thumb at {fraction}"
+        );
+    }
+    for percent in 1..=100u32 {
+        c.set_brush_opacity_fraction(percent as f32 / 100.0);
+        assert_eq!(c.brush_toolbar_view().opacity, percent as f32);
+    }
+
+    let path = save_to_proposed(&mut c);
+    let known = saved_ids(&path);
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+    c.set_brush_opacity_fraction(0.0);
+    drag(&mut c, &[(10.0, 10.0), (20.0, 20.0)]);
+    assert_eq!(
+        looks(&ops(&c)),
+        vec![(BrushMode::Normal, 0.01)],
+        "accepted by append"
+    );
+    assert!(c.save_active_project(|_| None));
+    assert_eq!(
+        looks(&added_checkpoint(&path, &known).ops),
+        vec![(BrushMode::Normal, 0.01)],
+        "the 1 % stroke saved"
+    );
+}
+
+#[test]
+fn function_flyout_closes_on_escape_and_canvas_press() {
+    use focusforge_gui::ChromeKey;
+    let (mut c, _) = open_editor("function_flyout_closes");
+    let open = |c: &AppController| c.open_flyout().map(|f| f.title);
+    let escape = |c: &mut AppController| c.chrome_key("\u{1b}", NO_MODS);
+    set_size(&mut c, 6.0);
+    c.select_frame(1);
+
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    assert_eq!(open(&c), Some("Brush"), "the chevron opens the flyout");
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    assert_eq!(open(&c), None, "a second press closes it");
+
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    c.toggle_function_flyout(FunctionId::Pipette);
+    assert_eq!(
+        open(&c),
+        Some("Pipette"),
+        "another chevron switches flyouts"
+    );
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    c.set_brush_mode(BrushMode::Detail);
+    assert_eq!(open(&c), Some("Brush"), "a mode choice closes nothing");
+
+    assert!(matches!(escape(&mut c), ChromeKey::Consumed));
+    assert_eq!(open(&c), None, "Escape closes the flyout");
+    assert!(
+        matches!(escape(&mut c), ChromeKey::None),
+        "nothing left to close"
+    );
+
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    press(&mut c, at(20.0, 20.0));
+    release(&mut c, at(20.0, 20.0));
+    common::settle_region_renders(&mut c);
+    assert_eq!(open(&c), None, "a canvas press closes the flyout");
+    assert!(ops(&c).is_empty(), "and paints nothing");
+    assert!(!c.brush_toolbar_view().can_undo);
+    drag(&mut c, &[(20.0, 20.0), (30.0, 30.0)]);
+    assert_eq!(ops(&c).len(), 1, "the next press paints");
+
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    assert!(c.set_mode(ShellMode::Stacking));
+    assert_eq!(open(&c), None, "leaving the editor closes it");
+    assert!(matches!(escape(&mut c), ChromeKey::None));
+}
+
+#[test]
+fn function_flyout_opens_muted_with_nothing_fused() {
+    let mut c = scratch_controller("function_flyout_muted");
+    let events = record_events(&mut c);
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    let flyout = c
+        .open_flyout()
+        .expect("the chevron opens it with nothing fused");
+    assert!(flyout.locked);
+    assert_eq!(
+        flyout.notice.map(|(reason, _)| reason),
+        Some("Needs a finished stack")
+    );
+    assert!(c.function_chips().iter().all(|chip| chip.muted));
+    assert_eq!(
+        events.lock().unwrap().len(),
+        1,
+        "one change event for the open"
+    );
+}
+
+fn editor_changed(events: &Mutex<Vec<ShellEvent>>) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, ShellEvent::EditorChanged))
+        .count()
+}
+
+#[test]
+fn brush_flyout_edits_drive_the_stroke() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.toml");
+    let (mut c, _) = open_editor("brush_flyout_edits");
+    c.install_recent(vec![], dir.path().to_path_buf());
+    c.select_frame(1);
+    c.toggle_function_flyout(FunctionId::BRUSH);
+
+    for fraction in [0.13f32, 0.77] {
+        c.set_brush_size_fraction(fraction);
+        c.set_brush_softness_fraction(fraction);
+        let old = c.brush_toolbar_view();
+        c.set_brush_size_fraction(0.5);
+        c.set_brush_softness_fraction(0.5);
+        c.flyout_fraction_changed("size", fraction);
+        c.flyout_fraction_changed("softness", fraction);
+        let new = c.brush_toolbar_view();
+        assert!((new.size - old.size).abs() < 1e-3, "size at {fraction}");
+        assert!((new.soft - old.soft).abs() < 1e-3, "softness at {fraction}");
+    }
+
+    assert!(!settings.exists(), "a drag writes nothing");
+    c.flyout_fraction_changed("opacity", 36.0 / 99.0);
+    c.flyout_committed("opacity");
+    let saved = editor_settings::load(dir.path());
+    assert_eq!(
+        saved.functions["brush"]["opacity"].as_f64(),
+        Some(37.0),
+        "slider release"
+    );
+    c.flyout_choice_selected("mode", "Darken");
+    let view = c.brush_toolbar_view();
+    assert_eq!((view.mode, view.opacity), (BrushMode::Darken, 37.0));
+    let saved = editor_settings::load(dir.path());
+    assert_eq!(
+        saved.functions["brush"]["mode"].as_enum(),
+        Some("darken"),
+        "mode choice"
+    );
+
+    c.close_function_flyout();
+    press(&mut c, at(10.0, 10.0));
+    let (x, y) = at(14.0, 16.0);
+    c.pointer_moved(x, y);
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    c.flyout_choice_selected("mode", "Lighten");
+    let (x, y) = at(20.0, 20.0);
+    c.pointer_moved(x, y);
+    release(&mut c, at(20.0, 20.0));
+    common::settle_region_renders(&mut c);
+    c.close_function_flyout();
+    drag(&mut c, &[(40.0, 10.0), (40.0, 20.0)]);
+    assert_eq!(
+        looks(&ops(&c)),
+        vec![(BrushMode::Darken, 0.37), (BrushMode::Lighten, 0.37)],
+        "a mid-stroke choice leaves the running stroke; the next takes it"
+    );
+
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    let flyout = c.open_flyout().expect("the Brush flyout is open");
+    let row = |id: &str| flyout.rows.iter().find(|r| r.id == id).unwrap().clone();
+    assert!(!row("preview").on);
+    c.flyout_toggled("preview");
+    assert!(c.brush_preview(), "the switch flips the preview state");
+    c.flyout_toggled("preview");
+    assert!(!c.brush_preview());
+}
+
+#[test]
+fn brush_flyout_clamps_size_and_opacity() {
+    let (mut c, _) = open_editor("brush_flyout_clamps");
+    c.toggle_function_flyout(FunctionId::BRUSH);
+    let ceiling = c.brush_toolbar_view().size_ceiling as f32;
+    for (fraction, size) in [(1.0f32, ceiling), (1.7, ceiling), (-0.3, 1.0), (0.0, 1.0)] {
+        c.flyout_fraction_changed("size", fraction);
+        assert_eq!(c.brush_toolbar_view().size, size, "size at {fraction}");
+    }
+    for (fraction, percent) in [(-0.3f32, 1.0f32), (0.0, 1.0), (1.0, 100.0), (1.7, 100.0)] {
+        c.flyout_fraction_changed("opacity", fraction);
+        assert_eq!(
+            c.brush_toolbar_view().opacity,
+            percent,
+            "opacity at {fraction}"
+        );
+    }
+
+    c.close_function_flyout();
+    let before = c.brush_toolbar_view();
+    let events = record_events(&mut c);
+    c.flyout_fraction_changed("size", 0.2);
+    c.flyout_choice_selected("mode", "Darken");
+    c.flyout_toggled("preview");
+    c.flyout_committed("opacity");
+    assert_eq!(c.brush_toolbar_view(), before, "no flyout open");
+    assert_eq!(editor_changed(&events), 0);
+
+    let mut narrow = scratch_controller("brush_flyout_narrow");
+    open_cropped_tab(&mut narrow, "brush_flyout_narrow", 40, 24);
+    narrow.set_align_algorithm("dummy-align");
+    assert!(narrow.start_fuse());
+    settle_all(&mut narrow);
+    let held = narrow
+        .held_checkpoints()
+        .last()
+        .cloned()
+        .expect("the narrow tab fuses");
+    let narrow_ceiling = held.width.min(held.height);
+    assert!(held.width > held.height, "a non-square fused image");
+    narrow.toggle_function_flyout(FunctionId::BRUSH);
+    narrow.flyout_fraction_changed("size", 1.0);
+    assert_eq!(narrow.brush_toolbar_view().size, narrow_ceiling as f32);
+
+    let mut empty = scratch_controller("brush_flyout_unfused");
+    empty.toggle_function_flyout(FunctionId::BRUSH);
+    let before = empty.brush_toolbar_view();
+    let events = record_events(&mut empty);
+    empty.flyout_fraction_changed("size", 0.5);
+    empty.flyout_choice_selected("mode", "Darken");
+    empty.flyout_toggled("preview");
+    assert_eq!(empty.brush_toolbar_view(), before, "nothing fused");
+    assert_eq!(editor_changed(&events), 0);
 }
 
 /// `ops` over the sealed composite at `composite`, rendered whole by the
 /// same function an export of unsaved strokes goes through.
 fn pending_render(composite: &Path, root: &Path, sealed: &Sealed, ops: Vec<Op>) -> Vec<u16> {
     let state = project::PendingState {
+        held: Vec::new(),
         composite: composite.to_path_buf(),
         ops,
         sources: (0..3).map(|i| root.join(format!("{i:02}.tif"))).collect(),
         registration: sealed.registration.clone(),
         reference: 0,
         description: String::new(),
+        raw_precision: Default::default(),
     };
-    let image = project::CheckpointImage::prepare_pending(&state).expect("the state prepares");
+    let image =
+        project::CheckpointImage::prepare_pending(&state, None).expect("the state prepares");
     let full = image.full();
     let mut out = vec![0u16; (full.width * full.height * 3) as usize];
     image
@@ -8444,11 +12286,17 @@ fn pending_strokes_append_on_save() {
     let known = saved_ids(&path);
 
     c.select_frame(1);
+    set_look(&mut c, BrushMode::Darken, 35);
     drag(&mut c, &[(10.0, 12.0), (30.0, 20.0)]);
     c.select_frame(2);
+    set_look(&mut c, BrushMode::Detail, 80);
     drag(&mut c, &[(20.0, 40.0), (44.0, 30.0)]);
     let pending = ops(&c);
     assert_eq!(pending.len(), 2);
+    assert_eq!(
+        looks(&pending),
+        vec![(BrushMode::Darken, 0.35), (BrushMode::Detail, 0.8)]
+    );
     assert!(
         fs::read(&path).unwrap() == before,
         "two strokes write nothing"
@@ -8464,6 +12312,11 @@ fn pending_strokes_append_on_save() {
     assert!(c.save_active_project(|_| None));
     let added = added_checkpoint(&path, &known);
     assert_eq!(added.ops, pending);
+    assert_eq!(
+        looks(&added.ops),
+        vec![(BrushMode::Darken, 0.35), (BrushMode::Detail, 0.8)],
+        "the saved checkpoint carries each stroke's mode and opacity"
+    );
     assert!(
         shown == saved_render(&path),
         "the newest checkpoint renders the live view"
@@ -8523,14 +12376,16 @@ fn a_session_renders_after_its_composite_file_is_removed() {
     let mut session = job::open_edit_session(
         Some(&zmap_copy),
         &composite_copy,
-        &(0..3)
-            .map(|i| root.join(format!("{i:02}.tif")))
-            .collect::<Vec<_>>(),
+        job::FrameSource::Open {
+            frames: (0..3).map(|i| root.join(format!("{i:02}.tif"))).collect(),
+            budget: job::host_budget(),
+            precision: Default::default(),
+        },
         sealed.registration.clone(),
         16,
-        job::host_budget(),
         Vec::new(),
         Vec::new(),
+        std::collections::HashMap::new(),
     )
     .expect("a session over the copies opens");
     fs::remove_file(&composite_copy).unwrap();
@@ -9707,7 +13562,12 @@ fn exercise_open_folder(controller: &mut AppController) -> (Vec<&'static str>, V
         controller.poll_source_previews();
         let states: Vec<_> = rows
             .iter()
-            .map(|row| controller.source_preview_state(&row.path, row.unresolved))
+            .map(|row| {
+                let source = controller
+                    .row_preview_source(row)
+                    .unwrap_or_else(|| PreviewSource::Frame(row.path.clone()));
+                controller.source_preview_state(&source, row.unresolved)
+            })
             .collect();
         if !states.contains(&"loading") {
             break states;
@@ -9915,4 +13775,4121 @@ fn stroke_of_the_journey_shape_lands_quickly() {
     ] {
         assert!(took < BUDGET, "{name} took {took:?}, over {BUDGET:?}");
     }
+}
+
+// ---------------------------------------------------------------------
+// The brush source across the editor list's two groups.
+// ---------------------------------------------------------------------
+
+/// The kind, key and frame of every selected row of the editor list.
+fn selected_rows(controller: &AppController) -> Vec<(RowKind, Option<String>, Option<usize>)> {
+    controller
+        .images_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.selected)
+        .map(|row| (row.kind, row.key, row.frame))
+        .collect()
+}
+
+fn checkpoint_row(controller: &AppController, key: &str) -> usize {
+    controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Checkpoint && row.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no Results row for {key}"))
+}
+
+fn frame_row(controller: &AppController, frame: usize) -> usize {
+    controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Frame && row.frame == Some(frame))
+        .unwrap_or_else(|| panic!("no row for frame {frame}"))
+}
+
+fn checkpoints_changed(events: &Arc<Mutex<Vec<ShellEvent>>>) -> bool {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, ShellEvent::CheckpointsChanged))
+}
+
+/// Ids of the saved project at `path`, in creation order.
+fn creation_order_ids(path: &Path) -> Vec<String> {
+    Project::open(path)
+        .expect("the saved project opens")
+        .history()
+        .all()
+        .into_iter()
+        .rev()
+        .map(|checkpoint| checkpoint.id.clone())
+        .collect()
+}
+
+#[test]
+fn brush_source_selection() {
+    let mut c = common::controller_with_frames("brush_source_selection", 3);
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    common::retouch(&mut c, &[20]);
+    let edited = common::panel_selected(&c);
+    assert_eq!(edited.as_deref(), Some("held:1"), "the retouch is edited");
+    let frame = c.brush_source().expect("a frame is the source");
+    let other = (frame as usize + 1) % 3;
+    let events = record_events(&mut c);
+
+    // A checkpoint row is the only selected row; the edited state stays.
+    c.select_image_row(checkpoint_row(&c, "held:0"));
+    assert_eq!(
+        selected_rows(&c),
+        [(RowKind::Checkpoint, Some("held:0".to_string()), None)]
+    );
+    assert_eq!(c.source_checkpoint().as_deref(), Some("held:0"));
+    assert_eq!(common::panel_selected(&c), edited);
+    assert!(c.edit_session().is_some(), "the edit session stays open");
+
+    // A frame row takes the selection back.
+    c.select_image_row(frame_row(&c, other));
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(other))]);
+    assert_eq!(c.source_checkpoint(), None);
+    assert_eq!(c.brush_source(), Some(other as u16));
+    assert_eq!(common::panel_selected(&c), edited);
+    assert!(c.edit_session().is_some());
+
+    // A heading folds its group and selects nothing.
+    c.select_image_row(0);
+    assert!(c.images_panel().rows[0].collapsed, "Results folds");
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(other))]);
+    c.select_image_row(0);
+    assert!(!c.images_panel().rows[0].collapsed);
+    let frames_at = c
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::FramesHeading)
+        .unwrap();
+    c.select_image_row(frames_at);
+    assert!(c.images_panel().rows[frames_at].collapsed, "Frames folds");
+    assert!(
+        selected_rows(&c).is_empty(),
+        "no frame row is left to select"
+    );
+    c.select_image_row(frames_at);
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(other))]);
+
+    assert_eq!(common::panel_selected(&c), edited);
+    assert!(
+        !checkpoints_changed(&events),
+        "a click on the list never reaches the checkpoint panel"
+    );
+}
+
+#[test]
+fn checkpoint_source_records_no_frame_stroke() {
+    let (mut c, _) = open_editor("brush_checkpoint_source");
+    set_size(&mut c, 8.0);
+    c.set_brush_softness_fraction(0.25);
+    let radius = c.brush_toolbar_view().size / 2.0;
+
+    c.select_image_row(checkpoint_row(&c, "held:0"));
+    assert_eq!(c.source_checkpoint().as_deref(), Some("held:0"));
+    drag(&mut c, &[(10.0, 10.0), (30.0, 25.0), (12.0, 40.0)]);
+    drag(&mut c, &[(20.0, 21.0)]);
+    assert!(
+        ops(&c).iter().all(|op| matches!(
+            op,
+            Op::BrushStroke {
+                source: StrokeSource::Checkpoint(_),
+                ..
+            }
+        )),
+        "a checkpoint source records no frame stroke"
+    );
+    let painted = ops(&c).len();
+
+    c.select_image_row(frame_row(&c, 1));
+    drag(&mut c, &[(20.0, 21.0)]);
+    assert_eq!(
+        ops(&c)[painted..],
+        [Op::frame_stroke(
+            1,
+            vec![Point { x: 20, y: 21 }],
+            radius,
+            0.25
+        )],
+        "a frame source records its stroke"
+    );
+}
+
+#[test]
+fn brush_source_survives_state_changes() {
+    use common::{fuse, open_session, panel_selected, retouch, select_panel_row};
+
+    let mut c = common::controller_with_frames("brush_source_survives", 3);
+    fuse(&mut c);
+    open_session(&mut c);
+    retouch(&mut c, &[20]);
+    select_panel_row(&mut c, "held:0");
+    open_session(&mut c);
+    retouch(&mut c, &[30]);
+    assert_eq!(common::panel_ids(&c), ["held:2", "held:1", "held:0"]);
+    let chosen = |key: &str| vec![(RowKind::Checkpoint, Some(key.to_string()), None)];
+    let on_frame = |c: &AppController| {
+        let frame = c.brush_source().expect("a frame is the source");
+        vec![(RowKind::Frame, None, Some(frame as usize))]
+    };
+
+    // A click in the checkpoint panel moves the edited state, not the source.
+    c.select_image_row(checkpoint_row(&c, "held:0"));
+    select_panel_row(&mut c, "held:1");
+    open_session(&mut c);
+    assert_eq!(panel_selected(&c).as_deref(), Some("held:1"));
+    assert_eq!(selected_rows(&c), chosen("held:0"), "after a panel click");
+
+    // So does a new fuse over the same frames.
+    fuse(&mut c);
+    open_session(&mut c);
+    assert_eq!(common::panel_ids(&c).len(), 4);
+    assert_eq!(selected_rows(&c), chosen("held:0"), "after a fuse");
+
+    // And a save, which turns the held row into a saved one.
+    let path = save_to_proposed(&mut c);
+    let ids = creation_order_ids(&path);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(c.source_checkpoint().as_deref(), Some(ids[0].as_str()));
+    assert_eq!(selected_rows(&c), chosen(&ids[0]), "after a save");
+
+    // A deleted source falls back to the frame.
+    assert!(c.queue_checkpoint_delete(&ids[0]));
+    assert_eq!(c.source_checkpoint(), None);
+    assert_eq!(selected_rows(&c), on_frame(&c), "after a delete");
+
+    // A new base on another alignment drops a source it cannot share a grid
+    // with.
+    c.select_image_row(checkpoint_row(&c, &ids[2]));
+    assert_eq!(selected_rows(&c), chosen(&ids[2]));
+    common::stop_editing(&mut c);
+    c.set_align_algorithm("pyramidal-ecc");
+    assert!(c.start_fuse());
+    settle_all(&mut c);
+    if c.pending_divergence().is_some() {
+        c.keep_fused().expect("the parked result is kept");
+    }
+    open_session(&mut c);
+    assert!(
+        c.images_panel()
+            .rows
+            .iter()
+            .any(|row| row.kind == RowKind::Hidden),
+        "the saved retouch is hidden"
+    );
+    assert_eq!(c.source_checkpoint(), None);
+    assert_eq!(
+        selected_rows(&c),
+        on_frame(&c),
+        "after an incompatible base"
+    );
+}
+
+#[test]
+fn held_source_selection_survives_save() {
+    use common::{fuse, open_session, panel_selected, retouch, select_panel_row};
+
+    let mut c = common::controller_with_frames("held_source_save", 3);
+    fuse(&mut c);
+    open_session(&mut c);
+    retouch(&mut c, &[20]);
+    select_panel_row(&mut c, "held:0");
+    open_session(&mut c);
+    retouch(&mut c, &[30]);
+    // The first retouch is deleted and not written, so the second one's
+    // position among the held rows is not its position among the saved ones.
+    assert!(c.queue_checkpoint_delete("held:1"));
+    select_panel_row(&mut c, "held:0");
+    open_session(&mut c);
+    c.select_image_row(checkpoint_row(&c, "held:2"));
+    assert_eq!(c.source_checkpoint().as_deref(), Some("held:2"));
+
+    let path = save_to_proposed(&mut c);
+    let ids = creation_order_ids(&path);
+    assert_eq!(ids.len(), 2, "the fuse and the kept retouch");
+    assert_eq!(c.source_checkpoint().as_deref(), Some(ids[1].as_str()));
+    assert_eq!(
+        selected_rows(&c),
+        [(RowKind::Checkpoint, Some(ids[1].clone()), None)]
+    );
+    assert_eq!(panel_selected(&c).as_deref(), Some(ids[0].as_str()));
+
+    // A held row the save does not write leaves the frame selected.
+    open_session(&mut c);
+    retouch(&mut c, &[40]);
+    select_panel_row(&mut c, &ids[0]);
+    open_session(&mut c);
+    retouch(&mut c, &[50]);
+    select_panel_row(&mut c, &ids[0]);
+    open_session(&mut c);
+    c.select_image_row(checkpoint_row(&c, "held:1"));
+    assert!(c.queue_checkpoint_delete("held:1"));
+    assert!(c.save_active_project(|_| panic!("a saved tab never asks where")));
+    let kept = creation_order_ids(&path);
+    assert_eq!(kept.len(), 3, "only the first new retouch is written");
+    assert_eq!(c.source_checkpoint(), None);
+    let frame = c.brush_source().expect("a frame is the source") as usize;
+    assert_eq!(selected_rows(&c), [(RowKind::Frame, None, Some(frame))]);
+}
+
+#[test]
+fn checkpoint_source_stroke_records_the_checkpoint() {
+    let (mut c, _) = open_editor("checkpoint_source_stroke");
+    common::settle_session(&mut c);
+    let key = c
+        .images_panel()
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Checkpoint)
+        .and_then(|row| row.key.clone())
+        .expect("the Results group lists the edited checkpoint");
+    set_size(&mut c, 8.0);
+    let (start, end) = (at_pane(RIGHT, 20.0, 20.0), at_pane(RIGHT, 30.0, 26.0));
+
+    c.select_image_row(checkpoint_row(&c, &key));
+    common::settle_session(&mut c);
+
+    let source = StrokeSource::Checkpoint(key.clone());
+    assert_eq!(c.stroke_source(), Some(source.clone()));
+    press(&mut c, start);
+    c.select_frame(2);
+    c.pointer_moved(end.0, end.1);
+    release(&mut c, end);
+    common::settle_region_renders(&mut c);
+
+    let drawn = ops(&c);
+    assert_eq!(drawn.len(), 1, "one stroke");
+    let Op::BrushStroke { source: got, .. } = &drawn[0] else {
+        panic!("a brush stroke")
+    };
+    assert_eq!(got, &source, "the source survives the selection change");
+}
+
+/// The edit session's image: its base under the resident tiles.
+fn session_view(c: &AppController) -> Vec<u16> {
+    let session = c.edit_session().expect("an edit session");
+    let (width, height) = session.base.dimensions();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let mut out = vec![0u16; (width * height * 3) as usize];
+    session.base.read_tile_into(0, whole, &mut out).unwrap();
+    session.tiles.overlay_into(whole, &mut out);
+    out
+}
+
+/// The key of every Results row of the editor list, in list order.
+fn checkpoint_keys(c: &AppController) -> Vec<String> {
+    c.images_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.kind == RowKind::Checkpoint)
+        .filter_map(|row| row.key)
+        .collect()
+}
+
+/// Selects the Results row `key` and waits until its render is ready to
+/// paint from.
+fn select_checkpoint_source(c: &mut AppController, key: &str) {
+    c.select_image_row(checkpoint_row(c, key));
+    common::settle_session(c);
+    assert_eq!(
+        c.stroke_source(),
+        Some(StrokeSource::Checkpoint(key.to_string())),
+        "{key} is ready as a source"
+    );
+}
+
+/// A fused three-frame editor over several checkpoints: a Laplacian fuse, a
+/// retouch of it, and a weighted-average fuse as the edited head. Its rows are
+/// held, so a save rewrites their names.
+fn editor_over_several_checkpoints(name: &str) -> AppController {
+    let mut c = common::controller_with_frames(name, 3);
+    c.set_resident_tile_size_for_test(16);
+    c.set_pane_geometry(LEFT, RIGHT);
+    c.set_fuse_algorithm("laplacian");
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    common::retouch(&mut c, &[20]);
+    c.set_fuse_algorithm("weighted-average");
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    c.set_pane_geometry(LEFT, RIGHT);
+    assert!(c.plane_draw().is_some(), "both panes are installed");
+    assert!(
+        checkpoint_keys(&c).len() >= 3,
+        "a fuse, its retouch and the head are listed: {:?}",
+        checkpoint_keys(&c)
+    );
+    c
+}
+
+/// Strokes from every listed checkpoint in turn, each in its own mode and
+/// opacity, a press-and-release dab then a ticked drag.
+fn paint_from_every_checkpoint(c: &mut AppController) -> usize {
+    set_size(c, 10.0);
+    let keys = checkpoint_keys(c);
+    for (i, key) in keys.iter().enumerate() {
+        select_checkpoint_source(c, key);
+        c.set_brush_softness_fraction([0.0, 0.5, 1.0][i % 3]);
+        let x = 8.0 + 14.0 * (i % 4) as f32;
+        let (mode, percent) = SCRIPTED_LOOKS[(2 * i) % 6];
+        set_look(c, mode, percent);
+        drag(c, &[(x, 10.0)]);
+        let (mode, percent) = SCRIPTED_LOOKS[(2 * i + 1) % 6];
+        set_look(c, mode, percent);
+        drag_ticked(c, &[(x - 4.0, 24.0), (x + 4.0, 32.0), (x - 3.0, 44.0)]);
+    }
+    for op in ops(c) {
+        let Op::BrushStroke { source, .. } = op else {
+            panic!("a brush stroke")
+        };
+        assert!(matches!(source, StrokeSource::Checkpoint(_)));
+    }
+    keys.len()
+}
+
+/// Paints [`paint_from_every_checkpoint`], optionally with the blend device
+/// attached, and compares the released live view with the saved render.
+fn live_checkpoint_view_matches_saved_render(name: &str, device: Option<&SharedDevice>) {
+    let mut c = editor_over_several_checkpoints(name);
+    attach_blend_device(&mut c, device);
+    let strokes = paint_from_every_checkpoint(&mut c);
+    assert_eq!(ops(&c).len(), 2 * strokes);
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    common::open_session(&mut c);
+    common::settle_region_renders(&mut c);
+    assert!(
+        shown == saved_render(&path),
+        "the live view differs from the saved render"
+    );
+    assert!(
+        shown == session_view(&c),
+        "a save that renames held sources changes the canvas"
+    );
+}
+
+#[test]
+fn live_checkpoint_stroke_equals_the_saved_render() {
+    live_checkpoint_view_matches_saved_render("live_ckpt_equals_saved", None);
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn live_checkpoint_stroke_on_the_device() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    live_checkpoint_view_matches_saved_render("live_ckpt_equals_saved_device", Some(shared));
+}
+
+#[test]
+fn live_checkpoint_stroke_equals_the_saved_render_after_undo_and_redo() {
+    let mut c = editor_over_several_checkpoints("live_ckpt_undo_redo");
+    paint_from_every_checkpoint(&mut c);
+    let shown = displayed_whole(&mut c);
+    // The selection moves to a frame; every stroke still renders from its checkpoint.
+    c.select_frame(1);
+    let count = ops(&c).len();
+    for _ in 0..count {
+        c.undo();
+        common::settle_region_renders(&mut c);
+    }
+    assert_eq!(ops(&c).len(), 0, "every stroke is undone");
+    assert!(shown != displayed_whole(&mut c), "undo changes the canvas");
+    for _ in 0..count {
+        c.redo();
+        common::settle_region_renders(&mut c);
+    }
+    assert!(
+        shown == displayed_whole(&mut c),
+        "redo re-renders the strokes from their checkpoints"
+    );
+}
+
+#[test]
+fn checkpoint_strokes_undone_from_retained_images_match_the_saved_render() {
+    let mut c = editor_over_several_checkpoints("ckpt_retained_undo");
+    paint_from_every_checkpoint(&mut c);
+    let reads = |c: &AppController| c.edit_session().unwrap().checkpoint_reads_for_test();
+    let painted = reads(&c);
+    assert!(painted > 0, "the strokes read their checkpoint renders");
+    for _ in 0..3 {
+        c.undo();
+        common::settle_region_renders(&mut c);
+    }
+    c.redo();
+    common::settle_region_renders(&mut c);
+    assert_eq!(
+        reads(&c),
+        painted,
+        "the undos and the redo read no checkpoint render"
+    );
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    assert!(
+        shown == saved_render(&path),
+        "the view after the undos and the redo differs from the saved render"
+    );
+    assert!(
+        shown == exported_render(&mut c, "ckpt_retained_undo"),
+        "the view after the undos and the redo differs from the export"
+    );
+}
+
+#[test]
+fn live_checkpoint_stroke_equals_the_saved_render_from_the_base() {
+    let (mut c, _) = open_editor("live_ckpt_base");
+    common::settle_session(&mut c);
+    let path = save_to_proposed(&mut c);
+    common::open_session(&mut c);
+    let base_key = checkpoint_keys(&c)[0].clone();
+    let base = saved_render_at(&path, &base_key);
+
+    set_size(&mut c, 10.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(&mut c, BrushMode::Normal, 100);
+    c.select_frame(2);
+    drag(&mut c, &[(20.0, 24.0), (34.0, 30.0)]);
+    assert!(
+        session_view(&c) != base,
+        "the frame stroke changes the area"
+    );
+    select_checkpoint_source(&mut c, &base_key);
+    drag(&mut c, &[(26.0, 26.0)]);
+    let shown = session_view(&c);
+    let map = map_rect(&c);
+    for y in 23..=29 {
+        for x in 23..=29 {
+            let at = ((y * map.width + x) * 3) as usize;
+            assert_eq!(
+                shown[at..at + 3],
+                base[at..at + 3],
+                "BASE sample at ({x}, {y}) restored bit-identically"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_checkpoint_stroke_equals_the_saved_render_through_a_failed_save() {
+    let mut c = editor_over_several_checkpoints("live_ckpt_failed_save");
+    paint_from_every_checkpoint(&mut c);
+    let shown = displayed_whole(&mut c);
+    let blocked = common::tree("live_ckpt_failed_save_blocked").join("plain");
+    fs::write(&blocked, b"not a directory").unwrap();
+    assert!(!common::save_and_settle(&mut c, |_| Some(
+        blocked.join("saved.ffp")
+    )));
+    assert!(
+        shown == displayed_whole(&mut c),
+        "a failed save leaves the canvas as it was"
+    );
+}
+
+#[test]
+fn checkpoint_source_unreadable_or_rejected() {
+    let mut c = editor_over_several_checkpoints("ckpt_source_unreadable");
+    let held = c.held_checkpoints();
+    let target = held.first().expect("an unsaved fuse is held");
+    let key = "held:0".to_string();
+    assert!(
+        checkpoint_keys(&c).contains(&key),
+        "the first fuse is listed"
+    );
+    select_checkpoint_source(&mut c, "held:1");
+    fs::remove_file(&target.composite).unwrap();
+
+    set_size(&mut c, 8.0);
+    c.select_image_row(checkpoint_row(&c, &key));
+    common::settle_session(&mut c);
+    assert_ne!(
+        c.stroke_source(),
+        Some(StrokeSource::Checkpoint(key.clone())),
+        "a failed render is no source"
+    );
+    let before = ops(&c).len();
+    let start = at_pane(RIGHT, 20.0, 20.0);
+    press(&mut c, start);
+    assert!(
+        c.edit_session().unwrap().stroke.is_none(),
+        "no stroke opens"
+    );
+    release(&mut c, start);
+    common::settle_region_renders(&mut c);
+    assert_eq!(ops(&c).len(), before, "no op was appended");
+}
+
+#[test]
+fn a_deleted_held_row_a_session_stroke_paints_from_is_kept_and_saved() {
+    let mut c = common::controller_with_frames("deleted_held_source", 3);
+    c.set_resident_tile_size_for_test(16);
+    c.set_pane_geometry(LEFT, RIGHT);
+    c.set_fuse_algorithm("laplacian");
+    common::fuse(&mut c);
+    let path = save_to_proposed(&mut c);
+    let root = common::panel_ids(&c)[0].clone();
+    // Held 0 and held 1 both hang from the saved fuse: neither is the other's parent.
+    c.set_fuse_algorithm("weighted-average");
+    common::fuse(&mut c);
+    common::select_panel_row(&mut c, &root);
+    c.set_fuse_algorithm("depth-map");
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    c.set_pane_geometry(LEFT, RIGHT);
+    assert_eq!(c.held_checkpoints().len(), 2);
+
+    set_size(&mut c, 10.0);
+    select_checkpoint_source(&mut c, "held:0");
+    drag(&mut c, &[(20.0, 20.0), (34.0, 28.0)]);
+    assert_eq!(ops(&c).len(), 1, "one stroke from held:0");
+    let shown = session_view(&c);
+
+    let row = c
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some("held:0"))
+        .expect("the fuse has a row");
+    c.request_checkpoint_delete(row);
+    c.confirm_checkpoint_delete();
+    assert!(
+        c.save_active_project(|_| panic!("a saved tab never asks where")),
+        "the save succeeds"
+    );
+    common::open_session(&mut c);
+    common::settle_region_renders(&mut c);
+
+    let project = saved(&path);
+    let fuses: Vec<String> = project
+        .history()
+        .all()
+        .iter()
+        .filter(|checkpoint| checkpoint.fuse.is_some())
+        .map(|checkpoint| checkpoint.id.clone())
+        .collect();
+    assert_eq!(fuses.len(), 3, "the deleted fuse is still written");
+    let history = project.history().all();
+    let stroked: Vec<_> = history
+        .iter()
+        .filter(|checkpoint| !checkpoint.ops.is_empty())
+        .collect();
+    assert_eq!(stroked.len(), 1, "the stroke is written");
+    let Op::BrushStroke { source, .. } = &stroked[0].ops[0] else {
+        panic!("a brush stroke")
+    };
+    let StrokeSource::Checkpoint(id) = source else {
+        panic!("a checkpoint source")
+    };
+    assert!(fuses.contains(id), "the source names a written fuse: {id}");
+    assert!(
+        shown == saved_render(&path),
+        "the saved render shows what the session showed"
+    );
+}
+
+/// `rect` of the scratch render the left pane shows for the chosen checkpoint,
+/// read the way the pane reads it.
+fn left_pane_tile(c: &AppController, rect: Rect) -> Vec<u16> {
+    let Some(FramePane::Checkpoint(path)) = c.frame_pane() else {
+        panic!(
+            "the left pane shows a checkpoint render: {:?}",
+            c.frame_pane()
+        );
+    };
+    let mut frame = FrameSource::default();
+    frame
+        .set(&path, None, job::host_budget())
+        .expect("the scratch render opens");
+    let mut out = vec![0u16; (rect.width * rect.height * 3) as usize];
+    frame
+        .read_into(rect, NonZeroU32::MIN, &mut out)
+        .expect("the scratch render reads");
+    out
+}
+
+/// `tile` of the whole-map samples `whole`.
+fn tile_of(whole: &[u16], map: Rect, tile: Rect) -> Vec<u16> {
+    let mut out = Vec::with_capacity((tile.width * tile.height * 3) as usize);
+    for y in tile.y..tile.y + tile.height {
+        let at = ((y * map.width + tile.x) * 3) as usize;
+        out.extend_from_slice(&whole[at..at + (tile.width * 3) as usize]);
+    }
+    out
+}
+
+/// Chooses each listed checkpoint as the source in turn, then checks each one
+/// out and compares the composite pane's `tile` with what the left pane showed
+/// for it. Returns the number compared.
+fn left_pane_matches_every_checkout(c: &mut AppController, tile: Rect) -> usize {
+    let mut shown = Vec::new();
+    for key in checkpoint_keys(c) {
+        c.select_image_row(checkpoint_row(c, &key));
+        assert!(
+            matches!(
+                c.frame_pane(),
+                Some(FramePane::Rendering | FramePane::Checkpoint(_))
+            ),
+            "{key} renders, or is a fused result and shows at once: {:?}",
+            c.frame_pane()
+        );
+        common::settle_session(c);
+        shown.push((key, left_pane_tile(c, tile)));
+    }
+    assert!(
+        shown.iter().any(|(_, samples)| *samples != shown[0].1),
+        "the checkpoints differ over the tile, so the comparison is not vacuous"
+    );
+    for (key, samples) in &shown {
+        common::select_panel_row(c, key);
+        // A saved row's planes render on the first ask.
+        let _ = c.materialize_active_tab_planes();
+        common::settle_render(c);
+        common::settle_session(c);
+        common::settle_region_renders(c);
+        let map = map_rect(c);
+        let checked_out = tile_of(&displayed_whole(c), map, tile);
+        assert!(
+            *samples == checked_out,
+            "the left pane differs from the composite pane with {key} checked out"
+        );
+    }
+    shown.len()
+}
+
+#[test]
+fn checkpoint_source_view_frame_pane_shows_the_checkpoint_render() {
+    let mut c = editor_over_several_checkpoints("csv_frame_pane");
+    let tile = Rect {
+        x: 16,
+        y: 12,
+        width: 32,
+        height: 40,
+    };
+    assert!(
+        left_pane_matches_every_checkout(&mut c, tile) >= 3,
+        "a fuse, its retouch and the head"
+    );
+
+    // Saved: the same rows after a save.
+    let mut c = editor_over_several_checkpoints("csv_frame_pane_saved");
+    save_to_proposed(&mut c);
+    common::open_session(&mut c);
+    common::settle_region_renders(&mut c);
+    assert!(left_pane_matches_every_checkout(&mut c, tile) >= 3);
+
+    // A frame again: the pane shows the frame, not a stale render.
+    c.select_frame(1);
+    assert!(matches!(c.frame_pane(), Some(FramePane::Frame(..))));
+}
+
+/// The Results row of the editor list holding `key`.
+fn results_row(c: &AppController, key: &str) -> focusforge_gui::images::ImageRow {
+    c.images_panel().rows[checkpoint_row(c, key)].clone()
+}
+
+/// `Checkpoint · [<name> · ]<method> <time>[ · N strokes]` from a Results row
+/// as the list draws it.
+fn expected_checkpoint_label(row: &focusforge_gui::images::ImageRow) -> String {
+    let mut label = String::from("Checkpoint \u{b7} ");
+    if !row.name.is_empty() {
+        label.push_str(&format!("{} \u{b7} ", row.name));
+    }
+    label.push_str(&format!("{} {}", row.method, row.trailing_text));
+    if !row.strokes.is_empty() {
+        label.push_str(&format!(" {}", row.strokes));
+    }
+    label
+}
+
+#[test]
+fn checkpoint_source_view_label_names_the_checkpoint() {
+    use focusforge_core::project::append_ops_at;
+
+    let mut c = editor_over_several_checkpoints("csv_label_src");
+    let path = save_to_proposed(&mut c);
+    let stroke = Op::frame_stroke(1, vec![Point { x: 20, y: 20 }], 4.0, 0.0);
+    append_ops_at(
+        &path,
+        vec![stroke],
+        Some("Halo fix".to_string()),
+        1_756_468_800,
+    )
+    .expect("the named retouch is appended");
+    let mut c = reopen(&path, "csv_label");
+    common::enter_editor(&mut c);
+    c.set_pane_geometry(LEFT, RIGHT);
+
+    let keys = checkpoint_keys(&c);
+    assert!(keys.len() >= 4, "two fuses and two retouches: {keys:?}");
+    let (mut named, mut plain_fuse, mut methods) = (None, None, Vec::new());
+    for key in &keys {
+        c.select_image_row(checkpoint_row(&c, key));
+        let row = results_row(&c, key);
+        assert_eq!(
+            c.frame_pane_label(),
+            expected_checkpoint_label(&row),
+            "{key}"
+        );
+        assert_eq!(
+            c.frame_pane_label_mark(),
+            Some(LabelMark::Icon(row.chip)),
+            "{key}: the icon carries the row colour"
+        );
+        methods.push(row.method.clone());
+        if !row.name.is_empty() {
+            named = Some(row.clone());
+        } else if row.strokes.is_empty() {
+            plain_fuse = Some(row.clone());
+        }
+    }
+    let named = named.expect("a named retouch is listed");
+    let label = expected_checkpoint_label(&named);
+    assert!(
+        label.starts_with("Checkpoint \u{b7} Halo fix \u{b7} "),
+        "{label}"
+    );
+    assert!(label.ends_with(" \u{b7} 1 stroke"), "{label}");
+    let fuse = expected_checkpoint_label(&plain_fuse.expect("an unretouched fuse is listed"));
+    assert!(
+        !fuse.contains("stroke") && fuse.matches('\u{b7}').count() == 1,
+        "{fuse}"
+    );
+    methods.sort();
+    methods.dedup();
+    assert!(methods.len() >= 2, "two methods are listed: {methods:?}");
+    assert!(
+        c.frame_pane_label().chars().count() > 16,
+        "not cut to 16 characters"
+    );
+
+    c.select_frame(1);
+    assert_eq!(
+        c.frame_pane_label(),
+        "01.tif",
+        "a frame gives back its file name"
+    );
+    assert_eq!(
+        c.frame_pane_label_mark(),
+        Some(LabelMark::Swatch(job::source_color(1, 3))),
+        "the square carries the frame's source colour"
+    );
+
+    let none = scratch_controller("csv_label_no_tab");
+    assert_eq!(none.frame_pane_label_mark(), None, "no tab, no mark");
+    assert_eq!(none.frame_pane_label(), "");
+}
+
+#[test]
+fn checkpoint_source_view_cursor_marks_a_checkpoint_source() {
+    let mut c = editor_over_several_checkpoints("csv_cursor");
+    let keys = checkpoint_keys(&c);
+    let mut colours = Vec::new();
+    for key in &keys {
+        c.select_image_row(checkpoint_row(&c, key));
+        let view = c.brush_cursor_view().expect("a cursor over the editor");
+        assert_eq!(
+            view.checkpoint_colour,
+            Some(results_row(&c, key).chip),
+            "{key}: the row colour"
+        );
+        assert!(!view.picking);
+        colours.push(view.checkpoint_colour);
+    }
+    colours.sort();
+    colours.dedup();
+    assert!(
+        colours.len() >= 2,
+        "different checkpoints, different colours"
+    );
+
+    c.toggle_pipette();
+    let view = c.brush_cursor_view().unwrap();
+    assert!(view.picking, "the pipette look is still asked for");
+    assert!(view.checkpoint_colour.is_some());
+    c.toggle_pipette();
+
+    c.select_frame(1);
+    let view = c.brush_cursor_view().unwrap();
+    assert_eq!(
+        view.checkpoint_colour, None,
+        "a frame source keeps today's cursor"
+    );
+}
+
+/// Everything the left pane, its label mark and the cursor say, the scratch
+/// path left out (each choice renders its own file).
+fn source_view(c: &AppController) -> (String, String, Option<LabelMark>, Option<[u8; 3]>) {
+    let pane = match c.frame_pane().expect("a pane") {
+        FramePane::Checkpoint(path) => {
+            assert!(path.is_file(), "the scratch render exists");
+            "checkpoint".to_string()
+        }
+        other => format!("{other:?}"),
+    };
+    (
+        pane,
+        c.frame_pane_label(),
+        c.frame_pane_label_mark(),
+        c.brush_cursor_view().unwrap().checkpoint_colour,
+    )
+}
+
+#[test]
+fn checkpoint_source_view_wheel_checkpoint_drives_view_like_a_click() {
+    let mut c = editor_over_several_checkpoints("csv_wheel");
+    let last = checkpoint_keys(&c).pop().expect("a Results row");
+    let first_frame = frame_row(&c, 0);
+
+    c.select_image_row(checkpoint_row(&c, &last));
+    common::settle_session(&mut c);
+    let clicked = source_view(&c);
+    assert_eq!(clicked.0, "checkpoint");
+
+    // Ctrl + Wheel up from the first frame lands on the last Results row.
+    c.select_frame(0);
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    common::settle_session(&mut c);
+    assert_eq!(c.source_checkpoint().as_deref(), Some(last.as_str()));
+    assert_eq!(source_view(&c), clicked, "Ctrl + Wheel equals a click");
+
+    // So does the plain wheel over the list.
+    c.select_frame(0);
+    assert!(c.images_list_wheel(first_frame, 60.0));
+    common::settle_session(&mut c);
+    assert_eq!(source_view(&c), clicked, "the list wheel equals a click");
+
+    // One detent down from the last Results row is the first frame.
+    c.wheel(0.0, -60.0, 0.0, 0.0, CTRL);
+    assert_eq!(c.source_checkpoint(), None);
+    let (pane, label, mark, colour) = source_view(&c);
+    assert!(pane.starts_with("Frame("), "{pane}");
+    assert_eq!(label, "00.tif");
+    assert_eq!(mark, Some(LabelMark::Swatch(job::source_color(0, 3))));
+    assert_eq!(colour, None);
+}
+
+#[test]
+fn checkpoint_source_view_unreadable_checkpoint_is_refused() {
+    let mut c = editor_over_several_checkpoints("csv_refused");
+    let target = c.held_checkpoints().first().expect("a held fuse").clone();
+    let key = "held:0".to_string();
+    select_checkpoint_source(&mut c, "held:1");
+    fs::remove_file(&target.composite).unwrap();
+
+    c.select_image_row(checkpoint_row(&c, &key));
+    common::settle_session(&mut c);
+    let Some(FramePane::Refused(lines)) = c.frame_pane() else {
+        panic!("the pane is refused, got {:?}", c.frame_pane());
+    };
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("Cannot show this checkpoint:")
+    );
+    assert_eq!(
+        lines.last(),
+        Some(&c.frame_pane_label()),
+        "the lines name it"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("frame")),
+        "{lines:?}"
+    );
+
+    c.select_frame(1);
+    assert!(
+        matches!(c.frame_pane(), Some(FramePane::Frame(..))),
+        "a frame choice clears the lines"
+    );
+}
+
+/// One hard, opaque Normal dab of size 8 from the chosen source at image
+/// point `at`, painted through the editor.
+fn dab_from_chosen_source(c: &mut AppController, at: (u32, u32)) {
+    set_size(c, 8.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(c, BrushMode::Normal, 100);
+    drag(c, &[(at.0 as f32, at.1 as f32)]);
+}
+
+/// The overlay's colour at map pixel `at` of the edited checkpoint.
+fn overlay_at(c: &mut AppController, at: (u32, u32)) -> [u8; 3] {
+    let (_, zmap) = c
+        .materialize_active_tab_planes()
+        .expect("the planes are ready");
+    let width = ZMapReader::open(&zmap).unwrap().info().width();
+    overlay_pixels(c, &zmap)[(at.1 * width + at.0) as usize]
+}
+
+/// The pipette swatch with the pointer over map pixel `at`, armed.
+fn swatch_at(c: &mut AppController, at_pixel: (u32, u32)) -> [u8; 3] {
+    let (x, y) = at(at_pixel.0 as f32, at_pixel.1 as f32);
+    c.toggle_pipette();
+    c.pointer(PointerKind::Move, Button::Left, x, y, NO_MODS);
+    let colour = c.brush_cursor_view().expect("a cursor").pick_color;
+    c.toggle_pipette();
+    colour
+}
+
+#[test]
+fn checkpoint_source_view_eyedropper_follows_the_core_resolution() {
+    let mut c = editor_over_several_checkpoints("csv_eyedropper");
+    let keys = checkpoint_keys(&c);
+    let (a, b) = (keys[keys.len() - 1].clone(), keys[keys.len() - 2].clone());
+    let (patch_a, patch_b, patch_frame) = ((14, 16), (36, 16), (14, 42));
+    select_checkpoint_source(&mut c, &a);
+    dab_from_chosen_source(&mut c, patch_a);
+    select_checkpoint_source(&mut c, &b);
+    dab_from_chosen_source(&mut c, patch_b);
+    c.select_frame(1);
+    dab_from_chosen_source(&mut c, patch_frame);
+    assert_eq!(ops(&c).len(), 3);
+    c.set_overlay_on(true);
+
+    let colour_a = results_row(&c, &a).chip;
+    let colour_b = results_row(&c, &b).chip;
+    assert_ne!(colour_a, colour_b);
+    let frame_colour = job::source_color(1, 3);
+    for (key, patch, colour) in [(&a, patch_a, colour_a), (&b, patch_b, colour_b)] {
+        c.select_frame(0);
+        assert_eq!(overlay_at(&mut c, patch), colour, "{key}: overlay");
+        assert_eq!(swatch_at(&mut c, patch), colour, "{key}: swatch");
+        c.toggle_pipette();
+        drag(&mut c, &[(patch.0 as f32, patch.1 as f32)]);
+        assert_eq!(
+            c.source_checkpoint().as_deref(),
+            Some(key.as_str()),
+            "{key}: armed pick"
+        );
+        c.select_frame(0);
+        alt_click_at(&mut c, patch);
+        assert_eq!(
+            c.source_checkpoint().as_deref(),
+            Some(key.as_str()),
+            "{key}: Alt + click"
+        );
+    }
+
+    // A frame stroke still resolves to its frame.
+    c.select_frame(0);
+    assert_eq!(overlay_at(&mut c, patch_frame), frame_colour);
+    assert_eq!(swatch_at(&mut c, patch_frame), frame_colour);
+    alt_click_at(&mut c, patch_frame);
+    assert_eq!(c.source_checkpoint(), None);
+    assert_eq!(c.brush_source(), Some(1), "the pick selects the frame");
+
+    // A hidden-but-kept checkpoint keeps its overlay colour; the pick and the
+    // swatch treat its pixels as no source.
+    let mut c = common::controller_with_frames("csv_eyedropper_hidden", 3);
+    c.set_resident_tile_size_for_test(16);
+    c.set_pane_geometry(LEFT, RIGHT);
+    c.set_fuse_algorithm("laplacian");
+    common::fuse(&mut c);
+    save_to_proposed(&mut c);
+    let root = common::panel_ids(&c)[0].clone();
+    c.set_fuse_algorithm("weighted-average");
+    common::fuse(&mut c);
+    common::select_panel_row(&mut c, &root);
+    c.set_fuse_algorithm("depth-map");
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    c.set_pane_geometry(LEFT, RIGHT);
+    select_checkpoint_source(&mut c, "held:0");
+    dab_from_chosen_source(&mut c, patch_a);
+    c.set_overlay_on(true);
+    let kept_colour = results_row(&c, "held:0").chip;
+    assert_eq!(overlay_at(&mut c, patch_a), kept_colour);
+
+    let row = c
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some("held:0"))
+        .expect("the fuse has a row");
+    c.request_checkpoint_delete(row);
+    c.confirm_checkpoint_delete();
+    assert!(
+        !checkpoint_keys(&c).contains(&"held:0".to_string()),
+        "the deleted fuse is no Results row"
+    );
+    c.select_frame(2);
+    assert_eq!(
+        overlay_at(&mut c, patch_a),
+        kept_colour,
+        "the overlay keeps its colour"
+    );
+    assert_eq!(
+        swatch_at(&mut c, patch_a),
+        job::source_color(2, 3),
+        "the swatch shows the chosen source"
+    );
+    alt_click_at(&mut c, patch_a);
+    assert_eq!(c.source_checkpoint(), None, "the pick leaves the source");
+    assert_eq!(c.brush_source(), Some(2));
+}
+
+/// A hard Lighten dab from checkpoint `key` over the editor's image, with
+/// pixels deep inside it where the checkpoint's render is brighter than the
+/// image (the dab acts) and where it is not, each over a stored source.
+struct CheckpointDab {
+    op: Op,
+    centre: (u32, u32),
+    acts: (u32, u32),
+    idle: (u32, u32),
+}
+
+fn checkpoint_lighten_dab(c: &mut AppController, key: &str, opacity: f32) -> CheckpointDab {
+    const RADIUS: f32 = 10.0;
+    let map = map_rect(c);
+    let image = session_view(c);
+    let render = read_plane(
+        c.edit_session()
+            .unwrap()
+            .checkpoint_source_path(key)
+            .expect("the checkpoint is rendered"),
+        map,
+    );
+    let (_, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    let sum =
+        |plane: &[u16], p| -> u32 { (0..3).map(|k| u32::from(plane[map_index(p) * 3 + k])).sum() };
+    for centre in [(16, 18), (29, 30), (42, 42), (20, 44), (44, 16)] {
+        let (mut acts, mut idle) = (None, None);
+        for p in map_pixels() {
+            if !deep_inside(centre, RADIUS, 2.0, p) || stored[map_index(p)] == NO_SOURCE {
+                continue;
+            }
+            let slot = if sum(&render, p) > sum(&image, p) {
+                &mut acts
+            } else {
+                &mut idle
+            };
+            slot.get_or_insert(p);
+        }
+        if let Some((acts, idle)) = acts.zip(idle) {
+            let op = Op::BrushStroke {
+                source: StrokeSource::Checkpoint(key.to_string()),
+                path: vec![Point {
+                    x: centre.0 as i32,
+                    y: centre.1 as i32,
+                }],
+                radius: RADIUS,
+                softness: 0.0,
+                mode: BrushMode::Lighten,
+                opacity,
+            };
+            return CheckpointDab {
+                op,
+                centre,
+                acts,
+                idle,
+            };
+        }
+    }
+    panic!("no Lighten dab from {key} acts at some of its pixels and not at others");
+}
+
+#[test]
+fn overlay_and_pipette_apply_lighten_to_a_checkpoint_source() {
+    let mut c = editor_over_several_checkpoints("lighten_from_checkpoint");
+    let key = checkpoint_keys(&c).pop().expect("a listed checkpoint");
+    select_checkpoint_source(&mut c, &key);
+    let case = checkpoint_lighten_dab(&mut c, &key, 1.0);
+    let (_, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    let frames = c.frame_count().unwrap();
+    common::paint(&mut c, case.op.clone());
+    common::settle_region_renders(&mut c);
+    c.set_overlay_on(true);
+    settle_origin_readers(&mut c);
+
+    let table = focusforge_core::zmap::overlay_table(frames, None);
+    let chip = results_row(&c, &key).chip;
+    let pixels = overlay_pixels(&c, &zmap);
+    let stored_at = |p: (u32, u32)| stored[map_index(p)];
+    assert_eq!(
+        pixels[map_index(case.acts)],
+        chip,
+        "the overlay where it acts"
+    );
+    assert_eq!(
+        pixels[map_index(case.idle)],
+        table[usize::from(stored_at(case.idle))],
+        "the overlay where it does not"
+    );
+
+    c.select_frame(frame_other_than(&[stored_at(case.idle)]));
+    alt_click_at(&mut c, case.acts);
+    assert_eq!(
+        c.source_checkpoint().as_deref(),
+        Some(key.as_str()),
+        "Alt + click where it acts"
+    );
+    c.select_frame(frame_other_than(&[stored_at(case.idle)]));
+    alt_click_at(&mut c, case.idle);
+    assert_eq!(c.source_checkpoint(), None, "Alt + click where it does not");
+    assert_eq!(c.brush_source(), Some(stored_at(case.idle)));
+
+    c.toggle_pipette();
+    for (p, want) in [
+        (case.acts, chip),
+        (case.idle, job::source_color(stored_at(case.idle), frames)),
+    ] {
+        let (sx, sy) = at(p.0 as f32, p.1 as f32);
+        c.pointer(PointerKind::Move, Button::Left, sx, sy, NO_MODS);
+        assert_eq!(
+            c.brush_cursor_view().unwrap().pick_color,
+            want,
+            "the armed cursor at {p:?}"
+        );
+    }
+}
+
+/// Paints a hard Lighten dab from a frame through the editor, at the first of
+/// `centres` and frame where it changes some pixels deep inside it and leaves
+/// others alone; returns one of each and the frame.
+fn frame_lighten_dab(
+    c: &mut AppController,
+    centres: &[(u32, u32)],
+) -> ((u32, u32), (u32, u32), u16) {
+    let (_, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    set_size(c, 20.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(c, BrushMode::Lighten, 100);
+    for (centre, source) in centres
+        .iter()
+        .flat_map(|&centre| (0..3u16).map(move |source| (centre, source)))
+    {
+        c.select_frame(usize::from(source));
+        let before = session_view(c);
+        drag(c, &[(centre.0 as f32, centre.1 as f32)]);
+        common::settle_region_renders(c);
+        let after = session_view(c);
+        let radius = match ops(c).last() {
+            Some(Op::BrushStroke { radius, .. }) => *radius,
+            other => panic!("a brush stroke, got {other:?}"),
+        };
+        let (mut acts, mut idle) = (None, None);
+        for p in map_pixels() {
+            let i = map_index(p);
+            if !deep_inside(centre, radius, 2.0, p) || stored[i] == NO_SOURCE {
+                continue;
+            }
+            let slot = if before[i * 3..i * 3 + 3] != after[i * 3..i * 3 + 3] {
+                &mut acts
+            } else {
+                &mut idle
+            };
+            slot.get_or_insert(p);
+        }
+        if let Some((acts, idle)) = acts.zip(idle) {
+            return (acts, idle, source);
+        }
+        c.undo();
+        common::settle_region_renders(c);
+    }
+    panic!("no frame Lighten dab at {centres:?} acts at some of its pixels and not at others");
+}
+
+#[test]
+fn checkpoint_origin_keeps_stored_colour_when_source_read_fails() {
+    let mut c = editor_over_several_checkpoints("lighten_ckpt_read_fails");
+    let key = checkpoint_keys(&c).pop().expect("a listed checkpoint");
+    assert_eq!(key, "held:0", "the oldest fuse");
+    select_checkpoint_source(&mut c, &key);
+    let case = checkpoint_lighten_dab(&mut c, &key, 1.0);
+    common::paint(&mut c, case.op.clone());
+    common::settle_region_renders(&mut c);
+    let far: Vec<(u32, u32)> = [(14u32, 44u32), (44, 14), (46, 46), (12, 12), (30, 50)]
+        .into_iter()
+        .filter(|&(x, y)| x.abs_diff(case.centre.0).max(y.abs_diff(case.centre.1)) > 20)
+        .collect();
+    let (frame_acts, frame_idle, frame) = frame_lighten_dab(&mut c, &far);
+    let (_, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    let frames = c.frame_count().unwrap();
+    assert!(c.save_checkpoint());
+    let target = c.held_checkpoints().first().expect("a held fuse").clone();
+    fs::remove_file(&target.composite).unwrap();
+
+    // A new session renders the strokes' checkpoints again; the removed
+    // composite makes the stroke's render fail.
+    let ids = common::panel_ids(&c);
+    let (row, other) = (ids[0].clone(), ids[1].clone());
+    common::select_panel_row(&mut c, &other);
+    common::settle_session(&mut c);
+    common::select_panel_row(&mut c, &row);
+    common::settle_session(&mut c);
+    assert!(
+        !c.edit_session().unwrap().has_checkpoint_source(&key),
+        "the render failed"
+    );
+    c.set_overlay_on(true);
+    settle_origin_readers(&mut c);
+
+    let table = focusforge_core::zmap::overlay_table(frames, None);
+    let pixels = overlay_pixels(&c, &zmap);
+    let stored_colour = |p: (u32, u32)| table[usize::from(stored[map_index(p)])];
+    for p in [case.acts, case.idle, frame_idle] {
+        assert_eq!(pixels[map_index(p)], stored_colour(p), "stored at {p:?}");
+    }
+    assert_eq!(
+        pixels[map_index(frame_acts)],
+        table[usize::from(frame)],
+        "the frame stroke keeps its origin"
+    );
+
+    let start = frame_other_than(&[frame, stored[map_index(case.acts)]]);
+    c.select_frame(start);
+    alt_click_at(&mut c, case.acts);
+    assert_eq!(
+        c.brush_source(),
+        Some(start as u16),
+        "the pick leaves the source"
+    );
+    assert_eq!(c.source_checkpoint(), None);
+    alt_click_at(&mut c, frame_acts);
+    assert_eq!(
+        c.brush_source(),
+        Some(frame),
+        "the frame stroke still picks"
+    );
+}
+
+#[test]
+fn checkpoint_origin_covers_a_row_without_a_session() {
+    let mut c = editor_over_several_checkpoints("lighten_ckpt_no_session");
+    let key = checkpoint_keys(&c).pop().expect("a listed checkpoint");
+    select_checkpoint_source(&mut c, &key);
+    let case = checkpoint_lighten_dab(&mut c, &key, 1.0);
+    common::paint(&mut c, case.op.clone());
+    common::settle_region_renders(&mut c);
+    let path = save_to_proposed(&mut c);
+
+    let mut c = reopen(&path, "lighten_ckpt_no_session_reopened");
+    assert!(c.edit_session().is_none(), "no editor session");
+    c.set_overlay_on(true);
+    let _ = c.materialize_active_tab_planes();
+    common::settle_render(&mut c);
+    let (_, zmap) = c.materialize_active_tab_planes().unwrap();
+    let stored = read_whole_zmap(&zmap);
+    let table = focusforge_core::zmap::overlay_table(3, None);
+    settle_origin_readers(&mut c);
+    let stored_colour = |p: (u32, u32)| table[usize::from(stored[map_index(p)])];
+
+    let before = overlay_pixels(&c, &zmap);
+    for p in [case.acts, case.idle] {
+        assert_eq!(
+            before[map_index(p)],
+            stored_colour(p),
+            "before it lands: {p:?}"
+        );
+    }
+    common::settle_session(&mut c);
+    assert!(c.edit_session().is_none(), "still no editor session");
+    let chip = *c
+        .overlay_draw()
+        .expect("the overlay is on")
+        .checkpoint_colors
+        .values()
+        .next()
+        .expect("the stroke's checkpoint has a colour");
+    let after = overlay_pixels(&c, &zmap);
+    assert_eq!(after[map_index(case.acts)], chip, "where it acts");
+    assert_eq!(
+        after[map_index(case.idle)],
+        stored_colour(case.idle),
+        "where it does not"
+    );
+}
+
+/// The point a press at `screen` over `pane` would store, worked out from the
+/// plane draw alone: the integer centre of the one-point stroke.
+fn press_centre(c: &AppController, pane: PaneRect, screen: (f32, f32)) -> Point {
+    let draw = c.plane_draw().expect("the panes draw");
+    let scale = draw.dst.2 / draw.src.2 as f32;
+    let sx = draw.src.0 as f32 + (screen.0 - pane.x - draw.dst.0) / scale;
+    let sy = draw.src.1 as f32 + (screen.1 - pane.y - draw.dst.1) / scale;
+    Point {
+        x: (sx - 0.5).round() as i32,
+        y: (sy - 0.5).round() as i32,
+    }
+}
+
+fn hover(c: &mut AppController, pane: PaneRect, local: (f32, f32), mods: Modifiers) {
+    c.pointer(
+        PointerKind::Move,
+        Button::Left,
+        pane.x + local.0,
+        local.1,
+        mods,
+    );
+}
+
+#[test]
+fn brush_preview_shows_only_with_the_switch_on() {
+    let (mut c, _) = open_editor("brush_preview_spec");
+    // Off the 4-px lattice, so a rounding slip shows.
+    let spots = [(83.3, BAND + 121.1), (40.1, BAND + 57.7)];
+    for (size, mode, percent) in [
+        (12.0, BrushMode::Normal, 100),
+        (30.0, BrushMode::Lighten, 60),
+        (12.0, BrushMode::Detail, 35),
+    ] {
+        set_size(&mut c, size);
+        c.set_brush_softness_fraction(0.5);
+        set_look(&mut c, mode, percent);
+        let toolbar = c.brush_toolbar_view();
+        for pane in [RIGHT, LEFT] {
+            for spot in spots {
+                if c.brush_preview() {
+                    c.toggle_brush_preview();
+                }
+                hover(&mut c, pane, spot, NO_MODS);
+                assert_eq!(c.brush_preview_spec(), None, "{mode:?}: the switch is off");
+                let off = c.brush_cursor_view();
+                c.toggle_brush_preview();
+                assert_eq!(
+                    c.brush_cursor_view(),
+                    off,
+                    "{mode:?}: the cursor view ignores the switch"
+                );
+                let spec = c.brush_preview_spec().expect("the switch is on");
+                assert_eq!(
+                    spec.centre,
+                    press_centre(&c, pane, (pane.x + spot.0, spot.1)),
+                    "{mode:?} at {spot:?}: the point a press stores"
+                );
+                assert_eq!(spec.radius, toolbar.size / 2.0, "radius");
+                assert_eq!(spec.softness, toolbar.soft / 100.0, "softness");
+                assert_eq!(spec.mode, mode, "mode");
+                assert_eq!(spec.opacity, toolbar.opacity / 100.0, "opacity");
+            }
+        }
+    }
+
+    hover(&mut c, RIGHT, spots[0], NO_MODS);
+    let right = c.brush_preview_spec().expect("on");
+    hover(&mut c, LEFT, spots[0], NO_MODS);
+    assert_eq!(
+        c.brush_preview_spec(),
+        Some(right),
+        "the frame pane's point is the mirrored composite point"
+    );
+
+    c.set_mode(ShellMode::Stacking);
+    assert_eq!(c.brush_preview_spec(), None, "stacking mode");
+}
+
+#[test]
+fn brush_preview_spec_follows_a_checkpoint_source() {
+    let mut c = editor_over_several_checkpoints("brush_preview_checkpoint");
+    c.toggle_brush_preview();
+    set_size(&mut c, 10.0);
+    let key = checkpoint_keys(&c)[0].clone();
+    select_checkpoint_source(&mut c, &key);
+    hover(&mut c, RIGHT, (83.3, BAND + 121.1), NO_MODS);
+    let spec = c
+        .brush_preview_spec()
+        .expect("a checkpoint source previews");
+    assert_eq!(
+        spec.centre,
+        press_centre(&c, RIGHT, (RIGHT.x + 83.3, BAND + 121.1)),
+        "the point a press stores"
+    );
+    assert_eq!(spec.radius, c.brush_toolbar_view().size / 2.0);
+}
+
+#[test]
+fn brush_preview_hides_during_stroke_pipette_alt_outside_and_blocked() {
+    let (mut c, _) = open_editor("brush_preview_hides");
+    c.toggle_brush_preview();
+    set_size(&mut c, 8.0);
+    let inside = (83.3, BAND + 121.1);
+    hover(&mut c, RIGHT, inside, NO_MODS);
+    assert!(c.brush_preview_spec().is_some(), "visible before");
+
+    // A live stroke holds the preview until it paints.
+    let hovered = c.brush_preview_spec();
+    press(&mut c, (RIGHT.x + inside.0, inside.1));
+    assert_eq!(c.brush_preview_spec(), hovered, "held from the press");
+    assert!(c.brush_cursor_view().is_some(), "the ring stays");
+    release(&mut c, (RIGHT.x + inside.0, inside.1));
+    common::settle_region_renders(&mut c);
+    assert!(c.brush_preview_spec().is_some(), "after release");
+
+    // The pipette.
+    c.toggle_pipette();
+    assert_eq!(c.brush_preview_spec(), None, "pipette armed");
+    assert!(c.brush_cursor_view().is_some(), "pipette: ring stays");
+    c.toggle_pipette();
+
+    // Alt on the last hover move.
+    hover(&mut c, RIGHT, inside, ALT);
+    assert_eq!(c.brush_preview_spec(), None, "Alt held");
+    assert!(c.brush_cursor_view().is_some(), "Alt: ring stays");
+    hover(&mut c, RIGHT, inside, NO_MODS);
+    assert!(c.brush_preview_spec().is_some(), "Alt released");
+
+    // The pane is exactly the image wide: the last column is in, `x == width`
+    // is out.
+    hover(&mut c, RIGHT, (PANE_WIDTH - 0.01, inside.1), NO_MODS);
+    assert!(c.brush_preview_spec().is_some(), "the last column");
+    hover(&mut c, RIGHT, (PANE_WIDTH, inside.1), NO_MODS);
+    assert_eq!(c.brush_preview_spec(), None, "x == width");
+    assert!(c.brush_cursor_view().is_some(), "x == width: ring stays");
+
+    // Margins on all four sides.
+    c.zoom_out();
+    c.zoom_out();
+    let draw = c.plane_draw().expect("still drawn");
+    let (x, y, w, h) = draw.dst;
+    assert!(x > 3.0 && y > 3.0 && x + w + 3.0 < PANE_WIDTH && y + h + 3.0 < 320.0);
+    hover(&mut c, RIGHT, (x + w / 2.0, y + h / 2.0), NO_MODS);
+    assert!(
+        c.brush_preview_spec().is_some(),
+        "zoomed out, over the image"
+    );
+    for (side, spot) in [
+        ("left", (x - 2.0, y + h / 2.0)),
+        ("above", (x + w / 2.0, y - 2.0)),
+        ("right", (x + w + 2.0, y + h / 2.0)),
+        ("below", (x + w / 2.0, y + h + 2.0)),
+    ] {
+        hover(&mut c, RIGHT, spot, NO_MODS);
+        assert_eq!(
+            c.brush_preview_spec(),
+            None,
+            "a pane margin {side} of the image"
+        );
+        assert!(c.brush_cursor_view().is_some(), "{side}: ring stays");
+    }
+
+    // A modal.
+    hover(&mut c, RIGHT, (x + w / 2.0, y + h / 2.0), NO_MODS);
+    c.open_settings();
+    assert_eq!(c.brush_preview_spec(), None, "settings open");
+    assert!(c.brush_cursor_view().is_none(), "settings: no cursor");
+    c.close_settings();
+    assert!(c.brush_preview_spec().is_some(), "settings closed");
+}
+
+/// The resident tiles' generation: what a repaint's composite read is issued
+/// under.
+fn tile_generation(c: &AppController) -> u64 {
+    c.edited_view().expect("an edit session").tiles.generation()
+}
+
+/// A press at `spot` over `pane`, two moves by non-integer deltas, the
+/// queueing tick and the install, then the publish; checks the preview spec
+/// at each step and returns after the release.
+fn held_stroke(c: &mut AppController, pane: PaneRect, spot: (f32, f32), case: &str) {
+    let ops_before = ops(c).len();
+    hover(c, pane, spot, NO_MODS);
+    let hovered = c.brush_preview_spec().expect("the hover previews");
+    let at = (pane.x + spot.0, spot.1);
+
+    press(c, at);
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "{case}: the press");
+    let (first, second) = ((at.0 + 13.7, at.1 + 9.3), (at.0 + 21.1, at.1 + 17.9));
+    c.pointer_moved(first.0, first.1);
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "{case}: a move");
+    c.flush_live_stroke();
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "{case}: queued");
+    common::settle_region_renders(c);
+    assert!(
+        !c.take_rendered_regions().is_empty(),
+        "{case}: the tick installed"
+    );
+    assert_eq!(
+        c.brush_preview_spec(),
+        Some(hovered),
+        "{case}: installed, not yet published"
+    );
+    let installed = tile_generation(c);
+    c.composite_published(installed - 1);
+    assert_eq!(
+        c.brush_preview_spec(),
+        Some(hovered),
+        "{case}: a composite from before the install"
+    );
+    c.composite_published(installed);
+    assert_eq!(c.brush_preview_spec(), None, "{case}: the stroke shows");
+
+    c.pointer_moved(second.0, second.1);
+    c.flush_live_stroke();
+    common::settle_region_renders(c);
+    c.composite_published(tile_generation(c));
+    assert_eq!(c.brush_preview_spec(), None, "{case}: still painting");
+    assert!(c.brush_cursor_view().is_some(), "{case}: the ring stays");
+
+    release(c, second);
+    common::settle_region_renders(c);
+    let spec = c.brush_preview_spec().expect("the hover returns");
+    assert_eq!(
+        spec.centre,
+        press_centre(c, pane, second),
+        "{case}: the hover spec at the pointer"
+    );
+    assert_eq!(ops(c).len(), ops_before + 1, "{case}: one op");
+    let session = c.edit_session().unwrap();
+    assert!(session.can_undo() && !session.can_redo(), "{case}: history");
+}
+
+#[test]
+fn brush_preview_is_held_from_the_press_until_the_stroke_paints() {
+    let (mut c, _) = open_editor("brush_preview_held");
+    c.toggle_brush_preview();
+    set_size(&mut c, 8.0);
+    c.select_frame(1);
+    // Off the 4-px lattice, so a rounding slip shows.
+    held_stroke(&mut c, RIGHT, (83.3, BAND + 121.1), "frame, composite pane");
+    held_stroke(&mut c, LEFT, (40.1, BAND + 57.7), "frame, frame pane");
+
+    let mut c = editor_over_several_checkpoints("brush_preview_held_checkpoint");
+    c.toggle_brush_preview();
+    set_size(&mut c, 8.0);
+    let key = checkpoint_keys(&c)[0].clone();
+    select_checkpoint_source(&mut c, &key);
+    held_stroke(&mut c, RIGHT, (83.3, BAND + 121.1), "checkpoint, composite");
+    held_stroke(&mut c, LEFT, (40.1, BAND + 57.7), "checkpoint, frame pane");
+}
+
+#[test]
+fn brush_preview_is_held_through_a_stroke_that_paints_nothing() {
+    let (mut c, _) = open_editor("brush_preview_held_nothing");
+    c.toggle_brush_preview();
+    set_size(&mut c, 8.0);
+    c.select_frame(1);
+    let spot = (83.3, BAND + 121.1);
+    let at = (RIGHT.x + spot.0, spot.1);
+    hover(&mut c, RIGHT, spot, NO_MODS);
+    let hovered = c.brush_preview_spec().expect("the hover previews");
+
+    // A click without a move.
+    press(&mut c, at);
+    c.flush_live_stroke();
+    common::settle_region_renders(&mut c);
+    c.composite_published(u64::MAX);
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "a click");
+    release(&mut c, at);
+    common::settle_region_renders(&mut c);
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "after the click");
+
+    // A render that fails leaves the tiles as they were.
+    c.take_rendered_regions();
+    let gate = Gate::install(&mut c);
+    gate.open();
+    for (fault, case) in [(Fault::Error, "a failed read"), (Fault::Panic, "a panic")] {
+        gate.set_fault(fault);
+        press(&mut c, at);
+        c.pointer_moved(at.0 + 13.7, at.1 + 9.3);
+        c.flush_live_stroke();
+        common::settle_region_renders(&mut c);
+        assert!(
+            c.take_rendered_regions().is_empty(),
+            "{case}: nothing installed"
+        );
+        c.composite_published(u64::MAX);
+        assert_eq!(c.brush_preview_spec(), Some(hovered), "{case}");
+        release(&mut c, (at.0 + 13.7, at.1 + 9.3));
+        common::settle_region_renders(&mut c);
+        c.take_rendered_regions();
+    }
+
+    // A press off the image never holds a preview.
+    let margin = (RIGHT.x + 100.0, 8.0);
+    press(&mut c, margin);
+    c.pointer_moved(margin.0 + 13.7, margin.1 + 3.3);
+    c.flush_live_stroke();
+    assert_eq!(c.brush_preview_spec(), None, "a press off the image");
+    release(&mut c, margin);
+    common::settle_region_renders(&mut c);
+
+    // The pipette's pick and an Alt click open no stroke.
+    hover(&mut c, RIGHT, spot, NO_MODS);
+    c.toggle_pipette();
+    assert_eq!(c.brush_preview_spec(), None, "the pipette is armed");
+    press(&mut c, at);
+    assert_eq!(
+        c.brush_preview_spec(),
+        Some(hovered),
+        "the pick disarms the pipette and opens no stroke"
+    );
+    release(&mut c, at);
+    hover(&mut c, RIGHT, spot, ALT);
+    c.pointer(PointerKind::Down, Button::Left, at.0, at.1, ALT);
+    assert_eq!(c.brush_preview_spec(), None, "an Alt click");
+    c.pointer(PointerKind::Up, Button::Left, at.0, at.1, ALT);
+    hover(&mut c, RIGHT, spot, NO_MODS);
+    assert_eq!(c.brush_preview_spec(), Some(hovered), "hover again");
+
+    // A checkpoint that is still rendering is no stroke source.
+    let mut c = editor_over_several_checkpoints("brush_preview_held_rendering");
+    c.toggle_brush_preview();
+    set_size(&mut c, 8.0);
+    let key = checkpoint_keys(&c)[1].clone();
+    c.select_image_row(checkpoint_row(&c, &key));
+    assert_eq!(c.stroke_source(), None, "the render is still running");
+    hover(&mut c, RIGHT, spot, NO_MODS);
+    let before = (c.brush_preview_spec(), ops(&c).len());
+    press(&mut c, at);
+    assert_eq!(c.brush_preview_spec(), before.0, "no stroke opened");
+    release(&mut c, at);
+    assert_eq!(ops(&c).len(), before.1, "and no op appended");
+}
+
+#[test]
+fn brush_preview_changes_no_op_undo_or_export() {
+    let (mut c, _) = open_editor("brush_preview_display_only");
+    drag(&mut c, &[(10.0, 20.0), (12.0, 22.0)]);
+    c.toggle_brush_preview();
+    let state = |c: &AppController| {
+        (
+            c.edit_session().unwrap().op_count(),
+            c.edit_session().unwrap().can_undo(),
+            c.edit_session().unwrap().can_redo(),
+            c.project_tabs()[0].unsaved,
+        )
+    };
+    let before = state(&c);
+    assert_eq!(before.0, 1, "one committed stroke");
+    assert!(before.1 && !before.2, "undo is available, redo is not");
+    let mut shown = 0;
+    for i in 0..50 {
+        let pane = if i % 2 == 0 { RIGHT } else { LEFT };
+        hover(
+            &mut c,
+            pane,
+            (2.0 + i as f32 * 4.3, BAND + 5.0 + i as f32 * 4.1),
+            NO_MODS,
+        );
+        shown += usize::from(c.brush_preview_spec().is_some());
+        if i == 20 || i == 40 {
+            c.select_frame(if i == 20 { 1 } else { 2 });
+        }
+    }
+    assert!(
+        shown > 20,
+        "the preview was asked for over the image ({shown})"
+    );
+    assert_eq!(state(&c), before, "a preview leaves the session as it was");
+}
+
+/// Every brush value the toolbar and the preview show, through the public
+/// views.
+fn brush_look(c: &AppController) -> (f32, f32, f32, BrushMode, bool) {
+    let view = c.brush_toolbar_view();
+    (view.size, view.soft, view.opacity, view.mode, view.preview)
+}
+
+#[test]
+fn brush_settings_set_survives_restart() {
+    use focusforge_core::params::ParamValue;
+    use focusforge_gui::editor_settings::{self, EditorSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let saved = || editor_settings::load(dir.path()).functions["brush"].clone();
+    let start = |name: &str| {
+        let (mut c, _) = open_editor(name);
+        c.install_recent(Vec::new(), dir.path().to_path_buf());
+        c.install_editor(editor_settings::load(dir.path()));
+        c
+    };
+
+    let mut c = start("brush_settings_restart");
+    let ceiling = c.brush_toolbar_view().size_ceiling as f32;
+    assert!(
+        ceiling < 2000.0,
+        "the tab is smaller than the saved size below"
+    );
+    assert_eq!(
+        brush_look(&c),
+        (64.0f32.min(ceiling), 30.0, 100.0, BrushMode::Normal, false),
+        "a fresh controller shows the Brush set's defaults"
+    );
+    assert!(!path.exists(), "installing writes nothing");
+
+    // A drag frame writes nothing; the release commits it.
+    c.set_brush_softness_fraction(0.375);
+    c.set_brush_opacity_fraction(0.8);
+    set_size(&mut c, 20.0);
+    assert!(!path.exists(), "fraction setters alone write nothing");
+    c.commit_brush_settings();
+    let view = c.brush_toolbar_view();
+    let values = saved();
+    assert_eq!(values["softness"], ParamValue::Float(37.5));
+    assert_eq!(values["opacity"], ParamValue::Float(80.0));
+    assert_eq!(values["size"], ParamValue::Float(f64::from(view.size)));
+
+    // Wheel detents save themselves.
+    c.wheel(0.0, 60.0, 0.0, 0.0, SHIFT);
+    let size = c.brush_toolbar_view().size;
+    assert_ne!(size, view.size, "the detent moved the size");
+    assert_eq!(saved()["size"], ParamValue::Float(f64::from(size)));
+    bind_softness_to_alt_wheel(&mut c);
+    c.wheel(0.0, 60.0, 0.0, 0.0, ALT);
+    assert_eq!(saved()["softness"], ParamValue::Float(42.5));
+
+    // So do the mode keys, the mode pick and the preview key and switch.
+    c.key(true, "2", NO_MODS);
+    assert_eq!(saved()["mode"], ParamValue::Enum("lighten".into()));
+    c.set_brush_mode(BrushMode::Detail);
+    assert_eq!(saved()["mode"], ParamValue::Enum("detail".into()));
+    c.key(true, "p", NO_MODS);
+    assert_eq!(saved()["preview"], ParamValue::Bool(true));
+    c.toggle_brush_preview();
+    assert_eq!(saved()["preview"], ParamValue::Bool(false));
+    c.toggle_brush_preview();
+    assert_eq!(saved()["preview"], ParamValue::Bool(true));
+
+    // A second controller on the same directory shows the same brush.
+    let mut restarted = start("brush_settings_restart_second");
+    assert_eq!(brush_look(&restarted), brush_look(&c));
+    assert_eq!(
+        brush_look(&restarted),
+        (size, 42.5, 80.0, BrushMode::Detail, true)
+    );
+    let spot = (83.3, BAND + 121.1);
+    hover(&mut c, RIGHT, spot, NO_MODS);
+    hover(&mut restarted, RIGHT, spot, NO_MODS);
+    let spec = restarted.brush_preview_spec().expect("the switch is on");
+    assert_eq!(Some(spec), c.brush_preview_spec());
+    assert_eq!(spec.radius, size / 2.0);
+
+    // A size above this image's ceiling is clamped at use and stays saved.
+    let mut settings = editor_settings::load(dir.path());
+    settings
+        .functions
+        .get_mut("brush")
+        .unwrap()
+        .insert("size".into(), ParamValue::Float(2000.0));
+    editor_settings::save(dir.path(), &settings).unwrap();
+    let mut large = start("brush_settings_restart_large");
+    assert_eq!(large.brush_toolbar_view().size, ceiling, "clamped at use");
+    hover(&mut large, RIGHT, spot, NO_MODS);
+    assert_eq!(
+        large.brush_preview_spec().expect("on").radius,
+        ceiling / 2.0
+    );
+    large.set_brush_opacity_fraction(0.5);
+    large.commit_brush_settings();
+    let values = saved();
+    assert_eq!(values["opacity"], ParamValue::Float(50.0));
+    assert_eq!(
+        values["size"],
+        ParamValue::Float(2000.0),
+        "kept in the file"
+    );
+    assert_eq!(
+        editor_settings::load(dir.path()),
+        EditorSettings {
+            functions: [("brush".to_string(), values)].into()
+        }
+    );
+}
+
+#[test]
+fn hover_move_reports_a_change_only_when_something_shown_moves() {
+    use focusforge_gui::canvas::PaneSource::{Composite, Frame};
+
+    const ALT: Modifiers = Modifiers {
+        alt: true,
+        ..Modifiers::NONE
+    };
+    let mut moves = 0.0_f32;
+    let mut hover = |c: &mut AppController, pane: Option<PaneSource>, mods: Modifiers| {
+        moves += 1.0;
+        let (x, y) = (RIGHT.x + 20.0 + 7.0 * moves, 30.0 + 11.0 * moves);
+        match pane {
+            Some(pane) => {
+                c.pointer_for_pane(pane, PointerKind::Move, Button::Left, x, y, mods)
+                    | c.pointer_for_pane(pane, PointerKind::Move, Button::Left, x, y, mods)
+            }
+            None => {
+                c.pointer(PointerKind::Move, Button::Left, x, y, mods)
+                    | c.pointer(PointerKind::Move, Button::Left, x, y, mods)
+            }
+        }
+    };
+
+    // An empty app and the Stacking tab show nothing a move could change.
+    let mut empty = AppController::new();
+    assert!(!hover(&mut empty, None, NO_MODS), "empty app");
+    let mut stacking = common::controller_with_frames("hover_stacking", 3);
+    stacking.set_pane_geometry(LEFT, RIGHT);
+    assert!(!hover(&mut stacking, None, NO_MODS), "stacking canvas");
+    assert!(!hover(&mut stacking, None, ALT), "stacking canvas with Alt");
+    assert!(
+        !hover(&mut stacking, Some(Composite), NO_MODS),
+        "stacking detached pane"
+    );
+
+    // In the editor the brush cursor reads the position, the pane and Alt.
+    let (mut c, _) = open_editor("hover_editor");
+    let at = |c: &mut AppController, pane, x: f32, y: f32, mods| match pane {
+        Some(pane) => c.pointer_for_pane(pane, PointerKind::Move, Button::Left, x, y, mods),
+        None => c.pointer(PointerKind::Move, Button::Left, x, y, mods),
+    };
+    let spot = (RIGHT.x + 60.0, 90.0);
+    assert!(at(&mut c, None, spot.0, spot.1, NO_MODS), "a new position");
+    assert!(
+        !at(&mut c, None, spot.0, spot.1, NO_MODS),
+        "a repeated move"
+    );
+    assert!(
+        at(&mut c, None, spot.0 + 40.0, spot.1 + 25.0, NO_MODS),
+        "another position"
+    );
+    let (x, y) = (spot.0 + 40.0, spot.1 + 25.0);
+    assert!(at(&mut c, None, x, y, ALT), "Alt pressed in place");
+    assert!(!at(&mut c, None, x, y, ALT), "Alt held in place");
+    assert!(at(&mut c, None, x, y, NO_MODS), "Alt released in place");
+    assert!(
+        at(&mut c, Some(Frame), 30.0, 70.0, NO_MODS),
+        "the same pointer from the left pane"
+    );
+    assert!(
+        at(&mut c, Some(Composite), 30.0, 70.0, NO_MODS),
+        "the same position from the other pane"
+    );
+    assert!(!at(&mut c, Some(Composite), 30.0, 70.0, NO_MODS));
+
+    // A press or a release is always input; a blocked canvas shows no cursor.
+    assert!(c.pointer(PointerKind::Down, Button::Left, x, y, NO_MODS));
+    assert!(c.pointer(PointerKind::Up, Button::Left, x, y, NO_MODS));
+    c.toggle_projects_overlay();
+    assert!(c.canvas_blocked());
+    assert!(!at(&mut c, None, x + 15.0, y + 5.0, ALT), "blocked canvas");
+}
+
+/// Blocks until `wanted` sits in `events`; no settle is called, so only a
+/// wake from the worker can put it there.
+fn wait_for_event(events: &Arc<Mutex<Vec<ShellEvent>>>, wanted: ShellEvent) {
+    let start = Instant::now();
+    while !events.lock().unwrap().contains(&wanted) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the worker sent no {wanted:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn event_count(events: &Arc<Mutex<Vec<ShellEvent>>>, wanted: &ShellEvent) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| *e == wanted)
+        .count()
+}
+
+/// Waits for `wanted`, then checks the worker sent it exactly once.
+fn expect_one_wake(events: &Arc<Mutex<Vec<ShellEvent>>>, wanted: ShellEvent) {
+    wait_for_event(events, wanted.clone());
+    assert_eq!(event_count(events, &wanted), 1, "one {wanted:?} per worker");
+}
+
+/// Waits until no thumbnail decode is in flight, so a later wake count
+/// holds only the decodes a test starts itself.
+fn settle_thumbnails_idle(c: &mut AppController) {
+    while !c.settle_thumbnails() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A thumbnail decode that returns once `release` is sent, so a test decides
+/// when the worker parks its result.
+fn held_thumbnail(c: &mut AppController, index: usize) -> std::sync::mpsc::Sender<()> {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    c.request_thumbnail_for_test(index, move || {
+        gate.recv().expect("the test releases the decode");
+        None
+    });
+    release
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_session_open() {
+    let mut c = scratch_controller("wake_session");
+    c.set_resident_tile_size_for_test(16);
+    let events = record_events(&mut c);
+    open_fused_tab_on(&mut c, "wake_session", 3, None);
+
+    // The settle inside the fuse helper installed the session; the wake came
+    // first and `EditorChanged` after it.
+    assert!(c.edit_session().is_some(), "the session installed");
+    let seen = events.lock().unwrap();
+    let ready = seen.iter().position(|e| *e == ShellEvent::EditSessionReady);
+    let changed = seen.iter().rposition(|e| *e == ShellEvent::EditorChanged);
+    assert!(
+        ready.is_some_and(|ready| changed.is_some_and(|changed| ready < changed)),
+        "the wake precedes the installed session's EditorChanged: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|e| **e == ShellEvent::EditSessionReady)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_frame_set_reopen() {
+    let mut c = scratch_controller("wake_reopen");
+    c.set_resident_tile_size_for_test(16);
+    open_fused_tab_on(&mut c, "wake_reopen", 3, None);
+    let events = record_events(&mut c);
+    c.install_performance(memory_cap("1048576"));
+    assert!(!c.settle_edit_session(), "the re-open starts");
+    expect_one_wake(&events, ShellEvent::EditSessionReady);
+    assert!(c.settle_edit_session(), "the parked re-open installs");
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_tab_closed_before_the_worker_finished() {
+    let mut c = scratch_controller("wake_closed");
+    open_fused_tab_on(&mut c, "wake_closed", 3, None);
+    settle_thumbnails_idle(&mut c);
+    let events = record_events(&mut c);
+    let release = held_thumbnail(&mut c, 0);
+    c.close_project(0);
+    release.send(()).unwrap();
+    expect_one_wake(&events, ShellEvent::ThumbnailsReady);
+    assert!(c.settle_thumbnails(), "the closed tab's decode is dropped");
+}
+
+#[test]
+fn completion_wakes_the_sink_for_origin_readers() {
+    let mut c = scratch_controller("wake_origin");
+    c.set_resident_tile_size_for_test(16);
+    open_fused_tab_on(&mut c, "wake_origin", 3, None);
+    c.set_pane_geometry(LEFT, RIGHT);
+    common::paint(&mut c, dab(1, (30, 30), 5.0, BrushMode::Lighten, 1.0));
+    common::settle_region_renders(&mut c);
+    c.set_overlay_on(true);
+    let events = record_events(&mut c);
+    c.ensure_origin_readers();
+    assert!(c.take_origin_started(), "the readers start opening");
+    expect_one_wake(&events, ShellEvent::OriginReadersReady);
+    assert!(c.settle_origin_readers());
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_thumbnail_batch() {
+    let mut c = scratch_controller("wake_thumbnail");
+    let events = record_events(&mut c);
+    open_fused_tab_on(&mut c, "wake_thumbnail", 3, None);
+    expect_one_wake(&events, ShellEvent::ThumbnailsReady);
+    assert!(c.settle_thumbnails());
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_checkpoint_render() {
+    let path = saved_lighten_row("wake_render", "mantis-64");
+    let mut r = reopen(&path, "wake_render_reopened");
+    let events = record_events(&mut r);
+    assert_eq!(r.materialize_active_tab_planes(), None, "the row renders");
+    expect_one_wake(&events, ShellEvent::CheckpointRenderReady);
+    assert!(r.settle_checkpoint_render());
+}
+
+#[test]
+fn completion_wakes_the_sink_for_a_checkpoint_source_render() {
+    let mut c = editor_over_several_checkpoints("wake_source");
+    let key = checkpoint_keys(&c)[1].clone();
+    let events = record_events(&mut c);
+    c.select_image_row(checkpoint_row(&c, &key));
+    expect_one_wake(&events, ShellEvent::EditSessionReady);
+    common::settle_session(&mut c);
+    assert_eq!(
+        c.stroke_source(),
+        Some(StrokeSource::Checkpoint(key)),
+        "the settled render is a stroke source"
+    );
+}
+
+#[test]
+fn completion_wakes_the_sink_for_an_export() {
+    let mut c = scratch_controller("wake_export");
+    let events = record_events(&mut c);
+    open_fused_tab_on(&mut c, "wake_export", 3, None);
+    c.checkpoint_export_requested();
+    c.export_select_format("PNG");
+    let target = common::tree("wake_export_out").join("out.png");
+    c.export_confirmed(|_| Some(target.clone()));
+    assert!(c.take_export_started(), "the export starts");
+    expect_one_wake(&events, ShellEvent::ExportReady);
+    assert!(c.settle_export());
+    assert!(target.exists(), "the export wrote its file");
+}
+
+#[test]
+fn completion_wakes_the_sink_set_after_the_worker_was_spawned() {
+    let mut c = scratch_controller("wake_late_sink");
+    open_fused_tab_on(&mut c, "wake_late_sink", 3, None);
+    settle_thumbnails_idle(&mut c);
+    let release = held_thumbnail(&mut c, 0);
+    let events = record_events(&mut c);
+    release.send(()).unwrap();
+    expect_one_wake(&events, ShellEvent::ThumbnailsReady);
+    assert!(c.settle_thumbnails());
+}
+
+/// A project saved after two fuses of three synthetic DNG frames, and the frames.
+fn saved_raw_project(name: &str) -> (PathBuf, common::RawFiles) {
+    let files = common::raw_files(name);
+    let mut c = scratch_controller(name);
+    assert!(matches!(
+        common::open_and_settle(&mut c, &files.sources),
+        OpenOutcome::Opened(_)
+    ));
+    c.set_align_algorithm("dummy-align");
+    for _ in 0..2 {
+        assert!(c.start_fuse());
+        settle_all(&mut c);
+    }
+    let path = save_to_proposed(&mut c);
+    (path, files)
+}
+
+/// A controller with `project` open and a fresh scratch root, which it
+/// returns.
+fn reopen_raw_project(project: &Path, name: &str) -> (AppController, PathBuf) {
+    let root = common::tree(&format!("{name}_scratch"));
+    let mut c = AppController::new();
+    c.set_scratch_root_for_test(root.clone());
+    assert!(matches!(
+        common::open_and_settle(&mut c, &[project.to_path_buf()]),
+        OpenOutcome::Opened(_)
+    ));
+    (c, root)
+}
+
+/// The files of the store directories under `<root>/developed`.
+fn developed_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(dirs) = fs::read_dir(root.join("developed")) else {
+        return Vec::new();
+    };
+    dirs.flatten()
+        .filter_map(|dir| fs::read_dir(dir.path()).ok())
+        .flat_map(|files| files.flatten().map(|file| file.path()))
+        .collect()
+}
+
+#[test]
+fn reopened_raw_project_rebuilds_the_developed_store() {
+    let (path, _files) = saved_raw_project("raw_store_rebuild");
+    let (mut c, root) = reopen_raw_project(&path, "raw_store_rebuild_reopen");
+    common::enter_editor(&mut c);
+
+    let start = Instant::now();
+    while developed_files(&root).len() < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the store was not filled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_dir(root.join("developed")).unwrap().count(), 1);
+
+    let first = Arc::downgrade(&session_reader(&c));
+    let developed = session_reader(&c).develop_counts();
+    for row in 0..c.checkpoints_panel().entries.len() {
+        c.select_checkpoint_row(row);
+    }
+    common::enter_editor(&mut c);
+    let second = session_reader(&c);
+    assert!(
+        first
+            .upgrade()
+            .is_some_and(|first| Arc::ptr_eq(&first, &second)),
+        "a row switch keeps the session's reader"
+    );
+    assert_eq!(second.develop_counts(), developed, "no develop");
+    assert_eq!(
+        second.developed_store().map(|store| store.stored()),
+        Some(3)
+    );
+    assert_eq!(developed_files(&root).len(), 3, "the store was kept");
+    assert_eq!(fs::read_dir(root.join("developed")).unwrap().count(), 1);
+
+    drop(second);
+    c.close_project(0);
+    let start = Instant::now();
+    while root.join("developed").read_dir().unwrap().count() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "closing the project left the store"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The app's quit removes the store directory the fill wrote, though the
+/// session's reader (and with it the store) is still held.
+#[test]
+fn quitting_removes_the_developed_store_this_process_wrote() {
+    let (path, _files) = saved_raw_project("raw_store_quit");
+    let (mut c, root) = reopen_raw_project(&path, "raw_store_quit_reopen");
+    common::enter_editor(&mut c);
+    let start = Instant::now();
+    while developed_files(&root).len() < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the store was not filled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = session_reader(&c);
+    assert_eq!(fs::read_dir(root.join("developed")).unwrap().count(), 1);
+
+    assert_eq!(c.remove_own_stores(), 1, "one store directory went");
+    assert_eq!(
+        fs::read_dir(root.join("developed")).unwrap().count(),
+        0,
+        "the directory is gone while the reader is still held"
+    );
+    drop(held);
+}
+
+/// The background sharp-areas count of a RAW project at the default develop
+/// precision reads through the editor session's reader once it exists, so a
+/// frame it reads is developed once for the count and the pane alike. With no
+/// room for a store, that read is what the reader's counts show.
+#[test]
+fn the_sharp_areas_count_reads_through_the_sessions_reader() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let (path, _files) = saved_raw_project("raw_count_shares");
+    let root = common::tree("raw_count_shares_scratch");
+    let mut c = AppController::new();
+    c.set_scratch_root_for_test(root);
+    c.set_free_space_probe_for_test(Arc::new(|_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free: 0,
+        })
+    }));
+    c.set_analytics_background(true);
+    c.set_analytics_tile_pause(Duration::from_secs(30));
+    assert!(matches!(
+        common::open_and_settle(&mut c, &[path]),
+        OpenOutcome::Opened(_)
+    ));
+    common::enter_editor(&mut c);
+
+    let reader = session_reader(&c);
+    let start = Instant::now();
+    while reader.develop_counts() != Some(vec![1, 1, 1]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the count did not read through the session's reader: {:?}",
+            reader.develop_counts()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A scroll during the sharp-areas count holds it and the hold ends by
+/// itself, with no timer or other event to release it; the finished count is
+/// the one an undisturbed run gives.
+#[test]
+fn the_sharp_areas_count_is_unchanged_by_a_scroll_during_it() {
+    use focusforge_gui::analytics::AnalyticsView;
+
+    let finished = |name: &str, scroll: bool| {
+        let mut c = AppController::new();
+        c.set_analytics_background(true);
+        c.set_analytics_tile_size(96);
+        c.set_analytics_tile_pause(Duration::from_millis(40));
+        common::open_frames_from(&mut c, "mantis-64", name, 3);
+        c.toggle_analytics();
+        c.close_analytics();
+        let start = Instant::now();
+        let mut held = false;
+        while !matches!(c.analytics_view(), AnalyticsView::Rows(..)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the count did not finish: {:?}",
+                c.analytics_view()
+            );
+            if scroll && !held {
+                c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+                held = c.analytics_held_at_for_test(Instant::now()) == Some(true);
+            }
+            c.settle_analytics();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(held, scroll, "the scroll held the running count");
+        c.analytics_view().clone()
+    };
+    assert_eq!(
+        finished("count_scrolled", true),
+        finished("count_quiet", false)
+    );
+}
+
+#[test]
+fn raw_store_without_disk_space_falls_back_to_develop() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let (path, files) = saved_raw_project("raw_store_no_space");
+    let (mut c, root) = reopen_raw_project(&path, "raw_store_no_space_reopen");
+    let needed = focusforge_core::io::open_frame_set_at(
+        &files.sources,
+        job::host_budget(),
+        job::RawPrecision::F16,
+    )
+    .expect("the frames open")
+    .reader
+    .develop_scratch_bytes()
+    .expect("the store size is known");
+    let free = needed - 1;
+    c.set_free_space_probe_for_test(Arc::new(move |_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free,
+        })
+    }));
+    common::enter_editor(&mut c);
+
+    assert!(!root.join("developed").exists(), "no store directory");
+    let warning = c
+        .notifications()
+        .iter()
+        .find(|n| n.title == "Not enough disk space for fast frame switching")
+        .expect("the shortfall is published")
+        .clone();
+    assert_eq!(warning.kind, focusforge_gui::notifications::Kind::Warning);
+    assert_eq!(
+        warning.message,
+        format!(
+            "{} has {:.1} GB free; keeping this project's RAW frames developed needs {:.1} GB. \
+             Switching frames develops each one on the way.",
+            root.display(),
+            free as f64 / 1e9,
+            needed as f64 / 1e9
+        )
+    );
+    let reader = session_reader(&c);
+    let one = job::Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    for index in 0..3 {
+        reader
+            .read_tile_into(index, one, &mut [0u16; 3])
+            .expect("the frame develops on the way");
+    }
+    assert_eq!(reader.develop_counts(), Some(vec![1, 1, 1]));
+    assert!(!root.join("developed").exists(), "still no store directory");
+}
+
+#[test]
+fn a_jpeg_tab_starts_no_developed_fill() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let dir = common::tree("jpeg_no_fill_frames");
+    let sources: Vec<PathBuf> = (0..3u8)
+        .map(|index| {
+            let pixels: Vec<u8> = (0..64 * 48 * 3)
+                .map(|i| (i % 251) as u8 ^ (index * 40))
+                .collect();
+            let mut bytes = Vec::new();
+            jpeg_encoder::Encoder::new(&mut bytes, 90)
+                .encode(&pixels, 64, 48, jpeg_encoder::ColorType::Rgb)
+                .expect("frame encodes");
+            let path = dir.join(format!("{index:02}.jpg"));
+            fs::write(&path, bytes).expect("frame file");
+            path
+        })
+        .collect();
+    let mut c = scratch_controller("jpeg_no_fill");
+    assert!(matches!(
+        common::open_and_settle(&mut c, &sources),
+        OpenOutcome::Opened(_)
+    ));
+    c.set_align_algorithm("dummy-align");
+    assert!(c.start_fuse());
+    settle_all(&mut c);
+    let path = save_to_proposed(&mut c);
+
+    let (mut c, root) = reopen_raw_project(&path, "jpeg_no_fill_reopen");
+    c.set_free_space_probe_for_test(Arc::new(|_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free: 0,
+        })
+    }));
+    common::enter_editor(&mut c);
+
+    assert!(!root.join("developed").exists(), "no store directory");
+    assert!(
+        c.notifications()
+            .iter()
+            .all(|n| n.title != "Not enough disk space for fast frame switching"),
+        "no disk warning"
+    );
+}
+
+/// Quitting ends the sharp-areas count and waits for it: nothing of it still
+/// reads the session's frames while the process tears its devices down.
+#[test]
+fn quitting_waits_for_the_sharp_count_and_lets_go_of_the_sessions_reader() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let (path, _files) = saved_raw_project("raw_count_quit");
+    let root = common::tree("raw_count_quit_scratch");
+    let mut c = AppController::new();
+    c.set_scratch_root_for_test(root);
+    c.set_free_space_probe_for_test(Arc::new(|_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free: 0,
+        })
+    }));
+    c.set_analytics_background(true);
+    c.set_analytics_tile_pause(Duration::from_millis(300));
+    assert!(matches!(
+        common::open_and_settle(&mut c, &[path]),
+        OpenOutcome::Opened(_)
+    ));
+    common::enter_editor(&mut c);
+
+    let reader = session_reader(&c);
+    let start = Instant::now();
+    while reader.develop_counts() == Some(vec![0, 0, 0]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the count did not start reading"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(Arc::strong_count(&reader), 3, "the count holds the reader");
+
+    c.stop_background_work();
+    assert_eq!(
+        Arc::strong_count(&reader),
+        2,
+        "the count ended and let the reader go"
+    );
+}
+
+/// A count in flight yields to a frame switch: held while an exact pane read
+/// is pending and from a canvas action until the interaction interval after
+/// it, and let go once neither holds.
+#[test]
+fn background_work_yields_to_a_pending_frame_switch() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let (path, _files) = saved_raw_project("raw_count_held");
+    let root = common::tree("raw_count_held_scratch");
+    let mut c = AppController::new();
+    c.set_scratch_root_for_test(root);
+    c.set_free_space_probe_for_test(Arc::new(|_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free: 0,
+        })
+    }));
+    c.set_analytics_background(true);
+    c.set_analytics_tile_pause(Duration::from_millis(300));
+    assert!(matches!(
+        common::open_and_settle(&mut c, &[path]),
+        OpenOutcome::Opened(_)
+    ));
+    common::enter_editor(&mut c);
+    let held = |c: &AppController, at: Instant| c.analytics_held_at_for_test(at);
+    let later = Instant::now() + job::INTERACTION_QUIET * 10;
+    assert_eq!(held(&c, Instant::now()), Some(false), "nothing holds it");
+
+    c.set_exact_read_pending(true);
+    assert_eq!(held(&c, later), Some(true), "an exact read waits");
+    c.set_exact_read_pending(false);
+    assert_eq!(held(&c, later), Some(false), "the read landed");
+
+    let begun = Instant::now();
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    let stepped = Instant::now();
+    let inside = |begun: Instant| begun + job::INTERACTION_QUIET - Duration::from_micros(1);
+    assert_eq!(
+        held(&c, inside(begun)),
+        Some(true),
+        "a source step holds the count for the interval"
+    );
+    assert_eq!(
+        held(&c, stepped + job::INTERACTION_QUIET),
+        Some(false),
+        "the hold ends by itself after the interval"
+    );
+    assert_eq!(
+        c.previews_held_at_for_test(inside(begun)),
+        Some(true),
+        "a source step holds the thumbnail renders for the interval"
+    );
+    assert_eq!(
+        c.previews_held_at_for_test(stepped + job::INTERACTION_QUIET),
+        Some(false),
+        "the thumbnail hold ends by itself too"
+    );
+
+    let begun = Instant::now();
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    let stepped_again = Instant::now();
+    assert_eq!(
+        held(&c, inside(begun)),
+        Some(true),
+        "a second step inside the interval restarts it"
+    );
+    assert_eq!(
+        held(&c, stepped_again + job::INTERACTION_QUIET),
+        Some(false),
+        "the interval after the last step passed"
+    );
+
+    c.set_exact_read_pending(true);
+    assert_eq!(
+        held(&c, later),
+        Some(true),
+        "a pending exact read holds past the interval"
+    );
+    c.set_exact_read_pending(false);
+    assert_eq!(held(&c, later), Some(false), "both let go");
+
+    c.stop_background_work();
+    c.wheel(0.0, 60.0, 0.0, 0.0, CTRL);
+    assert_eq!(
+        held(&c, Instant::now()),
+        None,
+        "a finished count has no control to hold"
+    );
+}
+
+// --- Frame metadata, thumbnails and compactions read off the event loop. --
+
+/// A compaction that runs until the returned sender sends; the flag turns
+/// true as it finishes.
+fn held_compaction() -> (
+    std::sync::mpsc::Sender<()>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&finished);
+    let handle = std::thread::spawn(move || {
+        let _ = wait.recv();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    (release, finished, handle)
+}
+
+#[test]
+fn open_paths_does_not_wait_for_a_compaction() {
+    let folder = tree("controller_open_past_compaction");
+    copy_frame(&folder, "00.tif", 0);
+    copy_frame(&folder, "01.tif", 1);
+    let mut controller = AppController::new();
+    let (release, finished, handle) = held_compaction();
+    controller.hold_compaction_for_test(handle);
+    // Releases the compaction even when `open_paths` waits for it, so a
+    // regression fails the assertion below instead of hanging.
+    let fallback = release.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = fallback.send(());
+    });
+
+    let load = controller
+        .open_paths(std::slice::from_ref(&folder))
+        .expect("a folder starts a load");
+    assert!(
+        !finished.load(std::sync::atomic::Ordering::SeqCst),
+        "open_paths returns while the compaction still runs"
+    );
+    assert!(controller.load_in_flight(), "the load is in flight");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!load.is_finished(), "the load waits for the compaction");
+    assert!(
+        controller.settle_open().is_none(),
+        "nothing is parked while the compaction runs"
+    );
+
+    release.send(()).expect("the compaction is still waiting");
+    load.join().expect("the load worker did not panic");
+    assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        matches!(controller.settle_open(), Some(OpenOutcome::Opened(_))),
+        "the load lands once the compaction finished"
+    );
+
+    let (release, finished, handle) = held_compaction();
+    controller.hold_compaction_for_test(handle);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = release.send(());
+    });
+    controller.finish_compactions();
+    assert!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        "the session end waits for a compaction held after the open"
+    );
+}
+
+/// The path, time text, time stamp and unresolved mark of every frame row.
+fn frame_row_meta(rows: &[ImageRow]) -> Vec<(PathBuf, String, String, bool)> {
+    rows.iter()
+        .filter(|row| matches!(row.kind, RowKind::Frame))
+        .map(|row| {
+            (
+                row.path.clone(),
+                row.trailing_text.clone(),
+                row.capture_stamp.clone(),
+                row.unresolved,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn add_frames_rows_match_a_direct_metadata_read() {
+    let mut controller = common::controller_with_frames("controller_add_meta", 3);
+    let frames_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("controller_add_meta_frames");
+    // Before the first checkpoint a removal applies at once; the removed
+    // frame's metadata stays cached.
+    controller.remove_frame(2);
+    let incoming = tree("controller_add_meta_incoming");
+    copy_frame(&incoming, "dup.tif", 1);
+    focusforge_core::io::test_frames::write_frame_with_capture_time(
+        &incoming.join("new.tif"),
+        8,
+        4,
+        Some("2026:08:29 18:42:41"),
+    )
+    .unwrap();
+    common::add_and_settle(
+        &mut controller,
+        &[
+            incoming.join("dup.tif"),
+            incoming.join("new.tif"),
+            frames_dir.join("02.tif"),
+        ],
+    )
+    .expect("TIFF frames join a TIFF tab");
+    controller.confirm_frame_change();
+
+    let panel = controller.images_panel();
+    let frames: Vec<PathBuf> = frame_row_meta(&panel.rows)
+        .into_iter()
+        .map(|(path, ..)| path)
+        .collect();
+    assert_eq!(
+        frames,
+        vec![
+            frames_dir.join("00.tif"),
+            incoming.join("dup.tif"),
+            incoming.join("new.tif"),
+            frames_dir.join("02.tif"),
+        ],
+        "the replacement takes frame 1's place and both adds append"
+    );
+    let direct = focusforge_gui::images::read_metadata(&frames);
+    let (meta, _) = controller.tab_reads_for_test(0);
+    for frame in &frames {
+        assert_eq!(meta.get(frame), direct.get(frame), "{}", frame.display());
+    }
+    let direct_rows =
+        focusforge_gui::images::build_model(&frames, &[false; 4], None, false, &direct, 1.0, None)
+            .rows;
+    assert_eq!(frame_row_meta(&panel.rows), frame_row_meta(&direct_rows));
+}
+
+#[test]
+fn two_stack_open_thumbnails_match_in_order() {
+    let root = common::workspace_root().join("fixtures/open-two-stacks");
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, std::slice::from_ref(&root)),
+        OpenOutcome::Question(..)
+    ));
+    assert!(matches!(
+        common::answer_and_settle(&mut controller, OpenAs::NProjects),
+        OpenOutcome::Opened(_)
+    ));
+    for (index, stack) in ["a", "b"].into_iter().enumerate() {
+        let dir = root.join(stack);
+        let frames: Vec<PathBuf> = ["00.tif", "01.tif", "02.tif"]
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        let mut project = focusforge_gui::entry::GuiProject::Unsaved(
+            focusforge_core::io::one_group(&dir, frames.clone()),
+        );
+        let expected = focusforge_gui::overlay::render_thumbnail(&mut project, &frames)
+            .expect("the stack's first frame decodes");
+        let (meta, thumbnail) = controller.tab_reads_for_test(index);
+        let thumbnail = thumbnail.expect("the tab carries its thumbnail");
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            (expected.width, expected.height),
+            "tab {index} is stack {stack}"
+        );
+        assert!(
+            thumbnail.rgba == expected.rgba,
+            "tab {index} shows stack {stack}'s pixels"
+        );
+        assert_eq!(meta, &focusforge_gui::images::read_metadata(&frames));
+    }
+}
+
+/// Writes one 8 x 4 frame per `(subfolder, name, capture time)` under `root`
+/// and returns the paths in that order.
+fn timed_frames(root: &Path, frames: &[(&str, &str, Option<&str>)]) -> Vec<PathBuf> {
+    frames
+        .iter()
+        .map(|(dir, name, when)| {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            focusforge_core::io::test_frames::write_frame_with_capture_time(&path, 8, 4, *when)
+                .unwrap();
+            path
+        })
+        .collect()
+}
+
+#[test]
+fn one_project_answer_keeps_capture_times() {
+    let root = tree("controller_one_project_times");
+    let frames = timed_frames(
+        &root,
+        &[
+            ("a", "00.tif", Some("2026:08:29 18:42:41")),
+            ("a", "01.tif", Some("2026:08:29 18:42:43")),
+            ("b", "00.tif", Some("2026:08:29 19:10:00")),
+            ("b", "01.tif", None),
+        ],
+    );
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, std::slice::from_ref(&root)),
+        OpenOutcome::Question(..)
+    ));
+    assert!(matches!(
+        common::answer_and_settle(&mut controller, OpenAs::OneProject),
+        OpenOutcome::Opened(_)
+    ));
+    let (meta, _) = controller.tab_reads_for_test(0);
+    assert_eq!(meta, &focusforge_gui::images::read_metadata(&frames));
+    assert!(
+        meta[&frames[0]].time.is_some(),
+        "a timed frame keeps its time"
+    );
+    assert!(
+        meta[&frames[3]].time.is_none(),
+        "the untimed frame has none"
+    );
+}
+
+#[test]
+fn added_frame_removed_before_read_is_unresolved() {
+    // The load worker: a frame removed after the walk read its time.
+    let root = tree("controller_removed_before_read");
+    let frames = timed_frames(
+        &root,
+        &[
+            ("a", "00.tif", Some("2026:08:29 18:42:41")),
+            ("b", "00.tif", Some("2026:08:29 19:10:00")),
+        ],
+    );
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, std::slice::from_ref(&root)),
+        OpenOutcome::Question(..)
+    ));
+    fs::remove_file(&frames[1]).unwrap();
+    assert!(matches!(
+        common::answer_and_settle(&mut controller, OpenAs::OneProject),
+        OpenOutcome::Opened(_)
+    ));
+    let (meta, _) = controller.tab_reads_for_test(0);
+    assert_eq!(
+        meta.get(&frames[1]),
+        Some(&focusforge_gui::images::FrameMeta {
+            time: None,
+            unresolved: true,
+        }),
+        "a removed frame is unresolved and untimed"
+    );
+
+    // The import worker: a RAW frame whose header does not parse.
+    let raw_dir = tree("controller_truncated_raw");
+    let source = common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2");
+    fs::copy(&source, raw_dir.join("frame.rw2")).unwrap();
+    let truncated = raw_dir.join("truncated.rw2");
+    fs::write(&truncated, &fs::read(&source).unwrap()[..64]).unwrap();
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[raw_dir.join("frame.rw2")]),
+        OpenOutcome::Opened(_)
+    ));
+    let events = install_load_sink(&mut controller);
+    common::add_and_settle(&mut controller, std::slice::from_ref(&truncated))
+        .expect("a RAW file joins a RAW tab");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, ShellEvent::ImportReady)),
+        "the worker reports its scan"
+    );
+    let (meta, _) = controller.tab_reads_for_test(0);
+    assert_eq!(
+        meta.get(&truncated),
+        Some(&focusforge_gui::images::FrameMeta {
+            time: None,
+            unresolved: false,
+        }),
+        "an unparseable RAW header is untimed"
+    );
+}
+
+/// Opens eight `mantis-64` frames into the image list with `viewport` px of
+/// list showing, running `between` after the load worker finished and before
+/// the load settles. The opening is pending right after the settle.
+fn settle_an_opening(
+    name: &str,
+    viewport: f32,
+    between: impl FnOnce(&mut AppController, &Path),
+) -> AppController {
+    let mut controller = scratch_controller(name);
+    controller.set_align_algorithm("dummy-align");
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(viewport);
+    let root = tree(&format!("{name}_frames"));
+    for i in 0..8 {
+        common::copy_frame_from("mantis-64", &root, &format!("{i:02}.tif"), i % 3);
+    }
+    controller
+        .open_paths(std::slice::from_ref(&root))
+        .expect("the load starts")
+        .join()
+        .expect("the load worker did not panic");
+    between(&mut controller, &root);
+    assert!(matches!(
+        controller.settle_open(),
+        Some(OpenOutcome::Opened(_))
+    ));
+    assert!(
+        controller.opening_pending(),
+        "{name}: pending after the settle"
+    );
+    controller
+}
+
+/// Polls the preview outcomes until `done` holds, for at most ten seconds.
+fn poll_previews_until(
+    controller: &mut AppController,
+    label: &str,
+    done: impl Fn(&AppController) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(controller) {
+        assert!(
+            Instant::now() < deadline,
+            "{label}: previews did not settle"
+        );
+        controller.poll_source_previews();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn opening_state_ends_on_every_preview_and_frame_outcome() {
+    let ended = |controller: &AppController, label: &str| {
+        assert!(!controller.opening_pending(), "{label}: the opening ended");
+        assert!(!controller.load_in_flight(), "{label}: no load in flight");
+    };
+
+    // Both parts: the visible preview renders, then the first frame lands.
+    let mut c = settle_an_opening("opening_renders", 120.0, |_, _| {});
+    poll_previews_until(&mut c, "renders", |c| {
+        c.source_preview_snapshot().scheduled == 0
+    });
+    assert!(c.source_preview_snapshot().cache_entries > 0);
+    assert!(
+        c.opening_pending(),
+        "renders: the first frame is still pending"
+    );
+    c.set_exact_read_pending(true);
+    assert!(c.opening_pending(), "renders: the frame read is queued");
+    c.set_exact_read_pending(false);
+    ended(&c, "renders");
+    c.set_exact_read_pending(true);
+    ended(&c, "a later read after the opening");
+
+    // A first frame read that fails ends it the same way: the canvas reports
+    // no exact read pending either way.
+    let mut c = settle_an_opening("opening_frame_only", 0.0, |_, _| {});
+    c.set_exact_read_pending(false);
+    ended(&c, "frame only");
+
+    // The visible preview fails to read.
+    let mut c = settle_an_opening("opening_read_fails", 120.0, |_, root| {
+        for i in 0..8 {
+            std::fs::write(root.join(format!("{i:02}.tif")), b"II*\0").unwrap();
+        }
+    });
+    c.set_exact_read_pending(false);
+    poll_previews_until(&mut c, "read fails", |c| !c.opening_pending());
+    ended(&c, "read fails");
+    assert_eq!(
+        c.source_preview_snapshot().cache_entries,
+        0,
+        "read fails: nothing rendered"
+    );
+
+    // The visible preview is refused as over budget.
+    let mut c = settle_an_opening("opening_over_budget", 120.0, |c, _| {
+        c.set_host_memory_cap("1KiB");
+    });
+    c.set_exact_read_pending(false);
+    poll_previews_until(&mut c, "over budget", |c| !c.opening_pending());
+    ended(&c, "over budget");
+    assert_eq!(
+        c.source_preview_snapshot().cache_entries,
+        0,
+        "over budget: nothing rendered"
+    );
+
+    // The visible row scrolls into the prefetch rows before its preview
+    // settles: still requested, no longer visible.
+    let mut c = settle_an_opening("opening_scrolled_away", 120.0, |_, _| {});
+    c.set_exact_read_pending(false);
+    c.images_viewport_scrolled(120.0);
+    assert!(c.source_preview_snapshot().scheduled > 1);
+    ended(&c, "scrolled away");
+
+    // A job start empties the preview window.
+    let mut c = settle_an_opening("opening_job_starts", 120.0, |_, _| {});
+    assert!(c.start_fuse());
+    ended(&c, "job started");
+    common::settle_all(&mut c);
+    ended(&c, "job settled");
+
+    // The opened tab closes, or another tab is selected.
+    let mut c = settle_an_opening("opening_tab_closes", 120.0, |_, _| {});
+    c.close_project(0);
+    ended(&c, "tab closed");
+    let mut c = settle_an_opening("opening_tab_switches", 120.0, |_, _| {});
+    c.select_plus();
+    ended(&c, "tab switched");
+    c.select_project(0);
+    ended(&c, "switched back");
+
+    // A refused open replaces the opening instead of inheriting it.
+    let mut c = settle_an_opening("opening_then_refused", 120.0, |_, _| {});
+    let empty = tree("opening_then_refused_empty");
+    assert!(matches!(
+        common::open_and_settle(&mut c, &[empty]),
+        OpenOutcome::Refused(_)
+    ));
+    ended(&c, "refused open");
+}
+
+/// The scratch root `common::controller_with_frames(name, ..)` uses.
+fn kept_scratch(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_scratch"))
+}
+
+/// The files of the scratch `sources` directory, sorted.
+fn render_files(name: &str) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<std::path::PathBuf> = fs::read_dir(kept_scratch(name).join("sources"))
+        .map_or_else(
+            |_| Vec::new(),
+            |dir| dir.filter_map(|entry| Some(entry.ok()?.path())).collect(),
+        );
+    files.sort();
+    files
+}
+
+/// Makes the volume report `free` bytes of free space.
+fn set_free_space(c: &mut AppController, free: u64) {
+    use focusforge_core::pipeline::VolumeSpace;
+    c.set_free_space_probe_for_test(Arc::new(move |_| {
+        Ok(VolumeSpace {
+            volume: "scratch".into(),
+            free,
+        })
+    }));
+}
+
+/// A tab holding a fuse and `retouches` retouched results after it (rows
+/// `held:0`, `held:1` ..), in the editor or, when `editing` is false, in
+/// stacking, with room for every render it keeps.
+fn tab_with_results(name: &str, retouches: usize, editing: bool) -> AppController {
+    let mut c = common::controller_with_frames(name, 3);
+    c.set_resident_tile_size_for_test(16);
+    c.set_pane_geometry(LEFT, RIGHT);
+    common::fuse(&mut c);
+    for i in 0..retouches {
+        common::open_session(&mut c);
+        common::retouch(&mut c, &[20 + 8 * i as i32]);
+    }
+    common::open_session(&mut c);
+    c.set_pane_geometry(LEFT, RIGHT);
+    assert!(c.plane_draw().is_some(), "both panes are installed");
+    set_free_space(&mut c, u64::MAX / 4);
+    if !editing {
+        common::stop_editing(&mut c);
+    }
+    c
+}
+
+fn choose(c: &mut AppController, key: &str) {
+    let row = checkpoint_row(c, key);
+    c.select_image_row(row);
+}
+
+/// Settles background work until the left pane shows a result's picture,
+/// then until nothing but a result preview runs. Returns the picture's path.
+fn settle_shown(c: &mut AppController) -> std::path::PathBuf {
+    let start = std::time::Instant::now();
+    loop {
+        let pane = c.frame_pane();
+        if let Some(FramePane::Refused(lines)) = &pane {
+            panic!("the result was refused: {lines:?}");
+        }
+        let shown = match pane {
+            Some(FramePane::Checkpoint(path)) => Some(path),
+            _ => None,
+        };
+        // A feed can start a render: none once the picture shows.
+        if shown.is_none() {
+            let _ = c.canvas_feed(None);
+        }
+        let render = c.settle_checkpoint_render();
+        let session = c.settle_edit_session();
+        let thumbnails = c.settle_thumbnails();
+        // A held result preview never ends on its own.
+        let idle = c.background_idle()
+            || (c.result_preview_rendering().is_some() && render && session && thumbnails);
+        if let Some(path) = &shown
+            && idle
+        {
+            return path.clone();
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "never showed the result and went idle: shown {shown:?}, settled: \
+             checkpoint render {render}, edit session {session}, thumbnails {thumbnails}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Chooses result `key` and settles until its picture shows.
+fn show(c: &mut AppController, key: &str) -> std::path::PathBuf {
+    choose(c, key);
+    settle_shown(c)
+}
+
+/// Asserts that the left pane shows `path` at once and nothing runs for it.
+fn assert_shown_at_once(c: &AppController, path: &std::path::Path, what: &str) {
+    assert_eq!(
+        c.frame_pane(),
+        Some(FramePane::Checkpoint(path.to_path_buf())),
+        "{what}: the kept picture shows at the click"
+    );
+    assert!(c.background_idle(), "{what}: no render worker started");
+}
+
+/// A tab for each mode and, saved or not, every result of it.
+fn kept_result_tabs(prefix: &str) -> Vec<(String, AppController)> {
+    let mut tabs = Vec::new();
+    for (editing, saved) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("{prefix}_{editing}_{saved}");
+        let mut c = tab_with_results(&name, 2, true);
+        if saved {
+            save_to_proposed(&mut c);
+            common::open_session(&mut c);
+            common::settle_region_renders(&mut c);
+        }
+        if !editing {
+            common::stop_editing(&mut c);
+        }
+        tabs.push((name, c));
+    }
+    tabs
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_render_shows_on_revisit() {
+    for (name, mut c) in kept_result_tabs("kept_revisit") {
+        let keys = checkpoint_keys(&c);
+        assert!(
+            keys.len() >= 3,
+            "{name}: a fuse and two retouches: {keys:?}"
+        );
+        for (i, key) in keys.iter().enumerate() {
+            let first = show(&mut c, key);
+            show(&mut c, &keys[(i + 1) % keys.len()]);
+            let frame = frame_row(&c, 0);
+            c.select_image_row(frame);
+            assert!(matches!(c.frame_pane(), Some(FramePane::Frame(..))));
+            choose(&mut c, key);
+            assert_shown_at_once(&c, &first, &format!("{name}: {key}"));
+        }
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_render_matches_first_view() {
+    let tile = Rect {
+        x: 16,
+        y: 12,
+        width: 32,
+        height: 40,
+    };
+    for editing in [true, false] {
+        let name = format!("kept_matches_{editing}");
+        let mut c = editor_over_several_checkpoints(&name);
+        if !editing {
+            common::stop_editing(&mut c);
+        }
+        let keys = checkpoint_keys(&c);
+        let mut first = Vec::new();
+        for key in &keys {
+            show(&mut c, key);
+            first.push(left_pane_tile(&c, tile));
+        }
+        assert!(
+            first.iter().any(|samples| *samples != first[0]),
+            "the results differ over the tile"
+        );
+        for (key, samples) in keys.iter().zip(&first) {
+            choose(&mut c, key);
+            assert!(
+                left_pane_tile(&c, tile) == *samples,
+                "{name}: the revisit of {key} shows other samples"
+            );
+        }
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_held_fusion_shows_its_composite_without_a_copy() {
+    for editing in [true, false] {
+        let name = format!("kept_composite_{editing}");
+        let mut c = editor_over_several_checkpoints(&name);
+        set_free_space(&mut c, 1);
+        common::settle_thumbnails(&mut c);
+        if !editing {
+            common::stop_editing(&mut c);
+        }
+        choose(&mut c, "held:0");
+        let Some(FramePane::Checkpoint(composite)) = c.frame_pane() else {
+            panic!(
+                "{name}: the fused result shows at the click: {:?}",
+                c.frame_pane()
+            );
+        };
+        assert!(c.background_idle(), "{name}: no render worker started");
+        assert!(render_files(&name).is_empty(), "{name}: no copy was made");
+
+        // It is the result's own composite, with the samples the checked-out
+        // row shows.
+        common::select_panel_row(&mut c, "held:0");
+        let (checked_out, _) = c
+            .materialize_active_tab_planes()
+            .expect("the fused row's planes");
+        assert_eq!(composite, checked_out, "{name}: the row's composite");
+
+        // Evictions never reach it.
+        show(&mut c, "held:1");
+        show(&mut c, "held:2");
+        show(&mut c, "held:0");
+        assert!(composite.is_file(), "{name}: it survives evictions");
+    }
+
+    // Dropping a source opened over an existing file leaves the file.
+    let dir = common::tree("kept_composite_borrowed");
+    let file = dir.join("composite.tif");
+    fs::copy(common::fixture_frame("mantis-64", 0), &file).unwrap();
+    drop(job::open_held_composite(&file).expect("the composite opens"));
+    assert!(file.is_file(), "a borrowed picture is not deleted on drop");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_renders_evict_least_recently_shown() {
+    for editing in [true, false] {
+        let name = format!("kept_evict_{editing}");
+        let mut c = tab_with_results(&name, 3, editing);
+        let (a, b, cc) = ("held:1", "held:2", "held:3");
+        let path_a = show(&mut c, a);
+        let size = fs::metadata(&path_a).unwrap().len();
+        // Room for four renders, so half holds two.
+        set_free_space(&mut c, 4 * size);
+        let path_b = show(&mut c, b);
+        let path_c = show(&mut c, cc);
+        assert!(!path_a.exists(), "{name}: A is the least recently shown");
+        assert!(path_b.is_file() && path_c.is_file(), "{name}: B and C stay");
+        assert_eq!(render_files(&name).len(), 2);
+
+        // A renders again; B was shown after C's first view, so C goes.
+        show(&mut c, b);
+        let again = show(&mut c, a);
+        assert!(again.is_file(), "{name}: A renders again");
+        assert!(!path_c.exists(), "{name}: C, not B, is evicted next");
+        assert!(path_b.is_file(), "{name}: B stays");
+        assert_eq!(render_files(&name).len(), 2);
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_render_pinned_by_a_stroke_is_not_evicted() {
+    let name = "kept_pinned";
+    let mut c = tab_with_results(name, 3, true);
+    let (pinned, x, y) = ("held:2", "held:1", "held:3");
+    select_checkpoint_source(&mut c, pinned);
+    let path = c
+        .edit_session()
+        .unwrap()
+        .checkpoint_source_path(pinned)
+        .expect("the render is ready")
+        .to_path_buf();
+    let size = fs::metadata(&path).unwrap().len();
+    set_size(&mut c, 10.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(&mut c, BrushMode::Lighten, 70);
+    drag(&mut c, &[(8.0, 10.0)]);
+    let painted = ops(&c).len();
+    assert!(
+        ops(&c).iter().any(|op| matches!(
+            op,
+            Op::BrushStroke { source: StrokeSource::Checkpoint(id), .. } if id == pinned
+        )),
+        "a stroke paints from the render: {:?}",
+        ops(&c)
+    );
+
+    // Room for one render.
+    set_free_space(&mut c, 2 * size);
+    let path_x = show(&mut c, x);
+    let path_y = show(&mut c, y);
+    assert!(path.is_file(), "the render a stroke paints from stays");
+    assert!(!path_x.exists(), "the other render is evicted");
+    assert!(path_y.is_file());
+
+    select_checkpoint_source(&mut c, pinned);
+    assert_shown_at_once(&c, &path, "the pinned render");
+    drag(&mut c, &[(22.0, 10.0)]);
+    assert!(ops(&c).len() > painted, "the brush still paints from it");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_renders_respect_the_free_space_probe() {
+    let name = "kept_probe";
+    let mut c = tab_with_results(name, 3, true);
+    let path_a = show(&mut c, "held:1");
+    let size = fs::metadata(&path_a).unwrap().len();
+    let path_b = show(&mut c, "held:2");
+    assert!(path_a.is_file(), "with room, the first render is kept");
+
+    // Half the free space is less than one render.
+    set_free_space(&mut c, size);
+    let path_c = show(&mut c, "held:3");
+    assert!(path_c.is_file(), "the chosen result shows");
+    assert!(!path_a.exists() && !path_b.exists(), "nothing else is kept");
+    assert_eq!(render_files(name), vec![path_c.clone()]);
+
+    // The probe fails.
+    c.set_free_space_probe_for_test(Arc::new(|_| Err(std::io::Error::other("no answer"))));
+    let path_b = show(&mut c, "held:2");
+    assert!(path_b.is_file(), "the chosen result shows");
+    assert!(!path_c.exists(), "nothing beyond the choice is kept");
+    assert_eq!(render_files(name), vec![path_b]);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn result_click_renders_are_limited() {
+    for editing in [true, false] {
+        let name = format!("kept_limited_{editing}");
+        let mut c = tab_with_results(&name, 5, editing);
+        let keys: Vec<String> = (1..=5).map(|i| format!("held:{i}")).collect();
+        for key in &keys {
+            choose(&mut c, key);
+            assert!(
+                c.checkpoint_renders_running() <= 1,
+                "{name}: at most one render runs after choosing {key}"
+            );
+        }
+        let last = settle_shown(&mut c);
+        let files = render_files(&name);
+        assert_eq!(files.len(), 2, "{name}: the first and the last: {files:?}");
+        assert!(files.contains(&last), "{name}: the last result shows");
+
+        // The first one was kept; the three in between never rendered.
+        choose(&mut c, &keys[0]);
+        assert!(c.background_idle(), "{name}: the first is kept");
+        choose(&mut c, &keys[2]);
+        assert_eq!(c.frame_pane(), Some(FramePane::Rendering));
+
+        // A render a stroke paints from is not held back by a choice render.
+        // The strokes of a saved row's ops paint from a picture that is not
+        // kept.
+        let name = format!("kept_limited_strokes_{editing}");
+        let mut c = tab_with_results(&name, 3, true);
+        set_free_space(&mut c, 0);
+        let source = "held:1";
+        select_checkpoint_source(&mut c, source);
+        let path = c
+            .edit_session()
+            .unwrap()
+            .checkpoint_source_path(source)
+            .expect("the render is ready")
+            .to_path_buf();
+        set_size(&mut c, 10.0);
+        c.set_brush_softness_fraction(0.0);
+        set_look(&mut c, BrushMode::Lighten, 70);
+        drag(&mut c, &[(8.0, 10.0)]);
+        let before = checkpoint_keys(&c);
+        assert!(c.save_checkpoint());
+        let painted_at = checkpoint_keys(&c)
+            .iter()
+            .position(|key| !before.contains(key))
+            .expect("the stroke's checkpoint is listed");
+        common::select_panel_row(&mut c, "held:0");
+        common::settle_session(&mut c);
+        show(&mut c, "held:3");
+        assert!(!path.exists(), "{name}: the source render is not kept");
+        save_to_proposed(&mut c);
+        common::open_session(&mut c);
+        common::settle_region_renders(&mut c);
+        common::settle_thumbnails(&mut c);
+        if !editing {
+            common::stop_editing(&mut c);
+            c.set_overlay_on(true);
+        }
+        let keys = checkpoint_keys(&c);
+
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, &keys[2]);
+        assert_eq!(c.checkpoint_renders_running(), 1, "{name}: the choice runs");
+        common::select_panel_row(&mut c, &keys[painted_at]);
+        let start = std::time::Instant::now();
+        while c.checkpoint_renders_running() < 2 && start.elapsed().as_secs() < 10 {
+            let _ = c.canvas_feed(None);
+            let _ = c.settle_checkpoint_render();
+            c.ensure_origin_readers();
+            let _ = c.settle_origin_readers();
+            let _ = c.settle_edit_session();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            c.checkpoint_renders_running(),
+            2,
+            "{name}: the stroke source renders beside the running choice; strokes {:?}",
+            c.edit_session().map(|edit| edit.stroke_checkpoints())
+        );
+        c.hold_checkpoint_renders_for_test(false);
+        settle_shown(&mut c);
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_render_follows_held_changes_and_save() {
+    let name = "kept_follows_save";
+    let mut c = tab_with_results(name, 2, true);
+    let before = checkpoint_keys(&c);
+    let kept: Vec<_> = before.iter().map(|key| show(&mut c, key)).collect();
+    save_to_proposed(&mut c);
+    common::open_session(&mut c);
+    common::settle_region_renders(&mut c);
+    common::settle_thumbnails(&mut c);
+    let after = checkpoint_keys(&c);
+    assert_eq!(before.len(), after.len());
+    assert!(
+        after.iter().all(|key| !key.starts_with("held:")),
+        "{after:?}"
+    );
+    let sources = kept_scratch(name).join("sources");
+    for ((old, new), path) in before.iter().zip(&after).zip(&kept) {
+        choose(&mut c, new);
+        if path.starts_with(&sources) {
+            assert_shown_at_once(&c, path, &format!("{old} saved as {new}"));
+        } else {
+            // A fuse was shown from its composite, which the save removed.
+            assert_eq!(c.frame_pane(), Some(FramePane::Rendering));
+        }
+    }
+
+    // A new fuse and retouch reuse the in-memory names: they show their own
+    // pictures.
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    common::retouch(&mut c, &[20]);
+    common::open_session(&mut c);
+    choose(&mut c, "held:1");
+    assert_eq!(c.frame_pane(), Some(FramePane::Rendering));
+    let fresh = settle_shown(&mut c);
+    assert!(!kept.contains(&fresh), "the new result has its own render");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_renders_survive_restore_and_new_fuse() {
+    for editing in [true, false] {
+        let name = format!("kept_survive_{editing}");
+        let mut c = tab_with_results(&name, 2, editing);
+        let path = show(&mut c, "held:1");
+
+        common::select_panel_row(&mut c, "held:0");
+        common::settle_session(&mut c);
+        common::settle_thumbnails(&mut c);
+        choose(&mut c, "held:1");
+        assert_shown_at_once(&c, &path, &format!("{name}: after a restore"));
+
+        c.set_fuse_algorithm("weighted-average");
+        common::fuse(&mut c);
+        common::open_session(&mut c);
+        common::settle_thumbnails(&mut c);
+        choose(&mut c, "held:1");
+        assert_shown_at_once(&c, &path, &format!("{name}: after a new fuse"));
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn kept_result_renders_removed_on_tab_close() {
+    let name = "kept_close";
+    let mut c = tab_with_results(name, 3, true);
+    show(&mut c, "held:1");
+    show(&mut c, "held:2");
+    assert_eq!(render_files(name).len(), 2);
+
+    // A render still running at the close.
+    choose(&mut c, "held:3");
+    c.close_project(0);
+    let start = std::time::Instant::now();
+    while !c.settle_edit_session() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "the render never settled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(render_files(name), Vec::<std::path::PathBuf>::new());
+}
+
+// ---------------------------------------------------------------------
+// Result previews prepared ahead.
+// ---------------------------------------------------------------------
+
+/// Result indices by distance from `current`, ties toward the next row down.
+fn nearest_first(count: usize, current: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&i| (i.abs_diff(current), std::cmp::Reverse(i)));
+    order
+}
+
+/// With the result worker held, lets the one preview it waits on finish and
+/// holds again before the next is handed over.
+fn finish_one_result_preview(c: &mut AppController) {
+    let key = c.result_preview_rendering().expect("a preview waits");
+    let start = std::time::Instant::now();
+    while c.result_preview(&key).is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        c.hold_result_previews_for_test(false);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        c.hold_result_previews_for_test(true);
+        c.poll_source_previews();
+    }
+}
+
+/// Polls a few times and asserts that no preview is being made.
+fn assert_no_result_preview_runs(c: &mut AppController, what: &str) {
+    for _ in 0..10 {
+        c.poll_source_previews();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(c.result_preview_rendering(), None, "{what}");
+}
+
+/// The key of the result nearest `current` that is not `skip`.
+fn nearest_key(keys: &[String], current: usize, skip: Option<usize>) -> String {
+    let at = nearest_first(keys.len(), current)
+        .into_iter()
+        .find(|&i| Some(i) != skip)
+        .unwrap();
+    keys[at].clone()
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn render_ahead_fills_listed_results_nearest_first() {
+    for editing in [true, false] {
+        let name = format!("render_ahead_order_{editing}");
+        let mut c = tab_with_results(&name, 3, editing);
+        let keys = checkpoint_keys(&c);
+        assert_eq!(keys.len(), 4, "{name}: a fuse and three retouches");
+        let shown = 1;
+        show(&mut c, &keys[shown]);
+        assert_no_result_preview_runs(&mut c, &format!("{name}: no screen edge"));
+        assert!(c.background_idle(), "{name}: no queue without an edge");
+
+        c.hold_result_previews_for_test(true);
+        c.set_screen_long_edge(64);
+        let order: Vec<usize> = nearest_first(keys.len(), shown)
+            .into_iter()
+            .filter(|&i| i != shown)
+            .collect();
+        for (done, &i) in order.iter().enumerate() {
+            assert_eq!(
+                c.result_preview_rendering().as_deref(),
+                Some(keys[i].as_str()),
+                "{name}: preview {done} is for the nearest result left"
+            );
+            assert!(!c.background_idle(), "{name}: a result is left");
+            finish_one_result_preview(&mut c);
+            for &kept in &order[..=done] {
+                assert!(c.result_preview(&keys[kept]).is_some(), "{name}: {kept}");
+            }
+        }
+        assert_eq!(c.result_preview_rendering(), None, "{name}: all kept");
+        assert!(c.background_idle(), "{name}: idle once all are kept");
+        assert!(
+            c.result_preview(&keys[shown]).is_none(),
+            "{name}: a result whose full picture is kept gets none"
+        );
+        let preview = c.result_preview(&keys[order[0]]).unwrap();
+        assert_eq!(
+            preview.width.max(preview.height),
+            32,
+            "{name}: half the edge of a 64 px result"
+        );
+        c.hold_result_previews_for_test(false);
+    }
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn render_ahead_yields_to_user_work() {
+    let name = "render_ahead_yields";
+    let mut c = tab_with_results(name, 2, true);
+    c.hold_result_previews_for_test(true);
+    c.set_screen_long_edge(64);
+    let first = c.result_preview_rendering().expect("a preview waits");
+    let resumes = |c: &AppController, what: &str| {
+        assert_eq!(
+            c.result_preview_rendering().as_deref(),
+            Some(first.as_str()),
+            "{what}: the queue resumes with the cancelled key"
+        );
+        assert!(c.result_preview(&first).is_none(), "{what}: none was kept");
+    };
+
+    c.set_slow_run(1, std::time::Duration::from_secs(2));
+    assert!(c.start_fuse());
+    assert_eq!(c.result_preview_rendering(), None, "a fuse cancels it");
+    assert_no_result_preview_runs(&mut c, "a fuse runs");
+    c.cancel_fuse();
+    common::settle_all(&mut c);
+    resumes(&c, "after the fuse");
+
+    c.checkpoint_export_requested();
+    let out = common::tree("render_ahead_yields_export").join("out.tif");
+    c.export_confirmed(|_| Some(out.clone()));
+    assert_eq!(c.result_preview_rendering(), None, "an export cancels it");
+    assert_no_result_preview_runs(&mut c, "an export runs");
+    let start = std::time::Instant::now();
+    while !c.settle_export() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    resumes(&c, "after the export");
+
+    // Starting the fuse left the editor; a stroke needs it back.
+    assert!(c.set_mode(ShellMode::Editor));
+    c.set_pane_geometry(LEFT, RIGHT);
+    set_size(&mut c, 10.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(&mut c, BrushMode::Lighten, 70);
+    let at = at_pane(RIGHT, 8.0, 10.0);
+    press(&mut c, at);
+    assert!(!c.edit_session().unwrap().is_settled(), "a stroke is live");
+    assert_eq!(c.result_preview_rendering(), None, "a stroke cancels it");
+    release(&mut c, at);
+    assert_no_result_preview_runs(&mut c, "the stroke's region render is not installed");
+    common::settle_region_renders(&mut c);
+    resumes(&c, "after the stroke");
+
+    c.hold_checkpoint_renders_for_test(true);
+    let keys = checkpoint_keys(&c);
+    choose(&mut c, &keys[0]);
+    assert_eq!(c.checkpoint_renders_running(), 1, "the choice renders");
+    assert_eq!(c.result_preview_rendering(), None, "a choice cancels it");
+    assert_no_result_preview_runs(&mut c, "a choice renders");
+    c.hold_checkpoint_renders_for_test(false);
+    settle_shown(&mut c);
+    assert!(
+        c.result_preview_rendering()
+            .is_some_and(|key| key != keys[0]),
+        "the queue resumes beside the chosen result"
+    );
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn render_ahead_restarts_on_list_or_tab_change() {
+    let name = "render_ahead_restarts";
+    let mut c = tab_with_results(name, 3, true);
+    let keys = checkpoint_keys(&c);
+    c.hold_result_previews_for_test(true);
+    c.set_screen_long_edge(64);
+    let current = keys
+        .iter()
+        .position(|key| Some(key) == common::panel_selected(&c).as_ref())
+        .expect("the current row is listed");
+    assert_eq!(
+        c.result_preview_rendering(),
+        Some(nearest_key(&keys, current, None))
+    );
+
+    // The current row moves to the far end.
+    let far = if current < 2 { keys.len() - 1 } else { 0 };
+    show(&mut c, &keys[far]);
+    assert_eq!(
+        c.result_preview_rendering(),
+        Some(nearest_key(&keys, far, Some(far))),
+        "the queue restarts from the chosen row"
+    );
+
+    // A result is added.
+    common::retouch(&mut c, &[44]);
+    common::open_session(&mut c);
+    let grown = checkpoint_keys(&c);
+    assert_eq!(grown.len(), keys.len() + 1);
+    let far = grown.iter().position(|key| *key == keys[far]).unwrap();
+    assert_eq!(
+        c.result_preview_rendering(),
+        Some(nearest_key(&grown, far, Some(far))),
+        "the queue restarts over the grown list"
+    );
+
+    // A result is deleted: its preview goes.
+    finish_one_result_preview(&mut c);
+    let kept = grown
+        .iter()
+        .find(|key| c.result_preview(key).is_some())
+        .expect("one preview is kept")
+        .clone();
+    let row = c
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some(kept.as_str()))
+        .unwrap();
+    c.request_checkpoint_delete(row);
+    c.confirm_checkpoint_delete();
+    assert!(c.result_preview(&kept).is_none(), "a deleted result's");
+    assert_ne!(c.result_preview_rendering().as_ref(), Some(&kept));
+
+    // A tab change stops it; the way back restarts it.
+    let before = c.result_preview_rendering();
+    assert!(before.is_some());
+    open_mantis64_tab(&mut c, "render_ahead_restarts_b", 2);
+    assert_eq!(c.result_preview_rendering(), None, "the new tab has none");
+    c.select_project(0);
+    assert_eq!(c.result_preview_rendering(), before);
+    c.hold_result_previews_for_test(false);
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn render_ahead_previews_belong_to_the_tab() {
+    let name = "render_ahead_tab";
+    let mut c = tab_with_results(name, 2, true);
+    c.set_screen_long_edge(64);
+    settle_result_previews(&mut c);
+    let keys = checkpoint_keys(&c);
+    let before: Vec<_> = keys
+        .iter()
+        .map(|key| c.result_preview(key).expect("every result has one"))
+        .collect();
+    let same = |c: &AppController, what: &str| {
+        for (key, old) in keys.iter().zip(&before) {
+            let now = c.result_preview(key).expect(what);
+            assert!(Arc::ptr_eq(&now, old), "{what}: {key} is not made again");
+        }
+    };
+
+    common::select_panel_row(&mut c, "held:0");
+    settle_result_previews(&mut c);
+    same(&c, "after a restore");
+    c.set_fuse_algorithm("weighted-average");
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    settle_result_previews(&mut c);
+    same(&c, "after a new fuse");
+    assert_eq!(checkpoint_keys(&c).len(), keys.len() + 1);
+
+    save_to_proposed(&mut c);
+    common::open_session(&mut c);
+    common::settle_region_renders(&mut c);
+    settle_result_previews(&mut c);
+    let saved_keys = checkpoint_keys(&c);
+    assert!(
+        saved_keys.iter().all(|key| !key.starts_with("held:")),
+        "{saved_keys:?}"
+    );
+    let answers = saved_keys
+        .iter()
+        .filter_map(|key| c.result_preview(key))
+        .filter(|preview| before.iter().any(|old| Arc::ptr_eq(old, preview)))
+        .count();
+    assert_eq!(answers, keys.len(), "the previews answer under saved ids");
+
+    // The in-memory names are reused by new results, which never show the
+    // earlier previews.
+    c.hold_result_previews_for_test(true);
+    common::fuse(&mut c);
+    common::open_session(&mut c);
+    common::retouch(&mut c, &[20]);
+    common::open_session(&mut c);
+    assert!(c.result_preview("held:1").is_none(), "no stale preview");
+    c.hold_result_previews_for_test(false);
+    settle_result_previews(&mut c);
+    let fresh = c.result_preview("held:1").expect("it is made again");
+    assert!(!before.iter().any(|old| Arc::ptr_eq(old, &fresh)));
+
+    // A closed tab keeps nothing.
+    let mut d = tab_with_results("render_ahead_tab_close", 1, true);
+    d.set_screen_long_edge(64);
+    settle_result_previews(&mut d);
+    let closed = checkpoint_keys(&d);
+    assert!(closed.iter().all(|key| d.result_preview(key).is_some()));
+    open_mantis64_tab(&mut d, "render_ahead_tab_close_b", 2);
+    d.close_project(0);
+    assert!(closed.iter().all(|key| d.result_preview(key).is_none()));
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn render_ahead_stops_at_the_memory_bound() {
+    // Measured from one preview: its pixels and the working set of its
+    // reduction, 46 bytes a cell beside the 4 of the kept RGBA.
+    let mut probe = tab_with_results("render_ahead_bound_probe", 3, true);
+    probe.set_screen_long_edge(64);
+    settle_result_previews(&mut probe);
+    let sample = probe.result_preview(&checkpoint_keys(&probe)[0]).unwrap();
+    let kept = sample.rgba.len() as u64;
+    let working = u64::from(sample.width) * u64::from(sample.height) * 46;
+    let limit = working + kept + kept / 2;
+
+    let name = "render_ahead_bound";
+    let mut c = tab_with_results(name, 3, true);
+    let keys = checkpoint_keys(&c);
+    let current = keys
+        .iter()
+        .position(|key| Some(key) == common::panel_selected(&c).as_ref())
+        .unwrap();
+    c.install_performance(memory_cap(&limit.to_string()));
+    c.set_screen_long_edge(64);
+    settle_result_previews(&mut c);
+    let kept_keys = |c: &AppController| -> Vec<usize> {
+        (0..keys.len())
+            .filter(|&i| c.result_preview(&keys[i]).is_some())
+            .collect()
+    };
+    let mut near: Vec<usize> = nearest_first(keys.len(), current)[..2].to_vec();
+    near.sort();
+    assert_eq!(
+        kept_keys(&c),
+        near,
+        "the two nearest fit and the queue stops"
+    );
+    common::settle_thumbnails(&mut c);
+    assert!(c.background_idle());
+
+    let far = if current < 2 { keys.len() - 1 } else { 0 };
+    common::select_panel_row(&mut c, &keys[far]);
+    settle_result_previews(&mut c);
+    let mut near: Vec<usize> = nearest_first(keys.len(), far)[..2].to_vec();
+    near.sort();
+    assert_eq!(kept_keys(&c), near, "the farthest ones made room");
+
+    // A saved result that cannot be read fails alone, silently.
+    let mut c = scratch_controller("render_ahead_unreadable");
+    open_fused_tab(&mut c, "render_ahead_unreadable_frames", 3);
+    let (path, older, head) = common::save_two_fuses(&mut c);
+    let blob = saved(&path).fuse_state(&older).unwrap().composite.blob;
+    common::corrupt_blob(&path, &blob);
+    let mut c = reopen(&path, "render_ahead_unreadable_reopened");
+    let notices = c.notifications().len();
+    c.set_screen_long_edge(64);
+    settle_result_previews(&mut c);
+    assert!(
+        c.result_preview(&head).is_some(),
+        "the others still get one"
+    );
+    assert!(
+        c.result_preview(&older).is_none(),
+        "the unreadable one fails"
+    );
+    assert_eq!(c.notifications().len(), notices, "no notice is raised");
+    assert!(c.toast_deadline().is_none(), "no toast is raised");
+    assert!(c.background_idle(), "a failure ends the queue");
+}
+
+// ---------------------------------------------------------------------
+// A clicked result shows its preview while the full picture loads
+// ---------------------------------------------------------------------
+
+/// The variant `pane` is, without printing its pixels.
+fn pane_kind(pane: Option<FramePane>) -> &'static str {
+    match pane {
+        None => "none",
+        Some(FramePane::Frame(..)) => "Frame",
+        Some(FramePane::Checkpoint(_)) => "Checkpoint",
+        Some(FramePane::Preview { .. }) => "Preview",
+        Some(FramePane::Rendering) => "Rendering",
+        Some(FramePane::Refused(_)) => "Refused",
+    }
+}
+
+/// Asserts that the left pane shows result `key`'s own preview, stretched over
+/// `extent` when that is given.
+fn assert_preview_shown(c: &AppController, key: &str, extent: Option<(u32, u32)>, what: &str) {
+    let Some(FramePane::Preview {
+        pixels,
+        extent: shown,
+    }) = c.frame_pane()
+    else {
+        panic!(
+            "{what}: {key} shows its preview, got {}",
+            pane_kind(c.frame_pane())
+        );
+    };
+    let ready = c.result_preview(key).expect("the preview is ready");
+    assert!(Arc::ptr_eq(&pixels, &ready), "{what}: the shared pixels");
+    assert_ne!(
+        (pixels.width, pixels.height),
+        shown,
+        "{what}: the pixels are a reduction of the result"
+    );
+    if let Some(extent) = extent {
+        assert_eq!(shown, extent, "{what}: the result's full width and height");
+    }
+}
+
+/// Waits until the left pane is neither a preview nor `Rendering`.
+fn settle_pane_change(c: &mut AppController) -> &'static str {
+    let start = std::time::Instant::now();
+    loop {
+        match pane_kind(c.frame_pane()) {
+            "Preview" | "Rendering" => {}
+            kind => return kind,
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "the left pane never left its preview"
+        );
+        let _ = c.canvas_feed(None);
+        c.settle_checkpoint_render();
+        c.settle_edit_session();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn result_preview_shows_at_the_click() {
+    for (editing, saved) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("preview_click_{editing}_{saved}");
+        let mut c = tab_with_results(&name, 2, true);
+        if saved {
+            save_to_proposed(&mut c);
+            common::open_session(&mut c);
+            common::settle_region_renders(&mut c);
+        }
+        let extent = c
+            .edit_session()
+            .expect("the editor session")
+            .base
+            .dimensions();
+        if !editing {
+            common::stop_editing(&mut c);
+        }
+        c.set_screen_long_edge(64);
+        settle_result_previews(&mut c);
+        c.hold_checkpoint_renders_for_test(true);
+
+        // An unsaved fuse shows its own composite at once, with no preview.
+        let previewed: Vec<String> = checkpoint_keys(&c)
+            .into_iter()
+            .filter(|key| key != "held:0")
+            .collect();
+        assert_eq!(previewed.len(), if saved { 3 } else { 2 }, "{name}");
+        for key in &previewed {
+            choose(&mut c, key);
+            assert_preview_shown(&c, key, Some(extent), &format!("{name}: click {key}"));
+        }
+
+        let chosen = |key: &String| vec![(RowKind::Checkpoint, Some(key.clone()), None)];
+        for (at, key) in previewed.iter().enumerate().rev().skip(1) {
+            c.select_adjacent_image_row(-1);
+            assert_eq!(selected_rows(&c), chosen(key), "{name}: Up");
+            assert_preview_shown(&c, key, Some(extent), &format!("{name}: Up onto {at}"));
+        }
+        for (at, key) in previewed.iter().enumerate().skip(1) {
+            c.select_adjacent_image_row(1);
+            assert_eq!(selected_rows(&c), chosen(key), "{name}: Down");
+            assert_preview_shown(&c, key, Some(extent), &format!("{name}: Down onto {at}"));
+        }
+
+        c.hold_checkpoint_renders_for_test(false);
+        let path = settle_shown(&mut c);
+        assert!(path.is_file(), "{name}: the full picture replaces it");
+    }
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn result_preview_only_while_the_full_picture_loads() {
+    for editing in [true, false] {
+        // A held fuse and a kept result show their pictures at the click
+        // although their previews exist.
+        let name = format!("preview_only_{editing}");
+        let mut c = tab_with_results(&name, 2, editing);
+        c.set_screen_long_edge(64);
+        settle_result_previews(&mut c);
+        let keys = checkpoint_keys(&c);
+        assert!(
+            keys.iter().all(|key| c.result_preview(key).is_some()),
+            "{name}: every result has a preview"
+        );
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, "held:0");
+        assert_eq!(
+            pane_kind(c.frame_pane()),
+            "Checkpoint",
+            "{name}: a held fuse"
+        );
+        c.hold_checkpoint_renders_for_test(false);
+        let kept = show(&mut c, "held:1");
+        assert!(c.result_preview("held:1").is_some(), "{name}: its preview");
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, "held:2");
+        assert_preview_shown(&c, "held:2", None, &format!("{name}: the next result"));
+        choose(&mut c, "held:1");
+        assert_eq!(
+            c.frame_pane(),
+            Some(FramePane::Checkpoint(kept)),
+            "{name}: a kept result"
+        );
+
+        // With no screen edge no result has a preview.
+        let name = format!("preview_only_none_{editing}");
+        let mut c = tab_with_results(&name, 2, editing);
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, "held:1");
+        assert_eq!(pane_kind(c.frame_pane()), "Rendering", "{name}: no edge");
+        c.hold_checkpoint_renders_for_test(false);
+        let path = settle_shown(&mut c);
+        assert_eq!(c.frame_pane(), Some(FramePane::Checkpoint(path)));
+
+        // With the edge set and the worker held, none is ready yet.
+        let name = format!("preview_only_worker_{editing}");
+        let mut c = tab_with_results(&name, 2, editing);
+        c.hold_result_previews_for_test(true);
+        c.set_screen_long_edge(64);
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, "held:1");
+        assert!(c.result_preview("held:1").is_none(), "{name}: not made yet");
+        assert_eq!(pane_kind(c.frame_pane()), "Rendering", "{name}: no preview");
+        c.hold_checkpoint_renders_for_test(false);
+        settle_shown(&mut c);
+        c.hold_result_previews_for_test(false);
+
+        // An in-memory name taken by a new result never shows the earlier
+        // result's preview.
+        let name = format!("preview_only_renamed_{editing}");
+        let mut c = tab_with_results(&name, 2, true);
+        c.set_screen_long_edge(64);
+        settle_result_previews(&mut c);
+        let old = c.result_preview("held:1").expect("the old preview");
+        save_to_proposed(&mut c);
+        common::open_session(&mut c);
+        common::settle_region_renders(&mut c);
+        settle_result_previews(&mut c);
+        let saved_id = checkpoint_keys(&c)[1].clone();
+        assert!(
+            Arc::ptr_eq(&c.result_preview(&saved_id).expect("it moved"), &old),
+            "{name}: the old preview answers under the saved id"
+        );
+        c.hold_result_previews_for_test(true);
+        common::fuse(&mut c);
+        common::open_session(&mut c);
+        common::retouch(&mut c, &[20]);
+        common::open_session(&mut c);
+        if !editing {
+            common::stop_editing(&mut c);
+        }
+        c.hold_checkpoint_renders_for_test(true);
+        choose(&mut c, "held:1");
+        assert_eq!(
+            pane_kind(c.frame_pane()),
+            "Rendering",
+            "{name}: a new result"
+        );
+        choose(&mut c, &saved_id);
+        assert_preview_shown(&c, &saved_id, None, &format!("{name}: the saved result"));
+    }
+}
+
+/// What the editor reads while result `held:1` loads, with its preview ready
+/// or without one: the pane's variant, the stroke source, the brush cursor's
+/// colour hovering, armed and after an Alt click, the source that click left
+/// and the ops a drag records.
+fn loading_result_reads(name: &str, previewed: bool) -> LoadingReads {
+    let mut c = tab_with_results(name, 2, true);
+    if previewed {
+        c.set_screen_long_edge(64);
+        settle_result_previews(&mut c);
+    }
+    c.hold_checkpoint_renders_for_test(true);
+    choose(&mut c, "held:1");
+    let pane = pane_kind(c.frame_pane());
+    let stroke_source = c.stroke_source();
+
+    let (x, y) = at(30.0, 30.0);
+    c.pointer(PointerKind::Move, Button::Left, x, y, NO_MODS);
+    let hovered = c.brush_cursor_view().expect("a cursor").pick_color;
+
+    set_size(&mut c, 10.0);
+    c.set_brush_softness_fraction(0.0);
+    set_look(&mut c, BrushMode::Lighten, 70);
+    drag(&mut c, &[(8.0, 10.0)]);
+    let ops_recorded = ops(&c).len();
+
+    c.toggle_pipette();
+    c.pointer(PointerKind::Move, Button::Left, x, y, NO_MODS);
+    let armed = c.brush_cursor_view().expect("a cursor").pick_color;
+    c.toggle_pipette();
+
+    c.pointer(PointerKind::Move, Button::Left, x, y, ALT);
+    c.pointer(PointerKind::Down, Button::Left, x, y, ALT);
+    c.pointer(PointerKind::Up, Button::Left, x, y, ALT);
+    LoadingReads {
+        pane,
+        stroke_source,
+        hovered,
+        armed,
+        ops_recorded,
+        after_alt_click: (
+            c.source_checkpoint(),
+            c.stroke_source(),
+            c.brush_source(),
+            c.brush_cursor_view().expect("a cursor").pick_color,
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct LoadingReads {
+    pane: &'static str,
+    stroke_source: Option<StrokeSource>,
+    hovered: [u8; 3],
+    armed: [u8; 3],
+    ops_recorded: usize,
+    after_alt_click: (Option<String>, Option<StrokeSource>, Option<u16>, [u8; 3]),
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn result_preview_feeds_no_samples() {
+    let with_preview = loading_result_reads("preview_reads_shown", true);
+    let without = loading_result_reads("preview_reads_none", false);
+    assert_eq!(with_preview.pane, "Preview");
+    assert_eq!(without.pane, "Rendering");
+    assert_eq!(with_preview.stroke_source, None, "no stroke source");
+    assert_eq!(with_preview.ops_recorded, 0, "a drag records no op");
+    assert_eq!(
+        LoadingReads {
+            pane: "Rendering",
+            ..with_preview
+        },
+        without,
+        "the reads equal those with no preview"
+    );
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn result_preview_gives_way_to_a_refusal() {
+    let mut c = scratch_controller("preview_refusal");
+    open_fused_tab(&mut c, "preview_refusal_frames", 3);
+    let (path, older, head) = common::save_two_fuses(&mut c);
+    let blob = saved(&path).fuse_state(&older).unwrap().composite.blob;
+    let mut c = reopen(&path, "preview_refusal_reopened");
+    c.set_screen_long_edge(64);
+    settle_result_previews(&mut c);
+    common::corrupt_blob(&path, &blob);
+
+    c.hold_checkpoint_renders_for_test(true);
+    choose(&mut c, &older);
+    assert_preview_shown(&c, &older, None, "the unreadable result");
+    c.hold_checkpoint_renders_for_test(false);
+    assert_eq!(settle_pane_change(&mut c), "Refused");
+    let Some(FramePane::Refused(lines)) = c.frame_pane() else {
+        panic!("the pane is refused, got {}", pane_kind(c.frame_pane()));
+    };
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("Cannot show this checkpoint:")
+    );
+    assert_eq!(
+        lines.last(),
+        Some(&c.frame_pane_label()),
+        "the lines name it"
+    );
+
+    c.hold_checkpoint_renders_for_test(true);
+    choose(&mut c, &head);
+    assert_preview_shown(&c, &head, None, "the next result");
+    c.hold_checkpoint_renders_for_test(false);
+    assert_eq!(settle_pane_change(&mut c), "Checkpoint");
 }

@@ -23,7 +23,9 @@ focusforge-cli [OPTIONS] <COMMAND>
 | [`algorithms`](#algorithms) | lists the stacking and alignment methods and their settings |
 | [`step-plan`](#step-plan) | plans a focus bracket: step, frame count, duration, disk need |
 | [`sharp-areas`](#sharp-areas) | counts the sharpest areas per frame |
-| [`cache`](#cache) | clears the saved alignment results |
+| [`hot-pixels`](#hot-pixels) | finds pixels that stay out of line with their neighbours across the frames |
+| [`sharpness-map`](#sharpness-map) | writes the focus score of each frame, and of a composite, as maps on one scale |
+| [`cache`](#cache) | clears the saved alignment and brightness results |
 | [`diagnostics`](#diagnostics) | packs logs and crash reports into one ZIP |
 | [`check-update`](#check-update) | tells you whether a newer release exists |
 
@@ -52,7 +54,7 @@ pointing at [`diagnostics`](#diagnostics).
 | `0` | success |
 | `1` | the command failed or refused to run; the reason is on stderr |
 | `2` | wrong usage: unknown option or missing argument |
-| `130` | a `stack` run was cancelled with Ctrl-C |
+| `130` | a `stack` run was cancelled, with Ctrl-C or a [cancel file](#cancel-pause-resume) |
 
 Commands that open a project (`export`, `history`, `info`, `retouch`) refuse a
 damaged project by name, with these codes:
@@ -89,6 +91,13 @@ Frames are aligned first and the result is trimmed to the area every frame
 covers. When `<DIR>` holds several stacks, `stack` prints the proposed split
 before it starts.
 
+RAW, JPEG and compressed TIFF frames are read in full once each, in a
+`develop` stage before alignment, and every later step works from that copy.
+`--json` reports where the copy was kept (`developed_store`: `memory` or
+`scratch_file`) and how often each frame was read (`develop_counts`). A
+compressed TIFF stack whose memory limit is too small for that copy skips the
+stage and reads each part of a frame as it is needed.
+
 | option | meaning |
 |---|---|
 | `-o, --output <DIR>` | folder to collect the projects in; it must exist. Without it each project is written beside its frames |
@@ -96,6 +105,7 @@ before it starts.
 | `--set <KEY=VALUE>` | set a method setting or a [project setting](#project-settings); repeatable, the last value of a key wins |
 | `--no-align` | do not align; frames are fused as they are |
 | `--no-crop` | keep the full frame instead of trimming to the area all frames cover |
+| `--defect-mask <PATH>` | repair the pixels this mask marks in every frame: a grey image the size of the frames in which black pixels mark defects. Needs `--set defect-removal=true` |
 | `--strict` | refuse the run when a frame cannot be aligned. Without it such a frame is left where it is and reported |
 | `--align-algorithm <ALGO>` | alignment method; the only one available is the default |
 | `--align-set <KEY=VALUE>` | set an [alignment setting](#algorithms); repeatable |
@@ -108,16 +118,22 @@ before it starts.
 | `--dry-run` | show what would happen and exit without computing or writing anything |
 | `--json` | print the report as JSON |
 | `--status <PATH>` | append one JSON line per stack to this file: its name, outcome, outputs and error |
+| `--cancel-file <PATH>` | cancel the run when this file appears, like the first Ctrl-C. The file must not exist when the run starts; the run never creates or deletes it |
+| `--progress-file <PATH>` | write progress to this file as JSON lines, one per stage start and at most two per second while a stage counts; the file is emptied when the run starts (see [Progress file](#progress-file)) |
 | `--no-progress` | print no progress line |
-| `--no-cache` | align afresh and do not store the result for later runs |
+| `--no-cache` | align and measure brightness afresh and do not store the results for later runs |
 | `--cpu` | use the processor only, not the graphics card (only in builds with graphics-card support) |
-| `--max-host-memory <SIZE>` | upper limit on the RAM the run may use, for example `8GiB` or `512MiB`; it can only lower what FocusForge would use |
+| `--max-host-memory <SIZE>` | upper limit on the RAM the run may use, for example `8GiB` or `512MiB`; it can only lower what FocusForge would use. It bounds what the stacker plans to hold in flight, not resident memory: memory-mapped TIFF pages are not counted, so peak memory can exceed it; see [How much free RAM a stack needs](../free-ram.md) |
 | `--max-vram <SIZE>` | the same limit for graphics-card memory (only in builds with graphics-card support) |
-| `--tile-size <PX>` | work on the image in blocks of this many pixels; the default suits almost every stack |
+| `--tile-size <PX>` | work on the image in blocks of this many pixels; by default the largest size both memory limits allow, never fewer blocks in flight than the method's usual size |
+| `--raw-precision <f16\|f32>` | the sample width a RAW stack's developed frames are kept at: `f16` (the default) rounds them to half precision, `f32` keeps them unrounded and takes twice the space, about 537 MB per 45 MP frame instead of 269 MB. The project remembers the choice and `info` reports it; a TIFF or JPEG stack ignores it |
 | `--trace-accounting` | add extra counters to the `--json` report; costs a little time |
 
-An unknown method, a setting outside its range and a missing `-o` folder are
-refused before any frame is read. With alignment and trimming on and no area
+An unknown method, a setting outside its range, a missing `-o` folder and
+`--defect-mask` without `defect-removal` are refused before any frame is read.
+A mask file that is missing, has another size than the frames or leaves no
+pixel to repair from also stops the run, before any frame is developed or
+fused. With alignment and trimming on and no area
 common to all frames, `stack` stops and names `--no-crop`.
 
 ### Project settings
@@ -132,33 +148,72 @@ run:
 | `equalize` | `true` / `false` | `false` | give each frame one brightness gain so that all frames reach the same average |
 | `equalize-max-gain` | 1.01 to 2.0 | `1.25` | the largest gain a frame may get |
 | `equalize-target` | -0.5 to 0.5 | `0.0` | the shared brightness target in stops from the frames' average |
+| `defect-removal` | `true` / `false` | `false` | replace stuck, hot and dead sensor pixels in every frame from their neighbours before alignment; the source files are not changed. The report counts the replaced pixels (`defects=` in the text report, `defects` in `--json`) |
+| `hot-pixels` | `true` / `false` | `true` | with `defect-removal` on, find the hot pixels of the frames automatically (see [`hot-pixels`](#hot-pixels)); on a colour RAW stack every pixel found is replaced together with its four direct neighbours, which developing the colour filter array may have tinted, and `detected=` counts them all |
+| `hot-pixel-threshold` | 2.0 to 50.0 | `7.0` | how many times its neighbourhood's spread a pixel must differ from the neighbourhood's median to count as a hot pixel; higher finds fewer |
+| `defect-grow-radius` | 0 to 16 | `0` | widen every pixel painted in the `--defect-mask` file by this many pixels |
+
+The text report has one defect line: `defects=off` while `defect-removal` is off
+(the result is then identical to a run without the feature), otherwise
+`defects=on repaired=N detected=D file=F`, with the pixels replaced, the ones
+found automatically and the ones the mask file marks (`-` where that source is
+not in use).
 
 ### Cancel, pause, resume
 
 Ctrl-C stops the run cleanly and prints the command that resumes it; the
 process then exits `130`. A second Ctrl-C ends it at once. On Linux and macOS,
 `kill -USR1 <pid>` pauses a running `stack` and a second one continues it.
+
+A program that cannot send a signal cancels the same way by creating the file
+named by `--cancel-file`: the run ends like the first Ctrl-C, the frames in
+flight finish, the resume state is kept, the exit code is `130` and the
+`--status` record's outcome is `cancelled`. The file must not exist when the
+run starts, and the run never creates or deletes it.
+
 `--resume` continues the cancelled run of the same stack, and refuses when
 there is nothing to resume or the inputs differ.
 
+### Progress file
+
+`--progress-file <PATH>` writes one JSON object per line while `stack` runs, so
+another program can follow the run without reading the text on stderr. A record
+is written when each stage (`develop`, `prepare`, `align`, `fuse`, `seal`)
+starts, and at most twice a second while a stage counts. When a counting stage
+ends, its last count is written before the next stage's record.
+
+```json
+{"stage":"fuse","done":12,"total":64,"identity":"IMG_9801-9802","group":1,"groups":2}
+```
+
+| field | meaning |
+|---|---|
+| `stage` | `develop`, `prepare`, `align`, `fuse` or `seal` |
+| `done`, `total` | frames (`develop`, `align`), strips or frames (`prepare`) or tiles (`fuse`) finished and in all; `null` for a stage that counts nothing, such as `seal` |
+| `identity` | the stack's name, the same as in its `--status` record |
+| `group`, `groups` | this stack's position among the stacks the run processes, from 1, and their number |
+
+The file is emptied once when the run starts, and the records of every stack
+follow one another in order. It never holds the outcome: the exit status and
+`--status` do. `--dry-run` writes no file. The path is refused before any work
+starts when its directory does not exist, when the file cannot be written, or
+when it is the same file as `--status` or `--cancel-file`. `--no-progress`
+silences stderr only.
+
 ### Dry run
 
-`--dry-run` prints the resolved method and settings, the alignment settings,
-the projects it would write and a predicted duration, then exits `0`:
+`--dry-run` prints the resolved method and settings, the alignment settings and
+the projects it would write, then exits `0`:
 
 ```
 dry run -- resolved only, nothing computed and nothing written
 ...
 would write: .scratch/out/mantis-64.ffp
-predicted duration: 12.3 s (estimate for the reference machine, cold run)
 crop: not computed -- --dry-run stops before alignment
 output size: not computed -- it follows from the crop
 ```
 
-The prediction is for a reference machine and a first run. For an input
-FocusForge cannot predict well it reads `predicted duration: ~N s (not
-calibrated for this input)`, and `predicted duration: unknown` when there is
-nothing to estimate. `--dry-run` cannot be combined with `--resume`.
+`--dry-run` cannot be combined with `--resume`.
 
 ### Examples
 
@@ -246,6 +301,11 @@ A retouched checkpoint needs its source frames; when one is missing or has
 changed since the project was written, the export refuses and names it, and
 nothing is written. `--zmap` alone reads no source frame.
 
+A retouched checkpoint of a RAW project develops each frame its strokes paint
+from once, and keeps those frames under `.scratch/` in the working directory
+while the command runs. When `.scratch/` cannot be written, the export fails
+and writes nothing.
+
 ```bash
 focusforge-cli export mantis-64.ffp -o out.jpg --jpeg-quality 90
 focusforge-cli export mantis-64.ffp -o out.tif --tiff-compression lzw --zmap zmap.tif
@@ -269,6 +329,21 @@ Write the result with [`export --checkpoint`](#export).
 | `--from <ID>` | the checkpoint to add under: an id or a unique start of one; the latest by default |
 | `--name <NAME>` | name the last checkpoint added |
 | `--json` | print the report as JSON |
+
+A stroke takes its pixels from a source frame, `"source": {"frame": 3}`, or from
+a checkpoint's own picture, `"source": {"checkpoint": "5b71"}`: an id or a unique
+start of one, naming a visible checkpoint of the same pixel size and sample type
+as the checkpoint being edited. `"source_id": 3` reads as frame 3.
+
+A stroke may carry two more fields. `mode` is `normal` (the default), `lighten`,
+`darken` or `detail`: `lighten` changes a pixel only where the source's sum over
+all samples exceeds the image's there, `darken` only where it is smaller, and
+`detail` keeps the image's brightness and takes only the source's fine detail.
+`opacity`, `0 < x <= 1` (default `1.0`), scales the stroke's coverage. An
+opacity outside that range refuses the run; one too small to register still
+records a checkpoint but changes no sample. A project that holds a stroke with
+another mode than `normal` or another opacity than `1.0` is refused by builds
+that predate those fields.
 
 ```bash
 focusforge-cli retouch frames.ffp --ops stroke-list.json --name "halo fixed"
@@ -344,6 +419,7 @@ focusforge-cli info [OPTIONS] <PATH>
 | option | meaning |
 |---|---|
 | `--json` | print the result as JSON |
+| `--binned-preview <OUT>` | also write a Bayer RAW or linear DNG file's 2x2-binned read as a 16-bit RGB TIFF |
 
 Prints what is stored in a project file, a TIFF, JPEG or RAW frame, or every
 frame directly inside a folder (or its `frames` subfolder). Only file headers
@@ -356,9 +432,20 @@ that cannot be read is reported with its reason; the rest of the folder is
 still listed and the command exits `5`. A single file that cannot be read
 exits `1`; a folder without frames also exits `1`.
 
+`--binned-preview <OUT>` takes a single RAW file and also writes it read
+through 2x2 binning: half its width and height, the same levels, crop, white
+balance, colour matrix and transfer curve as a full develop, without
+developing the frame at full resolution. A Bayer mosaic bins each 2x2 cell into one RGB pixel;
+a linear DNG (three samples per pixel) averages each 2x2 block of its RGB
+pixels. This is the read the image list's previews use for large Bayer RAW and
+linear DNG frames. A folder, a non-RAW file, or a RAW file that cannot be
+binned (X-Trans, monochrome, four-colour, a linear DNG with one sample per
+pixel, or rotated) is refused with exit `1`.
+
 ```bash
 focusforge-cli info frames/
 focusforge-cli info mantis-64.ffp
+focusforge-cli info IMG_0001.dng --binned-preview preview.tif
 ```
 
 ## `review`
@@ -483,24 +570,100 @@ focusforge-cli sharp-areas [OPTIONS] <DIR>
 
 Divides the image into square cells and counts, per frame, in how many cells
 that frame is the sharpest. Frames are counted as they are, without
-alignment. The text output has one row per frame: index, file name, count.
+alignment. The text output has one row per frame (index, file name, count),
+then one line per neighbouring pair with its overlap in percent, or `no data`.
+A pair's overlap is twice the counted cells sharp in both frames, divided by
+the sum of the counted cells sharp in each; a frame is sharp in a cell when its
+score there is at least `overlap-threshold` times the cell's best.
+
+On a RAW or JPEG folder each frame is developed once before counting. A large
+folder may keep temporary frames under `.scratch/` while the command runs;
+when the disk or memory has no room for them, the frames are developed as the
+cells are read, with the same counts.
 
 | option | meaning |
 |---|---|
 | `--set <KEY=VALUE>` | set one of the values below; repeatable |
-| `--json` | print the counts as one JSON object |
+| `--json` | print the counts and the overlaps as one JSON object; an overlap with no data is `null` |
 | `--priority <low\|normal>` | `low` reads one frame at a time and leaves the other cores free; the counts are the same. Default `normal` |
 
 | id | meaning | default | allowed |
 |---|---|---|---|
 | `cell-size` | side of a cell (px) | `64` | 16 to 512 |
 | `contrast` | how much sharper the peak must be than the cell's weakest frame | `2` | 1 to 10 |
+| `overlap-threshold` | share of the cell's best score at which a frame is sharp there | `0.8` | 0.5 to 1 |
 
 A value out of range, a folder without frames, a frame that cannot be read and
 frames of different sizes all exit `1`.
 
 ```bash
 focusforge-cli sharp-areas frames/ --set cell-size=128
+```
+
+## `hot-pixels`
+
+```
+focusforge-cli hot-pixels [OPTIONS] <DIR>
+```
+
+Finds the hot pixels of a folder's frames: pixels that differ from their
+neighbours at the same sensor position in more than half the frames. Frames
+are read as they are, without alignment. The text output is the number of hot
+pixels found. A pixel counts when it differs from the median of its
+neighbourhood by more than `hot-pixel-threshold` times that neighbourhood's
+spread.
+
+On a RAW folder the frames are developed the way `stack` develops them, so
+the pixels listed are the ones a `stack` run with hot-pixel removal on
+detects; on a colour RAW stack the `detected=` count of that run also holds
+the four direct neighbours of each, which demosaicing reaches. Developing a
+large RAW folder may keep temporary frames under `.scratch/` while the command
+runs.
+
+| option | meaning |
+|---|---|
+| `--set <KEY=VALUE>` | set one of the values below; repeatable |
+| `--json` | print the count and the sensor coordinates as one JSON object |
+
+| id | meaning | default | allowed |
+|---|---|---|---|
+| `hot-pixel-threshold` | how many times its neighbourhood's spread a pixel must differ from the neighbourhood's median to count | `7` | 2 to 50 |
+
+A value out of range, a folder without frames, a frame that cannot be read and
+frames of different sizes all exit `1`.
+
+```bash
+focusforge-cli hot-pixels frames/ --set hot-pixel-threshold=10 --json
+```
+
+## `sharpness-map`
+
+```
+focusforge-cli sharpness-map [OPTIONS] --out <OUT> <DIR>
+```
+
+Writes, for each frame, a map of its focus score on one scale for the whole
+stack, so the same value means the same sharpness in every map. Frames are
+read without alignment. A map holds each pixel's focus score divided by the
+scale, the 99th percentile of the pixels' peak scores over the frames; a value
+above 1 is sharper than the scale. A stack with no detail has scale 0 and maps
+of zeros. Each map is an `f32` TIFF of the frames' size,
+`<frame>-sharpness.tif`. The text output is the scale, then one row per frame
+(index, file name, map) and, with `--composite`, a `composite` row.
+
+| option | meaning |
+|---|---|
+| `--out <OUT>` | the folder the maps are written to; created if missing; required |
+| `--composite <COMPOSITE>` | a composite image of the frames' size, written as `composite-sharpness.tif` on the frames' scale |
+| `--json` | print the scale and the written maps as one JSON object |
+| `--priority <low\|normal>` | `low` reads one frame at a time and leaves the other cores free; the maps are the same. Default `normal` |
+
+A composite of another size or samples per pixel, a folder without frames, a
+frame that cannot be read and an output folder that cannot be created exit `1`;
+a failed run leaves no map behind.
+
+```bash
+focusforge-cli sharpness-map frames/ --out maps --composite result.tif
 ```
 
 ## `cache`
@@ -515,7 +678,7 @@ focusforge-cli cache [OPTIONS] <COMMAND>
 
 | subcommand | does |
 |---|---|
-| [`clear`](#cache-clear) | removes the saved alignment results |
+| [`clear`](#cache-clear) | removes the saved alignment and brightness results |
 
 ### `cache clear`
 
@@ -527,7 +690,7 @@ focusforge-cli cache clear [OPTIONS]
 |---|---|
 | `--json` | print the result as JSON |
 
-Removes the saved alignment results under `.scratch/stage-cache/`. It never
+Removes the saved alignment and brightness results under `.scratch/stage-cache/`. It never
 touches a cancelled run that `--resume` can continue, or any project. With
 `--json` it prints `{"removed": <count>}`.
 

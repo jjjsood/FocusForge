@@ -307,13 +307,13 @@ fn picked_images_order_matches_the_drop() {
 #[test]
 fn a_picked_raw_set_opens_as_one_tab() {
     let root = tree("entry_picked_raw");
-    let source = common::workspace_root().join("fixtures/blackmagic-micro-dng/frame.dng");
-    std::fs::copy(&source, root.join("b.dng")).unwrap();
-    std::fs::copy(&source, root.join("A.DNG")).unwrap();
+    let source = common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2");
+    std::fs::copy(&source, root.join("b.rw2")).unwrap();
+    std::fs::copy(&source, root.join("A.RW2")).unwrap();
 
     let mut controller = AppController::new();
     let outcome =
-        common::open_and_settle(&mut controller, &[root.join("b.dng"), root.join("A.DNG")]);
+        common::open_and_settle(&mut controller, &[root.join("b.rw2"), root.join("A.RW2")]);
     assert!(
         matches!(outcome, OpenOutcome::Opened(_)),
         "a RAW-only set must open"
@@ -321,7 +321,7 @@ fn a_picked_raw_set_opens_as_one_tab() {
     assert_eq!(controller.project_tabs().len(), 1);
     assert_eq!(
         active_frame_paths(&controller),
-        vec![root.join("A.DNG"), root.join("b.dng")]
+        vec![root.join("A.RW2"), root.join("b.rw2")]
     );
 }
 
@@ -395,11 +395,11 @@ fn orientation_exif(big_endian: bool, value: u16) -> Vec<u8> {
     blob
 }
 
-/// A distinct camera RAW file: the fixture DNG with `extra` appended
+/// A distinct camera RAW file: the fixture RAW with `extra` appended
 /// (import hashes files, it never decodes them).
 fn write_raw(dir: &Path, name: &str, extra: u8) -> PathBuf {
     let mut bytes =
-        std::fs::read(common::workspace_root().join("fixtures/blackmagic-micro-dng/frame.dng"))
+        std::fs::read(common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2"))
             .unwrap();
     bytes.push(extra);
     let path = dir.join(name);
@@ -436,7 +436,7 @@ fn mixed_kinds_name_the_kinds_present() {
     copy_frame_from("mantis-512", &root, "t.tif", 0);
     let tiff = root.join("t.tif");
     let jpeg = write_jpeg(&root, "j.jpg", 10);
-    let raw = write_raw(&root, "r.dng", 1);
+    let raw = write_raw(&root, "r.rw2", 1);
 
     let cases = [
         (vec![raw.clone(), tiff.clone()], "camera RAW and TIFF"),
@@ -482,9 +482,9 @@ fn picked_images_refusals_change_nothing() {
     let other = tree_of_frames("entry_picked_refused_b", &["00.tif"]);
     let note = root.join("notes.txt");
     std::fs::write(&note, b"not a frame").unwrap();
-    let raw = root.join("raw.dng");
+    let raw = root.join("raw.rw2");
     std::fs::copy(
-        common::workspace_root().join("fixtures/blackmagic-micro-dng/frame.dng"),
+        common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2"),
         &raw,
     )
     .unwrap();
@@ -615,8 +615,8 @@ fn png_only_folder_is_refused() {
 fn raw_only_folder_opens() {
     let root = tree("entry_raw_folder");
     std::fs::copy(
-        common::workspace_root().join("fixtures/blackmagic-micro-dng/frame.dng"),
-        root.join("frame.dng"),
+        common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2"),
+        root.join("frame.rw2"),
     )
     .unwrap();
     let mut controller = AppController::new();
@@ -2033,13 +2033,13 @@ fn import_adds_jpeg_to_a_jpeg_tab() {
     );
 
     let raw_root = tree("entry_import_raw");
-    let mut raws = open_set(&[write_raw(&raw_root, "a.dng", 1)]);
+    let mut raws = open_set(&[write_raw(&raw_root, "a.rw2", 1)]);
     let raw_extra = tree("entry_import_raw_extra");
     common::add_and_settle(
         &mut raws,
         &[
-            write_raw(&raw_extra, "b.dng", 2),
-            write_raw(&raw_extra, "c.DNG", 3),
+            write_raw(&raw_extra, "b.rw2", 2),
+            write_raw(&raw_extra, "c.RW2", 3),
         ],
     )
     .expect("RAW onto a RAW tab is accepted");
@@ -2067,13 +2067,13 @@ fn import_refuses_a_kind_the_tab_does_not_hold() {
     copy_frame_from("mantis-512", &root, "t.tif", 0);
     let tiff = root.join("t.tif");
     let jpeg = write_jpeg(&root, "j.jpg", 10);
-    let raw = write_raw(&root, "r.dng", 1);
+    let raw = write_raw(&root, "r.rw2", 1);
 
     let extra = tree("entry_import_cross_extra");
     copy_frame_from("mantis-512", &extra, "t2.tif", 1);
     let tiff_in = extra.join("t2.tif");
     let jpeg_in = write_jpeg(&extra, "j2.jpg", 20);
-    let raw_in = write_raw(&extra, "r2.dng", 2);
+    let raw_in = write_raw(&extra, "r2.rw2", 2);
 
     let cases = [
         (
@@ -2132,9 +2132,9 @@ fn import_expands_a_folder_with_the_open_scan() {
     assert_eq!(active_frame_paths(&jpegs).len(), 3);
 
     let raw_root = tree("entry_import_folder_raw_tab");
-    let mut raws = open_set(&[write_raw(&raw_root, "a.dng", 1)]);
+    let mut raws = open_set(&[write_raw(&raw_root, "a.rw2", 1)]);
     let raw_folder = tree("entry_import_folder_raw");
-    write_raw(&raw_folder, "b.dng", 2);
+    write_raw(&raw_folder, "b.rw2", 2);
     common::add_and_settle(&mut raws, &[raw_folder]).expect("a RAW folder onto a RAW tab");
     assert_eq!(active_frame_paths(&raws).len(), 2);
 
@@ -2152,7 +2152,7 @@ fn import_expands_a_folder_with_the_open_scan() {
     assert_eq!(names, ["00.tif", "01.tif"], "output files are not frames");
 
     let foreign = tree("entry_import_folder_foreign");
-    write_raw(&foreign, "x.dng", 3);
+    write_raw(&foreign, "x.rw2", 3);
     let both = tree("entry_import_folder_both");
     write_jpeg(&both, "y.jpg", 70);
     copy_frame_from("mantis-512", &both, "y.tif", 4);
@@ -2358,12 +2358,12 @@ fn oriented_jpeg_tab_reports_upright_size() {
 #[test]
 fn raw_tab_reports_size_and_context() {
     let dir = tree("entry_tab_raw");
-    let frames = vec![write_raw(&dir, "a.dng", 1), write_raw(&dir, "b.dng", 2)];
+    let frames = vec![write_raw(&dir, "a.rw2", 1), write_raw(&dir, "b.rw2", 2)];
     let set = focusforge_core::io::open_frame_set(
         &frames[..1],
         focusforge_core::tile::HostBudget::explicit(u64::MAX),
     )
-    .expect("the fixture DNG opens");
+    .expect("the fixture RAW opens");
     let expected = set.reader.frame(0);
     let (width, height, spp) = (expected.width, expected.height, expected.samples_per_pixel);
     assert_eq!(
@@ -2455,4 +2455,242 @@ fn unreadable_first_frame_reports_no_size() {
             "{label}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// The loading indicator holds no spinner while it is hidden.
+// ---------------------------------------------------------------------
+
+/// How many `FFSpinner`s the loading indicator holds in the rendered
+/// element tree. A hidden element is skipped by the query, as by the renderer.
+fn loading_indicator_spinners(app: &focusforge_gui::AppWindow) -> usize {
+    i_slint_backend_testing::ElementHandle::find_by_element_id(app, "AppWindow::loading-indicator")
+        .next()
+        .expect("the window has the loading indicator")
+        .query_descendants()
+        .match_type_name("FFSpinner")
+        .find_all()
+        .len()
+}
+
+#[test]
+fn hidden_loading_indicator_holds_no_spinner() {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1000, 700));
+    let advance = |ms: u64| {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+    };
+    advance(0);
+
+    assert_eq!(
+        loading_indicator_spinners(&app),
+        0,
+        "no load: the hidden indicator holds no spinner"
+    );
+
+    app.set_load_active(true);
+    advance(0);
+    advance(100);
+    assert_eq!(
+        loading_indicator_spinners(&app),
+        0,
+        "inside the 500 ms gate the indicator is still hidden"
+    );
+
+    // Past the gate and the fade-in (`Theme.motion-slow`).
+    advance(500);
+    advance(500);
+    assert_eq!(
+        loading_indicator_spinners(&app),
+        1,
+        "a shown indicator holds exactly one spinner"
+    );
+
+    app.set_load_active(false);
+    advance(0);
+    advance(1000);
+    assert_eq!(
+        loading_indicator_spinners(&app),
+        0,
+        "after the load ends and the fade finishes the spinner is gone again"
+    );
+}
+
+#[test]
+fn idle_window_runs_no_controller_timer() {
+    use slint::ComponentHandle;
+    use std::sync::{Arc, Mutex};
+
+    common::init_window_backend();
+    let install = |controller| {
+        let app = focusforge_gui::AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1440, 900));
+        let controller = Arc::new(Mutex::new(controller));
+        let installed = focusforge_gui::bridge::install(
+            &app,
+            controller.clone(),
+            common::empty_canvas(),
+            std::rc::Rc::new(std::cell::RefCell::new(None)),
+        );
+        app.set_project_loaded(true);
+        (app, controller, installed)
+    };
+
+    let (app, controller, installed) =
+        install(common::controller_with_frames("idle_timer_stacking", 3));
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(90));
+    assert!(!installed.preview_timer.running(), "Stacking, project open");
+    controller.lock().unwrap().set_images_viewport_height(120.0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(90));
+    assert!(
+        !installed.preview_timer.running(),
+        "after a preview request"
+    );
+    drop((app, installed));
+
+    let (app, _controller, installed) = install(common::editor_controller("idle_timer_editor"));
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(90));
+    assert!(!installed.preview_timer.running(), "Editor tab");
+    drop(app);
+}
+
+#[test]
+fn load_indicator_stays_until_the_first_frame_and_visible_previews_settle() {
+    use focusforge_gpu::device::SharedDevice;
+    use focusforge_gui::appearance_settings::{AppearanceSettings, SourcePresentation};
+    use std::sync::{Arc, Mutex};
+
+    common::init_window_backend();
+    let advance = |ms: u64| {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+    };
+    // Opens three frames with `viewport` px of image list showing, settles the
+    // load as `LoadReady` does, and repaints as the load timer does after it.
+    // Only a canvas with a device queues the frame read on that repaint.
+    let open = |name: &str, viewport: f32, device: Option<&SharedDevice>| {
+        let app = focusforge_gui::AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1440, 900));
+        let mut controller = AppController::new();
+        controller.set_scratch_root_for_test(tree(&format!("{name}_scratch")));
+        controller.install_appearance(AppearanceSettings {
+            presentation: SourcePresentation::ImageList,
+            ..AppearanceSettings::default()
+        });
+        controller.set_images_viewport_height(viewport);
+        let controller = Arc::new(Mutex::new(controller));
+        let canvas = common::empty_canvas();
+        if let Some(shared) = device {
+            canvas
+                .borrow_mut()
+                .attach_device(shared.device().clone(), shared.queue().clone());
+        }
+        let installed = focusforge_gui::bridge::install(
+            &app,
+            controller.clone(),
+            canvas.clone(),
+            std::rc::Rc::new(std::cell::RefCell::new(None)),
+        );
+        let root = tree(&format!("{name}_frames"));
+        for i in 0..3 {
+            copy_frame_from("mantis-64", &root, &format!("{i:02}.tif"), i);
+        }
+        {
+            let mut controller = controller.lock().unwrap();
+            assert!(matches!(
+                common::open_and_settle(&mut controller, &[root]),
+                OpenOutcome::Opened(_)
+            ));
+            let (left, right) = base_pane();
+            controller.set_pane_geometry(left, right);
+            focusforge_gui::bridge::push_busy(&app, &controller);
+        }
+        focusforge_gui::bridge::repaint(&app, &controller, &canvas);
+        advance(0);
+        (app, controller, canvas, installed)
+    };
+    let settle_previews = |app: &focusforge_gui::AppWindow,
+                           controller: &Arc<Mutex<AppController>>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while controller
+            .lock()
+            .unwrap()
+            .source_preview_snapshot()
+            .scheduled
+            > 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the previews did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            focusforge_gui::bridge::settle_source_previews(app, controller);
+        }
+    };
+
+    let (app, controller, _canvas, _installed) = open("indicator_until_previews", 120.0, None);
+    assert!(
+        app.get_load_active(),
+        "the visible preview is pending after the load settled"
+    );
+    advance(600);
+    assert!(
+        app.get_load_indicator_visible(),
+        "past the gate the indicator shows"
+    );
+    settle_previews(&app, &controller);
+    assert!(
+        !app.get_load_active(),
+        "the last visible preview settled and the frame is shown"
+    );
+    advance(1000);
+    assert!(!app.get_load_indicator_visible(), "the indicator faded out");
+    drop(app);
+
+    let (app, _controller, _canvas, _installed) = open("indicator_nothing_pending", 0.0, None);
+    assert!(
+        !app.get_load_active(),
+        "nothing is pending once the load settled"
+    );
+    advance(600);
+    assert!(
+        !app.get_load_indicator_visible(),
+        "a load done under the gate never shows the indicator"
+    );
+    drop(app);
+
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let (app, controller, canvas, _installed) = open("indicator_until_frame", 120.0, Some(shared));
+    settle_previews(&app, &controller);
+    assert!(
+        !canvas.borrow().exact_idle(),
+        "the frame read is not taken yet"
+    );
+    assert!(
+        app.get_load_active(),
+        "the visible previews settled but the first frame is not shown"
+    );
+    advance(600);
+    assert!(
+        app.get_load_indicator_visible(),
+        "past the gate the indicator shows while only the frame is pending"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !canvas.borrow().exact_idle() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the frame read did not land"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        focusforge_gui::bridge::publish_completed(&app, &controller, &canvas);
+    }
+    assert!(!app.get_load_active(), "the first frame is shown");
+    advance(1000);
+    assert!(
+        !app.get_load_indicator_visible(),
+        "the indicator faded out after the first frame"
+    );
+    canvas.borrow_mut().detach_device();
 }

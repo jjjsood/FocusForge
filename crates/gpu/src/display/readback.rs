@@ -1,31 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The only place a display texture is copied back to the host, used only
-//! by the tonemap parity test. `crates/gui` never maps or copies a display
-//! texture back.
+//! The only place a display texture is copied back to the host. The parity
+//! tests and the canvas test helpers read it; `crates/gui` never maps or
+//! copies a display texture back at run time.
 
 use super::DisplayTexture;
+use crate::device::GpuError;
+use crate::pipeline::submit;
+use crate::transfer::{WAIT_TIMEOUT, collect_staging, create_staging_buffer};
 
 /// Reads `target`'s full extent back as RGBA8 bytes, row-major. Any width
 /// works: rows are padded to `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` on the
-/// copy and the padding is stripped on read.
+/// copy and the padding is stripped on read. `Err(GpuError::Readback)` if the
+/// wait on the copy fails or times out, the map fails, or the device is lost
+/// before the mapped range is read.
 pub fn read_display_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     target: &DisplayTexture,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, GpuError> {
     let width = target.width();
     let height = target.height();
     let unpadded_bytes_per_row = width * 4;
     let padded_bytes_per_row =
         unpadded_bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let byte_len = (padded_bytes_per_row * height) as u64;
 
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("focusforge-gpu-display-readback-staging"),
-        size: (padded_bytes_per_row * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let staging =
+        create_staging_buffer(device, byte_len, "focusforge-gpu-display-readback-staging");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("focusforge-gpu-display-readback-encoder"),
@@ -46,22 +48,8 @@ pub fn read_display_texture(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit(Some(encoder.finish()));
-
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("device.poll failed while waiting for readback map");
-    rx.recv()
-        .expect("map_async callback never fired")
-        .expect("failed to map readback staging buffer");
-
-    let padded = slice.get_mapped_range().to_vec();
-    staging.unmap();
+    let submission = submit(queue, encoder);
+    let padded = collect_staging(device, &staging, byte_len, submission, WAIT_TIMEOUT)?;
 
     let mut out = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
     for row in 0..height as usize {
@@ -69,5 +57,5 @@ pub fn read_display_texture(
         let end = start + unpadded_bytes_per_row as usize;
         out.extend_from_slice(&padded[start..end]);
     }
-    out
+    Ok(out)
 }

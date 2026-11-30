@@ -243,7 +243,7 @@ pub fn bytes_shared_reference(stack: StackContext) -> u64 {
 ///
 /// The streaming buffers are dropped before the solve allocates its own, and
 /// the escalation runs after the solve's buffers are gone. At 8192x5464x3 this
-/// is ~232.8 MB (coarse 59.7 MB plus the solve's 173.1 MB; the stream term is
+/// is ~199.3 MB (coarse 59.7 MB plus the solve's 139.6 MB; the stream term is
 /// 55.1 MB, the detector searching level 4, 512x342, 33.8 MB); at the
 /// 512x512x3 fixture ~53.4 MB, nearly all of it the detector's scale space on
 /// the whole frame.
@@ -1278,23 +1278,23 @@ mod tests {
     }
 
     #[test]
-    fn the_split_sums_to_625_mb_at_the_reference_scale() {
+    fn the_split_sums_to_592_mb_at_the_reference_scale() {
         // Shared: the reference's coarse pyramid, the retained level templates,
         // the patch templates and the feature set. Per registration: the
         // frame's coarse pyramid (59.7 MB) plus the solve scratch and windows
-        // (173.1 MB), which outweigh the streaming band (55.1 MB).
+        // (139.6 MB), which outweigh the streaming band (55.1 MB).
         let stack = StackContext::new(61, 8192, 5464, 3);
         let shared = bytes_shared_reference(stack);
         let per_registration = bytes_per_registration(stack, DEFAULT_TILE_SIZE);
         assert_eq!(shared, 59_681_450 + 299_706_264 + 33_030_144 + 2000 * 72);
         assert_eq!(
             per_registration,
-            59_681_450 + 24 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10
+            59_681_450 + 16 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10
         );
-        let ratio = (shared + per_registration) as f64 / 625_000_000f64;
+        let ratio = (shared + per_registration) as f64 / 592_000_000f64;
         assert!(
             (ratio - 1.0).abs() < 0.01,
-            "shared + per registration = {} is not within 1% of 625 MB",
+            "shared + per registration = {} is not within 1% of 592 MB",
             shared + per_registration
         );
     }
@@ -1303,7 +1303,7 @@ mod tests {
     fn worker_budget_at_the_reference_scale() {
         // Pinned with an explicit `available_parallelism` and registration
         // count, so this assertion never depends on the host: the library
-        // default budget yields 7 workers at the reference scale: the 4x
+        // default budget yields 8 workers at the reference scale: the 4x
         // level-0 solve region leaves room for fewer concurrent registrations.
         let stack = StackContext::new(61, 8192, 5464, 3);
         let shared = bytes_shared_reference(stack);
@@ -1315,12 +1315,12 @@ mod tests {
             32,
             60,
         );
-        assert_eq!(workers, 7);
+        assert_eq!(workers, 8);
     }
 
     #[test]
     fn single_sample_stacks_are_priced_by_templates_and_pyramids() {
-        // At 6000x4000x1 the 2508x1672 solve region costs 100.6 MB of scratch,
+        // At 6000x4000x1 the 2508x1672 solve region costs 67.1 MB of scratch,
         // on top of its window (53.3 MB) and a patch window (3.6 MB); the
         // 9 B per pixel stream term is 27.9 MB.
         let stack = StackContext::new(20, 6000, 4000, 1);
@@ -1328,14 +1328,14 @@ mod tests {
         let per_registration = bytes_per_registration(stack, DEFAULT_TILE_SIZE);
         let patches = 8 * 384 * 384 * 28;
         assert_eq!(shared, 32_000_000 + 280_153_808 + patches + 2000 * 72);
-        let solve = 24 * 2508 * 1672 + 3032 * 2196 * 8 + 772 * 772 * 6;
+        let solve = 16 * 2508 * 1672 + 3032 * 2196 * 8 + 772 * 772 * 6;
         let stream = 6000 * (DEFAULT_TILE_SIZE as u64 + 5) * 9;
         assert!(solve > stream);
         assert_eq!(per_registration, 32_000_000 + solve);
         assert!(shared < 128_000_000 + 280_153_808);
-        assert!(per_registration < 128_000_000 + 100_641_024);
+        assert!(per_registration < 128_000_000 + 67_094_016);
         let workers = workers_for_budget(shared, per_registration, 2 << 30, 32, 19);
-        assert_eq!(workers, 9);
+        assert_eq!(workers, 11);
     }
 
     #[test]
@@ -1347,7 +1347,7 @@ mod tests {
         let patches = 8 * 384 * 384 * 28;
         assert_eq!(shared, plane / 3 + 299_706_264 + patches + 2000 * 72);
         let stream = 8192 * (DEFAULT_TILE_SIZE as u64 + 5) * 13;
-        let solve = 24 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10;
+        let solve = 16 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10;
         assert!(solve > stream);
         assert_eq!(per_registration, plane / 3 + solve);
         assert!(shared < 400_100_000, "shared {shared} B");
@@ -1379,10 +1379,10 @@ mod tests {
         let pyramid_bytes: u64 = (1..=depth as usize)
             .map(|k| pyramid.level(k).data().len() as u64 * 4)
             .sum();
-        // The solve term: three vectors of 24 bytes per pixel over the
+        // The solve term: two 8-byte vectors, 16 bytes per pixel, over the
         // 384 x 384 level-0 solve region, the frame window (the whole 512 px
         // frame) and one 260 px patch window at 10 bytes per pixel.
-        let solve = 24 * 384 * 384u64 + 512 * 512 * 10 + 260 * 260 * 10;
+        let solve = 16 * 384 * 384u64 + 512 * 512 * 10 + 260 * 260 * 10;
         // The streaming build's real peak: the raw rows of its first band, the
         // reduced-row ring at half width and one luma row.
         let band = crate::align::AlignPyramid::BAND_ROWS as u64;
@@ -1707,11 +1707,26 @@ mod tests {
     /// the frame index -- a skipped, repeated or mis-slotted frame, or a
     /// chain hop composed against the wrong predecessor, changes the result
     /// -- and counts its `align_frame` calls; the call numbered `pause_on`
-    /// requests a pause on `control` before it returns.
+    /// requests a pause on `control` before it returns, and no other call can
+    /// be counted between its own count and that request.
     struct PausingAlign {
         control: Arc<JobControl>,
         pause_on: usize,
-        calls: AtomicUsize,
+        calls: Mutex<usize>,
+    }
+
+    impl PausingAlign {
+        fn new(control: Arc<JobControl>, pause_on: usize) -> Self {
+            Self {
+                control,
+                pause_on,
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().expect("no panic while counting")
+        }
     }
 
     impl AlignAlgorithm for PausingAlign {
@@ -1730,9 +1745,15 @@ mod tests {
             frame: usize,
             _cfg: &ParamValues,
         ) -> Result<AlignOutcome, AlgorithmError> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_on {
+            let mut calls = self.calls.lock().expect("no panic while counting");
+            *calls += 1;
+            if *calls == self.pause_on {
+                // Holds the count-to-pause window open so that concurrent
+                // calls run into it every time, not only on a loaded host.
+                std::thread::sleep(Duration::from_millis(5));
                 self.control.pause();
             }
+            drop(calls);
             Ok(converged(Transform::translation(frame as f64, 0.0)))
         }
     }
@@ -1812,7 +1833,8 @@ mod tests {
             + 2 * bytes_per_registration(stack, DEFAULT_TILE_SIZE) as usize;
         // The most `align_frame` calls that may have run when the hook is
         // entered: the pausing call itself, plus one in-flight registration
-        // per other worker.
+        // per other worker. A call is counted under the lock that requests the
+        // pause, so none beyond those can start before the pause is visible.
         let arms = [
             ("anchor", 1usize, PAUSE_ON),
             ("anchor", two_workers, PAUSE_ON + 1),
@@ -1823,15 +1845,11 @@ mod tests {
             let control = JobControl::new();
             // Two admitted registrations leave the pooled arm's bound as is.
             control.set_admission_cap(Some(2));
-            let algo = PausingAlign {
-                control: Arc::clone(&control),
-                pause_on: PAUSE_ON,
-                calls: AtomicUsize::new(0),
-            };
+            let algo = PausingAlign::new(Arc::clone(&control), PAUSE_ON);
             let hook_entries = AtomicUsize::new(0);
             let on_pause = |control: &JobControl| {
                 hook_entries.fetch_add(1, Ordering::SeqCst);
-                let before = algo.calls.load(Ordering::SeqCst);
+                let before = algo.calls();
                 assert!(
                     (PAUSE_ON..=bound).contains(&before),
                     "{policy} at {max_bytes_in_flight} bytes: the hook entered after {before} \
@@ -1839,7 +1857,7 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(500));
                 assert_eq!(
-                    algo.calls.load(Ordering::SeqCst),
+                    algo.calls(),
                     before,
                     "{policy} at {max_bytes_in_flight} bytes: a registration started during \
                      the hold"
@@ -1891,11 +1909,7 @@ mod tests {
             ("chain", chain_budget(stack, 2), 19usize),
         ];
         for (policy, max_bytes_in_flight, pause_on) in arms {
-            let baseline_algo = PausingAlign {
-                control: JobControl::new(),
-                pause_on: usize::MAX,
-                calls: AtomicUsize::new(0),
-            };
+            let baseline_algo = PausingAlign::new(JobControl::new(), usize::MAX);
             let baseline_options = AlignDriverOptions {
                 budget: HostBudget::explicit(max_bytes_in_flight as u64),
                 ..Default::default()
@@ -1912,11 +1926,7 @@ mod tests {
             .alignment;
 
             let control = JobControl::new();
-            let algo = PausingAlign {
-                control: Arc::clone(&control),
-                pause_on,
-                calls: AtomicUsize::new(0),
-            };
+            let algo = PausingAlign::new(Arc::clone(&control), pause_on);
             let on_pause = |control: &JobControl| control.clear();
             let options = AlignDriverOptions {
                 budget: HostBudget::explicit(max_bytes_in_flight as u64),
@@ -1946,7 +1956,7 @@ mod tests {
                  paused-then-resumed run must equal the unpaused one"
             );
             assert_eq!(
-                algo.calls.load(Ordering::SeqCst),
+                algo.calls(),
                 stack.frame_count - 1,
                 "{policy} at {max_bytes_in_flight} bytes, pause_on {pause_on}: every \
                  non-reference frame must register exactly once"

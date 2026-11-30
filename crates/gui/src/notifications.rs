@@ -139,6 +139,7 @@ pub struct Notifications {
     focused_windows: HashSet<u64>,
     selected: Option<u64>,
     expanded: bool,
+    published: u64,
 }
 
 impl Default for Notifications {
@@ -153,6 +154,7 @@ impl Default for Notifications {
             focused_windows: HashSet::new(),
             selected: None,
             expanded: false,
+            published: 0,
         }
     }
 }
@@ -266,8 +268,14 @@ impl Notifications {
             }
         }
         self.records.push(record);
+        self.published += 1;
         self.promote(now);
         id
+    }
+
+    /// How many records [`Self::publish`] has appended.
+    pub fn published(&self) -> u64 {
+        self.published
     }
 
     /// Closes the visible toast when its own deadline has passed and shows
@@ -693,5 +701,38 @@ mod tests {
         evidence.ids.clear();
         evidence.acknowledged = true;
         assert_eq!(context_line(&crash), "Startup · 2 crash reports");
+    }
+
+    #[test]
+    fn published_counts_every_record() {
+        let t0 = Instant::now();
+        let mut store = Notifications::default();
+        assert_eq!(store.published(), 0);
+        let first = store.publish(note(Kind::Info), t0);
+        assert_eq!(store.published(), 1, "queued as a toast");
+        store.set_window_focused(1, true);
+        store.set_window_focused(1, false);
+        store.publish(note(Kind::Info), t0);
+        assert_eq!(store.published(), 2, "unfocused, a native banner");
+        store.set_window_focused(1, true);
+        store.open_center();
+        store.publish(note(Kind::Info), t0);
+        assert_eq!(store.published(), 3, "center open, read");
+        store.close_center();
+        store.set_projects_open(true);
+        store.publish(note(Kind::Info), t0);
+        assert_eq!(store.published(), 4, "projects open, nothing shown");
+        store.set_projects_open(false);
+
+        let second = store.publish(note(Kind::Info), t0);
+        store.select(first);
+        store.toggle_expanded();
+        store.dismiss(second, t0);
+        store.expire_due(t0 + secs(60));
+        assert_eq!(
+            store.published(),
+            5,
+            "select, expand, dismiss and expiry publish nothing"
+        );
     }
 }

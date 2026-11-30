@@ -391,8 +391,12 @@ impl Drop for HostPermit<'_> {
 /// The admission gate: how many frame tiles may be live at once, and the
 /// pressure state that can shrink that limit during a run. Blocking a rayon
 /// worker inside [`Self::acquire`] cannot deadlock: every permit is released
-/// by an RAII guard on the same thread, and nothing re-enters the pool
-/// inside a permit region.
+/// by an RAII guard on the same thread, and nothing re-enters a rayon pool
+/// while a permit is held. A worker that fans out and waits for another
+/// worker's share runs queued jobs of its pool meanwhile, and one of them
+/// can be waiting in `acquire` for the permit that worker holds; code
+/// reachable from a tile body therefore runs its loops serially on a worker
+/// (`crate::pool::for_each_chunk_mut`).
 pub struct HostBudgetGate {
     state: Mutex<GateState>,
     condvar: Condvar,
@@ -610,6 +614,52 @@ mod tests {
             4,
         );
         assert_eq!(HostBudget::host_derived(&facts).bytes(), 2_234_050_000);
+    }
+
+    #[test]
+    fn host_derived_inside_a_cgroup_counts_page_cache() {
+        // A 49.4 GB cgroup limit holding 48 GB, 31.5 GB of it page cache, on
+        // a 65.4 GB host with 50.2 GB available.
+        let total = 65_389_072_384;
+        let tree = tempfile::tempdir().unwrap();
+        let slice = tree.path().join("dev.slice");
+        std::fs::create_dir(&slice).unwrap();
+        for (name, content) in [
+            ("memory.max", "49392123904\n"),
+            ("memory.current", "48000000000\n"),
+            (
+                "memory.stat",
+                "anon 4780000000\ninactive_file 19370004480\nactive_file 12121280512\n",
+            ),
+        ] {
+            std::fs::write(slice.join(name), content).unwrap();
+        }
+        let in_cgroup = |cgroup_available| {
+            HostFacts::new(
+                total,
+                50_157_240_320,
+                Some(49_392_123_904),
+                Some(cgroup_available),
+                4,
+            )
+        };
+        let walked = crate::host::cgroup_available(tree.path(), "0::/dev.slice\n", total)
+            .expect("the slice is limited and its counters are readable");
+        assert_eq!(
+            HostBudget::host_derived(&in_cgroup(walked)).bytes(),
+            20_358_265_782
+        );
+
+        // `memory.max - memory.current` alone counts the cache as used.
+        let read = |name: &str| -> u64 {
+            let text = std::fs::read_to_string(slice.join(name)).unwrap();
+            text.trim().parse().unwrap()
+        };
+        let without_cache = read("memory.max") - read("memory.current");
+        assert_eq!(
+            HostBudget::host_derived(&in_cgroup(without_cache)).bytes(),
+            0
+        );
     }
 
     #[test]
@@ -967,6 +1017,70 @@ mod tests {
                 facts[0]
             }
         }
+    }
+
+    /// Runs `polls` pressure polls over a gate that starts from `start` and
+    /// then reads `polled` facts, with two permits held so the pressure counts
+    /// as this run's own. Returns the limit after each poll.
+    fn limits_after_polls(start: HostFacts, polled: Vec<HostFacts>) -> Vec<usize> {
+        let polls = polled.len();
+        let mut script = vec![start];
+        script.extend(polled);
+        let clock = Arc::new(ManualClock::new());
+        let sources = HostSources {
+            probe: Arc::new(ScriptedProbe::new(script)),
+            clock: clock.clone(),
+        };
+        let budget = HostBudget::host_derived(&probed_facts(HOST_FIXED_BYTES + 1_000, Some(1_000)));
+        let gate = HostBudgetGate::new(budget, 1, 0, 8, sources);
+        let _held = (gate.acquire(&NoControl), gate.acquire(&NoControl));
+        (0..polls)
+            .map(|_| {
+                clock.advance(PRESSURE_POLL_INTERVAL_MS);
+                drop(gate.acquire(&NoControl));
+                gate.limit()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn back_off_ignores_what_a_prior_pass_left() {
+        // A 3 GB cgroup whose free memory a prior whole-frame pass has used
+        // up as page cache, 500 MB process RSS. Counting that cache as
+        // available leaves 2.5 GB.
+        let in_cgroup = |available| {
+            HostFacts::new(
+                8_000_000_000,
+                6_000_000_000,
+                Some(3_000_000_000),
+                Some(available),
+                4,
+            )
+        };
+        let cached = in_cgroup(2_500_000_000);
+        let rss = |facts: HostFacts, bytes: Option<u64>| facts.with_process_rss(bytes);
+        let start = rss(cached, Some(500_000_000));
+
+        // 100 MB of growth is far under 75 % of the 2.5 GB headroom.
+        let calm = vec![rss(cached, Some(600_000_000)); 3];
+        assert_eq!(limits_after_polls(start, calm), vec![8, 8, 8]);
+
+        // Growth past 75 % of the headroom halves after two confirmations.
+        let pressed = vec![rss(cached, Some(2_500_000_000)); 2];
+        assert_eq!(limits_after_polls(start, pressed), vec![8, 4]);
+
+        // Without the page-cache counters the cgroup figure is `limit -
+        // current`, near zero here, so 100 MB backs off, but only a poll that
+        // carries an RSS.
+        let cgroup = in_cgroup(1_000);
+        let start = rss(cgroup, Some(500_000_000));
+        let polled = vec![
+            rss(cgroup, None),
+            rss(cgroup, None),
+            rss(cgroup, Some(600_000_000)),
+            rss(cgroup, Some(600_000_000)),
+        ];
+        assert_eq!(limits_after_polls(start, polled), vec![8, 8, 8, 4]);
     }
 
     /// Drives the gate through a scripted rising-then-recovering RSS signal

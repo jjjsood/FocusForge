@@ -1,10 +1,10 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH focusforge-cli-stack 1  "stack 0.2.2" 
+.TH focusforge-cli-stack 1  "stack 0.3.0-rc.1" 
 .SH NAME
 focusforge\-cli\-stack \- Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images \-\- run `focusforge\-cli export` for that
 .SH SYNOPSIS
-\fBfocusforge\-cli stack\fR [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-algorithm\fR] [\fB\-\-json\fR] [\fB\-\-set\fR] [\fB\-\-groups\fR] [\fB\-\-write\-groups\fR] [\fB\-\-only\fR] [\fB\-\-no\-align\fR] [\fB\-\-no\-crop\fR] [\fB\-\-strict\fR] [\fB\-\-align\-algorithm\fR] [\fB\-\-align\-set\fR] [\fB\-\-resume\fR] [\fB\-\-no\-progress\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-tile\-size\fR] [\fB\-\-max\-host\-memory\fR] [\fB\-\-max\-vram\fR] [\fB\-\-preset\fR] [\fB\-\-write\-preset\fR] [\fB\-\-status\fR] [\fB\-\-dry\-run\fR] [\fB\-\-cpu\fR] [\fB\-\-no\-cache\fR] [\fB\-\-trace\-accounting\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIDIR\fR> 
+\fBfocusforge\-cli stack\fR [\fB\-o\fR|\fB\-\-output\fR] [\fB\-\-algorithm\fR] [\fB\-\-json\fR] [\fB\-\-set\fR] [\fB\-\-groups\fR] [\fB\-\-write\-groups\fR] [\fB\-\-only\fR] [\fB\-\-no\-align\fR] [\fB\-\-no\-crop\fR] [\fB\-\-defect\-mask\fR] [\fB\-\-strict\fR] [\fB\-\-align\-algorithm\fR] [\fB\-\-align\-set\fR] [\fB\-\-resume\fR] [\fB\-\-no\-progress\fR] [\fB\-\-tile\-size\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-raw\-precision\fR] [\fB\-\-max\-host\-memory\fR] [\fB\-\-max\-vram\fR] [\fB\-\-preset\fR] [\fB\-\-write\-preset\fR] [\fB\-\-status\fR] [\fB\-\-cancel\-file\fR] [\fB\-\-progress\-file\fR] [\fB\-\-dry\-run\fR] [\fB\-\-cpu\fR] [\fB\-\-no\-cache\fR] [\fB\-\-trace\-accounting\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIDIR\fR> 
 .SH DESCRIPTION
 Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images \-\- run `focusforge\-cli export` for that
 .SH OPTIONS
@@ -36,6 +36,9 @@ Skip alignment: frames are fused as read and the output keeps the full frame
 \fB\-\-no\-crop\fR
 Skip the auto\-crop: the output keeps the full frame extent even when alignment is on
 .TP
+\fB\-\-defect\-mask\fR \fI<PATH>\fR
+A painted defect mask to repair in every frame: a grey image the size of the frames in which black pixels mark defects. Needs `\-\-set defect\-removal=true`; `defect\-grow\-radius` widens the painted spots
+.TP
 \fB\-\-strict\fR
 Refuse the run when an alignment fails. Meaningless with `\-\-no\-align`
 .TP
@@ -51,14 +54,17 @@ Resume a previously cancelled run of this same stack, found by stack fingerprint
 \fB\-\-no\-progress\fR
 Print no stage progress
 .TP
+\fB\-\-tile\-size\fR \fI<PX>\fR
+Override the scheduler\*(Aqs outer tile size, in pixels. Omit to use the largest size both memory budgets allow without fewer tiles in flight than the method\*(Aqs default size
+.TP
 \fB\-v\fR
 Increase log detail (repeatable)
 .TP
 \fB\-q\fR, \fB\-\-quiet\fR
 Log errors only
 .TP
-\fB\-\-tile\-size\fR \fI<PX>\fR
-Override the scheduler\*(Aqs outer tile size, in pixels. Omit to use the scheduler\*(Aqs own default
+\fB\-\-raw\-precision\fR \fI<f16|f32>\fR [default: f16]
+The sample width a RAW stack\*(Aqs developed frames are stored and read at: `f16` (the default) or `f32`. `f32` keeps the develop unrounded and doubles the developed\-frame store, about 537 MB per 45 MP frame instead of 269 MB. The project records it; a TIFF or JPEG stack ignores it
 .TP
 \fB\-\-max\-host\-memory\fR \fI<SIZE>\fR
 A **ceiling only** on the adaptive host\-memory budget: it can lower the budget the host\-derived estimate resolved to, and can never raise it. Nobody has to pass this to get the machine\*(Aqs own concurrency \-\- omit it entirely and the budget is derived from the host. Accepts suffixed sizes (`8GiB`, `512MiB`, `4096`)
@@ -74,6 +80,12 @@ Write the preset that reproduces this run to this path: the algorithm ids plus t
 .TP
 \fB\-\-status\fR \fI<PATH>\fR
 Append one NDJSON status record for this stack to this path: identity, outcome, outputs and the error, if any. Every terminal path writes exactly one record
+.TP
+\fB\-\-cancel\-file\fR \fI<PATH>\fR
+Cancel the run when this file appears: it ends like the first Ctrl\-C (work in flight finishes first, the resume state is kept, exit 130), for hosts that cannot send a signal. The file must not exist when the run starts; the run only watches it and never creates or deletes it
+.TP
+\fB\-\-progress\-file\fR \fI<PATH>\fR
+Write progress to this file as JSON lines: one when each stage starts and at most two per second while a stage counts, each with `stage`, `done` and `total` (null when the stage counts nothing), `identity`, `group` and `groups`. The file is emptied when the run starts. It never holds the outcome: `\-\-status` does
 .TP
 \fB\-\-dry\-run\fR
 Resolve everything, print what would happen \-\- parameters with their provenance, tile geometry, output paths \-\- and exit 0 without computing or writing anything. Stops *before* alignment, so it reports no crop rect and no output extent
@@ -93,4 +105,4 @@ Print help
 <\fIDIR\fR>
 Directory of TIFF, 8\-bit JPEG or supported RAW frames to fuse (non\-recursive, descending into `<dir>/frames` when that subdirectory exists)
 .SH VERSION
-v0.2.2
+v0.3.0\-rc.1

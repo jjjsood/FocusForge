@@ -32,9 +32,7 @@ pub use crate::tile::{Rect, Tile};
 pub(crate) use error::cache_refusal_message;
 pub use error::{Refusal, TiffError};
 pub use frame::{DevelopStore, FrameDesc, FrameError, FrameReader, RawIdentity};
-pub use frame_set::{
-    FrameSet, ReaderKind, classify_header, open_frame_set, source_bits_per_sample,
-};
+pub use frame_set::{FrameSet, ReaderKind, classify_header, open_frame_set, open_frame_set_at};
 pub use grouping::{
     CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group, propose,
     propose_with_progress,
@@ -49,7 +47,10 @@ pub use paths::{
     DNG_EXTENSIONS, JPEG_EXTENSIONS, PNG_EXTENSIONS, RAW_EXTENSIONS, TIFF_EXTENSIONS,
     all_frame_paths, frame_paths_for_extensions, has_extension,
 };
-pub use raw::{DEFAULT_RAW_CACHE_BYTES, RawError, RawMetadata, RawStack};
+pub use raw::{
+    DEFAULT_RAW_CACHE_BYTES, DevelopedStore, ParseRawPrecisionError, RawError, RawMetadata,
+    RawPrecision, RawStack,
+};
 pub use tiff::decoded::{CacheStats, DecodedTiffStack};
 pub use tiff::header::{ByteOrder, TiffHeader};
 pub use tiff::segment::{DecodedSegment, SegmentOrigin, TiffSegmentDecoder, TiffSegmentReader};
@@ -58,8 +59,7 @@ pub use tiff::writer::{StripCompression, StripSpec, StripWriter, TiffSpec, TiffW
 
 /// Map `path` read-only for the lifetime of the returned [`memmap2::Mmap`].
 ///
-/// The crate's one `unsafe` site: mapping a file that changes while mapped is
-/// undefined behavior (memmap2 0.9.11, <https://docs.rs/memmap2/0.9.11/memmap2/struct.Mmap.html>).
+/// Mapping a file that changes while mapped is undefined behavior (memmap2 0.9.11, <https://docs.rs/memmap2/0.9.11/memmap2/struct.Mmap.html>).
 /// Callers map only files nothing writes again: a TIFF frame, or a
 /// developed-frame file this process wrote once and closed.
 #[allow(unsafe_code)]

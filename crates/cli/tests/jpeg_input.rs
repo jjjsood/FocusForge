@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use focusforge_core::io::test_frames::{
     FrameMetadata, ascii_entry, rational_bo, shorts_bo, write_frame_with_metadata,
 };
-use focusforge_core::io::{ByteOrder, TiffStack, read_source_metadata};
+use focusforge_core::io::{ByteOrder, TiffSpec, TiffStack, TiffWriter, read_source_metadata};
 use jpeg_encoder::{ColorType, Encoder};
 
 const WIDTH: u16 = 40;
@@ -121,6 +121,34 @@ fn stack_writes_a_sixteen_bit_composite_of_the_frame_geometry() {
     let stack = TiffStack::open_files(&[composite]).expect("exported composite");
     assert_eq!(stack.dimensions(), (u32::from(WIDTH), u32::from(HEIGHT)));
     assert_eq!(stack.header(0).bits_per_sample.as_ref(), &[16, 16, 16]);
+}
+
+#[test]
+fn a_jpeg_stack_announces_its_decode_pass_without_naming_raw() {
+    let cwd = common::tmp_dir("jpeg_input_develop_label");
+    let input = cwd.join("input");
+    let output = cwd.join("output");
+    write_frames(&input, 3);
+    std::fs::create_dir(&output).expect("output directory");
+
+    let mut args = vec![
+        "stack",
+        input.to_str().expect("UTF-8"),
+        "-o",
+        output.to_str().expect("UTF-8"),
+        "--algorithm",
+        "weighted-average",
+        "--no-align",
+        "--no-crop",
+    ];
+    if cfg!(feature = "gpu") {
+        args.push("--cpu");
+    }
+    let stacked = run(&cwd, &args);
+    stdout(&stacked);
+    let stderr = String::from_utf8_lossy(&stacked.stderr);
+    assert!(stderr.contains("develop 3 frames"), "{stderr}");
+    assert!(!stderr.contains("RAW"), "{stderr}");
 }
 
 /// Frames whose Exif payload is a TIFF carrying orientation 6 and the tags
@@ -240,4 +268,125 @@ fn export_carries_the_jpeg_source_exif() {
     }
     let stack = TiffStack::open_files(&[tif]).expect("exported composite");
     assert_eq!(stack.dimensions(), (u32::from(HEIGHT), u32::from(WIDTH)));
+}
+
+#[test]
+fn jpeg_stack_output_is_identical_in_ram_and_on_disk() {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    const W: u16 = 400;
+    const H: u16 = 300;
+    const FRAMES: usize = 4;
+    let cwd = common::tmp_dir("jpeg_input_ram_and_disk");
+    let jpegs = cwd.join("jpeg");
+    let tiffs = cwd.join("tiff");
+    std::fs::create_dir(&jpegs).expect("JPEG directory");
+    std::fs::create_dir(&tiffs).expect("TIFF directory");
+
+    // Frame `index` is textured in its own band of columns and smooth
+    // elsewhere, so the Z-Map picks a different frame per band.
+    let mut required = 0u64;
+    for index in 0..FRAMES {
+        let band = usize::from(W) / FRAMES;
+        let mut data = Vec::with_capacity(usize::from(W) * usize::from(H) * 3);
+        for y in 0..usize::from(H) {
+            for x in 0..usize::from(W) {
+                for channel in 0..3 {
+                    let value = if x / band == index {
+                        if (x / 2 + y / 2 + channel) % 2 == 0 {
+                            40
+                        } else {
+                            215
+                        }
+                    } else {
+                        (x + y + channel * 30 + index * 17) / 4 % 200 + 20
+                    };
+                    data.push(value as u8);
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        Encoder::new(&mut bytes, 90)
+            .encode(&data, W, H, ColorType::Rgb)
+            .expect("frame encodes");
+        std::fs::write(jpegs.join(format!("{index:02}.jpg")), &bytes).expect("frame file");
+        required = required.max(u64::from(W) * u64::from(H) * 3 * 3 + bytes.len() as u64);
+
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(&bytes),
+            DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB),
+        );
+        let widened: Vec<u16> = decoder
+            .decode()
+            .expect("frame decodes")
+            .into_iter()
+            .map(|code| u16::from(code) * 257)
+            .collect();
+        let (width, height) = (u32::from(W), u32::from(H));
+        let mut writer = TiffWriter::create(
+            &tiffs.join(format!("{index:02}.tif")),
+            TiffSpec {
+                width,
+                height,
+                samples_per_pixel: 3,
+                description: None,
+            },
+        )
+        .expect("reference frame writer");
+        writer
+            .write_tile(common::full_rect(width, height), &widened)
+            .expect("reference frame tile");
+        writer.finish().expect("reference frame finishes");
+    }
+
+    let stored = (FRAMES as u64) * u64::from(W) * u64::from(H) * 3;
+    let roomy = (1u64 << 30).to_string();
+    // One decode reservation fits, the decoded frames beside it do not.
+    let tight = (required + stored - 1).to_string();
+    let stack = |name: &str, input: &Path, ceiling: &str| {
+        let output = cwd.join(name);
+        std::fs::create_dir(&output).expect("output directory");
+        let args = common::push_no_gpu(vec![
+            "stack",
+            input.to_str().expect("UTF-8"),
+            "-o",
+            output.to_str().expect("UTF-8"),
+            "--json",
+            "--no-align",
+            "--no-crop",
+            "--algorithm",
+            "laplacian",
+            "--tile-size",
+            "160",
+            "--set",
+            "levels=3",
+            "--max-host-memory",
+            ceiling,
+        ]);
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout(&run(&cwd, &args))).expect("JSON report");
+        let (composite, zmap) = common::export_both(&cwd, &common::only_project(&output));
+        (
+            report,
+            common::read_whole(&composite),
+            common::read_whole(&zmap),
+        )
+    };
+
+    let (_, tiff_composite, tiff_zmap) = stack("tiff-out", &tiffs, &roomy);
+    let mut picked = tiff_zmap.0.clone();
+    picked.sort_unstable();
+    picked.dedup();
+    assert!(picked.len() > 1, "the Z-Map picks more than one frame");
+    let ones = serde_json::json!([1u64; FRAMES].as_slice());
+    for (name, ceiling, store) in [("ram", &roomy, "memory"), ("disk", &tight, "scratch_file")] {
+        let (report, composite, zmap) = stack(name, &jpegs, ceiling);
+        assert_eq!(report["developed_store"], store, "{name}: {report}");
+        assert_eq!(report["develop_counts"], ones, "{name}: {report}");
+        assert!(composite == tiff_composite, "{name}: composite differs");
+        assert!(zmap == tiff_zmap, "{name}: Z-Map differs");
+    }
 }

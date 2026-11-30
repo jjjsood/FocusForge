@@ -179,8 +179,8 @@ export component FFAboutTab inherits Rectangle {
     FFScrollbar {
         x: parent.width - self.width - Theme.space-2;
         height: parent.height;
-        content-height: scroller.viewport-height;
+        content-height: scroller.content-height;
         viewport-height: scroller.height;
-        offset: -scroller.viewport-y;
+        offset: -scroller.content-y;
     }
 }

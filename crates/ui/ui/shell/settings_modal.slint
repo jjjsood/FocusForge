@@ -13,18 +13,21 @@ import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFNavRail } from "../components/ff_nav_rail.slint";
 import { FFNavRailEntry } from "../components/ff_nav_rail_entry.slint";
 import { FFDiagnosticsPanel, FFManifestRow } from "settings_modal/diagnostics_panel.slint";
-import { FFInputMapTab, InputRow } from "settings_modal/input_map_tab.slint";
+import { FFInputMapTab, InputGroup, InputRow } from "settings_modal/input_map_tab.slint";
 import { FFPerformanceTab, PerformanceCap, PerformanceState } from "settings_modal/performance_tab.slint";
 import { FFStorageTab, StoragePathState, StorageState } from "settings_modal/storage_tab.slint";
 import { AboutState, FFAboutTab, UpdateControlsState } from "settings_modal/about_tab.slint";
 import { FFAppearanceTab } from "settings_modal/appearance_tab.slint";
-export { AboutState, UpdateControlsState, FFManifestRow, InputRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
+export { AboutState, UpdateControlsState, FFManifestRow, InputGroup, InputRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
 
 export component FFSettingsModal inherits FFModalPanel {
     in property <bool> settings-open: false;
-    in property <[InputRow]> input-rows: [];
+    in property <[InputGroup]> input-groups: [];
     in property <string> input-source: "";
     in property <[string]> input-problems: [];
+    in-out property <length> input-map-viewport-y: 0px;
+    callback input-map-scrollbar-pointer(int, length, length, length, length);
+    callback input-map-scrollbar-dragged(length, length, length);
     in property <string> settings-section: "performance";
     callback settings-close-requested();
     callback settings-section-selected(string);
@@ -282,9 +285,12 @@ export component FFSettingsModal inherits FFModalPanel {
             height: 100%;
 
             FFInputMapTab {
-                input-rows: root.input-rows;
+                input-groups: root.input-groups;
                 input-source: root.input-source;
                 input-problems: root.input-problems;
+                viewport-y <=> root.input-map-viewport-y;
+                scrollbar-pointer(kind, y, cy, ch, vh) => { root.input-map-scrollbar-pointer(kind, y, cy, ch, vh); }
+                scrollbar-dragged(y, ch, vh) => { root.input-map-scrollbar-dragged(y, ch, vh); }
             }
         }
 

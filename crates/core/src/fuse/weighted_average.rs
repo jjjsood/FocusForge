@@ -112,8 +112,9 @@ use std::sync::LazyLock;
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
-use crate::fuse::laplacian::{score_plane, window_score_ceiling};
-use crate::fuse::sharpness::{DETAIL_REACH, detail_plane, eligible as sharpness_eligible};
+use crate::fuse::laplacian::{ScoreScratch, score_plane_into, window_score_ceiling};
+use crate::fuse::pyramid::{Pyramid, build_reusing};
+use crate::fuse::sharpness::{DETAIL_REACH, eligible as sharpness_eligible};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
 use crate::registry::StackRegistration;
 use crate::tile::plan::TileSupport;
@@ -252,6 +253,16 @@ impl StackAlgorithm for WeightedAverage {
     }
 }
 
+/// `score^exponent`. A score of exactly zero is a zero weight for every
+/// exponent of at least one, so `powf` is skipped there.
+fn blend_weight(score: f32, exponent: f64) -> f64 {
+    if score == 0.0 {
+        0.0
+    } else {
+        f64::from(score).powf(exponent)
+    }
+}
+
 impl WeightedAverage {
     /// Fuses frames read as `S` into a composite of `O` samples.
     fn fuse_as<S: Sample, O: Sample>(
@@ -278,9 +289,9 @@ impl WeightedAverage {
         let pixel_count = width as usize * height as usize;
 
         // Streaming: only the per-pixel accumulators below survive across
-        // frames. Each frame's detail plane and score plane are built,
-        // folded into the accumulators and dropped -- peak live memory is
-        // independent of `frame_count`.
+        // frames. Each frame's detail plane and score plane are built into
+        // the buffers of the previous frame and folded into the accumulators --
+        // peak live memory is independent of `frame_count`.
         let mut num = vec![0.0f64; pixel_count * spp_usize];
         let mut sample_sum = vec![0.0f64; pixel_count * spp_usize];
         let mut den = vec![0.0f64; pixel_count];
@@ -288,10 +299,21 @@ impl WeightedAverage {
         let mut winner = vec![NO_SOURCE; pixel_count];
         let mut eligible_frames = vec![0u32; pixel_count];
 
+        // One set of buffers per tile.
+        let mut spare: Option<Pyramid> = None;
+        let mut scratch: Vec<f32> = Vec::new();
+        let mut score_scratch = ScoreScratch::default();
+        let mut scores: Vec<f32> = Vec::new();
+
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let detail = detail_plane(samples, width, height, spp)
+            let pyramid = build_reusing(samples, width, height, spp, 1, spare.take(), &mut scratch)
                 .map_err(algorithm_error("weighted-average"))?;
-            let scores = score_plane(&detail, radius);
+            score_plane_into(
+                &pyramid.levels()[0],
+                radius,
+                &mut score_scratch,
+                &mut scores,
+            );
             let eligible = covered
                 .map(|covered| sharpness_eligible(covered, width, height, DETAIL_REACH + radius));
 
@@ -300,7 +322,7 @@ impl WeightedAverage {
                     continue;
                 }
                 eligible_frames[p] += 1;
-                let w = f64::from(scores[p]).powf(f64::from(weight_exponent));
+                let w = blend_weight(scores[p], f64::from(weight_exponent));
                 let base = p * spp_usize;
                 for c in 0..spp_usize {
                     let sample = f64::from(samples[base + c].widen());
@@ -316,6 +338,7 @@ impl WeightedAverage {
                     winner[p] = f as u16;
                 }
             }
+            spare = Some(pyramid);
             Ok(())
         })?;
 
@@ -370,6 +393,8 @@ inventory::submit! { StackRegistration::new(&WeightedAverage) }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::laplacian::score_plane;
+    use crate::fuse::sharpness::detail_plane;
     use crate::tile::plan::{DEFAULT_TILE_SIZE, TilePlan, margin_for_levels};
     use crate::tile::{Rect, TileError};
 
@@ -395,6 +420,24 @@ mod tests {
             rect: rect(w, h),
             samples_per_pixel: spp,
             samples,
+        }
+    }
+
+    #[test]
+    fn zero_score_weight_skips_pow() {
+        for exponent in [1.0f64, 4.0, 8.0] {
+            assert_eq!(blend_weight(0.0, exponent).to_bits(), 0.0f64.to_bits());
+        }
+        let mut score = 1.0e-6f32;
+        while score < 1.0e9 {
+            for exponent in [1.0f64, 1.5, 4.0, 8.0] {
+                assert_eq!(
+                    blend_weight(score, exponent).to_bits(),
+                    f64::from(score).powf(exponent).to_bits(),
+                    "score {score} exponent {exponent}"
+                );
+            }
+            score *= 1.37;
         }
     }
 

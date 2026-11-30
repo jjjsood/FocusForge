@@ -12,6 +12,7 @@
 
 - [Installing FocusForge](getting-started.md)
 - [Your first stack](guide/first-stack.md)
+  - [Opening and fusing in detail](guide/open-and-fuse.md)
 - [The window](guide/gui.md)
   - [The Images panel](guide/images-panel.md)
 - [Stacking settings](guide/stacking.md)
@@ -30,5 +31,7 @@
 
 # Appendix
 
+- [How much free RAM a stack needs](free-ram.md)
 - [Command-line reference](reference/cli.md)
 - [Batch runs from the command line](reference/batch-runs.md)
+- [Use FocusForge from Lightroom Classic and darktable](reference/host-integration.md)

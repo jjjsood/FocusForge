@@ -97,11 +97,18 @@ pub enum TimingCounter {
     CpuSubmissions,
     /// GPU buffers created by the CPU.
     BufferCreations,
+    /// GPU bind groups created by the CPU.
+    BindGroupCreations,
+    /// Nanoseconds the CPU spent creating GPU bind groups.
+    BindGroupCreateNs,
     /// Bytes copied from GPU buffers back to the host.
     ReadbackBytes,
     /// Registrations whose level-0 result left the bounded frame window the
     /// solve read.
     Level0WindowMisses,
+    /// Bytes of each hashed source file that were not in the page cache when
+    /// its hash began.
+    HashMissBytes,
     /// Diverged registrations that ran the feature detector for a seeded re-run.
     FeatureSeedAttempts,
     /// Feature-seeded re-runs whose outcome replaced the identity-start one.
@@ -127,6 +134,12 @@ pub enum TimingCounter {
     /// Nanoseconds the setup stage spent measuring per-source brightness and
     /// fixing the gains, before alignment reads any source.
     PrepareEqualizeNs,
+    /// Nanoseconds a project seal or append spent reading plane bands, converting
+    /// them to little-endian bytes and hashing them.
+    SealReadHashNs,
+    /// Nanoseconds a project seal or append spent compressing and writing plane
+    /// blobs into the container.
+    SealCompressWriteNs,
 }
 
 impl TimingCounter {
@@ -153,8 +166,11 @@ impl TimingCounter {
             Self::PipelineCreations => "pipeline_creations",
             Self::CpuSubmissions => "cpu_submissions",
             Self::BufferCreations => "buffer_creations",
+            Self::BindGroupCreations => "bind_group_creations",
+            Self::BindGroupCreateNs => "bind_group_create_ns",
             Self::ReadbackBytes => "readback_bytes",
             Self::Level0WindowMisses => "level0_window_misses",
+            Self::HashMissBytes => "hash_miss_bytes",
             Self::FeatureSeedAttempts => "feature_seed_attempts",
             Self::FeatureSeedsAccepted => "feature_seeds_accepted",
             Self::GpuTileReadNs => "gpu_tile_read_ns",
@@ -167,6 +183,8 @@ impl TimingCounter {
             Self::GpuTileWaitNs => "gpu_tile_wait_ns",
             Self::GpuTileOtherNs => "gpu_tile_other_ns",
             Self::PrepareEqualizeNs => "prepare_equalize_ns",
+            Self::SealReadHashNs => "seal_read_hash_ns",
+            Self::SealCompressWriteNs => "seal_compress_write_ns",
         }
     }
 }
@@ -199,8 +217,11 @@ pub struct TimingSnapshot {
     pub pipeline_creations: u64,
     pub cpu_submissions: u64,
     pub buffer_creations: u64,
+    pub bind_group_creations: u64,
+    pub bind_group_create_ns: u64,
     pub readback_bytes: u64,
     pub level0_window_misses: u64,
+    pub hash_miss_bytes: u64,
     pub feature_seed_attempts: u64,
     pub feature_seeds_accepted: u64,
     pub gpu_tile_read_ns: u64,
@@ -213,6 +234,8 @@ pub struct TimingSnapshot {
     pub gpu_tile_wait_ns: u64,
     pub gpu_tile_other_ns: u64,
     pub prepare_equalize_ns: u64,
+    pub seal_read_hash_ns: u64,
+    pub seal_compress_write_ns: u64,
     pub gpu_execution_available: bool,
     pub presentation_available: bool,
     pub saturated: bool,
@@ -274,8 +297,11 @@ struct TimingState {
     pipeline_creations: AtomicU64,
     cpu_submissions: AtomicU64,
     buffer_creations: AtomicU64,
+    bind_group_creations: AtomicU64,
+    bind_group_create_ns: AtomicU64,
     readback_bytes: AtomicU64,
     level0_window_misses: AtomicU64,
+    hash_miss_bytes: AtomicU64,
     feature_seed_attempts: AtomicU64,
     feature_seeds_accepted: AtomicU64,
     gpu_tile_read_ns: AtomicU64,
@@ -288,6 +314,8 @@ struct TimingState {
     gpu_tile_wait_ns: AtomicU64,
     gpu_tile_other_ns: AtomicU64,
     prepare_equalize_ns: AtomicU64,
+    seal_read_hash_ns: AtomicU64,
+    seal_compress_write_ns: AtomicU64,
     saturated: AtomicBool,
     summary_emitted: AtomicBool,
 }
@@ -318,8 +346,11 @@ impl TimingState {
             pipeline_creations: AtomicU64::new(0),
             cpu_submissions: AtomicU64::new(0),
             buffer_creations: AtomicU64::new(0),
+            bind_group_creations: AtomicU64::new(0),
+            bind_group_create_ns: AtomicU64::new(0),
             readback_bytes: AtomicU64::new(0),
             level0_window_misses: AtomicU64::new(0),
+            hash_miss_bytes: AtomicU64::new(0),
             feature_seed_attempts: AtomicU64::new(0),
             feature_seeds_accepted: AtomicU64::new(0),
             gpu_tile_read_ns: AtomicU64::new(0),
@@ -332,6 +363,8 @@ impl TimingState {
             gpu_tile_wait_ns: AtomicU64::new(0),
             gpu_tile_other_ns: AtomicU64::new(0),
             prepare_equalize_ns: AtomicU64::new(0),
+            seal_read_hash_ns: AtomicU64::new(0),
+            seal_compress_write_ns: AtomicU64::new(0),
             saturated: AtomicBool::new(false),
             summary_emitted: AtomicBool::new(false),
         }
@@ -374,8 +407,11 @@ impl TimingState {
             TimingCounter::PipelineCreations => &self.pipeline_creations,
             TimingCounter::CpuSubmissions => &self.cpu_submissions,
             TimingCounter::BufferCreations => &self.buffer_creations,
+            TimingCounter::BindGroupCreations => &self.bind_group_creations,
+            TimingCounter::BindGroupCreateNs => &self.bind_group_create_ns,
             TimingCounter::ReadbackBytes => &self.readback_bytes,
             TimingCounter::Level0WindowMisses => &self.level0_window_misses,
+            TimingCounter::HashMissBytes => &self.hash_miss_bytes,
             TimingCounter::FeatureSeedAttempts => &self.feature_seed_attempts,
             TimingCounter::FeatureSeedsAccepted => &self.feature_seeds_accepted,
             TimingCounter::GpuTileReadNs => &self.gpu_tile_read_ns,
@@ -388,6 +424,8 @@ impl TimingState {
             TimingCounter::GpuTileWaitNs => &self.gpu_tile_wait_ns,
             TimingCounter::GpuTileOtherNs => &self.gpu_tile_other_ns,
             TimingCounter::PrepareEqualizeNs => &self.prepare_equalize_ns,
+            TimingCounter::SealReadHashNs => &self.seal_read_hash_ns,
+            TimingCounter::SealCompressWriteNs => &self.seal_compress_write_ns,
         };
         saturating_add(slot, value, &self.saturated);
     }
@@ -431,8 +469,11 @@ impl TimingState {
             pipeline_creations: self.pipeline_creations.load(Ordering::Relaxed),
             cpu_submissions: self.cpu_submissions.load(Ordering::Relaxed),
             buffer_creations: self.buffer_creations.load(Ordering::Relaxed),
+            bind_group_creations: self.bind_group_creations.load(Ordering::Relaxed),
+            bind_group_create_ns: self.bind_group_create_ns.load(Ordering::Relaxed),
             readback_bytes: self.readback_bytes.load(Ordering::Relaxed),
             level0_window_misses: self.level0_window_misses.load(Ordering::Relaxed),
+            hash_miss_bytes: self.hash_miss_bytes.load(Ordering::Relaxed),
             feature_seed_attempts: self.feature_seed_attempts.load(Ordering::Relaxed),
             feature_seeds_accepted: self.feature_seeds_accepted.load(Ordering::Relaxed),
             gpu_tile_read_ns: self.gpu_tile_read_ns.load(Ordering::Relaxed),
@@ -445,6 +486,8 @@ impl TimingState {
             gpu_tile_wait_ns: self.gpu_tile_wait_ns.load(Ordering::Relaxed),
             gpu_tile_other_ns: self.gpu_tile_other_ns.load(Ordering::Relaxed),
             prepare_equalize_ns: self.prepare_equalize_ns.load(Ordering::Relaxed),
+            seal_read_hash_ns: self.seal_read_hash_ns.load(Ordering::Relaxed),
+            seal_compress_write_ns: self.seal_compress_write_ns.load(Ordering::Relaxed),
             gpu_execution_available: false,
             presentation_available: false,
             saturated: self.saturated.load(Ordering::Relaxed),
@@ -532,6 +575,38 @@ pub fn measurement_scope_with_fields(
             publication
         )
         .entered(),
+    ))
+}
+
+/// Correlation fields of one editor span: the stroke, its segment, the
+/// re-rendered region in pixels, the path segments the render hands the blend
+/// and the resident-tiles generation. Zero means the field does not apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditSpanFields {
+    pub stroke: u64,
+    pub segment: u64,
+    pub area: u64,
+    pub blended: u64,
+    pub generation: u64,
+}
+
+/// Opens one bounded measured boundary carrying [`EditSpanFields`].
+pub fn measurement_scope_with_edit(kind: &'static str, edit: EditSpanFields) -> MeasurementScope {
+    let Some(state) = timing() else {
+        return MeasurementScope(None);
+    };
+    if !state.admit_kind(kind) {
+        return MeasurementScope(None);
+    }
+    let EditSpanFields {
+        stroke,
+        segment,
+        area,
+        blended,
+        generation,
+    } = edit;
+    MeasurementScope(Some(
+        tracing::debug_span!("timing", kind, stroke, segment, area, blended, generation).entered(),
     ))
 }
 
@@ -645,15 +720,40 @@ pub(crate) fn equalize_scope() -> ElapsedGuard {
     elapsed_guard(timing(), TimingCounter::PrepareEqualizeNs)
 }
 
-/// Adds an actual count at a named processing boundary.
+/// Charges the time until the guard drops to [`TimingCounter::SealReadHashNs`].
+pub(crate) fn seal_read_hash_scope() -> ElapsedGuard {
+    elapsed_guard(timing(), TimingCounter::SealReadHashNs)
+}
+
+/// Charges the time until the guard drops to [`TimingCounter::SealCompressWriteNs`].
+pub(crate) fn seal_compress_write_scope() -> ElapsedGuard {
+    elapsed_guard(timing(), TimingCounter::SealCompressWriteNs)
+}
+
+/// Counts one [`TimingCounter::BindGroupCreations`] and charges the time until
+/// the guard drops to [`TimingCounter::BindGroupCreateNs`]. Admits no span and
+/// reads the clock only when trace accounting is active.
+pub fn bind_group_scope() -> ElapsedGuard {
+    bind_group_guard(timing())
+}
+
+fn bind_group_guard(state: Option<&'static TimingState>) -> ElapsedGuard {
+    if let Some(state) = state {
+        state.add(TimingCounter::BindGroupCreations, 1);
+    }
+    elapsed_guard(state, TimingCounter::BindGroupCreateNs)
+}
+
+/// Adds an actual count at a named processing boundary. Admits no span, so a
+/// call per row or tile costs one atomic add and the total appears in the
+/// `timing_summary` packet.
 pub fn record_timing(counter: TimingCounter, value: u64) {
-    let Some(state) = timing() else {
-        return;
-    };
-    state.add(counter, value);
-    if state.admit() {
-        let _record =
-            tracing::debug_span!("timing_count", counter = counter.name(), value).entered();
+    record_count(timing(), counter, value);
+}
+
+fn record_count(state: Option<&TimingState>, counter: TimingCounter, value: u64) {
+    if let Some(state) = state {
+        state.add(counter, value);
     }
 }
 
@@ -730,8 +830,11 @@ pub fn emit_timing_summary() {
         pipeline_creations = snapshot.pipeline_creations,
         cpu_submissions = snapshot.cpu_submissions,
         buffer_creations = snapshot.buffer_creations,
+        bind_group_creations = snapshot.bind_group_creations,
+        bind_group_create_ns = snapshot.bind_group_create_ns,
         readback_bytes = snapshot.readback_bytes,
         level0_window_misses = snapshot.level0_window_misses,
+        hash_miss_bytes = snapshot.hash_miss_bytes,
         feature_seed_attempts = snapshot.feature_seed_attempts,
         feature_seeds_accepted = snapshot.feature_seeds_accepted,
         gpu_tile_read_ns = snapshot.gpu_tile_read_ns,
@@ -744,6 +847,8 @@ pub fn emit_timing_summary() {
         gpu_tile_wait_ns = snapshot.gpu_tile_wait_ns,
         gpu_tile_other_ns = snapshot.gpu_tile_other_ns,
         prepare_equalize_ns = snapshot.prepare_equalize_ns,
+        seal_read_hash_ns = snapshot.seal_read_hash_ns,
+        seal_compress_write_ns = snapshot.seal_compress_write_ns,
         gpu_execution_available = snapshot.gpu_execution_available,
         presentation_available = snapshot.presentation_available,
         saturated = snapshot.saturated,
@@ -950,9 +1055,52 @@ impl Default for StageTimer {
 #[cfg(test)]
 mod accounting_tests {
     use super::{
-        GUI_RECORD_BUDGET, RECORD_BUDGET, TimingCounter, TimingState, clock_enter, clock_leave,
-        elapsed_guard,
+        GUI_RECORD_BUDGET, RECORD_BUDGET, TimingCounter, TimingState, bind_group_guard,
+        clock_enter, clock_leave, elapsed_guard, record_count,
     };
+
+    const COUNT_CALLERS: [TimingCounter; 5] = [
+        TimingCounter::CopyBytes,
+        TimingCounter::CacheHits,
+        TimingCounter::WarpBytes,
+        TimingCounter::BufferCreations,
+        TimingCounter::UploadBytes,
+    ];
+
+    #[test]
+    fn a_recorded_count_admits_no_span() {
+        let state = TimingState::new(2, 2);
+
+        record_count(None, TimingCounter::CopyBytes, 7);
+        for counter in COUNT_CALLERS {
+            for _ in 0..5 {
+                record_count(Some(&state), counter, 3);
+            }
+        }
+
+        let snapshot = state.snapshot();
+        assert_eq!((snapshot.admitted, snapshot.exhausted), (0, 0));
+        assert_eq!(snapshot.copy_bytes, 15, "{snapshot:?}");
+        assert_eq!(snapshot.cache_hits, 15, "{snapshot:?}");
+        assert_eq!(snapshot.warp_bytes, 15, "{snapshot:?}");
+        assert_eq!(snapshot.buffer_creations, 15, "{snapshot:?}");
+        assert_eq!(snapshot.upload_bytes, 15, "{snapshot:?}");
+        assert!(!snapshot.saturated);
+    }
+
+    #[test]
+    fn a_recorded_count_saturates_without_admitting_a_span() {
+        let state = TimingState::new(2, 2);
+
+        for _ in 0..5 {
+            record_count(Some(&state), TimingCounter::CopyBytes, u64::MAX);
+        }
+
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.copy_bytes, u64::MAX);
+        assert!(snapshot.saturated);
+        assert_eq!((snapshot.admitted, snapshot.exhausted), (0, 0));
+    }
 
     #[test]
     fn recording_budget_admits_observed_capture_demand() {
@@ -1150,6 +1298,62 @@ mod accounting_tests {
         assert_eq!(state.snapshot().level0_window_misses, 2);
         assert_eq!(snapshot.buffer_creations, 5);
         assert!(snapshot.saturated);
+    }
+
+    #[test]
+    fn bind_group_counters_carry_their_names_and_accumulate_and_saturate() {
+        let state = TimingState::new(2, 2);
+
+        assert_eq!(
+            TimingCounter::BindGroupCreations.name(),
+            "bind_group_creations"
+        );
+        assert_eq!(
+            TimingCounter::BindGroupCreateNs.name(),
+            "bind_group_create_ns"
+        );
+        state.add(TimingCounter::BindGroupCreations, 2);
+        state.add(TimingCounter::BindGroupCreations, 3);
+        state.add(TimingCounter::BindGroupCreateNs, 9);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.bind_group_creations, 5);
+        assert_eq!(snapshot.bind_group_create_ns, 9);
+        assert!(!snapshot.saturated);
+
+        state.add(TimingCounter::BindGroupCreateNs, u64::MAX);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.bind_group_create_ns, u64::MAX);
+        assert_eq!(snapshot.bind_group_creations, 5);
+        assert!(snapshot.saturated);
+    }
+
+    #[test]
+    fn a_bind_group_scope_counts_one_creation_and_its_time_without_admitting_a_span() {
+        let state: &'static TimingState = Box::leak(Box::new(TimingState::new(4, 4)));
+        let nap = std::time::Duration::from_millis(5);
+
+        let started = std::time::Instant::now();
+        let guard = bind_group_guard(Some(state));
+        std::thread::sleep(nap);
+        drop(guard);
+        let measured = started.elapsed().as_nanos() as u64;
+        drop(bind_group_guard(Some(state)));
+        drop(bind_group_guard(None));
+
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.bind_group_creations, 2, "{snapshot:?}");
+        assert!(
+            snapshot.bind_group_create_ns >= nap.as_nanos() as u64,
+            "{snapshot:?}"
+        );
+        assert!(
+            snapshot.bind_group_create_ns <= measured * 2,
+            "{snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.admitted, 0,
+            "a bind group must not take a span slot"
+        );
     }
 
     #[test]

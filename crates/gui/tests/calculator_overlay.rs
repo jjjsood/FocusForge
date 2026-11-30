@@ -59,6 +59,7 @@ impl Rig {
     fn pump(&self) {
         focusforge_gui::bridge::push_projects(&self.app, &self.controller);
         focusforge_gui::bridge::push_overlays(&self.app, &self.controller);
+        common::republish_after_layout(&self.app, &self.controller);
         slint::platform::update_timers_and_animations();
     }
 
@@ -377,12 +378,13 @@ fn calculator_fields_follow_the_plan_params() {
         }
     }
 
-    // The window receives the same slots, the unused one hidden.
+    // The open window receives the same slots, the unused one hidden.
     let rig = rig_with(AppController::new());
-    rig.controller
-        .lock()
-        .unwrap()
-        .calculator_set_optics("Objective (NA)");
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.toggle_calculator();
+        controller.calculator_set_optics("Objective (NA)");
+    }
     rig.pump();
     let fields: Vec<_> = {
         use slint::Model;
@@ -437,9 +439,13 @@ fn calculator_violation_keeps_the_last_plan() {
     calculator.edit(3, "0,2,5");
     assert_eq!(line(&calculator, 3), "Not a number");
 
-    // The window shows the line on its field.
+    // The open window shows the line on its field.
     let rig = rig_with(AppController::new());
-    rig.controller.lock().unwrap().calculator_edit(3, "0.95");
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.toggle_calculator();
+        controller.calculator_edit(3, "0.95");
+    }
     rig.pump();
     use slint::Model;
     let field = rig.app.get_calculator_fields().row_data(3).unwrap();
@@ -541,6 +547,7 @@ fn escape_closes_after_a_tab_click() {
     // Focus inside an entry box: the overlay's own scope hears Escape.
     let rig = two_stack_rig("calculator_escape_entry");
     rig.click(&rig.button("Step calculator"));
+    common::settle_slide();
     rig.click(&first_entry_box(&rig));
     rig.escape();
     assert!(!rig.open(), "Escape in an entry box closes the calculator");
@@ -548,6 +555,7 @@ fn escape_closes_after_a_tab_click() {
     // The calculator closed with focus left in the hidden box.
     let rig = two_stack_rig("calculator_escape_entry_analytics");
     rig.click(&rig.button("Step calculator"));
+    common::settle_slide();
     rig.click(&first_entry_box(&rig));
     rig.click(&rig.button("Analytics"));
     assert!(rig.controller.lock().unwrap().analytics_open());
@@ -895,5 +903,147 @@ fn calculator_scale_is_clamped_and_nothing_overlaps() {
                 }
             }
         }
+    }
+}
+
+/// The calculator's four models, compared by identity.
+fn calculator_models(app: &AppWindow) -> impl PartialEq {
+    (
+        app.get_calculator_optics_labels(),
+        app.get_calculator_fields(),
+        app.get_calculator_entered(),
+        app.get_calculator_calculated(),
+    )
+}
+
+/// The calculator's four models' rows.
+fn calculator_rows(
+    app: &AppWindow,
+) -> (
+    Vec<slint::SharedString>,
+    Vec<focusforge_gui::CalculatorFieldView>,
+    Vec<focusforge_gui::SummaryCell>,
+    Vec<focusforge_gui::SummaryCell>,
+) {
+    use slint::Model;
+    (
+        app.get_calculator_optics_labels().iter().collect(),
+        app.get_calculator_fields().iter().collect(),
+        app.get_calculator_entered().iter().collect(),
+        app.get_calculator_calculated().iter().collect(),
+    )
+}
+
+/// Rows of `b` that `a` lacks or holds differently.
+fn differing<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+/// The calculator belongs to the window, not to a tab: open, it shows what a
+/// fresh window shows across a tab switch, "+" and a close; closed across a
+/// switch and an edit, it opens current.
+#[test]
+fn panel_models_follow_tab_switch_and_empty_state() {
+    let rig = two_stack_rig("calculator_panel_models_tab_switch");
+    let fresh = |rig: &Rig| {
+        let fresh = AppWindow::new().unwrap();
+        focusforge_gui::bridge::push_calculator(&fresh, &rig.controller.lock().unwrap());
+        calculator_rows(&fresh)
+    };
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.toggle_calculator();
+        controller.calculator_edit(0, "5");
+    }
+    rig.pump();
+    type Step = (&'static str, fn(&mut AppController));
+    let steps: [Step; 4] = [
+        ("the first tab", |c| c.select_project(0)),
+        ("+", |c| c.select_plus()),
+        ("the second tab", |c| c.select_project(1)),
+        ("the second tab closed", |c| c.close_project(1)),
+    ];
+    for (step, act) in steps {
+        act(&mut rig.controller.lock().unwrap());
+        rig.pump();
+        assert!(rig.app.get_calculator_open(), "{step}: still open");
+        assert_eq!(calculator_rows(&rig.app), fresh(&rig), "{step}: current");
+    }
+
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.toggle_calculator();
+        controller.select_plus();
+        controller.calculator_edit(0, "7");
+    }
+    rig.pump();
+    assert!(!rig.app.get_calculator_open(), "closed");
+    rig.controller.lock().unwrap().toggle_calculator();
+    rig.pump();
+    assert_eq!(
+        calculator_rows(&rig.app),
+        fresh(&rig),
+        "reopened over +, it shows the edit made while closed"
+    );
+}
+
+/// Closed, the overlay, analytics and calculator events replace none of the
+/// calculator's models; reopened, it shows what a fresh push shows; open, an
+/// edit notifies only the rows it changes.
+#[test]
+fn closed_calculator_pushes_no_models() {
+    // Timing accounting is process-global, so this runs alone in a child.
+    if common::ran_in_child("closed_calculator_pushes_no_models") {
+        return;
+    }
+    focusforge_core::timing::enable_trace_accounting();
+    let notified = || {
+        focusforge_core::timing::timing_snapshot()
+            .expect("trace accounting is enabled")
+            .row_updates
+    };
+    for objective in [false, true] {
+        let at = if objective { "objective" } else { "lens" };
+        let rig = calculator_rig((1440, 900), objective, &[(0, "5")]);
+        rig.controller.lock().unwrap().toggle_calculator();
+        rig.pump();
+        assert!(!rig.app.get_calculator_open(), "{at}: closed");
+        let kept = calculator_models(&rig.app);
+        focusforge_gui::bridge::push_overlays(&rig.app, &rig.controller);
+        focusforge_gui::bridge::push_calculator(&rig.app, &rig.controller.lock().unwrap());
+        assert!(
+            calculator_models(&rig.app) == kept,
+            "{at}: a closed calculator's models are kept"
+        );
+
+        rig.controller.lock().unwrap().toggle_calculator();
+        rig.pump();
+        let fresh = calculator_rig((1440, 900), objective, &[(0, "5")]);
+        assert_eq!(
+            calculator_rows(&rig.app),
+            calculator_rows(&fresh.app),
+            "{at}: reopened, it shows a fresh push"
+        );
+
+        let opened = calculator_models(&rig.app);
+        let before = calculator_rows(&rig.app);
+        let start = notified();
+        rig.controller.lock().unwrap().calculator_edit(0, "6");
+        focusforge_gui::bridge::push_calculator(&rig.app, &rig.controller.lock().unwrap());
+        let updates = notified() - start;
+        let after = calculator_rows(&rig.app);
+        assert!(
+            calculator_models(&rig.app) == opened,
+            "{at}: an edit keeps the models"
+        );
+        let changed = differing(&before.0, &after.0)
+            + differing(&before.1, &after.1)
+            + differing(&before.2, &after.2)
+            + differing(&before.3, &after.3);
+        assert!(changed > 0, "{at}: the edit changes a row");
+        assert_eq!(
+            updates, changed as u64,
+            "{at}: an edit notifies only the rows it changes"
+        );
     }
 }

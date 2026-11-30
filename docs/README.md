@@ -37,17 +37,18 @@ projects, and the settings window.
 what each one means and what to do about it, and a
 [glossary](glossary.md) of the terms the manual uses.
 
-**[Appendix](reference/cli.md)** holds the reference material: every command
-and option of `focusforge-cli` for scripting the same steps from a terminal,
-and batch runs from the command line.
+**[Appendix](free-ram.md)** holds the reference material: how much free RAM
+a stack needs, every command and option of `focusforge-cli` for scripting the
+same steps from a terminal, and batch runs from the command line.
 
 ## The quickest way in
 
 1. [Install FocusForge](getting-started.md).
 2. Shoot a stack — the [pre-shoot checklist](stacking/shooting-practice.md)
    lists what to check before you press the shutter.
-3. Follow [Your first stack](guide/first-stack.md): open the folder, click
-   **Fuse stack**, keep the result and export it.
+3. Follow [Your first stack](guide/first-stack.md), the quickstart: open the
+   folder, click **Fuse stack**, keep the result, save and export it. It fits
+   on one page; the rest of the manual is there when you want the details.
 
 > **Tip:** The screenshots in this manual all show the same eight-frame stack
 > of a praying mantis: 512 × 512 pixel crops from a 61-frame series, kept in

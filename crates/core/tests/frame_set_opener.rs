@@ -297,7 +297,7 @@ fn raw_partition_floors_the_cache_at_the_largest_reservation() {
 
 #[test]
 fn raw_capped_budget_reads_the_camera_frame_through_the_cache() {
-    let frame = common::fixtures_dir().join("blackmagic-micro-dng/frame.dng");
+    let frame = common::fixtures_dir().join("panasonic-lx7-rw2/frame.rw2");
     let paths = std::slice::from_ref(&frame);
     let stack = RawStack::open_files(paths).expect("camera frame opens");
     let metadata = stack.metadata(0).expect("frame 0 metadata");
@@ -312,12 +312,14 @@ fn raw_capped_budget_reads_the_camera_frame_through_the_cache() {
     let mut tile = vec![0u16; 64 * 64 * 3];
 
     let opened = open_frame_set(paths, HostBudget::explicit(2 * r)).expect("2R budget opens");
-    // The checked-in frame is lossless-JPEG compressed, which the decoder
-    // rejects; reaching that error means the cache bound let the decode start.
-    match opened.reader.read_tile_into(0, rect, &mut tile) {
-        Err(AlgorithmError::Frame(FrameError::Raw(RawError::Decode { .. }))) => {}
-        other => panic!("the cache holds one frame at 2R and decode starts, got {other:?}"),
-    }
+    opened
+        .reader
+        .read_tile_into(0, rect, &mut tile)
+        .expect("the cache holds one frame at 2R and the frame decodes");
+    assert!(
+        tile.iter().any(|&sample| sample != 0),
+        "the tile holds picture data"
+    );
 
     let quarter = RawStack::open_files_with_budget(paths, 2 * r / 4).expect("metadata opens");
     match quarter.read_tile_into(0, rect, &mut tile) {

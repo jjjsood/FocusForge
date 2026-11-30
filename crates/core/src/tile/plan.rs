@@ -145,6 +145,17 @@ impl TileSupport {
         }
     }
 
+    /// The candidate sizes for a derived tile: `default_tile_size() + k * stride`
+    /// from the default up to `cap` and the first such size that covers
+    /// `extent`. The stride is the decimation step `2^levels`, at least 64 px,
+    /// so every candidate sits on the decimation grid.
+    pub(crate) fn grid_sizes(self, extent: u32, cap: u32) -> impl Iterator<Item = u32> {
+        let default = self.default_tile_size();
+        let step = (1u32 << clamp_levels(self.decimation_levels)).max(64);
+        let covering = default.saturating_add(extent.saturating_sub(default).div_ceil(step) * step);
+        (default..=covering.min(cap)).step_by(step as usize)
+    }
+
     /// The tile size used when a caller states none:
     /// `max(DEFAULT_TILE_SIZE, 4 * margin + 64)`.
     pub const fn default_tile_size(self) -> u32 {

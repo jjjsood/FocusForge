@@ -210,7 +210,50 @@ impl TileSchedulerOptions {
         self.tile_size = support.default_tile_size();
     }
 
-    fn support(&self) -> TileSupport {
+    /// The tile size used when none is stated: the largest candidate of
+    /// `TileSupport::grid_sizes` up to `cap` that keeps at least the default's
+    /// workers (`min(in-flight limit, planned tiles)`), plans at least twice as
+    /// many tiles as its in-flight limit, keeps `tile_bytes(s)` times that limit
+    /// within the budget (its floor of one is no escape) and passes
+    /// `fits_device(s)`; else the method's default.
+    pub fn derived_tile_size(
+        &self,
+        frame: (u32, u32),
+        threads: usize,
+        cap: u32,
+        tile_bytes: impl Fn(u32) -> u64,
+        fits_device: impl Fn(u32) -> bool,
+    ) -> u32 {
+        let support = self.support();
+        let default = support.default_tile_size();
+        let budget = self.budget.bytes();
+        // (in-flight limit, planned tiles, accounted bytes) at `size`.
+        let shape = |size: u32| {
+            let tiles = TilePlan::new(frame.0, frame.1, size, support).ok()?.len();
+            let bytes = tile_bytes(size);
+            Some((in_flight_for_budget(bytes, budget, threads).0, tiles, bytes))
+        };
+        let Some((flight, tiles, _)) = shape(default) else {
+            return default;
+        };
+        let baseline = flight.min(tiles);
+        support
+            .grid_sizes(frame.0.max(frame.1), cap)
+            .skip(1)
+            .filter(|&size| {
+                let Some((flight, tiles, bytes)) = shape(size) else {
+                    return false;
+                };
+                flight.min(tiles) >= baseline
+                    && tiles as u64 >= 2 * flight as u64
+                    && bytes.saturating_mul(flight as u64) <= budget
+                    && fits_device(size)
+            })
+            .last()
+            .unwrap_or(default)
+    }
+
+    pub(crate) fn support(&self) -> TileSupport {
         TileSupport {
             reach_px: self.reach_px,
             decimation_levels: self.levels,
@@ -651,6 +694,11 @@ impl<'a> TileScheduler<'a> {
                     // `pool_threads`. Acquiring first keeps admission itself
                     // the bound: at most one further unit per outstanding
                     // permit completes after a stop is requested.
+                    //
+                    // Nothing below re-enters a rayon pool while the permit
+                    // is held: a worker that waited on a fan-out would run
+                    // another tile's job, parked in `acquire` for this
+                    // permit.
                     let _permit = gate.acquire(control);
 
                     // The control check is the first statement after
@@ -832,6 +880,82 @@ mod tests {
             (53, Budget),
             "reference scale"
         );
+    }
+
+    #[test]
+    fn derived_tile_size_respects_both_budgets() {
+        const WORKING: u64 = 70;
+        const GIB: u64 = 1 << 30;
+        let support = TileSupport {
+            reach_px: 160,
+            decimation_levels: 5,
+        };
+        let (default, step) = (support.default_tile_size(), 64);
+        assert_eq!(default, 704);
+        let tile_bytes = |frame: (u32, u32)| {
+            move |size: u32| {
+                let (w, h) = (size.min(frame.0), size.min(frame.1));
+                bytes_per_tile(w, h, 3, 2, WORKING)
+            }
+        };
+        let mut options = TileSchedulerOptions::explicit_budget(".scratch", 0);
+        options.apply_support(support);
+        options.working_bytes_per_pixel = WORKING;
+
+        for threads in [2usize, 32] {
+            for budget in [1_000_000, 64 << 20, 2 * GIB, 20 * GIB] {
+                for frame in [(512, 512), (1500, 1600), (8094, 5405)] {
+                    for cap in [u32::MAX, 1182] {
+                        for device_limit in [u32::MAX, 900] {
+                            options.budget = HostBudget::explicit(budget);
+                            let bytes = tile_bytes(frame);
+                            let derived =
+                                options.derived_tile_size(frame, threads, cap, bytes, |size| {
+                                    size <= device_limit
+                                });
+                            let case = format!(
+                                "{threads} threads, {budget} B, {frame:?}, cap {cap}, \
+                                 device {device_limit}: {derived}"
+                            );
+                            let upper = cap.min(frame.0.max(frame.1).next_multiple_of(step));
+                            let shape = |size: u32| {
+                                let tiles = TilePlan::new(frame.0, frame.1, size, support)
+                                    .unwrap()
+                                    .len();
+                                let flight = in_flight_for_budget(bytes(size), budget, threads).0;
+                                (tiles, flight)
+                            };
+                            let (base_tiles, base_flight) = shape(default);
+                            let qualifies = |size: u32| {
+                                let (tiles, flight) = shape(size);
+                                flight.min(tiles) >= base_flight.min(base_tiles)
+                                    && tiles >= 2 * flight
+                                    && bytes(size) * flight as u64 <= budget
+                                    && size <= device_limit
+                            };
+                            assert!(derived >= default, "{case}");
+                            assert!(derived <= cap.max(default), "{case}");
+                            assert_eq!((derived - default) % step, 0, "{case}");
+                            assert!(derived == default || derived <= upper, "{case}");
+                            assert!(derived == default || qualifies(derived), "{case}");
+                            for larger in (derived + step..=upper).step_by(step as usize) {
+                                assert!(!qualifies(larger), "{larger} qualifies: {case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut derive = |threads, budget, frame, cap| {
+            options.budget = HostBudget::explicit(budget);
+            options.derived_tile_size(frame, threads, cap, tile_bytes(frame), |_| true)
+        };
+        let large = (8094, 5405);
+        assert_eq!(derive(32, 20 * GIB, large, 1182), 1152);
+        assert_eq!(derive(32, 20 * GIB, large, u32::MAX), 1152, "not 1536");
+        assert_eq!(derive(32, 1, large, u32::MAX), 704, "below one tile");
+        assert_eq!(derive(32, 20 * GIB, (512, 512), u32::MAX), 704, "one tile");
     }
 
     #[test]

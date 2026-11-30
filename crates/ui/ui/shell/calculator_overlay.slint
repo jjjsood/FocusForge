@@ -6,6 +6,7 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFAppear } from "../components/ff_appear.slint";
 import { FFOverlayFrame } from "../components/ff_overlay_frame.slint";
 import { FFSegmented } from "../components/ff_segmented.slint";
 import { FFField } from "../components/ff_field.slint";
@@ -70,7 +71,7 @@ component FieldSlot inherits Rectangle {
     }
 }
 
-export component FFCalculatorOverlay inherits Rectangle {
+export component FFCalculatorOverlay inherits FFAppear {
     in property <bool> open: false;
     in property <bool> objective: false;
     in property <[string]> optics-labels: [];
@@ -123,7 +124,9 @@ export component FFCalculatorOverlay inherits Rectangle {
         root.drawing-y + root.drawing-scale * end + (corner - end)
     }
 
-    visible: root.open;
+    shown: root.open;
+    fade-out: true;
+    slide: true;
 
     TouchArea {
         scroll-event(event) => { accept }

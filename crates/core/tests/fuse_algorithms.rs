@@ -845,6 +845,71 @@ fn laplacian_default_tile_geometry_is_tile_invariant() {
     assert_eq!(tiled.composite, single.composite, "composites differ");
 }
 
+/// The size a run derives over a 1500x1600 frame, with two threads and a
+/// generous budget so it exceeds the default on a many-core host too, fuses
+/// to the bytes of the 704 px run for every method, with identity transforms
+/// and with shifted ones through a warping reader.
+#[test]
+fn derived_tile_size_is_byte_identical_to_704() {
+    let frames = synthetic_frames(1500, 1600, 4);
+    let frame = (1500, 1600);
+    let shifted: Vec<Transform> = (0..4)
+        .map(|f| match f {
+            1 => Transform::translation(-12.5, 3.25),
+            3 => Transform::translation(7.0, -9.5),
+            _ => Transform::identity(),
+        })
+        .collect();
+    let warping = WarpingReader::new(&frames, frame, 3, shifted);
+
+    for algo_id in ["laplacian", "weighted-average", "depth-map"] {
+        let algo = registry::find_stack(algo_id).expect("method is registered");
+        let resolved = params::resolve(algo.params(), &no_explicit(), &frames.ctx)
+            .expect("resolve must succeed");
+        let support = algo.tile_support(&params::resolved_values(&resolved));
+        let mut options = TileSchedulerOptions::explicit_budget(".scratch", 20 << 30);
+        options.apply_support(support);
+        let default = support.default_tile_size();
+        let derived = options.derived_tile_size(
+            frame,
+            2,
+            u32::MAX,
+            |size| {
+                let mut at = options.clone();
+                at.tile_size = size;
+                at.tile_bytes(&frames, frame, 3)
+            },
+            |_| true,
+        );
+        let plan = TilePlan::new(1500, 1600, derived, support).expect("derived size plans");
+        assert!(derived > default, "{algo_id}: derived {derived} px");
+        assert!(plan.len() >= 4, "{algo_id}: the frame plans several tiles");
+
+        for (label, reader) in [
+            ("identity", &frames as &dyn TileReader),
+            ("shifted", &warping as &dyn TileReader),
+        ] {
+            let run = |tile_size: u32| {
+                run_fusion_over(
+                    frames.ctx,
+                    reader,
+                    algo_id,
+                    &format!("{algo_id}-{label}-{tile_size}"),
+                    tile_size,
+                    &no_explicit(),
+                    None,
+                )
+            };
+            let (base, larger) = (run(default), run(derived));
+            assert_eq!(base.zmap, larger.zmap, "{algo_id} {label}: Z-Maps differ");
+            assert_eq!(
+                base.composite, larger.composite,
+                "{algo_id} {label}: composites differ"
+            );
+        }
+    }
+}
+
 /// An on-demand context over a warping reader fuses a non-square rect at an
 /// odd origin, which reaches the uncovered band, to the same bytes as a
 /// resident context over the same tiles and masks.

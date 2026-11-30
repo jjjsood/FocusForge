@@ -13,12 +13,69 @@
 //! scheduler's destination read rect, and pull its own pixels. `crates/gpu`
 //! owns the shape's only implementor.
 
+use std::any::Any;
+use std::sync::{Arc, OnceLock};
+
 use rayon::prelude::*;
 
 use crate::algorithm::{AlgorithmError, TileOutput, TileReader};
 use crate::align::warp::WarpedTile;
 use crate::align::{AlignError, ECC_BACKEND_MIN_REGION_PX, Transform};
-use crate::tile::{Rect, SampleFormat, Tile};
+use crate::sharp_areas::SHARPNESS_BACKEND_MIN_PIXEL_FRAMES;
+use crate::tile::{Rect, SampleFormat, Tile, TilePlan};
+
+thread_local! {
+    /// How many [`catch_device_call_panic`] scopes this thread is inside.
+    static DEVICE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The report the panic hook held back for the innermost such scope.
+    static HELD_REPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A panic that unwound out of a device call. Dropping it discards the panic
+/// hook's held report; [`DeviceCallPanic::resume`] reports and re-raises it.
+pub struct DeviceCallPanic {
+    payload: Box<dyn std::any::Any + Send>,
+    report: Option<Box<dyn FnOnce()>>,
+}
+
+impl DeviceCallPanic {
+    /// Prints and records the panic as the hook would have, then re-raises it
+    /// with its own payload.
+    pub fn resume(self) -> ! {
+        if let Some(report) = self.report {
+            report();
+        }
+        std::panic::resume_unwind(self.payload)
+    }
+}
+
+/// Runs `run`, a call into a graphics device, and returns a panic that
+/// unwinds out of it instead of propagating it. A device that was lost
+/// panics inside such a call, and only the caller can confirm the loss, after
+/// the unwind: it drops the [`DeviceCallPanic`] on a confirmed loss and calls
+/// [`DeviceCallPanic::resume`] otherwise. While `run` executes, the panic
+/// hook holds its report back through [`defer_panic_report`].
+pub fn catch_device_call_panic<R>(run: impl FnOnce() -> R) -> Result<R, DeviceCallPanic> {
+    DEVICE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    DEVICE_CALLS.with(|calls| calls.set(calls.get() - 1));
+    let report = HELD_REPORT.with(|held| held.borrow_mut().take());
+    caught.map_err(|payload| DeviceCallPanic { payload, report })
+}
+
+/// Whether this thread is inside a [`catch_device_call_panic`] scope. The
+/// panic hook asks before it prints or records a panic.
+pub fn in_device_call() -> bool {
+    DEVICE_CALLS.with(|calls| calls.get() > 0)
+}
+
+/// Keeps `report`, which prints and records the panic being raised, for the
+/// scope's caller to run or drop. The hook calls this before the thread
+/// unwinds, with its locks still held, so it touches no device.
+pub fn defer_panic_report(report: Box<dyn FnOnce()>) {
+    HELD_REPORT.with(|held| *held.borrow_mut() = Some(report));
+}
 
 /// The adapter facts a [`TileBackend`] implementation was built on: plain
 /// `String`s, so no `wgpu` type crosses into `crates/core`. `crates/gpu`
@@ -55,6 +112,12 @@ pub trait TileBackend: Send + Sync {
     /// `false`, for a backend with no notion of device loss.
     fn device_lost(&self) -> bool {
         false
+    }
+
+    /// The reason this backend's device gave when it was lost, as text for a
+    /// report; `None` when it gave none or the backend has no notion of one.
+    fn device_lost_reason(&self) -> Option<String> {
+        None
     }
 
     /// The largest side, in pixels, of a square read rect this backend accepts
@@ -181,11 +244,16 @@ pub trait TileBackend: Send + Sync {
 /// Length of the moment vector an [`EccMomentSession`] returns.
 pub const ECC_MOMENTS: usize = 18;
 
+/// A prepared template's slot for a backend's device copy of it.
+pub type EccRetain = OnceLock<Arc<dyn Any + Send + Sync>>;
+
 /// One ECC level's prepared reference and moving plane, as a backend sees
 /// them when it opens a session.
 pub struct EccSessionRequest<'a> {
-    /// Unique per prepared template for the life of the process.
-    pub template_id: u64,
+    /// The slot a backend may fill with its device copy of the template. It
+    /// belongs to the prepared template, so the copy lives exactly as long as
+    /// the template does.
+    pub retain: &'a EccRetain,
     /// The template region, in full-frame coordinates.
     pub region: Rect,
     /// Jacobian columns: 2 for translation, 4 for similarity.
@@ -232,6 +300,72 @@ pub trait AlignBackend: Send + Sync {
         &self,
         request: &EccSessionRequest<'_>,
     ) -> Result<Option<Box<dyn EccMomentSession>>, AlgorithmError>;
+}
+
+/// An optional accelerator for the stack sharpness passes (the maps and the
+/// sharp-area count). Object-safe and `Send + Sync` for the same reason as
+/// [`TileBackend`].
+pub trait SharpnessBackend: Send + Sync {
+    /// The fewest pixel-frames (`frames × width × height`) of a run at which
+    /// the backend is offered its tiles; a smaller run never calls it.
+    fn min_pixel_frames(&self) -> u64 {
+        SHARPNESS_BACKEND_MIN_PIXEL_FRAMES
+    }
+
+    /// `true` once the backend's device has been lost; the run then finishes
+    /// on the CPU and the backend is not called again.
+    fn device_lost(&self) -> bool {
+        false
+    }
+
+    /// The focus score of `frame` over `read`, one value per pixel of `read`
+    /// (channels summed), or `Ok(None)` to decline the tile, which then runs
+    /// on the CPU. An error after which [`Self::device_lost`] is `true` also
+    /// leaves the tile to the CPU; any other error fails the run.
+    fn score_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: usize,
+        read: Rect,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Vec<f32>>, AlgorithmError>;
+
+    /// Opens a session that holds the per-pixel peak of the focus score over
+    /// the frames folded into each tile of `plan`, or `Ok(None)` to decline,
+    /// in which case the scale runs on the CPU. A session is declined as a
+    /// whole, never per frame. An error is handled as for
+    /// [`Self::score_tile`].
+    fn open_scale(
+        &self,
+        plan: &TilePlan,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Box<dyn ScalePeaks + '_>>, AlgorithmError> {
+        let _ = (plan, samples_per_pixel);
+        Ok(None)
+    }
+}
+
+/// The per-pixel peaks of the focus score of one stack, held by a backend for
+/// every tile of the plan its session was opened with. The peaks stay where
+/// the backend keeps them until the scale is decided.
+pub trait ScalePeaks: Send + Sync {
+    /// Folds the focus score of `frame` over the read rect of tile `tile`
+    /// into that tile's peaks (a per-pixel maximum). Called concurrently
+    /// from the frame workers.
+    fn fold(
+        &self,
+        tile: usize,
+        reader: &dyn TileReader,
+        frame: usize,
+    ) -> Result<(), AlgorithmError>;
+
+    /// The count of every tile's interior peaks in each bin of
+    /// [`crate::sharpness_map::BINS`], as [`crate::sharpness_map::bin_peaks`]
+    /// counts them.
+    fn histogram(&mut self) -> Result<Vec<u64>, AlgorithmError>;
+
+    /// The interior peaks of tile `tile`, row-major.
+    fn interior_peaks(&self, tile: usize) -> Result<Vec<f32>, AlgorithmError>;
 }
 
 /// The rayon CPU twin of the self-check kernel every [`TileBackend`]
@@ -413,7 +547,7 @@ mod tests {
         assert_send::<Box<dyn EccMomentSession>>();
         let backend: Box<dyn AlignBackend> = Box::new(DecliningAlign);
         let request = EccSessionRequest {
-            template_id: 0,
+            retain: &EccRetain::new(),
             region: Rect {
                 x: 1,
                 y: 1,

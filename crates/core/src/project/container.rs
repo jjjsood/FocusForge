@@ -91,6 +91,8 @@ pub struct Index {
     end: u64,
     /// Bytes the footer takes, tail included.
     footer_len: u64,
+    /// The blake3 of the footer's JSON, as its trailer stores it.
+    hash: [u8; 32],
 }
 
 impl Index {
@@ -99,7 +101,20 @@ impl Index {
             entries: BTreeMap::new(),
             end: HEADER_LEN,
             footer_len: 0,
+            hash: [0; 32],
         }
+    }
+
+    /// Whether `file` still ends with this state's footer: its length is
+    /// [`Self::end`] and the trailer there carries this state's hash.
+    pub(super) fn is_committed_state_of(&self, mut file: &File) -> bool {
+        if self.footer_len == 0 || file.metadata().map(|m| m.len()).ok() != Some(self.end) {
+            return false;
+        }
+        let mut hash = [0u8; 32];
+        file.seek(SeekFrom::Start(self.end - TRAILER_LEN)).is_ok()
+            && file.read_exact(&mut hash).is_ok()
+            && hash == self.hash
     }
 
     /// Reads the last committed state of the project at `path`.
@@ -248,6 +263,7 @@ fn footer_ending_at(mut file: &File, end: u64, path: &Path) -> Result<Option<Ind
         entries,
         end,
         footer_len: json_len + TRAILER_LEN,
+        hash: trailer[..32].try_into().expect("32 bytes"),
     }))
 }
 
@@ -352,6 +368,11 @@ impl ContainerWriter {
         &self.index
     }
 
+    /// The file this writer appends to: the `.partial` of a new project.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn file(&mut self) -> &mut File {
         self.file.as_mut().expect("the file is open until finish")
     }
@@ -372,13 +393,48 @@ impl ContainerWriter {
                 Ok(())
             }
             Err(source) => {
-                let at = self.position;
-                let file = self.file();
-                let _ = file.set_len(at);
-                let _ = file.seek(SeekFrom::Start(at));
+                self.cut_back(self.position);
                 Err(ProjectError::io(&self.path, source))
             }
         }
+    }
+
+    /// Appends one record whose bytes `write` produces at the file's current
+    /// position, named by what `write` returns once it has written them. A
+    /// `blobs/` name already indexed, or an error, cuts the file back to where
+    /// the record began. Returns the bytes kept.
+    pub fn put_streamed(
+        &mut self,
+        write: impl FnOnce(&mut File) -> Result<String, ProjectError>,
+    ) -> Result<u64, ProjectError> {
+        let start = self.position;
+        let outcome = write(self.file()).and_then(|name| {
+            let end = self.file().stream_position();
+            let end = end.map_err(|source| ProjectError::io(&self.path, source))?;
+            Ok((name, end))
+        });
+        match outcome {
+            Ok((name, end)) if !(name.starts_with("blobs/") && self.index.contains(&name)) => {
+                self.index.entries.insert(name, (start, end - start));
+                self.position = end;
+                Ok(end - start)
+            }
+            Ok(_) => {
+                self.cut_back(start);
+                Ok(0)
+            }
+            Err(err) => {
+                self.cut_back(start);
+                Err(err)
+            }
+        }
+    }
+
+    /// Drops everything written from `at` on.
+    fn cut_back(&mut self, at: u64) {
+        let file = self.file();
+        let _ = file.set_len(at);
+        let _ = file.seek(SeekFrom::Start(at));
     }
 
     /// [`Self::put`] for bytes already in memory.
@@ -402,7 +458,8 @@ impl ContainerWriter {
         let json_len = json.len() as u64;
         let mut footer = Vec::with_capacity(json.len() + TRAILER_LEN as usize);
         footer.extend_from_slice(&json);
-        footer.extend_from_slice(blake3::hash(&json).as_bytes());
+        self.index.hash = *blake3::hash(&json).as_bytes();
+        footer.extend_from_slice(&self.index.hash);
         footer.extend_from_slice(&json_len.to_le_bytes());
         footer.extend_from_slice(&TRAILER_MAGIC);
         let file = self.file();

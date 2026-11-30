@@ -5,9 +5,10 @@ To print, publish or keep editing the result in another program, export it as
 an image file: TIFF, PNG or JPEG, or DNG for a project stacked from camera RAW
 files.
 
-An export writes the version you are looking at. Choose the checkpoint first
-in the CHECKPOINTS list (see [Checkpoints and saving](history.md)), then
-export it. Exporting changes nothing in the project.
+An export writes the checkpoint selected in CHECKPOINTS (or your editor
+strokes). Choose the checkpoint first in the CHECKPOINTS list (see
+[Checkpoints and saving](history.md)), then export it. Exporting changes nothing
+in the project.
 
 ## Open the export dialog
 
@@ -32,7 +33,8 @@ what will be written:
 | "Exporting your current unsaved retouch edits." | Strokes you have painted and not kept as a checkpoint. The image includes them. |
 
 You do not have to save the project or keep your strokes as a checkpoint
-before exporting: the dialog writes exactly what the **Composite** pane shows.
+before exporting: the dialog writes the selected checkpoint plus any unsaved
+strokes.
 
 ![The Export image dialog with TIFF selected: the lines "mantis-512-fused.ffp · Details" with a date and "Exporting the saved checkpoint you selected.", the Format row with TIFF, PNG, JPEG and DNG, TIFF SETTINGS with Bit depth 16-bit and Compression None, the METADATA switch turned on, and the buttons Cancel and Export](../assets/manual/export/export-tiff.png)
 
@@ -203,6 +205,9 @@ focusforge-cli export frames.ffp -o result.png --png-bits 8 --zmap zmap.tif
   `--xmp` and `--iptc` (off by default; IPTC is never written to PNG).
 - `--zmap` writes the [Z-Map](../glossary.md#z-map) as an image as well.
   Retouch strokes are not included in it: it is the fusion's own map.
+- Exporting a retouched checkpoint of a camera RAW project writes temporary
+  files to `.scratch/` in the folder you run the command from, so that folder
+  must be writable.
 
 ### A DNG of a RAW project
 

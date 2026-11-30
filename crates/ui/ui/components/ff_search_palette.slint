@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The function search palette: a scrim over its area and a centered panel
+// with a query row, then the rows placed as its children. Up and Down move
+// the selection and Return accepts it.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
+
+export component FFSearchPalette inherits Rectangle {
+    // The typed text; the placeholder shows while it is empty.
+    in-out property <string> query <=> input.text;
+    // One line in the body in place of the rows.
+    in property <string> empty-text: "";
+    // The footer band under the rows, drawn while `footer-text` is set; the
+    // note sits at its right edge.
+    in property <string> footer-text: "";
+    in property <string> footer-note: "";
+    callback edited(string);
+    // The selection moved by -1 (Up) or 1 (Down) rows.
+    callback moved(int);
+    // Return in the query row.
+    callback accepted();
+    // A key the query row and the arrows leave unhandled.
+    callback other-key-pressed(KeyEvent) -> EventResult;
+
+    public function focus-query() { input.focus(); }
+
+    background: Theme.scrim-palette;
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                root.moved(-1);
+                return accept;
+            } else if event.text == Key.DownArrow {
+                root.moved(1);
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(event) => { return root.other-key-pressed(event); }
+
+        panel := Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: ShellGeometry.search-palette-top;
+            width: ShellGeometry.search-palette-width;
+            height: content.preferred-height;
+            background: Theme.surface-overlay;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-color: Theme.shadow-floating-color;
+            drop-shadow-offset-y: Theme.shadow-floating-offset-y;
+            drop-shadow-blur: Theme.shadow-floating-blur;
+
+            // A click on the panel stays on the panel.
+            TouchArea { }
+
+            content := VerticalLayout {
+                alignment: start;
+
+                Rectangle {
+                    height: ShellGeometry.search-query-row;
+
+                    Image {
+                        x: ShellGeometry.search-palette-inset;
+                        y: (parent.height - self.height) / 2;
+                        width: Theme.icon-md;
+                        height: Theme.icon-md;
+                        source: @image-url("../../../../assets/icons/search.svg");
+                        colorize: Theme.text-muted;
+                    }
+                    if input.text == "": Text {
+                        x: ShellGeometry.search-palette-label-x;
+                        height: parent.height;
+                        text: "Search functions";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-emphasis.size;
+                        font-weight: Theme.text-emphasis.weight;
+                        vertical-alignment: center;
+                    }
+                    input := TextInput {
+                        x: ShellGeometry.search-palette-label-x;
+                        width: esc.x - self.x - Theme.space-2;
+                        height: parent.height;
+                        color: Theme.text-primary;
+                        font-size: Theme.text-emphasis.size;
+                        font-weight: Theme.text-emphasis.weight;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-label: "Search functions";
+
+                        edited => { root.edited(self.text); }
+                        accepted => { root.accepted(); }
+                    }
+                    esc := FFKeyCap {
+                        x: parent.width - self.width - ShellGeometry.search-palette-inset;
+                        y: (parent.height - self.height) / 2;
+                        text: "Esc";
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border-strong;
+                    }
+                }
+                if root.empty-text != "": Rectangle {
+                    height: ShellGeometry.search-empty-body;
+
+                    empty-line := Text {
+                        x: ShellGeometry.search-palette-inset;
+                        height: parent.height;
+                        text: root.empty-text;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        vertical-alignment: center;
+                    }
+                }
+                @children
+                if root.footer-text != "": Rectangle {
+                    height: ShellGeometry.search-footer;
+
+                    Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        background: Theme.border-strong;
+                    }
+                    footer-line := Text {
+                        x: ShellGeometry.search-palette-inset;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.footer-text;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        vertical-alignment: center;
+                    }
+                    footer-hint := Text {
+                        x: parent.width - self.width - ShellGeometry.search-palette-inset;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.footer-note;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

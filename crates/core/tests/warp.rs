@@ -7,16 +7,21 @@
 
 mod common;
 
-use common::align::{CallCountingReader, open_fixture};
+use common::align::{CallCountingReader, open_fixture, similarity_about};
 
+use std::num::NonZeroU32;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
-use focusforge_core::align::warp::{warp_from_tile, warp_tile};
+use focusforge_core::algorithm::{
+    AlgorithmError, TileReader, read_tile_step_f32_into, read_tile_step_into,
+};
+use focusforge_core::align::warp::{clamp_tap, warp_from_tile, warp_samples_into, warp_tile};
 use focusforge_core::align::{
     AlignError, KERNEL_RADIUS, SourceFootprint, Transform, WarpingReader,
 };
-use focusforge_core::tile::{Rect, Tile};
+use focusforge_core::equalize::{GainReader, UNIT_GAIN};
+use focusforge_core::tile::{Rect, Sample, SampleFormat, Tile};
 
 #[test]
 fn identity_warp_is_bit_identical() {
@@ -733,8 +738,9 @@ fn expected_warp_scratch(t: &Transform, frame: (u32, u32), spp: u64, rect: (u32,
     };
     let footprint = u64::from(read.width) * u64::from(read.height);
     let rect_pixels = u64::from(rect.0) * u64::from(rect.1);
-    // The warped tile with its coverage, and the footprint's own inner scratch.
-    footprint * spp * 2 + rect_pixels * (spp * 2 + 1) + footprint
+    // The source buffer, one coverage byte per pixel, and the footprint's own
+    // inner scratch.
+    footprint * spp * 2 + rect_pixels + footprint
 }
 
 #[test]
@@ -786,7 +792,7 @@ fn warp_scratch_footprint_is_clamped_to_the_frame() {
     let frame_pixels = 64u64 * 64;
     assert_eq!(
         reader.read_scratch_bytes(64, 64),
-        frame_pixels * 3 * 2 + frame_pixels * (3 * 2 + 1) + frame_pixels
+        frame_pixels * 3 * 2 + frame_pixels + frame_pixels
     );
 }
 
@@ -838,4 +844,849 @@ fn working_set_takes_the_largest_footprint_over_all_frames() {
     let both = one(vec![shift, scale]);
     assert_eq!(both, one(vec![scale]));
     assert!(both > one(vec![shift]));
+}
+
+const NOISE_FRAME: (u32, u32) = (100, 140);
+const NOISE_SPP: u32 = 3;
+const LATTICE_BAND_ROWS: u32 = 16;
+
+/// Deterministic noise frames that log every read they serve, in `u16` or
+/// native `f32`, with a gain that is linear-light when asked to be.
+struct NoiseFrames {
+    format: SampleFormat,
+    linear_light: bool,
+    reads: Mutex<Vec<Rect>>,
+    fail_on_read: Option<usize>,
+    spp: u32,
+}
+
+impl NoiseFrames {
+    fn new(format: SampleFormat, linear_light: bool) -> Self {
+        NoiseFrames {
+            format,
+            linear_light,
+            reads: Mutex::new(Vec::new()),
+            fail_on_read: None,
+            spp: NOISE_SPP,
+        }
+    }
+
+    fn with_spp(mut self, spp: u32) -> Self {
+        self.spp = spp;
+        self
+    }
+
+    fn failing_on_read(mut self, index: usize) -> Self {
+        self.fail_on_read = Some(index);
+        self
+    }
+
+    fn logged(&self) -> Vec<Rect> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    fn noise(&self, frame: usize, x: u32, y: u32, c: usize) -> f32 {
+        let mut h = x.wrapping_mul(0x9E37_79B1)
+            ^ y.wrapping_mul(0x85EB_CA6B)
+            ^ (c as u32).wrapping_mul(0xC2B2_AE35)
+            ^ frame as u32;
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        let base = (h & 0xFFFF) as f32;
+        match self.format {
+            SampleFormat::U16 => base,
+            SampleFormat::F32 => base * 1.5 + 0.25,
+        }
+    }
+
+    fn gained(&self, value: f32, gain: u32) -> f32 {
+        let g = gain as f32 / UNIT_GAIN as f32;
+        if self.linear_light {
+            (value * value * g).sqrt()
+        } else {
+            value * g
+        }
+    }
+
+    fn log(&self, rect: Rect) -> Result<(), AlgorithmError> {
+        let mut reads = self.reads.lock().unwrap();
+        let index = reads.len();
+        reads.push(rect);
+        if self.fail_on_read == Some(index) {
+            return Err(AlgorithmError::Failed {
+                algorithm: "noise".to_string(),
+                detail: format!("read {index} hit a bad sector"),
+            });
+        }
+        Ok(())
+    }
+
+    fn fill<T>(&self, frame: usize, rect: Rect, out: &mut [T], value: impl Fn(f32) -> T) {
+        let spp = self.spp as usize;
+        assert_eq!(out.len(), rect.width as usize * rect.height as usize * spp);
+        for (i, sample) in out.iter_mut().enumerate() {
+            let pixel = i / spp;
+            let x = rect.x + (pixel % rect.width as usize) as u32;
+            let y = rect.y + (pixel / rect.width as usize) as u32;
+            *sample = value(self.noise(frame, x, y, i % spp));
+        }
+    }
+}
+
+impl TileReader for NoiseFrames {
+    fn sample_format(&self) -> SampleFormat {
+        self.format
+    }
+
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        assert_eq!(self.format, SampleFormat::U16, "serves u16 only");
+        self.log(rect)?;
+        self.fill(frame, rect, out, |v| v as u16);
+        Ok(())
+    }
+
+    fn read_tile_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.log(rect)?;
+        self.fill(frame, rect, out, |v| v);
+        Ok(())
+    }
+
+    fn read_tile_gained_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.log(rect)?;
+        self.fill(frame, rect, out, |v| {
+            if self.linear_light {
+                self.gained(v, gain).round() as u16
+            } else {
+                // The Q16 round-to-nearest every encoded reader's default gained read applies.
+                ((v as u64 * u64::from(gain) + u64::from(UNIT_GAIN / 2)) >> 16).min(65_535) as u16
+            }
+        });
+        Ok(())
+    }
+
+    fn read_tile_gained_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.log(rect)?;
+        self.fill(frame, rect, out, |v| self.gained(v, gain));
+        Ok(())
+    }
+
+    fn linear_means(&self, _frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {
+        Ok(self.linear_light.then_some([1.0; 3]))
+    }
+}
+
+fn step_of(step: u32) -> NonZeroU32 {
+    NonZeroU32::new(step).expect("a nonzero step")
+}
+
+fn lattice_len(rect: Rect, step: u32) -> usize {
+    (rect.width.div_ceil(step) * rect.height.div_ceil(step) * NOISE_SPP) as usize
+}
+
+/// Every non-identity shape the stepped read has to reproduce: a fractional
+/// shift, a rotation with scale, a perspective, footprints clamped at the
+/// top-left and at the bottom-right, and lattice points that leave the frame.
+fn warp_shapes() -> Vec<(&'static str, Transform)> {
+    vec![
+        ("translation", Transform::translation(3.37, -2.61)),
+        (
+            "rotation with scale",
+            similarity_about(1.08, 0.21, 50.0, 70.0),
+        ),
+        (
+            "projective",
+            Transform::projective([
+                [1.01, 0.02, 1.5],
+                [-0.015, 0.99, -2.0],
+                [0.0004, 0.0003, 1.0],
+            ]),
+        ),
+        ("clamped top-left", Transform::translation(-9.5, -11.25)),
+        ("clamped bottom-right", Transform::translation(12.5, 14.75)),
+        ("points outside", Transform::translation(25.5, 60.25)),
+    ]
+}
+
+/// Rotations with scale and a bottom row `[0, 0, w]`: `w` a few ulp off 1 on
+/// both sides, and far enough from 1 that a skipped divide changes samples.
+fn constant_w_shapes() -> [(&'static str, Transform); 3] {
+    let one = 1.0f64.to_bits();
+    [
+        ("w below one", one - 7),
+        ("w above one", one + 5),
+        ("w of 1.25", 1.25f64.to_bits()),
+    ]
+    .map(|(name, w)| {
+        let mut m = Transform::similarity(1.01, 0.02, 3.37, 2.61).m;
+        m[2][2] = f64::from_bits(w);
+        (name, Transform::projective(m))
+    })
+}
+
+/// The two rects every step is read over: one the steps mostly do not divide,
+/// and one taller than a lattice band at every step up to 8.
+fn read_rects() -> [Rect; 2] {
+    [
+        Rect {
+            x: 7,
+            y: 5,
+            width: 53,
+            height: 37,
+        },
+        Rect {
+            x: 3,
+            y: 2,
+            width: 91,
+            height: 134,
+        },
+    ]
+}
+
+/// The stepped read through `view` and its oracle as sample bits: for the
+/// identity, the inner reader's own stepped read; otherwise one one-row read
+/// per sampled row.
+fn stepped_and_oracle(
+    view: &WarpingReader,
+    inner: &GainReader,
+    identity: bool,
+    format: SampleFormat,
+    rect: Rect,
+    step: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let len = lattice_len(rect, step);
+    let step = step_of(step);
+    match format {
+        SampleFormat::U16 => {
+            let mut got = vec![0u16; len];
+            let mut want = vec![0u16; len];
+            view.read_tile_step_into(0, rect, step, NOISE_SPP, &mut got)
+                .expect("the stepped read");
+            if identity {
+                inner.read_tile_step_into(0, rect, step, NOISE_SPP, &mut want)
+            } else {
+                read_tile_step_into(view, 0, rect, step, NOISE_SPP, &mut want)
+            }
+            .expect("the oracle read");
+            let bits = |s: Vec<u16>| s.into_iter().map(u32::from).collect();
+            (bits(got), bits(want))
+        }
+        SampleFormat::F32 => {
+            let mut got = vec![0f32; len];
+            let mut want = vec![0f32; len];
+            view.read_tile_step_f32_into(0, rect, step, &mut got)
+                .expect("the stepped read");
+            if identity {
+                read_tile_step_f32_into(inner, 0, rect, step, NOISE_SPP, &mut want)
+            } else {
+                read_tile_step_f32_into(view, 0, rect, step, NOISE_SPP, &mut want)
+            }
+            .expect("the oracle read");
+            let bits = |s: Vec<f32>| s.into_iter().map(f32::to_bits).collect();
+            (bits(got), bits(want))
+        }
+    }
+}
+
+#[test]
+fn stepped_warped_read_matches_the_per_row_read() {
+    let gains = [
+        ("unit gain", UNIT_GAIN, false),
+        ("display-light gain", UNIT_GAIN + UNIT_GAIN / 3, false),
+        ("linear-light gain", UNIT_GAIN + UNIT_GAIN / 3, true),
+    ];
+    let mut shapes = warp_shapes();
+    shapes.push(("identity", Transform::identity()));
+    for format in [SampleFormat::U16, SampleFormat::F32] {
+        for (gain_name, gain, linear_light) in gains {
+            let frames = NoiseFrames::new(format, linear_light);
+            let gain_table = [gain];
+            let inner = GainReader::new(&frames, &gain_table);
+            for &(shape, t) in &shapes {
+                let view = WarpingReader::new(&inner, NOISE_FRAME, NOISE_SPP, vec![t]);
+                for rect in read_rects() {
+                    for step in 2..=8 {
+                        let identity = shape == "identity";
+                        let (got, want) =
+                            stepped_and_oracle(&view, &inner, identity, format, rect, step);
+                        let first_difference = got.iter().zip(&want).position(|(g, w)| g != w);
+                        assert!(
+                            first_difference.is_none() && got.len() == want.len(),
+                            "{format:?} {gain_name} {shape} {rect:?} step {step}: sample {first_difference:?} differs from the per-row read"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The source rect of every 16-row lattice band of a stepped read of `rect`
+/// whose footprint is not `Outside`, and how many bands the read has.
+fn band_footprints(t: &Transform, rect: Rect, step: u32) -> (Vec<Rect>, usize) {
+    let rows = rect.height.div_ceil(step);
+    let mut covers = Vec::new();
+    let mut bands = 0;
+    for first in (0..rows).step_by(LATTICE_BAND_ROWS as usize) {
+        let last = (first + LATTICE_BAND_ROWS).min(rows) - 1;
+        let band = Rect {
+            x: rect.x,
+            y: rect.y + first * step,
+            width: rect.width,
+            height: (last - first) * step + 1,
+        };
+        bands += 1;
+        if let SourceFootprint::Covers { read, .. } = t.source_footprint(band, NOISE_FRAME).unwrap()
+        {
+            covers.push(read);
+        }
+    }
+    (covers, bands)
+}
+
+#[test]
+fn stepped_warped_read_reads_each_source_row_once() {
+    let mut saw_outside_band = false;
+    for (shape, t) in [
+        (
+            "rotation with scale",
+            similarity_about(1.08, 0.21, 50.0, 70.0),
+        ),
+        ("points outside", Transform::translation(25.5, 60.25)),
+    ] {
+        for step in [2, 4] {
+            for height in [70, 134] {
+                let label = format!("{shape} step {step} height {height}");
+                let frames = NoiseFrames::new(SampleFormat::U16, false);
+                let view = WarpingReader::new(&frames, NOISE_FRAME, NOISE_SPP, vec![t]);
+                let rect = Rect {
+                    x: 3,
+                    y: 2,
+                    width: 91,
+                    height,
+                };
+                let mut out = vec![0u16; lattice_len(rect, step)];
+                view.read_tile_step_into(0, rect, step_of(step), NOISE_SPP, &mut out)
+                    .unwrap();
+
+                let (covers, bands) = band_footprints(&t, rect, step);
+                saw_outside_band |= covers.len() < bands;
+                assert!(bands >= 2, "{label}: the rect must span several bands");
+                assert_eq!(
+                    frames.logged(),
+                    covers,
+                    "{label}: one footprint read per band"
+                );
+
+                // At step 2 the bands read fewer rows than the 2 * KERNEL_RADIUS + 1 rows
+                // each sampled row's own footprint holds at least; at step 4 and up they read
+                // the rows between the samples, so only the call count shrinks.
+                let rows_read: u32 = frames.logged().iter().map(|r| r.height).sum();
+                let per_row_rows = rect.height.div_ceil(step) * (2 * KERNEL_RADIUS + 1);
+                assert!(
+                    step > 2 || rows_read < per_row_rows,
+                    "{label}: {rows_read} source rows read, a per-row read needs at least {per_row_rows}"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_outside_band,
+        "a case must have a band wholly outside the frame"
+    );
+}
+
+#[test]
+fn stepped_warped_read_refuses_and_propagates_errors() {
+    let t = similarity_about(1.08, 0.21, 50.0, 70.0);
+    let rect = Rect {
+        x: 3,
+        y: 2,
+        width: 91,
+        height: 134,
+    };
+    let step = 2;
+    let failed_warp = |err: AlgorithmError| match err {
+        AlgorithmError::Failed { algorithm, detail } => {
+            assert_eq!(algorithm, "warp");
+            detail
+        }
+        other => panic!("expected AlgorithmError::Failed, got {other:?}"),
+    };
+
+    // The third band's read fails: the error carries the inner text and no fourth read follows.
+    for format in [SampleFormat::U16, SampleFormat::F32] {
+        let frames = NoiseFrames::new(format, false).failing_on_read(2);
+        let view = WarpingReader::new(&frames, NOISE_FRAME, NOISE_SPP, vec![t]);
+        let result = if format == SampleFormat::U16 {
+            let mut out = vec![0u16; lattice_len(rect, step)];
+            view.read_tile_step_into(0, rect, step_of(step), NOISE_SPP, &mut out)
+        } else {
+            let mut out = vec![0f32; lattice_len(rect, step)];
+            view.read_tile_step_f32_into(0, rect, step_of(step), &mut out)
+        };
+        let detail = failed_warp(result.expect_err("the third band's read fails"));
+        assert!(
+            detail.contains("read 2 hit a bad sector"),
+            "{format:?}: {detail}"
+        );
+        assert_eq!(
+            frames.logged().len(),
+            3,
+            "{format:?}: reads stop at the failure"
+        );
+    }
+
+    // A wrong `out` length is refused before any inner call.
+    let frames = NoiseFrames::new(SampleFormat::U16, false);
+    let view = WarpingReader::new(&frames, NOISE_FRAME, NOISE_SPP, vec![t]);
+    let mut short = vec![0u16; lattice_len(rect, step) - 1];
+    let detail = failed_warp(
+        view.read_tile_step_into(0, rect, step_of(step), NOISE_SPP, &mut short)
+            .expect_err("a short buffer is refused"),
+    );
+    assert!(detail.contains("buffer size mismatch"), "{detail}");
+    let mut long = vec![0f32; lattice_len(rect, step) + 1];
+    let detail = failed_warp(
+        view.read_tile_step_f32_into(0, rect, step_of(step), &mut long)
+            .expect_err("a long buffer is refused"),
+    );
+    assert!(detail.contains("buffer size mismatch"), "{detail}");
+    assert!(frames.logged().is_empty(), "a refused buffer reads nothing");
+
+    // A rect whose whole footprint is outside the frame is zero and reads nothing.
+    let far = WarpingReader::new(
+        &frames,
+        NOISE_FRAME,
+        NOISE_SPP,
+        vec![Transform::translation(0.0, 500.0)],
+    );
+    let mut out = vec![7u16; lattice_len(rect, step)];
+    far.read_tile_step_into(0, rect, step_of(step), NOISE_SPP, &mut out)
+        .unwrap();
+    assert!(
+        out.iter().all(|&s| s == 0),
+        "uncovered lattice points are zero"
+    );
+    let mut out = vec![7f32; lattice_len(rect, step)];
+    far.read_tile_step_f32_into(0, rect, step_of(step), &mut out)
+        .unwrap();
+    assert!(
+        out.iter().all(|&s| s == 0.0),
+        "uncovered lattice points are zero"
+    );
+    assert!(
+        frames.logged().is_empty(),
+        "an outside footprint reads nothing"
+    );
+}
+
+/// The per-pixel kernel the warp is held to, without the affine and interior
+/// fast paths: `map_point` with its divide, the centre test, the edge-clamped
+/// taps, the window check and the pinned accumulation order.
+#[allow(clippy::too_many_arguments)] // the window's parts, the frame, the target and the two outputs
+fn reference_warp<S: Sample>(
+    samples: &[S],
+    src_rect: Rect,
+    spp: usize,
+    frame: (u32, u32),
+    dst: Rect,
+    t: &Transform,
+    out: &mut [S],
+    covered: &mut [bool],
+) -> Result<(), AlignError> {
+    let (frame_w, frame_h) = frame;
+    let src_stride = src_rect.width as usize * spp;
+    let sample = |col: i64, row: i64, c: usize| -> f32 {
+        let x = (col as u32 - src_rect.x) as usize;
+        let y = (row as u32 - src_rect.y) as usize;
+        samples[y * src_stride + x * spp + c].widen()
+    };
+    let weights = |t: f32| {
+        [
+            t * (t * (-0.5 * t + 1.0) - 0.5),
+            t * t * (1.5 * t - 2.5) + 1.0,
+            t * (t * (-1.5 * t + 2.0) + 0.5),
+            t * t * (0.5 * t - 0.5),
+        ]
+    };
+    for dy in 0..dst.height {
+        for dx in 0..dst.width {
+            let pixel = dy as usize * dst.width as usize + dx as usize;
+            let px = &mut out[pixel * spp..(pixel + 1) * spp];
+            let mapped = t.map_point((dst.x + dx) as f64, (dst.y + dy) as f64);
+            let covered_centre = mapped.is_some_and(|(sx, sy)| {
+                sx >= 0.0 && sx <= (frame_w - 1) as f64 && sy >= 0.0 && sy <= (frame_h - 1) as f64
+            });
+            covered[pixel] = covered_centre;
+            if !covered_centre {
+                px.fill(S::default());
+                continue;
+            }
+            let (sx, sy) = mapped.unwrap();
+            let ix = sx.floor() as i64;
+            let iy = sy.floor() as i64;
+            let wx = weights((sx - ix as f64) as f32);
+            let wy = weights((sy - iy as f64) as f32);
+            let cols = [-1, 0, 1, 2].map(|k| clamp_tap(ix + k, frame_w));
+            let rows = [-1, 0, 1, 2].map(|k| clamp_tap(iy + k, frame_h));
+            let needed = Rect {
+                x: cols[0] as u32,
+                y: rows[0] as u32,
+                width: (cols[3] - cols[0] + 1) as u32,
+                height: (rows[3] - rows[0] + 1) as u32,
+            };
+            let fits = needed.x >= src_rect.x
+                && needed.y >= src_rect.y
+                && needed.x + needed.width <= src_rect.x + src_rect.width
+                && needed.y + needed.height <= src_rect.y + src_rect.height;
+            if !fits {
+                return Err(AlignError::SourceTileTooSmall {
+                    needed,
+                    have: src_rect,
+                });
+            }
+            for (c, slot) in px.iter_mut().enumerate() {
+                let mut row_results = [0f32; 4];
+                for (j, &row) in rows.iter().enumerate() {
+                    row_results[j] = wx[0] * sample(cols[0], row, c)
+                        + wx[1] * sample(cols[1], row, c)
+                        + wx[2] * sample(cols[2], row, c)
+                        + wx[3] * sample(cols[3], row, c);
+                }
+                let value = wy[0] * row_results[0]
+                    + wy[1] * row_results[1]
+                    + wy[2] * row_results[2]
+                    + wy[3] * row_results[3];
+                *slot = S::narrow(value);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rects the bit-identity test reads on the noise frame: two inside it,
+/// the whole frame, and one flush with each corner, none a multiple of 16.
+fn reference_rects() -> Vec<Rect> {
+    let (w, h) = NOISE_FRAME;
+    let mut rects = read_rects().to_vec();
+    rects.extend([
+        Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        },
+        Rect {
+            x: 0,
+            y: 0,
+            width: 17,
+            height: 23,
+        },
+        Rect {
+            x: w - 41,
+            y: 0,
+            width: 41,
+            height: 19,
+        },
+        Rect {
+            x: 0,
+            y: h - 33,
+            width: 29,
+            height: 33,
+        },
+        Rect {
+            x: w - 45,
+            y: h - 39,
+            width: 45,
+            height: 39,
+        },
+    ]);
+    rects
+}
+
+/// The interleaved samples of `rect` cut out of a whole noise frame.
+fn cut<S: Sample>(whole: &[S], spp: usize, rect: Rect) -> Vec<S> {
+    let stride = NOISE_FRAME.0 as usize * spp;
+    (rect.y..rect.y + rect.height)
+        .flat_map(|y| {
+            let start = y as usize * stride + rect.x as usize * spp;
+            whole[start..start + rect.width as usize * spp]
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+/// Holds every read path of the warp to [`reference_warp`] for one transform,
+/// rect, channel count and sample type: the step-1 coverage read, two stepped
+/// reads, and `warp_samples_into` over exactly the footprint and over the
+/// footprint one column short. Outputs start as a non-zero sentinel.
+fn check_against_reference<S: Sample>(
+    label: &str,
+    format: SampleFormat,
+    spp: u32,
+    t: &Transform,
+    rect: Rect,
+    stepped: impl Fn(&WarpingReader, Rect, NonZeroU32, &mut [S]) -> Result<(), AlgorithmError>,
+) {
+    let bits = |s: &[S]| s.iter().map(|v| v.widen().to_bits()).collect::<Vec<u32>>();
+    let sentinel = S::narrow(4242.0);
+    let channels = spp as usize;
+    let pixels = rect.width as usize * rect.height as usize;
+    let frames = NoiseFrames::new(format, false).with_spp(spp);
+    let whole_rect = Rect {
+        x: 0,
+        y: 0,
+        width: NOISE_FRAME.0,
+        height: NOISE_FRAME.1,
+    };
+    let mut whole = vec![S::default(); (NOISE_FRAME.0 * NOISE_FRAME.1 * spp) as usize];
+    S::read_tile(&frames, 0, whole_rect, &mut whole).unwrap();
+    let mut want = vec![sentinel; pixels * channels];
+    let mut want_covered = vec![false; pixels];
+    reference_warp(
+        &whole,
+        whole_rect,
+        channels,
+        NOISE_FRAME,
+        rect,
+        t,
+        &mut want,
+        &mut want_covered,
+    )
+    .expect("the whole frame holds every tap");
+
+    let view = WarpingReader::new(&frames, NOISE_FRAME, spp, vec![*t]);
+    let mut got = vec![sentinel; pixels * channels];
+    let coverage = S::read_tile_coverage(&view, 0, rect, &mut got).unwrap();
+    assert_eq!(bits(&got), bits(&want), "{label}: step-1 samples");
+    let got_covered = coverage.unwrap_or_else(|| vec![true; pixels]);
+    assert_eq!(got_covered, want_covered, "{label}: step-1 coverage");
+
+    for step in [2u32, 3] {
+        let lattice: Vec<u32> = (0..rect.height)
+            .step_by(step as usize)
+            .flat_map(|y| {
+                let want = &want;
+                (0..rect.width).step_by(step as usize).flat_map(move |x| {
+                    let pixel = (y * rect.width + x) as usize;
+                    want[pixel * channels..(pixel + 1) * channels]
+                        .iter()
+                        .map(|v| v.widen().to_bits())
+                })
+            })
+            .collect();
+        let mut got = vec![sentinel; lattice.len()];
+        stepped(&view, rect, step_of(step), &mut got).unwrap();
+        assert_eq!(bits(&got), lattice, "{label}: step {step}");
+    }
+
+    let SourceFootprint::Covers { read, .. } = t.source_footprint(rect, NOISE_FRAME).unwrap()
+    else {
+        return;
+    };
+    let mut windows = vec![read];
+    if read.width > 1 {
+        windows.push(Rect {
+            width: read.width - 1,
+            ..read
+        });
+    }
+    for window in windows {
+        let source = cut(&whole, channels, window);
+        let mut want = vec![sentinel; pixels * channels];
+        let mut want_covered = vec![false; pixels];
+        let expected = reference_warp(
+            &source,
+            window,
+            channels,
+            NOISE_FRAME,
+            rect,
+            t,
+            &mut want,
+            &mut want_covered,
+        );
+        let mut got = vec![sentinel; pixels * channels];
+        let mut got_covered = vec![false; pixels];
+        let result = warp_samples_into(
+            &source,
+            window,
+            spp,
+            NOISE_FRAME,
+            rect,
+            t,
+            &mut got,
+            &mut got_covered,
+        );
+        assert_eq!(
+            format!("{result:?}"),
+            format!("{expected:?}"),
+            "{label}: window {window:?}"
+        );
+        if expected.is_ok() {
+            assert_eq!(bits(&got), bits(&want), "{label}: window {window:?}");
+            assert_eq!(got_covered, want_covered, "{label}: window {window:?}");
+        }
+    }
+}
+
+/// Tier: synthetic; layer: core integration.
+#[test]
+fn warped_read_matches_the_reference_kernel_bit_for_bit() {
+    let mut interior = Vec::new();
+    for spp in [1u32, 3] {
+        for (name, t) in warp_shapes().into_iter().chain(constant_w_shapes()) {
+            for rect in reference_rects() {
+                let label = format!("{name}, spp {spp}, {rect:?}");
+                if let SourceFootprint::Covers {
+                    read,
+                    clamped: false,
+                } = t.source_footprint(rect, NOISE_FRAME).unwrap()
+                    && t.m[2][0] == 0.0
+                    && t.m[2][1] == 0.0
+                {
+                    interior.push(name);
+                    // The footprint one column short refuses the read.
+                    let narrow = Rect {
+                        width: read.width - 1,
+                        ..read
+                    };
+                    let pixels = (rect.width * rect.height) as usize;
+                    let result = warp_samples_into(
+                        &vec![0u16; (narrow.width * narrow.height * spp) as usize],
+                        narrow,
+                        spp,
+                        NOISE_FRAME,
+                        rect,
+                        &t,
+                        &mut vec![0u16; pixels * spp as usize],
+                        &mut vec![false; pixels],
+                    );
+                    assert!(
+                        matches!(result, Err(AlignError::SourceTileTooSmall { .. })),
+                        "{label}: {result:?}"
+                    );
+                }
+                check_against_reference::<u16>(
+                    &label,
+                    SampleFormat::U16,
+                    spp,
+                    &t,
+                    rect,
+                    |view, rect, step, out| view.read_tile_step_into(0, rect, step, spp, out),
+                );
+                check_against_reference::<f32>(
+                    &label,
+                    SampleFormat::F32,
+                    spp,
+                    &t,
+                    rect,
+                    |view, rect, step, out| view.read_tile_step_f32_into(0, rect, step, out),
+                );
+            }
+        }
+    }
+    for (name, _) in constant_w_shapes() {
+        assert!(
+            interior.contains(&name),
+            "{name}: no case took the interior path"
+        );
+    }
+}
+
+/// Tier: synthetic; layer: core integration.
+#[test]
+fn warped_read_refuses_bad_buffers_before_reading() {
+    let t = Transform::translation(3.37, -2.61);
+    let rect = read_rects()[0];
+    let pixels = (rect.width * rect.height) as usize;
+    let len = pixels * NOISE_SPP as usize;
+    let failed_warp = |err: AlgorithmError| match err {
+        AlgorithmError::Failed { algorithm, detail } => {
+            assert_eq!(algorithm, "warp");
+            detail
+        }
+        other => panic!("expected AlgorithmError::Failed, got {other:?}"),
+    };
+
+    // A wrong `out` length is refused before the inner reader is called.
+    let frames = NoiseFrames::new(SampleFormat::F32, false);
+    let view = WarpingReader::new(&frames, NOISE_FRAME, NOISE_SPP, vec![t]);
+    for wrong in [len - 1, len + 1] {
+        let mut out = vec![0f32; wrong];
+        let detail = failed_warp(
+            view.read_tile_coverage_f32_into(0, rect, &mut out)
+                .expect_err("a wrong coverage buffer is refused"),
+        );
+        assert!(detail.contains("buffer size mismatch"), "{detail}");
+        let detail = failed_warp(
+            view.read_tile_f32_into(0, rect, &mut out)
+                .expect_err("a wrong buffer is refused"),
+        );
+        assert!(detail.contains("buffer size mismatch"), "{detail}");
+    }
+    assert!(frames.logged().is_empty(), "a refused buffer reads nothing");
+
+    // A failed inner read names the frame and the rect it asked for.
+    let failing = NoiseFrames::new(SampleFormat::U16, false).failing_on_read(0);
+    let view = WarpingReader::new(
+        &failing,
+        NOISE_FRAME,
+        NOISE_SPP,
+        vec![Transform::identity(), t],
+    );
+    let mut out = vec![0u16; len];
+    let detail = failed_warp(
+        view.read_tile_into(1, rect, &mut out)
+            .expect_err("the inner read fails"),
+    );
+    let read = failing.logged()[0];
+    assert!(
+        detail.contains("read 0 hit a bad sector")
+            && detail.contains("reading frame 1")
+            && detail.contains(&format!("{read:?}")),
+        "{detail}"
+    );
+
+    // A footprint wholly outside the frame is zero and uncovered, read from nothing.
+    let far = WarpingReader::new(
+        &frames,
+        NOISE_FRAME,
+        NOISE_SPP,
+        vec![Transform::translation(0.0, 500.0)],
+    );
+    let mut out = vec![7f32; len];
+    let coverage = far
+        .read_tile_coverage_f32_into(0, rect, &mut out)
+        .unwrap()
+        .expect("nothing is covered");
+    assert!(out.iter().all(|&s| s == 0.0), "samples are zero");
+    assert_eq!(coverage, vec![false; pixels]);
+    assert!(
+        frames.logged().is_empty(),
+        "an outside footprint reads nothing"
+    );
 }

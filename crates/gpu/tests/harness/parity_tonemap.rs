@@ -8,13 +8,12 @@
 use focusforge_core::display::{overlay_cpu, tonemap_cpu, zmap_index_scale};
 use focusforge_core::io::TiffStack;
 use focusforge_core::project::{Op, Point};
-use focusforge_core::retouch::overlay_colors;
+use focusforge_core::retouch::{ModeConditions, overlay_colors};
 use focusforge_core::tile::Rect;
+use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 use focusforge_core::zmap::{NO_SOURCE, ZMapReader, overlay_table};
 use focusforge_gpu::device::shared_device_or_skip;
-use focusforge_gpu::display::{
-    DisplayRenderer, DisplayTexture, read_display_texture, render_overlay,
-};
+use focusforge_gpu::display::{DisplayRenderer, DisplayTexture, read_display_texture};
 
 use crate::common::{self, worst_delta};
 
@@ -57,7 +56,8 @@ fn tonemap_matches_cpu() {
         spp,
         0,
     );
-    let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target);
+    let gpu_bytes =
+        read_display_texture(shared.device(), shared.queue(), &target).expect("display readback");
 
     let mut cpu_bytes = vec![0u8; (width * height * 4) as usize];
     tonemap_cpu(&composite_samples, width, height, spp, 0, &mut cpu_bytes);
@@ -94,7 +94,8 @@ fn tonemap_matches_cpu() {
         1,
         index_scale,
     );
-    let zgpu_bytes = read_display_texture(shared.device(), shared.queue(), &ztarget);
+    let zgpu_bytes =
+        read_display_texture(shared.device(), shared.queue(), &ztarget).expect("display readback");
 
     let mut zcpu_bytes = vec![0u8; (zwidth * zheight * 4) as usize];
     tonemap_cpu(&indices, zwidth, zheight, 1, index_scale, &mut zcpu_bytes);
@@ -165,7 +166,8 @@ fn tonemap_matches_cpu_above_the_one_dimensional_dispatch_ceiling() {
     ] {
         let target = DisplayTexture::new(shared.device(), width, height);
         renderer.render(shared.device(), shared.queue(), &target, src, spp, scale);
-        let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target);
+        let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target)
+            .expect("display readback");
         let mut cpu_bytes = vec![0u8; (width * height * 4) as usize];
         tonemap_cpu(src, width, height, spp, scale, &mut cpu_bytes);
 
@@ -213,7 +215,8 @@ fn tonemap_matches_cpu_at_the_extremes() {
     let mut renderer = DisplayRenderer::new(shared.device());
     let target = DisplayTexture::new(shared.device(), width, height);
     renderer.render(shared.device(), shared.queue(), &target, &samples, 3, 0);
-    let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target);
+    let gpu_bytes =
+        read_display_texture(shared.device(), shared.queue(), &target).expect("display readback");
 
     let mut cpu_bytes = vec![0u8; total_pixels * 4];
     tonemap_cpu(&samples, width, height, 3, 0, &mut cpu_bytes);
@@ -262,7 +265,8 @@ fn a_reused_renderer_matches_cpu_after_shrinking_and_switching_channels() {
             spp,
             scale,
         );
-        let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target);
+        let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target)
+            .expect("display readback");
 
         let mut cpu_bytes = vec![0u8; (width * height * 4) as usize];
         tonemap_cpu(&samples, width, height, spp, scale, &mut cpu_bytes);
@@ -279,91 +283,544 @@ fn a_reused_renderer_matches_cpu_after_shrinking_and_switching_channels() {
     }
 }
 
-/// The overlay entry point against `overlay_cpu`, on a crop of the golden
-/// composite + Z-Map whose sides are not multiples of 8, at every blend
-/// opacity the CLI exposes, with solo off and on, with a couple of pixels
-/// forced to `NO_SOURCE` and one soft stroke crossing the crop.
+/// The overlay entry point against `overlay_cpu` through one retained
+/// [`DisplayRenderer`], on two crops, at every blend opacity, solo off and on.
+/// A render at a size already drawn builds no pipeline and creates no buffer;
+/// the first at the smaller second size re-creates the two source buffers.
 #[test]
 fn overlay_parity_matches_cpu() {
     let Some(shared) = shared_device_or_skip() else {
         return;
     };
+    enable_trace_accounting();
 
     let dir = golden_dir();
     let composite =
         TiffStack::open_files(&[dir.join("laplacian.tif")]).expect("open golden composite");
     let zmap = ZMapReader::open(&dir.join("laplacian-zmap.tif")).expect("open golden zmap");
 
-    let crop = Rect {
-        x: 3,
-        y: 5,
-        width: 37,
-        height: 23,
-    };
-    assert!(!crop.width.is_multiple_of(8) && !crop.height.is_multiple_of(8));
-
-    let mut composite_samples = vec![0u16; (crop.width * crop.height * 3) as usize];
-    composite
-        .read_tile_into(0, crop, &mut composite_samples)
-        .expect("read golden composite crop");
-    let mut indices = vec![0u16; (crop.width * crop.height) as usize];
-    zmap.read_tile_into(crop, &mut indices)
-        .expect("read golden zmap crop");
-    // Force a couple of pixels to NO_SOURCE, which the golden map does not
-    // itself contain.
-    indices[0] = NO_SOURCE;
-    indices[5] = NO_SOURCE;
-
     let sources = zmap.frame_count();
-    let stroke = Op::BrushStroke {
-        source_id: 2,
-        path: vec![Point { x: 0, y: 12 }, Point { x: 30, y: 20 }],
-        radius: 9.0,
-        softness: 0.6,
+    let stroke = Op::frame_stroke(
+        2,
+        vec![Point { x: 0, y: 12 }, Point { x: 30, y: 20 }],
+        9.0,
+        0.6,
+    );
+    let mut renderer = DisplayRenderer::new(shared.device());
+    for (width, height) in [(37, 23), (9, 5)] {
+        let crop = Rect {
+            x: 3,
+            y: 5,
+            width,
+            height,
+        };
+        assert!(!crop.width.is_multiple_of(8) && !crop.height.is_multiple_of(8));
+
+        let mut composite_samples = vec![0u16; (crop.width * crop.height * 3) as usize];
+        composite
+            .read_tile_into(0, crop, &mut composite_samples)
+            .expect("read golden composite crop");
+        let mut indices = vec![0u16; (crop.width * crop.height) as usize];
+        zmap.read_tile_into(crop, &mut indices)
+            .expect("read golden zmap crop");
+        // Force a couple of pixels to NO_SOURCE, which the golden map does
+        // not itself contain.
+        indices[0] = NO_SOURCE;
+        indices[5] = NO_SOURCE;
+
+        let mut first_at_size = true;
+        for alpha in [0u8, 166, 255] {
+            for solo in [None, Some(3u16)] {
+                let table = overlay_table(sources, solo);
+                let mut colors = vec![[0u8; 3]; indices.len()];
+                overlay_colors(
+                    std::slice::from_ref(&stroke),
+                    zmap.info(),
+                    crop,
+                    std::num::NonZeroU32::MIN,
+                    &ModeConditions::default(),
+                    &table,
+                    &|_| None,
+                    &indices,
+                    &mut colors,
+                );
+
+                let target = DisplayTexture::new(shared.device(), crop.width, crop.height);
+                let before = timing_snapshot().expect("accounting is enabled");
+                renderer.render_overlay(
+                    shared.device(),
+                    shared.queue(),
+                    &target,
+                    &composite_samples,
+                    &colors,
+                    alpha,
+                );
+                let after = timing_snapshot().expect("accounting is enabled");
+                assert_eq!(
+                    after.pipeline_creations - before.pipeline_creations,
+                    0,
+                    "{width}x{height} alpha={alpha} solo={solo:?}: the overlay pipeline is retained"
+                );
+                assert_eq!(
+                    after.buffer_creations - before.buffer_creations,
+                    if first_at_size { 2 } else { 0 },
+                    "{width}x{height} alpha={alpha} solo={solo:?}: the composite and colour \
+                     buffers are created once per size"
+                );
+                first_at_size = false;
+                let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target)
+                    .expect("display readback");
+
+                let mut cpu_bytes = vec![0u8; (crop.width * crop.height * 4) as usize];
+                overlay_cpu(
+                    &composite_samples,
+                    &colors,
+                    crop.width,
+                    crop.height,
+                    alpha,
+                    &mut cpu_bytes,
+                );
+
+                let (worst, worst_index) = worst_delta(&gpu_bytes, &cpu_bytes);
+                println!(
+                    "overlay parity {width}x{height} alpha={alpha} solo={solo:?}: worst \
+                     |delta|={worst} at byte index {worst_index}"
+                );
+                assert_eq!(
+                    worst, 0,
+                    "expected bit-exact agreement -- integer-only on both sides"
+                );
+            }
+        }
+    }
+}
+
+/// The `rect` rows of a row-major `full` image of `width` pixels with
+/// `per_pixel` samples each.
+fn crop_rows<T: Copy>(full: &[T], width: u32, per_pixel: u32, rect: Rect) -> Vec<T> {
+    let row = (width * per_pixel) as usize;
+    let (x0, x1) = (
+        (rect.x * per_pixel) as usize,
+        ((rect.x + rect.width) * per_pixel) as usize,
+    );
+    (rect.y..rect.y + rect.height)
+        .flat_map(|y| {
+            full[y as usize * row + x0..y as usize * row + x1]
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+/// `base` with the `rect` texels taken from `patch`, both `width` pixels wide
+/// RGBA.
+fn paste_rect(base: &[u8], patch: &[u8], width: u32, rect: Rect) -> Vec<u8> {
+    let mut merged = base.to_vec();
+    for y in rect.y..rect.y + rect.height {
+        let at = ((y * width + rect.x) * 4) as usize;
+        let len = (rect.width * 4) as usize;
+        merged[at..at + len].copy_from_slice(&patch[at..at + len]);
+    }
+    merged
+}
+
+/// The tone-map and the overlay kernels over a sub-rect of a texture a prior
+/// full render filled from another pattern: the rect equals the CPU twin's
+/// whole-image output cropped, every texel outside it is what the prior render
+/// left. The rects have an odd origin and touch the right and bottom edge.
+#[test]
+fn display_subrect_matches_cpu() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
     };
-    for alpha in [0u8, 166, 255] {
-        for solo in [None, Some(3u16)] {
-            let table = overlay_table(sources, solo);
-            let mut colors = vec![[0u8; 3]; indices.len()];
-            overlay_colors(
-                std::slice::from_ref(&stroke),
-                zmap.info(),
-                crop,
-                std::num::NonZeroU32::MIN,
-                &table,
-                &indices,
-                &mut colors,
-            );
+    let composite = TiffStack::open_files(&[golden_dir().join("laplacian.tif")])
+        .expect("open golden composite");
+    let (width, height) = (37u32, 23u32);
+    let read = |x, y| {
+        let at = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut samples = vec![0u16; (width * height * 3) as usize];
+        composite
+            .read_tile_into(0, at, &mut samples)
+            .expect("read golden composite crop");
+        samples
+    };
+    let (prior, fresh) = (read(3, 5), read(101, 77));
+    let colors_of = |salt: u32| -> Vec<[u8; 3]> {
+        (0..width * height)
+            .map(|i| {
+                let v = i.wrapping_mul(2654435761).wrapping_add(salt);
+                [v as u8, (v >> 8) as u8, (v >> 16) as u8]
+            })
+            .collect()
+    };
+    let (prior_colors, fresh_colors) = (colors_of(1), colors_of(2));
+    let alpha = 166u8;
 
-            let target = DisplayTexture::new(shared.device(), crop.width, crop.height);
-            render_overlay(
-                shared.device(),
-                shared.queue(),
-                &target,
-                &composite_samples,
-                &colors,
-                alpha,
-            );
-            let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target);
+    let mut renderer = DisplayRenderer::new(shared.device());
+    let tonemap = |samples: &[u16]| {
+        let mut bytes = vec![0u8; (width * height * 4) as usize];
+        tonemap_cpu(samples, width, height, 3, 0, &mut bytes);
+        bytes
+    };
+    let overlaid = |samples: &[u16], colors: &[[u8; 3]]| {
+        let mut bytes = vec![0u8; (width * height * 4) as usize];
+        overlay_cpu(samples, colors, width, height, alpha, &mut bytes);
+        bytes
+    };
+    for (label, rect) in [
+        (
+            "odd origin",
+            Rect {
+                x: 5,
+                y: 3,
+                width: 11,
+                height: 9,
+            },
+        ),
+        (
+            "right and bottom edge",
+            Rect {
+                x: width - 9,
+                y: height - 6,
+                width: 9,
+                height: 6,
+            },
+        ),
+    ] {
+        let target = DisplayTexture::new(shared.device(), width, height);
+        renderer.render(shared.device(), shared.queue(), &target, &prior, 3, 0);
+        renderer.render_rect(
+            shared.device(),
+            shared.queue(),
+            &target,
+            rect,
+            &crop_rows(&fresh, width, 3, rect),
+            3,
+            0,
+        );
+        let gpu = read_display_texture(shared.device(), shared.queue(), &target)
+            .expect("display readback");
+        let expected = paste_rect(&tonemap(&prior), &tonemap(&fresh), width, rect);
+        assert_eq!(
+            worst_delta(&gpu, &expected).0,
+            0,
+            "tone-map, {label}: the rect follows the twin, the rest keeps the prior render"
+        );
 
-            let mut cpu_bytes = vec![0u8; (crop.width * crop.height * 4) as usize];
-            overlay_cpu(
-                &composite_samples,
-                &colors,
-                crop.width,
-                crop.height,
-                alpha,
-                &mut cpu_bytes,
-            );
+        let target = DisplayTexture::new(shared.device(), width, height);
+        renderer.render_overlay(
+            shared.device(),
+            shared.queue(),
+            &target,
+            &prior,
+            &prior_colors,
+            alpha,
+        );
+        renderer.render_overlay_rect(
+            shared.device(),
+            shared.queue(),
+            &target,
+            rect,
+            &crop_rows(&fresh, width, 3, rect),
+            &crop_rows(&fresh_colors, width, 1, rect),
+            alpha,
+        );
+        let gpu = read_display_texture(shared.device(), shared.queue(), &target)
+            .expect("display readback");
+        let expected = paste_rect(
+            &overlaid(&prior, &prior_colors),
+            &overlaid(&fresh, &fresh_colors),
+            width,
+            rect,
+        );
+        assert_eq!(
+            worst_delta(&gpu, &expected).0,
+            0,
+            "overlay, {label}: the rect follows the twin, the rest keeps the prior render"
+        );
+    }
+}
 
-            let (worst, worst_index) = worst_delta(&gpu_bytes, &cpu_bytes);
-            println!(
-                "overlay parity alpha={alpha} solo={solo:?}: worst |delta|={worst} at byte \
-                 index {worst_index}"
+/// `texels` (`width` x `height` RGBA) with every texel moved by `(dx, dy)`:
+/// the overlap of the old and new positions is rewritten, the rest keeps its
+/// value.
+fn shift_rows(texels: &[u8], width: u32, height: u32, (dx, dy): (i32, i32)) -> Vec<u8> {
+    let mut shifted = texels.to_vec();
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let (to_x, to_y) = (x + dx, y + dy);
+            if (0..width as i32).contains(&to_x) && (0..height as i32).contains(&to_y) {
+                let from = ((y as u32 * width + x as u32) * 4) as usize;
+                let to = ((to_y as u32 * width + to_x as u32) * 4) as usize;
+                shifted[to..to + 4].copy_from_slice(&texels[from..from + 4]);
+            }
+        }
+    }
+    shifted
+}
+
+/// The texture shift moves every texel of the overlap exactly like a CPU row
+/// shift and leaves the texels outside it as they were. The texture is odd
+/// sized and each shift moves it on both axes; a shift of a whole extent or
+/// more changes nothing.
+#[test]
+fn display_shift_moves_texels_like_a_row_shift() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let composite = TiffStack::open_files(&[golden_dir().join("laplacian.tif")])
+        .expect("open golden composite");
+    let (width, height) = (37u32, 23u32);
+    let mut samples = vec![0u16; (width * height * 3) as usize];
+    composite
+        .read_tile_into(
+            0,
+            Rect {
+                x: 3,
+                y: 5,
+                width,
+                height,
+            },
+            &mut samples,
+        )
+        .expect("read golden composite crop");
+    let mut rendered = vec![0u8; (width * height * 4) as usize];
+    tonemap_cpu(&samples, width, height, 3, 0, &mut rendered);
+
+    let mut renderer = DisplayRenderer::new(shared.device());
+    for shift in [
+        (5, -3),
+        (-1, 7),
+        (0, 0),
+        (width as i32, 2),
+        (3, -(height as i32)),
+    ] {
+        let target = DisplayTexture::new(shared.device(), width, height);
+        renderer.render(shared.device(), shared.queue(), &target, &samples, 3, 0);
+        renderer.shift(shared.device(), shared.queue(), &target, shift);
+        let gpu = read_display_texture(shared.device(), shared.queue(), &target)
+            .expect("display readback");
+        assert_eq!(
+            worst_delta(&gpu, &shift_rows(&rendered, width, height, shift)).0,
+            0,
+            "shift {shift:?}: the overlap moves like a row shift, the rest keeps its texels"
+        );
+    }
+}
+
+/// Copies `rect`'s rows out of a `width`-wide RGBA8 texture readback.
+fn texture_region(bytes: &[u8], width: u32, rect: Rect) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rect.width * rect.height * 4) as usize);
+    for row in rect.y..rect.y + rect.height {
+        let start = ((row * width + rect.x) * 4) as usize;
+        out.extend_from_slice(&bytes[start..start + (rect.width * 4) as usize]);
+    }
+    out
+}
+
+/// A publish writes its samples to the device without a host repack on a
+/// little-endian host, and its overlay colours as exactly one 4-byte word
+/// each, for an odd-sample rect inside a larger target.
+#[cfg(target_endian = "little")]
+#[test]
+fn display_publish_repacks_no_samples() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    enable_trace_accounting();
+    let (device, queue) = (shared.device(), shared.queue());
+    let (target_width, target_height) = (20u32, 12u32);
+    let rect = Rect {
+        x: 3,
+        y: 2,
+        width: 7,
+        height: 5,
+    };
+    let pixels = (rect.width * rect.height) as usize;
+    let full_pixels = (target_width * target_height) as usize;
+    let mut renderer = DisplayRenderer::new(device);
+
+    // The dither follows the texel's place in the target, so the twin tones the
+    // whole frame and the rect is cut from it.
+    for spp in [1u32, 3] {
+        let full: Vec<u16> = (0..full_pixels * spp as usize)
+            .map(|i| (i as u16).wrapping_mul(1861).wrapping_add(300))
+            .collect();
+        let samples = crop_rows(&full, target_width, spp, rect);
+        assert_eq!(samples.len() % 2, 1, "spp {spp}: an odd sample count");
+        let target = DisplayTexture::new(device, target_width, target_height);
+        let before = timing_snapshot().expect("accounting is enabled");
+        renderer.render_rect(device, queue, &target, rect, &samples, spp, 0);
+        let after = timing_snapshot().expect("accounting is enabled");
+        assert_eq!(
+            after.packed_bytes - before.packed_bytes,
+            0,
+            "spp {spp}: a publish repacks no samples"
+        );
+        let gpu = read_display_texture(device, queue, &target).expect("display readback");
+        let mut cpu = vec![0u8; full_pixels * 4];
+        tonemap_cpu(&full, target_width, target_height, spp, 0, &mut cpu);
+        assert_eq!(
+            texture_region(&gpu, target_width, rect),
+            texture_region(&cpu, target_width, rect),
+            "spp {spp}: the texture equals the CPU tonemap"
+        );
+    }
+
+    let full_composite: Vec<u16> = (0..full_pixels * 3)
+        .map(|i| (i as u16).wrapping_mul(977).wrapping_add(41))
+        .collect();
+    let full_colors: Vec<[u8; 3]> = (0..full_pixels)
+        .map(|i| [(i as u8).wrapping_mul(7), 255 - i as u8, 90])
+        .collect();
+    let composite = crop_rows(&full_composite, target_width, 3, rect);
+    let colors = crop_rows(&full_colors, target_width, 1, rect);
+    let target = DisplayTexture::new(device, target_width, target_height);
+    let before = timing_snapshot().expect("accounting is enabled");
+    renderer.render_overlay_rect(device, queue, &target, rect, &composite, &colors, 166);
+    let after = timing_snapshot().expect("accounting is enabled");
+    assert_eq!(
+        after.packed_bytes - before.packed_bytes,
+        4 * pixels as u64,
+        "an overlay publish packs 4 bytes per colour and nothing else"
+    );
+    let gpu = read_display_texture(device, queue, &target).expect("display readback");
+    let mut cpu = vec![0u8; full_pixels * 4];
+    overlay_cpu(
+        &full_composite,
+        &full_colors,
+        target_width,
+        target_height,
+        166,
+        &mut cpu,
+    );
+    assert_eq!(
+        texture_region(&gpu, target_width, rect),
+        texture_region(&cpu, target_width, rect),
+        "the overlay texture equals the CPU overlay"
+    );
+}
+
+/// Band and dirty-rect renders reuse the buffers a whole-view render made;
+/// only a whole view that needs under a quarter of the held bytes re-creates
+/// them smaller, and a band beyond the held bytes grows them. Every texture
+/// equals the CPU twin. The target is odd sized.
+#[test]
+fn band_renders_reuse_the_whole_view_buffers() {
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    enable_trace_accounting();
+    let (device, queue) = (shared.device(), shared.queue());
+    let (big, small) = ((47u32, 39u32), (17u32, 9u32));
+    let full = |(width, height): (u32, u32)| Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let row_band = Rect {
+        x: 0,
+        y: 10,
+        width: big.0,
+        height: 8,
+    };
+    let column_band = Rect {
+        x: 20,
+        y: 0,
+        width: 1,
+        height: big.1,
+    };
+    let dirty = Rect {
+        x: 3,
+        y: 2,
+        width: 7,
+        height: 5,
+    };
+    // Each step: what it is, its target, its rect, and whether it creates the
+    // buffers.
+    let steps = [
+        ("the first whole view", big, full(big), true),
+        ("a row band", big, row_band, false),
+        (
+            "a column band under a quarter of it",
+            big,
+            column_band,
+            false,
+        ),
+        ("a dirty rect", big, dirty, false),
+        ("the whole view again", big, full(big), false),
+        ("a whole view under a quarter", small, full(small), true),
+        ("a band above the held bytes", big, row_band, true),
+    ];
+    let textures = [
+        DisplayTexture::new(device, big.0, big.1),
+        DisplayTexture::new(device, small.0, small.1),
+    ];
+    // `spp` 0 is the overlay form, which holds two buffers.
+    for (form, spp, buffers) in [("1 spp", 1u32, 1u64), ("3 spp", 3, 1), ("overlay", 0, 2)] {
+        let per_pixel = if spp == 0 { 3 } else { spp };
+        let images = [big, small].map(|(width, height)| {
+            let texels = (width * height) as usize;
+            let samples: Vec<u16> = (0..texels * per_pixel as usize)
+                .map(|i| (i as u16).wrapping_mul(1861).wrapping_add(300))
+                .collect();
+            let colors: Vec<[u8; 3]> = (0..texels)
+                .map(|i| [(i as u8).wrapping_mul(7), 255 - i as u8, 90])
+                .collect();
+            (samples, colors)
+        });
+        let twins = [big, small].map(|(width, height)| {
+            let (samples, colors) = &images[usize::from((width, height) == small)];
+            let mut cpu = vec![0u8; (width * height * 4) as usize];
+            if spp == 0 {
+                overlay_cpu(samples, colors, width, height, 166, &mut cpu);
+            } else {
+                tonemap_cpu(samples, width, height, spp, 0, &mut cpu);
+            }
+            cpu
+        });
+        let mut renderer = DisplayRenderer::new(device);
+        for (what, size, rect, recreates) in &steps {
+            let at = usize::from(*size == small);
+            let samples = crop_rows(&images[at].0, size.0, per_pixel, *rect);
+            let before = timing_snapshot().expect("accounting is enabled");
+            if spp == 0 {
+                let colors = crop_rows(&images[at].1, size.0, 1, *rect);
+                renderer.render_overlay_rect(
+                    device,
+                    queue,
+                    &textures[at],
+                    *rect,
+                    &samples,
+                    &colors,
+                    166,
+                );
+            } else {
+                renderer.render_rect(device, queue, &textures[at], *rect, &samples, spp, 0);
+            }
+            let after = timing_snapshot().expect("accounting is enabled");
+            let created = if *recreates { buffers } else { 0 };
+            assert_eq!(
+                after.allocation_operations - before.allocation_operations,
+                created,
+                "{form}, {what}: allocation operations"
             );
             assert_eq!(
-                worst, 0,
-                "expected bit-exact agreement -- integer-only on both sides"
+                after.buffer_creations - before.buffer_creations,
+                created,
+                "{form}, {what}: buffer creations"
+            );
+            let gpu = read_display_texture(device, queue, &textures[at]).expect("display readback");
+            assert_eq!(
+                texture_region(&gpu, size.0, *rect),
+                texture_region(&twins[at], size.0, *rect),
+                "{form}, {what}: the texture equals the CPU twin"
             );
         }
     }

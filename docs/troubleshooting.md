@@ -33,7 +33,7 @@ The same dialog title appears with other messages:
 | "`<name>` is a BigTIFF file, which FocusForge cannot read. Save the frames as standard TIFF and open them again." (titled "These frames cannot be read") | A frame is BigTIFF, or uses a TIFF layout other than standard 8- or 16-bit TIFF ("`<name>` uses a TIFF layout FocusForge cannot read. Save the frames as standard 8- or 16-bit TIFF and open them again."). Re-export the frames as standard TIFF. The same title also carries "`<name>` is not a TIFF file, though its name says so." (the file is not a TIFF despite its .tif or .tiff name: restore or re-export it), "`<name>` is damaged: its TIFF header does not read." (the start of the file is damaged: restore or re-export it) and "`<name>` could not be read: …" (the operating system's reason follows: check that the file is there and readable). |
 | "`<path>` is no longer on disk. This project cannot be fused again until it is back." (titled "A frame is no longer there") | You pressed **Fuse stack** on a project whose frames were moved or deleted. On a saved project, **Locate frames…** chooses the folder that holds them now; an unsaved one offers **Close**. See [The frames are no longer there](#the-frames-are-no-longer-there). |
 
-See: ["No frames here"](guide/first-stack.md#no-frames-here) in *Your first stack*.
+See: ["No frames here"](guide/open-and-fuse.md#no-frames-here) in *Opening and fusing in detail*.
 
 ### "These images are not one stack"
 
@@ -43,6 +43,25 @@ The dialog title for a set of files that cannot form one stack:
 |---|---|
 | "These files mix camera RAW and TIFF. A stack is one kind of file." | Pick files of one kind. The message names the kinds you mixed: "camera RAW and JPEG", "JPEG and TIFF" or "camera RAW, JPEG and TIFF". |
 | "These files are in different folders. A stack's frames share one folder." | Move the frames into one folder, or open the folder with **New project**. |
+
+### "The selected images must all have one size" (Lightroom Classic or darktable)
+
+```
+The selected images must all have one size. Most are 512x340, but odd.tif is 365x364. Deselect it and try again.
+```
+
+```
+The selected images must all have one size, but no size is shared by most of them: <list>. Keep only images of one size and try again.
+```
+
+**Cause:** the photos you sent from Lightroom Classic or darktable are not all
+the same size in pixels, so they cannot form one stack. The sizes and file
+names shown here are examples; the message names yours. An image that is the
+result of an earlier FocusForge run is marked as such in the list.
+
+**Fix:** deselect the images the message names (or, in the second message,
+keep only images of one size) and send the selection again. See
+[Use FocusForge from Lightroom Classic and darktable](reference/host-integration.md).
 
 ### "This project cannot be opened"
 
@@ -61,7 +80,7 @@ The dialog title for a set of files that cannot form one stack:
 Otherwise open the folder of frames and fuse again: that makes a new project
 (retouching you did in the damaged one is lost).
 
-See: ["This project cannot be opened"](guide/first-stack.md#this-project-cannot-be-opened).
+See: ["This project cannot be opened"](guide/open-and-fuse.md#this-project-cannot-be-opened).
 
 ### A RAW project saved by an earlier version
 
@@ -77,7 +96,7 @@ error: <path>: is a RAW project saved by an older version, which stored a clippe
 
 **Fix:** open the RAW frames and fuse again; that makes a project in the
 current form. Exit status 1.
-See: ["This project cannot be opened"](guide/first-stack.md#this-project-cannot-be-opened).
+See: ["This project cannot be opened"](guide/open-and-fuse.md#this-project-cannot-be-opened).
 
 ### "The frames are no longer there"
 
@@ -94,7 +113,7 @@ not retouched [checkpoints](glossary.md#checkpoint), and you cannot fuse again u
 back. The project's card in the projects overview reads "Sources missing" and
 offers **Locate frames…** later.
 
-See: ["The frames are no longer there"](guide/first-stack.md#the-frames-are-no-longer-there).
+See: ["The frames are no longer there"](guide/open-and-fuse.md#the-frames-are-no-longer-there).
 
 ### "The source frames are not the same"
 
@@ -111,7 +130,7 @@ frames. Use **Open anyway** only when you know the pictures themselves did not
 change (for example, you only edited their metadata). **Cancel** opens
 nothing.
 
-See: ["The source frames are not the same"](guide/first-stack.md#the-source-frames-are-not-the-same).
+See: ["The source frames are not the same"](guide/open-and-fuse.md#the-source-frames-are-not-the-same).
 On the command line, see
 [`source frame(s) changed since this project was written`](#source-frames-changed-since-this-project-was-written).
 
@@ -126,7 +145,7 @@ project was made over".
 folder. FocusForge accepts a folder only when both the names and the content
 of the files match, so renaming other frames does not help.
 
-See: [Locate frames…](guide/first-stack.md#locate-frames).
+See: [Locate frames…](guide/open-and-fuse.md#locate-frames).
 
 ### "This folder holds N stacks of M frames each."
 
@@ -137,7 +156,7 @@ several sessions, in subfolders or shot more than a minute apart.
 **Fix:** choose **Open as N projects** to get one project per stack, or
 **Open as one project** if it really is one stack (for example, you paused
 during a long stack). See
-[A folder with several stacks](guide/first-stack.md#a-folder-with-several-stacks).
+[A folder with several stacks](guide/open-and-fuse.md#a-folder-with-several-stacks).
 
 ### "Some images were skipped"
 
@@ -149,7 +168,7 @@ also shows as a "Not a project" card in the projects overview.
 
 **Fix:** nothing to do. If a skipped subfolder does hold a stack, open it on
 its own. See
-[How FocusForge reads a folder](guide/first-stack.md#how-focusforge-reads-a-folder).
+[How FocusForge reads a folder](guide/open-and-fuse.md#how-focusforge-reads-a-folder).
 
 ### A frame reads "Preview unavailable"
 
@@ -164,6 +183,23 @@ does not read is refused when the folder is opened instead; see
 **Fix:** exclude or remove the frame in the **Images** panel, or restore or
 re-export it. See [Which files can FocusForge read?](#which-files-can-focusforge-read)
 and [The Images panel](guide/images-panel.md#leave-a-frame-out-of-the-next-fuse).
+
+### "Cannot show this checkpoint:"
+
+You click an [earlier result](guide/images-panel.md#look-at-an-earlier-result)
+and the **Frame** pane reads "Cannot show this checkpoint:" with the result's
+name.
+
+**Cause:** FocusForge cannot build that picture. A retouched checkpoint needs
+your source frames, and one may be missing or changed; or the disk that holds
+the **Scratch** folder cannot take the temporary file.
+
+**Fix:**
+
+1. Put the frames back, or [locate them](guide/open-and-fuse.md#locate-frames).
+2. Free space on the disk of the **Scratch** folder, listed under
+   [Storage](guide/settings-window.md#storage).
+3. Click the result again.
 
 ## Fusing
 
@@ -189,9 +225,9 @@ the folder was opened.", and the line below gives the reason, for example:
 was passing (a network drive that was briefly away). For a damaged
 frame, exclude or remove it, or replace it with an intact copy of the file,
 and fuse again. A TIFF layout FocusForge cannot read is refused when the
-folder is opened, see ["These frames cannot be read"](guide/first-stack.md#these-frames-cannot-be-read).
+folder is opened, see ["These frames cannot be read"](guide/open-and-fuse.md#these-frames-cannot-be-read).
 
-See: [When a fuse fails](guide/first-stack.md#when-a-fuse-fails) and
+See: [When a fuse fails](guide/open-and-fuse.md#when-a-fuse-fails) and
 [Cards that need attention](guide/batch-runs.md#cards-that-need-attention).
 
 ### Not enough free space
@@ -208,22 +244,38 @@ With several volumes, one such sentence per volume is joined by "; ".
 
 **Fix:** free space on the volume named, or write to a volume with more room
 (`-o` on the command line), then **Retry** or run the command again.
-See: [When a fuse fails](guide/first-stack.md#when-a-fuse-fails).
+See: [When a fuse fails](guide/open-and-fuse.md#when-a-fuse-fails).
+
+### "Not enough disk space for fast frame switching"
+
+```
+<folder> has N.N GB free; keeping this project's RAW frames developed needs M.M GB. Switching frames develops each one on the way.
+```
+
+**Cause:** the editor keeps the developed frames of a camera RAW project in
+temporary files, and the disk that holds the folder named is too full for
+them. You can go on working; switching between frames is slower.
+
+**Fix:**
+
+1. Free space on that disk; the **Scratch** folder is listed under
+   [Storage](guide/settings-window.md#storage).
+2. Save the project, close it and open it again.
 
 ### "Not enough free RAM to read this file"
 
 ```
-<file>: not enough free RAM to read this file. It needs 953 MB of working memory, which takes about 1958 MB more free RAM. Close other programs, or convert the frames to TIFF.
+<file>: not enough free RAM to read this file. It needs 820 MB of working memory, which takes about 42 MB more free RAM. Close other programs, or convert the frames to TIFF.
 ```
 
 ```
-<file>: needs 1 MB of working memory, but the memory limit allows 0 MB for it. Raise the memory limit to at least 1 MB or close other programs.
+<file>: needs 136 MB of working memory, but the memory limit allows 134 MB for it. Raise the memory limit to at least 542 MB or close other programs, or convert the frames to TIFF.
 ```
 
-**Cause:** the frame named needs more free memory than the computer has
-available now (first message) or than the **Host memory** limit you set allows
-(second message). Camera RAW, JPEG and compressed TIFF frames are decoded
-whole, so they need the most. On the command line the line follows `error:`
+**Cause:** one frame needs more memory than is free now (first message) or
+than the **Host memory** limit you set allows (second message). Camera RAW and
+JPEG frames meet these messages; TIFF frames are refused only by a limit far
+below anything you would set. On the command line the line follows `error:`
 and the exit status is 1; in the window it is the message of the failed run,
 see
 ["Failed"](#failed-setup-failed-alignment-failed-preparing-failed-or-fusing-failed).
@@ -234,8 +286,27 @@ see
    much more free RAM it needs.
 2. For the second message, raise or remove the limit: **Host memory** under
    [Limit the memory a fuse may use](guide/settings-window.md#limit-the-memory-a-fuse-may-use),
-   or `--max-host-memory` on the command line.
-3. For camera RAW or JPEG frames, convert them to TIFF, which needs the least.
+   or `--max-host-memory` on the command line. The message names the smallest
+   limit that works.
+3. Convert camera RAW or JPEG frames to TIFF, which needs the least.
+
+How much free RAM each kind of frame needs is in
+[How much free RAM a stack needs](free-ram.md).
+
+### "The host-derived memory budget cannot hold the alignment's shared reference data"
+
+```
+the host-derived memory budget of 465140457 B cannot hold the alignment's shared reference data and one registration (607693354 B); free memory on this machine or align fewer or smaller frames
+```
+
+**Cause:** not enough RAM is free to line the frames up. The numbers are
+bytes: the memory FocusForge may use and the memory the alignment needs; they
+differ with your frames and your computer. TIFF, JPEG and camera RAW frames can
+meet this message. Nothing is processed.
+
+**Fix:** close other programs and start the fuse again. The amounts to free
+per kind of frame are in
+[How much free RAM a stack needs](free-ram.md#the-least-free-ram-that-works).
 
 ### "Keep this fused result?"
 
@@ -259,7 +330,7 @@ See: [When a frame cannot be aligned](guide/alignment.md#when-a-frame-cannot-be-
 
 A record, not an error: you kept a result with frames that could not be
 aligned. Nothing to do. See
-[Keep or discard the result](guide/first-stack.md#keep-or-discard-the-result).
+[When some frames could not be aligned](guide/open-and-fuse.md#when-some-frames-could-not-be-aligned).
 
 ### "Brightness not fully matched"
 
@@ -314,7 +385,7 @@ says so (see ["Previous session stopped"](#previous-session-stopped)). If it
 happens again, update the graphics driver and make a
 [diagnostics bundle](glossary.md#diagnostics-bundle) for a bug report.
 
-See: [When a fuse fails](guide/first-stack.md#when-a-fuse-fails) and
+See: [When a fuse fails](guide/open-and-fuse.md#when-a-fuse-fails) and
 [Diagnostics and crash reports](guide/diagnostics.md).
 
 ### The graphics card is not used ("cpu — …")
@@ -337,11 +408,12 @@ See: [Use the graphics card](guide/settings-window.md#use-the-graphics-card).
 ### "STOPPED WHILE DEVELOPING" and "FAILED WHILE DEVELOPING"
 
 The project's card in the projects overview names the stage a run ended in.
-For a camera RAW stack that can be the first stage, **Developing**: "STOPPED
+For a camera RAW, JPEG, 8-bit TIFF, or compressed or tiled TIFF stack that can
+be the first stage, **Developing**: "STOPPED
 WHILE DEVELOPING" after you cancelled, "FAILED WHILE DEVELOPING" after a
 failure whose message names the file.
 
-**Cause and fix:** a RAW file the decoder cannot read fails the run here,
+**Cause and fix:** a frame that cannot be read fails the run here,
 before anything is fused; exclude or remove that frame and fuse again.
 See: [Projects, notifications and quitting](guide/batch-runs.md#cards-that-need-attention).
 
@@ -527,7 +599,7 @@ checkpoints. `export` prints the same message and exits 1.
 
 **Fix:** pass the right `.ffp` file, or stack the frames again to make a new
 project. See [`history`](reference/cli.md#history) and
-[Damaged or moved projects](guide/first-stack.md#damaged-or-moved-projects).
+[Damaged or moved projects](guide/open-and-fuse.md#damaged-or-moved-projects).
 
 ### `source frame(s) changed since this project was written`
 
@@ -560,7 +632,7 @@ warning: N source frame(s) unresolved -- the history and Z-Map are intact; viewi
 **Cause:** the project's frames are not at their recorded paths. This is a
 warning only: the command runs and exits 0. Fused checkpoints export
 normally; a retouched checkpoint needs the frames back.
-See: [Damaged or moved projects](guide/first-stack.md#damaged-or-moved-projects).
+See: [Damaged or moved projects](guide/open-and-fuse.md#damaged-or-moved-projects).
 
 ### Unsupported TIFF layouts
 
@@ -717,11 +789,11 @@ and [Using the GPU](guide/stacking.md#using-the-gpu).
 
 ### How many frames can I stack, and how much memory does it need?
 
-There is no practical limit on the number of frames, and more frames take
-longer rather than more memory. What a stack needs depends on the kind of
-frames and their size, see
-[What your computer needs](getting-started.md#what-your-computer-needs). To keep
-memory free for other programs, set a lower limit under **Host memory** (see
+There is no practical limit on the number of frames. For stacks up to about 26
+megapixels plan on 5 GB of free RAM; with less, FocusForge works more slowly or
+tells you what to do. The amounts per kind of frame are in
+[How much free RAM a stack needs](free-ram.md). To keep memory free for other
+programs, set a lower limit under **Host memory** (see
 [Limit the memory a fuse may use](guide/settings-window.md#limit-the-memory-a-fuse-may-use)).
 How many frames a subject needs is worked out in
 [Count the frames](stacking/shooting-practice.md#count-the-frames). Plan disk
@@ -739,7 +811,7 @@ One stack is always one kind of file: RAW, JPEG and TIFF frames in one folder
 become separate stacks. Every frame is read upright by its orientation tag. RAW files are developed with each file's recorded white
 balance. Results export as TIFF, PNG or JPEG, and as DNG for a project stacked from camera RAW files. See
 [Choose a file format](stacking/shooting-practice.md#choose-a-file-format)
-and [Camera RAW, JPEG and compressed TIFF](guide/first-stack.md#camera-raw-jpeg-and-compressed-tiff).
+and [Camera RAW, JPEG and compressed TIFF](guide/open-and-fuse.md#camera-raw-jpeg-and-compressed-tiff).
 
 ### Can I script FocusForge?
 

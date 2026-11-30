@@ -19,6 +19,11 @@ struct Params {
     index_scale: u32,
     // Only read by `overlay`; `main` leaves it at 0.
     alpha: u32,
+    // The texel of `dst` that invocation `(0, 0)` writes: `width` and `height`
+    // are the rect's, `src` and `overlay_colors` hold the rect's rows only,
+    // and the dither follows the texture position.
+    origin_x: u32,
+    origin_y: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -28,33 +33,9 @@ struct Params {
 // one packed-RGB `u32` (`0x00BBGGRR`) per pixel.
 @group(0) @binding(3) var<storage, read> overlay_colors: array<u32>;
 
-// The 4x4 ordered (Bayer) dither matrix -- the WGSL twin of
-// `focusforge_core::display::BAYER_4X4`, values `0..=15`.
-const BAYER_4X4 = array<u32, 16>(
-    0u, 8u, 2u, 10u,
-    12u, 4u, 14u, 6u,
-    3u, 11u, 1u, 9u,
-    15u, 7u, 13u, 5u,
-);
-
 // `focusforge_core::zmap::NO_SOURCE`'s WGSL twin: the reserved "no single
 // source" index.
 const NO_SOURCE: u32 = 65535u;
-
-fn dither_threshold(x: u32, y: u32) -> u32 {
-    return BAYER_4X4[(y % 4u) * 4u + (x % 4u)] * 16u + 8u;
-}
-
-// `focusforge_core::display::reduce16to8`'s WGSL twin.
-fn reduce16to8(v: u32, x: u32, y: u32) -> u32 {
-    let hi = v >> 8u;
-    let lo = v & 0xffu;
-    var bumped = hi;
-    if (lo > dither_threshold(x, y)) {
-        bumped = bumped + 1u;
-    }
-    return min(bumped, 255u);
-}
 
 // One packed-`u32` word holds two `u16` samples, low half first
 // (`crates/gpu/src/pack.rs`'s convention).
@@ -76,6 +57,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let i = y * params.width + x;
+    let tx = x + params.origin_x;
+    let ty = y + params.origin_y;
 
     var r: u32;
     var g: u32;
@@ -89,20 +72,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             b = 0u;
         } else {
             let level = min(index * params.index_scale, 65535u);
-            let v = reduce16to8(level, x, y);
+            let v = reduce16to8(level, tx, ty);
             r = v;
             g = v;
             b = v;
         }
     } else {
         let base = i * 3u;
-        r = reduce16to8(sample_at(base), x, y);
-        g = reduce16to8(sample_at(base + 1u), x, y);
-        b = reduce16to8(sample_at(base + 2u), x, y);
+        r = reduce16to8(sample_at(base), tx, ty);
+        g = reduce16to8(sample_at(base + 1u), tx, ty);
+        b = reduce16to8(sample_at(base + 2u), tx, ty);
     }
 
     let color = vec4<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0, 1.0);
-    textureStore(dst, vec2<i32>(i32(x), i32(y)), color);
+    textureStore(dst, vec2<i32>(i32(tx), i32(ty)), color);
 }
 
 // The overlay entry point: `overlay_colors`' colour for each pixel, blended
@@ -117,10 +100,12 @@ fn overlay(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let i = y * params.width + x;
+    let tx = x + params.origin_x;
+    let ty = y + params.origin_y;
 
-    let base_r = reduce16to8(sample_at(i * 3u), x, y);
-    let base_g = reduce16to8(sample_at(i * 3u + 1u), x, y);
-    let base_b = reduce16to8(sample_at(i * 3u + 2u), x, y);
+    let base_r = reduce16to8(sample_at(i * 3u), tx, ty);
+    let base_g = reduce16to8(sample_at(i * 3u + 1u), tx, ty);
+    let base_b = reduce16to8(sample_at(i * 3u + 2u), tx, ty);
 
     let color_word = overlay_colors[i];
     let over_r = color_word & 0xffu;
@@ -133,5 +118,5 @@ fn overlay(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let b = (base_b * (255u - alpha) + over_b * alpha + 127u) / 255u;
 
     let color = vec4<f32>(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0, 1.0);
-    textureStore(dst, vec2<i32>(i32(x), i32(y)), color);
+    textureStore(dst, vec2<i32>(i32(tx), i32(ty)), color);
 }

@@ -9,7 +9,7 @@ use std::io::{Seek, Write};
 use std::path::Path;
 
 use crate::io::{TiffSpec, TiffWriter};
-use crate::tile::Rect;
+use crate::tile::{Rect, SampleFormat};
 
 use super::description::format_description;
 use super::{ZMapError, ZMapInfo, validate_tile};
@@ -63,9 +63,22 @@ impl<W: Write + Seek> ZMapWriter<W> {
     /// rect.height` long) into the map. Validated against the map's frame
     /// count *before* delegating to [`TiffWriter::write_tile`], which owns
     /// the out-of-bounds and wrong-length refusals.
-    pub fn write_tile(&mut self, rect: Rect, indices: &[u16]) -> Result<(), ZMapError> {
+    pub fn write_tile(&mut self, rect: Rect, indices: &[u16]) -> Result<(), ZMapError>
+    where
+        W: 'static,
+    {
         validate_tile(indices, self.info.frame_count())?;
         self.inner.write_tile(rect, indices)?;
+        Ok(())
+    }
+
+    /// [`TiffWriter::write_encoded`] for indices already validated against
+    /// the map's frame count and encoded little-endian.
+    pub(crate) fn write_encoded(&mut self, rect: Rect, bytes: &[u8]) -> Result<(), ZMapError>
+    where
+        W: 'static,
+    {
+        self.inner.write_encoded(rect, SampleFormat::U16, bytes)?;
         Ok(())
     }
 
@@ -84,6 +97,13 @@ impl<W: Write + Seek> ZMapWriter<W> {
         W: 'static,
     {
         self.inner.finish()?;
+        Ok(())
+    }
+
+    /// Delegates to [`TiffWriter::finish_unsynced`]: the same coverage
+    /// refusal, no sync to disk.
+    pub(crate) fn finish_unsynced(self) -> Result<(), ZMapError> {
+        self.inner.finish_unsynced()?;
         Ok(())
     }
 }

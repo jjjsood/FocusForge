@@ -4,6 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 
+use common::test_header;
 use focusforge_core::io::{
     ByteOrder, Rect, SegmentOrigin, TiffError, TiffHeader, TiffSegmentDecoder, TiffSegmentReader,
     TiffStack,
@@ -534,40 +535,4 @@ fn patch_short_tag(bytes: &mut [u8], wanted_tag: u16, value: u16) {
         }
     }
     panic!("tag {wanted_tag} must exist in compressed fixture");
-}
-
-fn test_header(
-    width: u32,
-    height: u32,
-    samples_per_pixel: u32,
-    predictor: u16,
-    byte_order: ByteOrder,
-    strip_offsets: Vec<u64>,
-) -> TiffHeader {
-    TiffHeader {
-        path: PathBuf::from("generated.tif"),
-        width,
-        height,
-        orientation: 1,
-        byte_order,
-        ifd_offset: 0,
-        bits_per_sample: vec![16; samples_per_pixel as usize].into_boxed_slice(),
-        samples_per_pixel,
-        compression: 1,
-        photometric: 1,
-        planar_config: 1,
-        predictor,
-        rows_per_strip: height,
-        tile_width: None,
-        tile_length: None,
-        sample_format: vec![1; samples_per_pixel as usize].into_boxed_slice(),
-        image_description: None,
-        date_time_original: None,
-        file_size: 0,
-        strip_offsets,
-        strip_byte_counts: vec![width as u64 * height as u64 * samples_per_pixel as u64 * 2],
-        tile_offsets: vec![],
-        tile_byte_counts: vec![],
-        refusal: None,
-    }
 }

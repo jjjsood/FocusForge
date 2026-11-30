@@ -21,7 +21,7 @@ use focusforge_gui::{AppController, ChromeKey, OpenOutcome};
 
 use common::{
     controller_with_frames, copy_frame_from, element_center, open_frames_from, open_mantis64_tab,
-    tree,
+    open_unreadable_frames, tree,
 };
 
 // ---------------------------------------------------------------------
@@ -39,20 +39,9 @@ fn controller_with_frames_and_dir(set: &str, name: &str, count: usize) -> (AppCo
     (controller, dir)
 }
 
-/// [`open_mantis64_tab`] over two frames, then overwrites the
-/// second with bytes the TIFF reader refuses, so a fuse of it fails inside the
-/// pipeline.
-fn open_unreadable_frames(controller: &mut AppController, name: &str) -> PathBuf {
-    let root = open_mantis64_tab(controller, name, 2);
-    std::fs::write(root.join("01.tif"), b"not a tiff").unwrap();
-    root
-}
-
 /// A sealed project whose sources live outside its own directory
-/// (`AsGiven`) and are then deleted from that location, so the GUI's own
-/// counted `missing_sources` -- which counts only what is actually
-/// unreachable, not core's `AsGiven`-inclusive `unresolved_sources` --
-/// genuinely reports them missing rather than merely `AsGiven`.
+/// (`AsGiven`) and are then deleted from that location, so
+/// `missing_sources` reports them missing.
 fn seal_as_given_project(name: &str) -> PathBuf {
     let project_dir = tree(&format!("{name}_project"));
     let frames_dir = tree(&format!("{name}_source_frames"));
@@ -232,17 +221,12 @@ fn align_progress(align_done: usize, align_total: usize) -> focusforge_core::job
         stage: JobStage::Align,
         units_done: 0,
         unit_total: 0,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done,
         align_total,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     }
 }
 
@@ -252,17 +236,12 @@ fn fuse_progress(units_done: usize, unit_total: usize) -> focusforge_core::job::
         stage: JobStage::Fuse,
         units_done,
         unit_total,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done: 0,
         align_total: 0,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     }
 }
 
@@ -280,7 +259,15 @@ fn live_card_meta_names_the_phase() {
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&fuse_progress(4, 10))).as_deref(),
+        Some("fusing, 4 of 10 tiles")
+    );
+    assert_eq!(
+        job::phase_line(&RunState::Running, Some(&fuse_progress(0, 0))).as_deref(),
         Some("fusing")
+    );
+    assert_eq!(
+        job::phase_line(&RunState::Paused, Some(&fuse_progress(4, 10))),
+        None
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&fuse_progress(10, 10))).as_deref(),

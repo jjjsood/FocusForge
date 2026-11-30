@@ -188,8 +188,10 @@ impl PreviewFeed {
     }
 
     /// Hands `send` every preview that changed since the last call, at most
-    /// one per kind. Called from the run's poll thread only.
-    pub fn deliver(&self, mut send: impl FnMut(&StagePreview)) {
+    /// one per kind, then calls `end` once when a composite or heat preview
+    /// is among them, charged to the last kind sent. Called from the run's
+    /// poll thread only.
+    pub fn deliver(&self, mut send: impl FnMut(&StagePreview), end: impl FnOnce()) {
         if let Some((sink, preview)) = self
             .aligned
             .as_ref()
@@ -203,13 +205,18 @@ impl PreviewFeed {
             }
             preview
         };
+        let mut last = None;
         for mosaic in [&self.composite, &self.heat] {
             if let Some(mosaic) = mosaic.get()
                 && let Some(preview) = mosaic.take_new()
             {
                 let preview = with_tiles(preview);
                 mosaic.cost.time(|| send(&preview));
+                last = Some(mosaic);
             }
+        }
+        if let Some(mosaic) = last {
+            mosaic.cost.time(end);
         }
     }
 }
@@ -566,6 +573,9 @@ mod tests {
 
     #[test]
     fn delivery_time_is_charged_to_the_delivered_kind() {
+        // Only lower bounds: a loaded machine adds time to a send, never removes it.
+        const COMPOSITE_SEND: Duration = Duration::from_millis(2);
+        const HEAT_SEND: Duration = Duration::from_millis(10);
         let kinds = PreviewKinds {
             aligned_frame: false,
             composite: true,
@@ -577,14 +587,27 @@ mod tests {
         composite.fold(rect(0, 0, 4, 4), &[1; 16]);
         heat.fold(rect(0, 0, 4, 4), &[1; 16]);
         let before = feed.cost();
-        feed.deliver(|p| {
-            if p.kind == PreviewKind::Heat {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
+        feed.deliver(
+            |p| {
+                std::thread::sleep(if p.kind == PreviewKind::Heat {
+                    HEAT_SEND
+                } else {
+                    COMPOSITE_SEND
+                });
+            },
+            || {},
+        );
         let cost = feed.cost();
-        assert!(cost.heat - before.heat >= Duration::from_millis(2));
-        assert!(cost.composite < cost.heat);
+        let composite = cost.composite - before.composite;
+        let heat = cost.heat - before.heat;
+        assert!(
+            composite >= COMPOSITE_SEND,
+            "composite send uncharged: composite {composite:?}, heat {heat:?}"
+        );
+        assert!(
+            heat >= HEAT_SEND,
+            "heat send uncharged: composite {composite:?}, heat {heat:?}"
+        );
     }
 
     #[test]
@@ -600,8 +623,92 @@ mod tests {
         composite.fold(rect(0, 0, 2, 1), &[1, 2]);
         heat.fold(rect(0, 0, 2, 1), &[3, 4]);
         let mut kinds = Vec::new();
-        feed.deliver(|p| kinds.push(p.kind));
+        feed.deliver(|p| kinds.push(p.kind), || {});
         assert_eq!(kinds, [PreviewKind::Composite, PreviewKind::Heat]);
+    }
+
+    #[test]
+    fn delivery_ends_once_after_its_last_preview() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Sent(PreviewKind),
+            End,
+        }
+        use Event::{End, Sent};
+        const END_WORK: Duration = Duration::from_millis(20);
+        let all = PreviewKinds {
+            aligned_frame: true,
+            composite: true,
+            heat: true,
+        };
+        let feed = PreviewFeed::new(all, (4, 4)).unwrap();
+        let composite = feed.begin_composite(rect(0, 0, 4, 4), 1).unwrap();
+        let heat = feed.begin_heat(rect(0, 0, 4, 4)).unwrap();
+        // The events of one delivery and what it charged the composite and
+        // the heat.
+        let deliver = || {
+            let events = std::cell::RefCell::new(Vec::new());
+            let before = feed.cost();
+            feed.deliver(
+                |p| events.borrow_mut().push(Sent(p.kind)),
+                || {
+                    std::thread::sleep(END_WORK);
+                    events.borrow_mut().push(End);
+                },
+            );
+            let after = feed.cost();
+            (
+                events.into_inner(),
+                after.composite - before.composite,
+                after.heat - before.heat,
+            )
+        };
+
+        composite.fold(rect(0, 0, 4, 4), &[1; 16]);
+        heat.fold(rect(0, 0, 4, 4), &[1; 16]);
+        let (events, on_composite, on_heat) = deliver();
+        assert_eq!(
+            events,
+            [Sent(PreviewKind::Composite), Sent(PreviewKind::Heat), End]
+        );
+        assert!(
+            on_heat >= END_WORK && on_composite < END_WORK,
+            "both kinds: the end is charged to heat ({on_composite:?} / {on_heat:?})"
+        );
+
+        composite.fold(rect(0, 0, 4, 4), &[2; 16]);
+        let (events, on_composite, on_heat) = deliver();
+        assert_eq!(events, [Sent(PreviewKind::Composite), End]);
+        assert!(
+            on_composite >= END_WORK && on_heat < END_WORK,
+            "composite alone: the end is charged to it ({on_composite:?} / {on_heat:?})"
+        );
+
+        heat.fold(rect(0, 0, 4, 4), &[2; 16]);
+        let (events, on_composite, on_heat) = deliver();
+        assert_eq!(events, [Sent(PreviewKind::Heat), End]);
+        assert!(
+            on_heat >= END_WORK && on_composite < END_WORK,
+            "heat alone: the end is charged to it ({on_composite:?} / {on_heat:?})"
+        );
+
+        let sink = feed.aligned_sink().unwrap();
+        let gray = Gray {
+            width: 2,
+            height: 2,
+            data: vec![0; 4],
+        };
+        sink.state.lock().unwrap().pending.insert(0, Arc::new(gray));
+        sink.complete(0, Transform::identity());
+        let (events, _, _) = deliver();
+        assert_eq!(
+            events,
+            [Sent(PreviewKind::AlignedFrame { frame: 0 })],
+            "an aligned frame alone ends nothing"
+        );
+
+        let (events, _, _) = deliver();
+        assert!(events.is_empty(), "an empty delivery ends nothing");
     }
 
     #[test]

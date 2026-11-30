@@ -6,12 +6,11 @@
 //! `crate::budget` itself which stays wgpu-free so its arithmetic is
 //! unit-tested without a GPU.
 //!
-//! wgpu 29.0.4 facts this relies on: `ErrorScopeGuard` is `!Send`, and
+//! wgpu 30 facts this relies on: `ErrorScopeGuard` is `!Send`, and
 //! scopes are thread-local (keyed by `ThreadId`), so push and pop run on one
-//! thread and catch only this function's `create_buffer` OOMs.
-//! `pop_error_scope` panics on an empty stack, so each pop pairs with the
-//! push made before the allocation loop. The pop future is ready on first
-//! poll, so `crate::device::block_on` resolves it immediately.
+//! thread and catch only this function's `create_buffer` OOMs. The guard's
+//! `pop` pairs with the push made before the allocation loop. The pop future
+//! is ready on first poll, so `crate::device::block_on` resolves it immediately.
 
 use crate::device::block_on;
 

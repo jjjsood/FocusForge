@@ -487,3 +487,34 @@ fn proposal_over_the_reference_stack() {
         assert_eq!(names(&proposal.groups[1]), vec!["Mantis_Stacked.tif"]);
     }
 }
+
+#[test]
+fn capture_times_hold_every_proposed_frame() {
+    let root = tree("grouping_capture_times");
+    frame(&root.join("a"), "00.tif", Some("2026:08:29 18:42:41"));
+    frame(&root.join("a"), "01.tif", Some("2026:08:29 18:42:43"));
+    frame(&root.join("b"), "00.tif", Some("2026:08:29 19:10:00"));
+    frame(&root.join("b"), "01.tif", None);
+
+    let proposal = propose(&root).expect("the tree proposes");
+    let frames: Vec<&PathBuf> = proposal.groups.iter().flat_map(|g| &g.frames).collect();
+    assert_eq!(frames.len(), 4, "every frame is proposed");
+    assert_eq!(
+        proposal.capture_times.len(),
+        frames.len(),
+        "one capture time per proposed frame"
+    );
+    for path in frames {
+        assert_eq!(
+            proposal.capture_times.get(path),
+            Some(&focusforge_core::io::capture_time(path)),
+            "{} carries the time its header holds",
+            path.display()
+        );
+    }
+    assert_eq!(
+        proposal.capture_times[&root.join("b").join("01.tif")],
+        None,
+        "the untimed frame is recorded as untimed"
+    );
+}

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// One editor function in the search palette: glyph or size dot, label, and at
+// the right its reason when muted, its key caps and optionally a pin button.
+// The keyboard-selected row is outlined.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
+import { FFPinButton } from "ff_pin_button.slint";
+
+export component FFFunctionSearchRow inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    // Draws a round dot of `dot-diameter` in the glyph box instead of `icon`.
+    in property <bool> show-dot: false;
+    in property <length> dot-diameter: ShellGeometry.function-chip-dot-min;
+    in property <[string]> key-caps: [];
+    // Why the function is unavailable, in front of the key caps.
+    in property <string> reason: "";
+    // Unavailable: glyph and label in disabled ink.
+    in property <bool> muted: false;
+    // The keyboard selection is on this row.
+    in property <bool> selected: false;
+    // Draws the pin button at the right edge, the key caps ending before it.
+    in property <bool> show-pin: false;
+    in property <bool> pinned: false;
+    in property <bool> pin-enabled: true;
+    callback clicked();
+    callback pin-toggled();
+
+    property <length> caps-end: root.show-pin
+        ? root.width - ShellGeometry.search-palette-inset - ShellGeometry.search-pin-button - ShellGeometry.search-pin-gap
+        : root.width - ShellGeometry.search-palette-inset;
+
+    property <color> glyph-ink: root.muted ? Theme.text-disabled
+        : root.show-dot ? Theme.text-primary : Theme.text-secondary;
+
+    height: ShellGeometry.search-row;
+
+    if root.selected: selected-edge := Rectangle {
+        x: ShellGeometry.search-selected-inset;
+        width: parent.width - 2 * ShellGeometry.search-selected-inset;
+        height: parent.height;
+        border-width: 1px;
+        border-color: Theme.accent-default;
+    }
+    Rectangle {
+        x: ShellGeometry.search-palette-inset;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+
+        if root.show-dot: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: root.dot-diameter;
+            height: root.dot-diameter;
+            border-radius: self.height / 2;
+            background: root.glyph-ink;
+        }
+        if !root.show-dot: Image {
+            width: 100%;
+            height: 100%;
+            source: root.icon;
+            colorize: root.glyph-ink;
+        }
+    }
+    Text {
+        x: ShellGeometry.search-palette-label-x;
+        height: parent.height;
+        text: root.label;
+        color: root.muted ? Theme.text-disabled : Theme.text-primary;
+        font-size: Theme.text-value-strong.size;
+        font-weight: Theme.text-value-strong.weight;
+        vertical-alignment: center;
+    }
+    caps := HorizontalLayout {
+        x: root.caps-end - self.preferred-width;
+        y: (parent.height - ShellGeometry.key-cap-height) / 2;
+        spacing: ShellGeometry.key-cap-gap;
+        for cap in root.key-caps: FFKeyCap { text: cap; }
+    }
+    if root.reason != "": Text {
+        x: caps.x - (root.key-caps.length > 0 ? ShellGeometry.search-row-reason-gap : 0px) - self.width;
+        height: parent.height;
+        text: root.reason;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: center;
+    }
+
+    area := TouchArea {
+        accessible-role: button;
+        accessible-label: root.label;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.show-pin: FFPinButton {
+        x: parent.width - self.width - ShellGeometry.search-palette-inset;
+        y: (parent.height - self.height) / 2;
+        pinned: root.pinned;
+        enabled: root.pin-enabled;
+        toggled => { root.pin-toggled(); }
+    }
+}

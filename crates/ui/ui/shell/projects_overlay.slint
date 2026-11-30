@@ -38,7 +38,12 @@ export component FFProjectsOverlay inherits FFAppear {
 
     shown: root.overlay-open;
     fade-out: true;
-    background: Theme.surface-base;
+    slide: true;
+
+    // The surface sits inside the sliding content so it moves with it.
+    Rectangle {
+        background: Theme.surface-base;
+    }
 
     // Swallows a click or scroll over any background left exposed by the
     // header, rail and gallery below -- `rail`/`gallery` sit above this in

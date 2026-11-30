@@ -38,6 +38,7 @@ fn available_for(budget: u64) -> u64 {
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::{self, ParamValues, StackContext};
 use focusforge_core::registry;
+use focusforge_core::tile::plan::TileSupport;
 use focusforge_core::tile::{
     NoopPreprocess, Rect, SampleFormat, TileConsumer, TileError, TileJob, TileScheduler,
     TileSchedulerOptions,
@@ -456,6 +457,91 @@ fn too_small_host_budget_is_refused_by_name() {
     assert!(
         !rendered.contains("frames"),
         "a per-tile budget gives no frame-count advice: {rendered}"
+    );
+}
+
+/// Every host budget that builds a scheduler at the method's default tile
+/// size builds one at the derived size, with no fewer tiles in flight; the
+/// budget below one default tile is refused and derives the default.
+#[test]
+fn a_capped_budget_still_runs_at_the_derived_size() {
+    let _guard = serial();
+    let scratch_base =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tile_scheduler_memory_derived");
+    let reader = ZeroReader;
+    let (frame, spp) = ((8094u32, 5405u32), 3u32);
+    let stack_ctx = StackContext::new(8, frame.0, frame.1, spp);
+    let support = TileSupport {
+        reach_px: 160,
+        decimation_levels: 5,
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let default_bytes = 704 * 704 * (3 * 2 + 1);
+    let mut derived_above_default = false;
+
+    for budget in [
+        40,
+        1 << 20,
+        default_bytes - 1,
+        default_bytes,
+        3 * default_bytes,
+        64 << 20,
+        1 << 30,
+        20 << 30,
+    ] {
+        let facts = HostFacts::new(
+            2 * available_for(budget),
+            available_for(budget),
+            None,
+            None,
+            4,
+        );
+        let mut options = TileSchedulerOptions::with_host_facts(&scratch_base, &facts);
+        options.apply_support(support);
+        let default = options.tile_size;
+        assert_eq!(default, 704);
+        let derived = options.derived_tile_size(
+            frame,
+            threads,
+            u32::MAX,
+            |size| {
+                let mut at = options.clone();
+                at.tile_size = size;
+                at.tile_bytes(&reader, frame, spp)
+            },
+            |_| true,
+        );
+        let at_default = TileScheduler::new(&reader, stack_ctx, spp, &options);
+        options.tile_size = derived;
+        let at_derived = TileScheduler::new(&reader, stack_ctx, spp, &options);
+        match (at_default, at_derived) {
+            (Ok(base), Ok(scheduler)) => {
+                assert!(
+                    scheduler.in_flight_limit() >= base.in_flight_limit(),
+                    "{budget} B: {derived} px runs {} tiles, {default} px runs {}",
+                    scheduler.in_flight_limit(),
+                    base.in_flight_limit()
+                );
+                derived_above_default |= derived > default;
+            }
+            (Err(TileError::HostMemoryTooSmall { tile_size, .. }), Err(refused)) => {
+                assert_eq!(tile_size, default, "{budget} B");
+                assert_eq!(derived, default, "{budget} B");
+                assert!(matches!(refused, TileError::HostMemoryTooSmall { .. }));
+                assert!(budget < default_bytes, "{budget} B is refused");
+            }
+            (base, derived_run) => panic!(
+                "{budget} B: default {:?}, derived {:?}",
+                base.err(),
+                derived_run.err()
+            ),
+        }
+    }
+    // At 1152 px the frame plans 70 tiles, which keeps 32 workers busy; past
+    // that the derivation stays on the default.
+    assert!(
+        derived_above_default || threads > 32,
+        "a generous budget derives above 704"
     );
 }
 

@@ -8,17 +8,19 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileReader};
 use focusforge_core::align::warp::warp_from_tile;
-use focusforge_core::align::{AlignError, Transform};
+use focusforge_core::align::{AlignError, Transform, WarpingReader};
+use focusforge_core::fuse::laplacian::Laplacian;
 use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
-use focusforge_core::tile::{Rect, Tile};
+use focusforge_core::params::{ParamValue, ParamValues};
+use focusforge_core::tile::{NoopPreprocess, Rect, Tile};
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::gpu_backend;
 use focusforge_gpu::warp::{WarpPipelines, warp_from_tile_gpu};
 
-use crate::common::{open_stack, worst_delta};
+use crate::common::{assert_matches_cpu_outside_near_ties, open_stack, worst_delta};
 
 /// A [`TileReader`] that counts calls, for asserting "no read attempted" --
 /// the same shape `crates/core/tests/warp.rs`'s own `CountingReader` uses.
@@ -428,4 +430,141 @@ fn far_origin_coordinate_matches_cpu() {
         delta <= 1,
         "far-origin coordinate parity exceeded 1 LSB: delta={delta}"
     );
+}
+
+const TILE_LEVELS: u32 = 3;
+
+/// Frame 0 identity, every other frame a distinct whole-pixel translation,
+/// which both warps reproduce bit for bit, so the fused tiles differ only by
+/// the fusion's own parity. `outside` names one frame moved wholly off the
+/// 512 px frame.
+fn integer_translations(frame_count: usize, outside: Option<usize>) -> Vec<Transform> {
+    (0..frame_count)
+        .map(|frame| match frame {
+            0 => Transform::identity(),
+            f if Some(f) == outside => Transform::translation(2000.0, 0.0),
+            f => Transform::translation(f as f64, -(f as f64)),
+        })
+        .collect()
+}
+
+/// Fuses `rect` through the GPU's warp-and-fuse tile and through the CPU twin
+/// over the same warped frames, and asserts the parity contract.
+fn assert_warped_tile_matches_cpu(
+    label: &str,
+    stack: &TiffStack,
+    transforms: &[Transform],
+    rect: Rect,
+) {
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let warping = WarpingReader::new(stack, (width, height), spp, transforms.to_vec());
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping, &NoopPreprocess);
+    let mut cfg = ParamValues::new();
+    cfg.insert(
+        "levels".to_string(),
+        ParamValue::Int(i64::from(TILE_LEVELS)),
+    );
+    let cpu = Laplacian.fuse(&ctx, &cfg).expect("cpu fuse");
+    let gpu = gpu_backend()
+        .expect("gpu backend")
+        .warp_fuse_tile(stack, (width, height), transforms, rect, spp, TILE_LEVELS)
+        .expect("gpu fuse");
+
+    let frames: Vec<Vec<u16>> = (0..transforms.len())
+        .map(|frame| {
+            let mut samples = vec![0u16; rect.width as usize * rect.height as usize * spp as usize];
+            warping
+                .read_tile_into(frame, rect, &mut samples)
+                .expect("read the warped frame");
+            samples
+        })
+        .collect();
+    let frames: Vec<&[u16]> = frames.iter().map(Vec::as_slice).collect();
+    assert_matches_cpu_outside_near_ties(label, &cpu, &gpu, &frames, rect, spp, TILE_LEVELS);
+}
+
+/// A frame whose footprint lies outside the frame, between covered frames of
+/// one tile, contributes nothing: the tile equals the CPU twin's, so the
+/// buffers the covered frames left behind never reach the result.
+#[test]
+fn outside_frame_after_a_covered_frame_matches_cpu() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let stack = open_stack();
+    let rect = Rect {
+        x: 128,
+        y: 128,
+        width: 200,
+        height: 200,
+    };
+    let transforms = integer_translations(4, Some(2));
+    assert_warped_tile_matches_cpu("outside after covered", &stack, &transforms, rect);
+}
+
+/// Fails the read of one frame, serves every other from `inner`.
+struct FailingAt<'a> {
+    inner: &'a TiffStack,
+    frame: usize,
+}
+
+impl TileReader for FailingAt<'_> {
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        if frame == self.frame {
+            return Err(AlgorithmError::Failed {
+                algorithm: "test-reader".to_string(),
+                detail: "injected read failure".to_string(),
+            });
+        }
+        self.inner
+            .read_tile_into(frame, rect, out)
+            .map_err(AlgorithmError::from)
+    }
+}
+
+/// A reader failing at frame 2 of a warped tile returns its read error, and
+/// the next tile on the same backend is the CPU twin's.
+#[test]
+fn a_frame_failing_mid_tile_leaves_the_next_tile_correct() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let stack = open_stack();
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let transforms = integer_translations(stack.len(), None);
+    let rect = Rect {
+        x: 128,
+        y: 128,
+        width: 200,
+        height: 200,
+    };
+    let backend = gpu_backend().expect("gpu backend");
+
+    let failing = FailingAt {
+        inner: &stack,
+        frame: 2,
+    };
+    let err = backend
+        .warp_fuse_tile(
+            &failing,
+            (width, height),
+            &transforms,
+            rect,
+            spp,
+            TILE_LEVELS,
+        )
+        .expect_err("a reader failing at frame 2 must fail the tile");
+    assert!(
+        err.to_string().contains("injected read failure"),
+        "the tile must return the reader's error, got: {err}"
+    );
+
+    assert_warped_tile_matches_cpu("after a failed tile", &stack, &transforms, rect);
 }

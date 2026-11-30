@@ -28,8 +28,9 @@ tempfile = "3"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 sha2 = "0.10"
 
-# `save_timing.rs` evicts files from the page cache with `posix_fadvise`.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `mincore` counts a source's non-resident pages; `save_timing.rs` evicts
+# files from the page cache with `posix_fadvise`.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dependencies]

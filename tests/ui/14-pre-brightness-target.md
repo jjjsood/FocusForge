@@ -49,9 +49,9 @@ Use a fresh settings directory. The PREPARE section of the Settings dock holds t
 19. Click **Resume** (`FFToolbar::resume-button`).
     Expect: the dialog "Keep this fused result?" appears (within 60 s).
 20. Click **Keep** (`AppWindow::divergence-warning`).
-    Expect: the dialog is gone; the bottom bar reads "fused" followed by a time.
+    Expect: (within 1 s) the dialog is gone; the bottom bar reads "fused" followed by a time.
 21. Click **STACKING** (`FFModeSwitch::stacking-half`).
-    Expect: Fuse stack shows in the toolbar; the target readout reads −0.5 and the PREPARE rows are no longer greyed.
+    Expect: (within 2 s) STACKING is drawn selected, Fuse stack shows in the toolbar, the target readout reads −0.5 and the PREPARE rows are no longer greyed.
 
 ## Equalize off keeps the values
 22. Click **Equalize brightness switch** (`FFToggle::area`, instance 0).
@@ -65,11 +65,11 @@ Use a fresh settings directory. The PREPARE section of the Settings dock holds t
 25. Click **close tab** (`FFTab::close-area`).
     Expect: the dialog "Save this state first?" appears with Cancel, Save and close and Close anyway, beside a **Close dialog** icon button at its top-right corner.
 26. Click **Cancel** (`AppWindow::close-guard`).
-    Expect: Must not: the project closes; the dialog is gone and the frames tab is still open.
+    Expect: Must not: the project closes; (within 1 s) the dialog is gone and the frames tab is still open.
 27. Click **close tab** (`FFTab::close-area`).
     Expect: the dialog "Save this state first?" appears.
 28. Click **Close dialog** (`AppWindow::close-guard`), the icon button at the dialog's top-right corner.
-    Expect: Must not: the project closes; the dialog is gone and the frames tab is still open.
+    Expect: Must not: the project closes; (within 1 s) the dialog is gone and the frames tab is still open.
 29. Click **close tab** (`FFTab::close-area`).
     Expect: the dialog "Save this state first?" appears.
 30. Click **Close anyway** (`AppWindow::close-guard`).

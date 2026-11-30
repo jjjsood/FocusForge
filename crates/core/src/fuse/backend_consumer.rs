@@ -34,6 +34,8 @@ pub struct BackendFusionConsumer<'a> {
     levels: u32,
     sink: &'a FusionConsumer,
     fallback_tiles: AtomicUsize,
+    first_host_tile: AtomicUsize,
+    device_tiles: AtomicUsize,
 }
 
 impl<'a> BackendFusionConsumer<'a> {
@@ -55,6 +57,8 @@ impl<'a> BackendFusionConsumer<'a> {
             levels,
             sink,
             fallback_tiles: AtomicUsize::new(0),
+            first_host_tile: AtomicUsize::new(usize::MAX),
+            device_tiles: AtomicUsize::new(0),
         }
     }
 
@@ -64,6 +68,21 @@ impl<'a> BackendFusionConsumer<'a> {
     /// frame count.
     pub fn fallback_tiles(&self) -> usize {
         self.fallback_tiles.load(Ordering::Relaxed)
+    }
+
+    /// The lowest plan index of a tile finished on the host after a device
+    /// loss, or `None` when none was. Tiles finish out of plan order, so this
+    /// is the minimum, not the first in time.
+    pub fn first_host_tile(&self) -> Option<usize> {
+        match self.first_host_tile.load(Ordering::Relaxed) {
+            usize::MAX => None,
+            index => Some(index),
+        }
+    }
+
+    /// How many tiles the backend fused.
+    pub fn device_tiles(&self) -> usize {
+        self.device_tiles.load(Ordering::Relaxed)
     }
 
     /// Lets the sink fuse this tile from the host, its frames read one at a
@@ -83,6 +102,8 @@ impl<'a> BackendFusionConsumer<'a> {
             self.transforms.clone(),
         );
         self.fallback_tiles.fetch_add(1, Ordering::Relaxed);
+        self.first_host_tile
+            .fetch_min(job.tile().index(), Ordering::Relaxed);
         let ctx = TileCtx::on_demand(
             job.read_rect(),
             self.transforms.len(),
@@ -123,7 +144,10 @@ impl TileConsumer for BackendFusionConsumer<'_> {
                 self.samples_per_pixel,
                 self.levels,
             ) {
-                Ok(output) => self.sink.write_output(job, &output),
+                Ok(output) => {
+                    self.device_tiles.fetch_add(1, Ordering::Relaxed);
+                    self.sink.write_output(job, &output)
+                }
                 Err(err) => self.backend_failed(job, err),
             },
             SampleFormat::F32 => match self.backend.warp_fuse_tile_f32(
@@ -134,7 +158,10 @@ impl TileConsumer for BackendFusionConsumer<'_> {
                 self.samples_per_pixel,
                 self.levels,
             ) {
-                Ok(output) => self.sink.write_output_f32(job, &output),
+                Ok(output) => {
+                    self.device_tiles.fetch_add(1, Ordering::Relaxed);
+                    self.sink.write_output_f32(job, &output)
+                }
                 Err(err) => self.backend_failed(job, err),
             },
         }

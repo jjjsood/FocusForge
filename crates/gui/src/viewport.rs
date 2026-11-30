@@ -196,6 +196,11 @@ pub struct PaneDraw {
 /// reuse the current texture while the next source read remains asynchronous.
 pub const DISPLAY_GUARD: u32 = 64;
 
+/// The display kernel's ordered dither repeats every this many texels. A
+/// guarded origin on that many lattice steps keeps every texel's dither when a
+/// pan moves the texture by whole periods.
+const DITHER_PERIOD: u32 = 4;
+
 fn source_rect_fits(image: ImageSize, src: (u32, u32, u32, u32)) -> bool {
     let (x, y, width, height) = src;
     width > 0
@@ -239,8 +244,11 @@ impl PaneDraw {
         (x, y, w, h)
     }
 
-    /// Expands this visible draw to a bounded source rect while keeping its
-    /// output extent within `max_texture_dimension`.
+    /// Expands this visible draw to a bounded source rect whose origin is a
+    /// multiple of `step` on both axes, keeping its output extent within
+    /// `max_texture_dimension`. Draws at one step share that lattice, and the
+    /// extent does not depend on the visible origin, so a pan shifts a texture
+    /// by whole texels. `None` when the draw does not fit.
     pub fn guarded(&self, image: ImageSize, max_texture_dimension: u32) -> Option<Self> {
         if !source_rect_fits(image, self.src) {
             return None;
@@ -249,25 +257,44 @@ impl PaneDraw {
         if texture_width > max_texture_dimension || texture_height > max_texture_dimension {
             return None;
         }
+        let step = self.step.get();
+        let align = DITHER_PERIOD * step;
         let axis = |pos: u32, len: u32, limit: u32| {
-            let texture_len = len.div_ceil(self.step.get());
-            let guard = DISPLAY_GUARD
-                .min(max_texture_dimension.saturating_sub(texture_len) / 2)
-                .saturating_mul(self.step.get());
-            let guarded_len = len.saturating_add(guard.saturating_mul(2)).min(limit);
-            let start = pos.saturating_sub(guard).min(limit - guarded_len);
-            (start, guarded_len)
+            let visible = len.div_ceil(step);
+            // Rounding the origin down to the alignment costs the visible end up
+            // to `align - 1` px; the spare texels absorb it, the guard gives
+            // way to them and to the texture limit.
+            let spare = (align - 1).div_ceil(step);
+            let texels = (visible + 2 * DISPLAY_GUARD + spare).min(max_texture_dimension);
+            let guard = texels.saturating_sub(visible + spare) / 2 * step;
+            let guarded_len = texels.saturating_mul(step).min(limit);
+            let latest = limit - guarded_len;
+            let wanted = pos.saturating_sub(guard);
+            let start = if wanted > latest {
+                latest.div_ceil(align) * align
+            } else {
+                wanted / align * align
+            }
+            .min(pos / align * align);
+            let end = (start + guarded_len).min(limit);
+            (start, end - start)
         };
         let (x, width) = axis(self.src.0, self.src.2, image.width);
         let (y, height) = axis(self.src.1, self.src.3, image.height);
         let src = (x, y, width, height);
-        Some(Self {
+        let guarded = Self {
             src,
             dst: self.place(src),
             crop: self.crop,
             pixelated: self.pixelated,
             step: self.step,
-        })
+        };
+        let (x, y, width, height) = guarded.src;
+        let contains = x <= self.src.0
+            && y <= self.src.1
+            && x + width >= self.src.0 + self.src.2
+            && y + height >= self.src.1 + self.src.3;
+        contains.then_some(guarded)
     }
 }
 

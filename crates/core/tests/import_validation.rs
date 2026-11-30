@@ -16,8 +16,8 @@ use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
 use focusforge_core::params::{ParamValue, ParamValues};
 use focusforge_core::project::container::{ContainerWriter, Index};
 use focusforge_core::project::{
-    self, AppendRequest, BlobKind, Metrics, Op, Opened, Plane, Point, Project, ProjectError,
-    SealRequest, blob,
+    self, AppendRequest, BlobKind, BrushMode, Metrics, Op, Opened, Plane, Point, Project,
+    ProjectError, SealRequest, StrokeSource, blob, partial_path,
 };
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 
@@ -189,12 +189,7 @@ fn sealed_mantis(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn stroke(source_id: u16, x: i32, y: i32, radius: f32) -> Op {
-    Op::BrushStroke {
-        source_id,
-        path: vec![Point { x, y }],
-        radius,
-        softness: 0.0,
-    }
+    Op::frame_stroke(source_id, vec![Point { x, y }], radius, 0.0)
 }
 
 /// `result.unwrap_err()`, without requiring the `Ok` side to implement
@@ -334,6 +329,72 @@ fn tampered_blob_is_refused() {
 }
 
 #[test]
+fn tampered_referenced_blob_fails_every_render() {
+    let (dir, project_path) = sealed("import_validation_tampered_referenced", 64, 48, 3);
+    let root = Project::open(&project_path)
+        .unwrap()
+        .checkpoint()
+        .id
+        .clone();
+    let ops = vec![Op::BrushStroke {
+        source: StrokeSource::Checkpoint(root.clone()),
+        path: vec![Point { x: 30, y: 20 }],
+        radius: 10.0,
+        softness: 0.5,
+        mode: BrushMode::Normal,
+        opacity: 1.0,
+    }];
+    let head = project::append_ops_onto(&project_path, &root, ops, None, 1)
+        .unwrap()
+        .checkpoint;
+    let composite_hash = Project::open(&project_path)
+        .unwrap()
+        .manifest()
+        .composite
+        .blob
+        .clone();
+
+    let tampered = dir.join("tampered-referenced.ffp");
+    let entry = format!("blobs/{composite_hash}.zst");
+    let original = read_entry_bytes(&project_path, &entry);
+    mutate_container(
+        &project_path,
+        &tampered,
+        &[(entry, corrupt_blob_bytes(&original))],
+        &[],
+        &[],
+    );
+    let mut project = Project::open(&tampered)
+        .expect("a tampered composite must not block open -- it is never touched");
+    let out = dir.join("referenced-out.tif");
+    for render in 1..=2 {
+        // The render's write failure wraps the read error that caused it.
+        let ProjectError::ExportWriteFailed { source, .. } =
+            project::render_checkpoint(&mut project, &head, &out, None, None).unwrap_err()
+        else {
+            panic!("render {render}: expected ExportWriteFailed");
+        };
+        match *source {
+            ProjectError::HashMismatch { blob, .. } => {
+                assert_eq!(blob, composite_hash, "render {render}")
+            }
+            other => panic!("render {render}: expected HashMismatch, got {other:?}"),
+        }
+        assert!(
+            project
+                .verified_blobs()
+                .iter()
+                .all(|(blob, _)| *blob != composite_hash),
+            "render {render}: a blob that failed its hash is never verified"
+        );
+        assert!(
+            !out.exists() && !partial_path(&out).exists(),
+            "render {render}"
+        );
+    }
+}
+
+#[test]
 fn verification_is_lazy_but_never_skipped() {
     let (dir, project_path) = sealed_mantis("import_validation_lazy");
     let root_id = Project::open(&project_path)
@@ -375,16 +436,16 @@ fn verification_is_lazy_but_never_skipped() {
     })
     .expect("middle re-fuse must succeed");
 
-    let ops = vec![Op::BrushStroke {
-        source_id: 3,
-        path: vec![
+    let ops = vec![Op::frame_stroke(
+        3,
+        vec![
             Point { x: 200, y: 220 },
             Point { x: 230, y: 205 },
             Point { x: 260, y: 225 },
         ],
-        radius: 12.0,
-        softness: 0.3,
-    }];
+        12.0,
+        0.3,
+    )];
     let sealed_ops =
         project::append_ops_at(&project_path, ops, None, 1_000).expect("append must succeed");
     assert_eq!(sealed_ops.zmap.kind, BlobKind::Full);
@@ -1001,12 +1062,7 @@ fn located_frames_are_checked_by_content() {
 /// state whose render reads source frames.
 fn append_stroke(project_path: &Path) {
     let head = Project::open(project_path).unwrap().checkpoint().id.clone();
-    let stroke = project::Op::BrushStroke {
-        source_id: 1,
-        path: vec![project::Point { x: 4, y: 4 }],
-        radius: 2.0,
-        softness: 0.0,
-    };
+    let stroke = project::Op::frame_stroke(1, vec![project::Point { x: 4, y: 4 }], 2.0, 0.0);
     project::append_ops_onto(project_path, &head, vec![stroke], None, 1)
         .expect("the stroke must append");
 }
@@ -1320,4 +1376,91 @@ fn append_reuses_source_hashes() {
         manifest.stack_fingerprint,
         blob::stack_fingerprint(&expected)
     );
+}
+
+#[test]
+fn internal_open_hashes_no_blob() {
+    let (dir, project_path) = sealed("import_validation_unhashed", 64, 48, 3);
+    for i in 0..50i32 {
+        project::append_ops(
+            &project_path,
+            vec![stroke((i % 3) as u16, 5 + i % 50, 5 + i % 30, 1.0)],
+            None,
+        )
+        .unwrap_or_else(|err| panic!("append #{i} must succeed: {err}"));
+    }
+    let eager = Project::open(&project_path).unwrap();
+    let lazy = Project::open_unhashed(&project_path).unwrap();
+    assert!(
+        lazy.verified_blobs().is_empty(),
+        "no blob is hashed: {:?}",
+        lazy.verified_blobs()
+    );
+    assert_eq!(lazy.history().all().len(), 51);
+    assert_eq!(lazy.checkpoint().id, eager.checkpoint().id);
+    let head = eager.checkpoint().clone();
+    drop((eager, lazy));
+
+    // A tampered head Z-Map opens and is refused at its first read.
+    let tampered = dir.join("tampered-head.ffp");
+    let head_entry = format!("blobs/{}.zst", head.zmap_blob);
+    let original = read_entry_bytes(&project_path, &head_entry);
+    mutate_container(
+        &project_path,
+        &tampered,
+        &[(head_entry, corrupt_blob_bytes(&original))],
+        &[],
+        &[],
+    );
+    let mut project = Project::open_unhashed(&tampered)
+        .expect("the open for internal callers does not read the head Z-Map");
+    let out = dir.join("head-zmap.tif");
+    match project::materialize_zmap(&mut project, &head, &out).unwrap_err() {
+        ProjectError::HashMismatch { blob, .. } => assert_eq!(blob, head.zmap_blob),
+        other => panic!("expected HashMismatch, got {other:?}"),
+    }
+    assert!(!out.exists() && !partial_path(&out).exists());
+
+    // Structural refusals are the same as the eager open's.
+    let missing = dir.join("missing-blob.ffp");
+    mutate_container(
+        &project_path,
+        &missing,
+        &[],
+        &[],
+        &[&format!("blobs/{}.zst", head.zmap_blob)],
+    );
+    let unparseable = dir.join("unparseable.ffp");
+    mutate_container(
+        &project_path,
+        &unparseable,
+        &[(
+            format!("checkpoints/{}.json", head.id),
+            b"{ not json".to_vec(),
+        )],
+        &[],
+        &[],
+    );
+    let mut manifest = read_manifest_value(&project_path);
+    manifest["stack_fingerprint"] = serde_json::json!("0".repeat(64));
+    let disagreeing = dir.join("fingerprint.ffp");
+    mutate_container(
+        &project_path,
+        &disagreeing,
+        &[(
+            "manifest.json".to_string(),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )],
+        &[],
+        &[],
+    );
+    for (label, path, expected) in [
+        ("missing entry", &missing, "MissingEntry"),
+        ("unparseable checkpoint", &unparseable, "Container"),
+        ("fingerprint", &disagreeing, "FingerprintDisagrees"),
+    ] {
+        let lazy = format!("{:?}", err(Project::open_unhashed(path)));
+        assert!(lazy.starts_with(expected), "{label}: {lazy}");
+        assert_eq!(lazy, format!("{:?}", err(Project::open(path))), "{label}");
+    }
 }

@@ -118,11 +118,11 @@ export component FFNotificationCenter inherits Rectangle {
                     diagnostics => { root.diagnostics-requested(row.id); }
                     changed selected => {
                         if self.selected {
-                            if self.y + self.height > scroller.height - scroller.viewport-y {
-                                scroller.viewport-y = min(0px, scroller.height - self.y - self.height);
+                            if self.y + self.height > scroller.height - scroller.content-y {
+                                scroller.content-y = min(0px, scroller.height - self.y - self.height);
                             }
-                            if self.y < -scroller.viewport-y {
-                                scroller.viewport-y = -self.y;
+                            if self.y < -scroller.content-y {
+                                scroller.content-y = -self.y;
                             }
                         }
                     }
@@ -134,9 +134,9 @@ export component FFNotificationCenter inherits Rectangle {
             x: parent.width - self.width - Theme.space-2;
             y: scroller.y;
             height: scroller.height;
-            content-height: scroller.viewport-height;
+            content-height: scroller.content-height;
             viewport-height: scroller.height;
-            offset: -scroller.viewport-y;
+            offset: -scroller.content-y;
         }
 
         if root.rows.length == 0: FFHeading {

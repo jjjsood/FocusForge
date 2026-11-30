@@ -587,7 +587,12 @@ fn panes_share_one_viewport() {
     let canvas_slint =
         fs::read_to_string(common::ui_dir().join("shell").join("canvas.slint")).unwrap();
     let needle = "pixelated: root.pixelated";
-    let count = canvas_slint.matches(needle).count();
+    // The brush cursor's own `preview-pixelated: root.pixelated` is another
+    // property and is not a pane's.
+    let count = canvas_slint
+        .lines()
+        .filter(|line| line.trim_start().starts_with(needle))
+        .count();
     assert_eq!(
         count, 2,
         "pixelated must be forwarded identically to both panes, found {count} occurrence(s)"
@@ -664,8 +669,8 @@ fn gestures_come_from_the_input_map() {
     // `AppController`, the same as the canvas's own gesture table -- this
     // single-dispatch-point rule governs the canvas's rebindable zoom/pan/
     // drag gestures specifically, not every interactive widget in the crate.
-    // Every modal scrim and the Projects and calculator overlays'
-    // backgrounds swallow the wheel with a bare `accept`, forwarding nothing.
+    // Every modal scrim and the Projects, calculator and function search
+    // overlays' backgrounds swallow the wheel with a bare `accept`, forwarding nothing.
     let raw_gesture_callback_exceptions = [
         "canvas.slint",
         "comparison_window.slint",
@@ -684,6 +689,7 @@ fn gestures_come_from_the_input_map() {
         "projects_overlay.slint",
         "calculator_overlay.slint",
         "analytics_overlay.slint",
+        "function_search.slint",
     ];
     for path in common::find_slint_files(&common::ui_dir()) {
         if path
@@ -1194,6 +1200,125 @@ fn guarded_coverage_respects_the_texture_dimension_limit() {
         (512, 512),
         "image-edge coverage ends at, never beyond, the source image"
     );
+}
+
+#[test]
+fn guarded_origin_lies_on_the_step_lattice() {
+    use focusforge_gui::viewport::PaneDraw;
+    use std::num::NonZeroU32;
+
+    let visible = |src: (u32, u32, u32, u32), step: u32| PaneDraw {
+        src,
+        dst: (0.0, 0.0, src.2 as f32, src.3 as f32),
+        crop: (0.0, 0.0, src.2 as f32, src.3 as f32),
+        pixelated: true,
+        step: NonZeroU32::new(step).expect("a non-zero step"),
+    };
+    // (label, image, step, visible src, texture limit)
+    let cases = [
+        (
+            "step 1 interior",
+            (4000, 3000),
+            1,
+            (301, 203, 200, 100),
+            4096,
+        ),
+        (
+            "step 3 off the lattice",
+            (4000, 3000),
+            3,
+            (1001, 1004, 600, 300),
+            4096,
+        ),
+        (
+            "step 4 off the lattice",
+            (4000, 3000),
+            4,
+            (1003, 802, 800, 402),
+            4096,
+        ),
+        (
+            "step 3 left and top edge",
+            (1000, 1000),
+            3,
+            (1, 2, 603, 602),
+            4096,
+        ),
+        (
+            "step 3 right and bottom edge",
+            (1000, 1000),
+            3,
+            (397, 398, 603, 602),
+            4096,
+        ),
+        (
+            "step 4 right and bottom edge",
+            (1002, 1001),
+            4,
+            (402, 401, 600, 600),
+            4096,
+        ),
+        (
+            "step 3 guard squeezed by the limit",
+            (4000, 3000),
+            3,
+            (1001, 1001, 297, 297),
+            110,
+        ),
+        (
+            "step 3 squeezed at the far edge",
+            (1000, 1000),
+            3,
+            (703, 703, 297, 297),
+            110,
+        ),
+        (
+            "step 4 guard partly squeezed",
+            (4000, 3000),
+            4,
+            (1003, 802, 800, 402),
+            230,
+        ),
+    ];
+    for (label, (width, height), step, src, max) in cases {
+        let draw = visible(src, step);
+        let guarded = draw
+            .guarded(image(width, height), max)
+            .unwrap_or_else(|| panic!("{label}: the visible draw fits the limit"));
+        let (x, y, w, h) = guarded.src;
+        assert_eq!((x % step, y % step), (0, 0), "{label}: origin {x},{y}");
+        assert!(
+            x <= src.0 && y <= src.1 && x + w >= src.0 + src.2 && y + h >= src.1 + src.3,
+            "{label}: {:?} contains {src:?}",
+            guarded.src
+        );
+        assert!(
+            x + w <= width && y + h <= height,
+            "{label}: inside the image"
+        );
+        let (tw, th) = guarded.extent();
+        assert!(
+            tw <= max && th <= max,
+            "{label}: extent {tw}x{th} within {max}"
+        );
+    }
+
+    // A pan across every phase of the lattice keeps the texture extent, so a
+    // pan can keep the shown texels.
+    for step in [3, 4] {
+        let extents: Vec<_> = (0..2 * step)
+            .map(|shift| {
+                visible((1000 + shift, 1000 + shift, 600, 400), step)
+                    .guarded(image(4000, 3000), 4096)
+                    .expect("an interior draw fits")
+                    .extent()
+            })
+            .collect();
+        assert!(
+            extents.windows(2).all(|pair| pair[0] == pair[1]),
+            "step {step}: extents {extents:?}"
+        );
+    }
 }
 
 #[test]

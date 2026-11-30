@@ -12,6 +12,9 @@ export component FFAppear inherits Rectangle {
     in property <bool> fade-out: false;
     // Fades on `Theme.motion-slow` instead of `Theme.motion-fast`.
     in property <bool> slow: false;
+    // Slides the content in from the left edge over its own width while it
+    // fades, on `Theme.motion-fast`, and back out on exit; the element clips.
+    in property <bool> slide: false;
 
     property <bool> started: false;
 
@@ -21,9 +24,18 @@ export component FFAppear inherits Rectangle {
         easing: ease-out;
     }
     visible: root.shown || (root.fade-out && self.opacity > 0);
+    clip: root.slide;
     init => { root.started = true; }
 
-    @children
+    Rectangle {
+        x: root.slide && !(root.started && root.shown) ? -root.width : 0px;
+        animate x {
+            duration: Theme.motion-fast;
+            easing: ease-out;
+        }
+
+        @children
+    }
 
     TouchArea {
         visible: !root.shown;

@@ -4,7 +4,7 @@
 //! (`CpuMomentSession`, which runs the solver's own `f64` sampler and sums),
 //! plus the transfer, synchronisation and admission bounds of a session.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use focusforge_core::algorithm::{AlgorithmError, AlignAlgorithm, AlignStatus, TileReader};
@@ -12,7 +12,9 @@ use focusforge_core::align::{
     AlignDriverOptions, CpuMomentSession, FailurePolicy, PyramidalEcc, StackAlignment, Transform,
     align_stack_with,
 };
-use focusforge_core::gpu::{AlignBackend, ECC_MOMENTS, EccMomentSession, EccSessionRequest};
+use focusforge_core::gpu::{
+    AlignBackend, ECC_MOMENTS, EccMomentSession, EccRetain, EccSessionRequest,
+};
 use focusforge_core::params::{ParamValue, StackContext, resolve, resolved_values};
 use focusforge_core::tile::{HostBudget, Rect};
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
@@ -32,6 +34,8 @@ struct Level {
     window: (u32, u32),
     origin: (u32, u32),
     shift: f64,
+    /// The slot this level's sessions share a device template through.
+    retain: EccRetain,
 }
 
 const ORIGIN: (u32, u32) = (10, 7);
@@ -72,10 +76,9 @@ fn level(region_size: (u32, u32), columns: usize) -> Level {
         window,
         origin: ORIGIN,
         shift,
+        retain: EccRetain::new(),
     }
 }
-
-static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Every test here drives the device, and three read deltas of the
 /// process-wide timing counters that any device call moves, so the tests must
@@ -88,9 +91,9 @@ fn exclusive() -> MutexGuard<'static, ()> {
 }
 
 impl Level {
-    fn request(&self, template_id: u64) -> EccSessionRequest<'_> {
+    fn request_in<'a>(&'a self, retain: &'a EccRetain) -> EccSessionRequest<'a> {
         EccSessionRequest {
-            template_id,
+            retain,
             region: self.region,
             columns: self.columns,
             template: &self.template,
@@ -102,8 +105,8 @@ impl Level {
         }
     }
 
-    fn fresh_request(&self) -> EccSessionRequest<'_> {
-        self.request(NEXT_TEMPLATE_ID.fetch_add(1, Ordering::SeqCst))
+    fn request(&self) -> EccSessionRequest<'_> {
+        self.request_in(&self.retain)
     }
 }
 
@@ -137,7 +140,7 @@ fn ecc_samples_match_cpu_within_one_lsb() {
     let backend = gpu_backend().expect("gpu backend");
     for columns in [2, 4] {
         let level = level(small(), columns);
-        let request = level.fresh_request();
+        let request = level.request();
         let cpu = CpuMomentSession::new(&request);
         for warp in [
             full_overlap_warp(far_edge(&level)),
@@ -162,7 +165,7 @@ fn ecc_valid_mask_matches_cpu_at_window_edges() {
     };
     let backend = gpu_backend().expect("gpu backend");
     let level = level(small(), 4);
-    let request = level.fresh_request();
+    let request = level.request();
     let cpu = CpuMomentSession::new(&request);
     let (mut saw_valid, mut saw_invalid) = (false, false);
     // Slide the region over the window's right and bottom edges in steps
@@ -200,7 +203,7 @@ const MOMENT_BOUND: f64 = 1e-5;
 
 fn assert_moments_match(level: &Level, warp: &Transform, label: &str, partial: bool) {
     let backend = gpu_backend().expect("gpu backend");
-    let request = level.fresh_request();
+    let request = level.request();
     let mut cpu = CpuMomentSession::new(&request);
     let mut gpu = backend
         .open_ecc(&request)
@@ -304,7 +307,7 @@ fn ecc_iteration_submits_once_and_reads_back_once() {
     enable_trace_accounting();
     let backend = gpu_backend().expect("gpu backend");
     let level = level(small(), 4);
-    let request = level.fresh_request();
+    let request = level.request();
     let mut session = backend
         .open_ecc(&request)
         .expect("open")
@@ -340,7 +343,8 @@ fn ecc_sessions_share_a_resident_template_and_are_admitted() {
     let template_bytes = ((level.template.len() + level.jacobian.len()) * 4) as u64;
     // A session also uploads its zeroed 64-byte parameter block.
     let moving_bytes = (level.moving.len() * 4) as u64 + 64;
-    let id = NEXT_TEMPLATE_ID.fetch_add(1, Ordering::SeqCst);
+    let retain = EccRetain::new();
+    let resident_at_start = backend.budget().resident_bytes();
     let uploaded = |open: &mut dyn FnMut()| {
         let before = timing_snapshot().expect("accounting is enabled");
         open();
@@ -351,7 +355,7 @@ fn ecc_sessions_share_a_resident_template_and_are_admitted() {
     };
     let open = || {
         backend
-            .open_ecc(&level.request(id))
+            .open_ecc(&level.request_in(&retain))
             .expect("open")
             .expect("the level fits the device")
     };
@@ -372,9 +376,34 @@ fn ecc_sessions_share_a_resident_template_and_are_admitted() {
     drop((first, second));
     assert_eq!(
         uploaded(&mut || drop(open())),
-        template_bytes + moving_bytes,
-        "a template no session holds is released"
+        moving_bytes,
+        "a re-open after every session dropped uploads only the window"
     );
+    assert!(
+        backend.budget().resident_bytes() > resident_at_start,
+        "the retained template holds budget bytes"
+    );
+    drop(retain);
+    assert_eq!(
+        backend.budget().resident_bytes(),
+        resident_at_start,
+        "dropping the slot releases the device copy and its budget bytes"
+    );
+    let fresh = EccRetain::new();
+    let before = timing_snapshot().expect("accounting is enabled");
+    let reopened = backend
+        .open_ecc(&level.request_in(&fresh))
+        .expect("open")
+        .expect("the level fits the device");
+    assert_eq!(
+        timing_snapshot()
+            .expect("accounting is enabled")
+            .upload_bytes
+            - before.upload_bytes,
+        template_bytes + moving_bytes,
+        "a fresh slot uploads the template again"
+    );
+    drop(reopened);
 }
 
 #[test]
@@ -398,7 +427,7 @@ fn ecc_open_declines_a_window_over_the_buffer_limit() {
     let jacobian = vec![1.0f64; 64 * 4];
     let moving = vec![0.5f32; side as usize * side as usize];
     let request = EccSessionRequest {
-        template_id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::SeqCst),
+        retain: &EccRetain::new(),
         region,
         columns: 4,
         template: &template,

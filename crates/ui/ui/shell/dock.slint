@@ -7,8 +7,8 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
 import { FFModeSwitch } from "dock/mode_switch.slint";
-import { FFCheckpointPanel, CheckpointEntryView } from "dock/checkpoint_panel.slint";
-export { CheckpointEntryView }
+import { FFCheckpointPanel, CheckpointEntryView, CheckpointStickyView } from "dock/checkpoint_panel.slint";
+export { CheckpointEntryView, CheckpointStickyView }
 import { FFDockTabs } from "dock/dock_tabs.slint";
 import { FFSettingsPanel, SettingsRow, SectionHeadView } from "dock/settings_panel.slint";
 export { SettingsRow, SectionHeadView }
@@ -33,6 +33,7 @@ export component FFDock inherits Rectangle {
     // The checkpoints panel's own list, forwarded the same way as the
     // `Images` panel's rows below.
     in property <[CheckpointEntryView]> checkpoint-rows: [];
+    in property <CheckpointStickyView> checkpoint-sticky;
     in property <length> checkpoint-scroll-y: 0px;
     in property <length> checkpoint-content-height: 0px;
     callback checkpoint-selected(int);
@@ -61,10 +62,13 @@ export component FFDock inherits Rectangle {
     callback settings-scrollbar-pointer(int, length);
     callback settings-scrollbar-dragged(length);
     callback settings-viewport-height-changed(length);
+    callback settings-other-key-pressed(KeyEvent) -> EventResult;
+    callback settings-other-key-released(KeyEvent) -> EventResult;
 
     // The `Images` panel: forwarded the same way, one line into
     // `FFImagesPanel`.
     in property <[ImageRowView]> images-rows: [];
+    in property <length> images-content-height: 0px;
     in property <string> images-header-text: "";
     in property <string> images-presentation: "list";
     in-out property <length> images-list-viewport-y: 0px;
@@ -87,7 +91,7 @@ export component FFDock inherits Rectangle {
     callback images-frame-remove-requested(int);
     callback images-frame-drag-pointer(int, int, length);
     callback images-viewport-scrolled(length);
-    callback images-frame-wheel(length);
+    callback images-frame-wheel(int, length) -> bool;
     callback images-scrollbar-pointer(int, length);
     callback images-scrollbar-dragged(length);
     callback images-viewport-height-changed(length);
@@ -119,6 +123,7 @@ export component FFDock inherits Rectangle {
             line: root.checkpoint-line;
             export-enabled: root.checkpoint-export-enabled;
             rows: root.checkpoint-rows;
+            sticky: root.checkpoint-sticky;
             scroll-y: root.checkpoint-scroll-y;
             content-height: root.checkpoint-content-height;
             checkpoint-export-requested => { root.checkpoint-export-requested(); }
@@ -171,6 +176,8 @@ export component FFDock inherits Rectangle {
             scrollbar-pointer(kind, y) => { root.settings-scrollbar-pointer(kind, y); }
             scrollbar-dragged(y) => { root.settings-scrollbar-dragged(y); }
             viewport-height-changed(h) => { root.settings-viewport-height-changed(h); }
+            slider-other-key-pressed(event) => { return root.settings-other-key-pressed(event); }
+            slider-other-key-released(event) => { return root.settings-other-key-released(event); }
         }
     }
 
@@ -186,6 +193,7 @@ export component FFDock inherits Rectangle {
             width: 100%;
             height: 100%;
             rows: root.images-rows;
+            content-height: root.images-content-height;
             header-text: root.images-header-text;
             presentation: root.images-presentation;
             tooltip-max-width: root.tooltip-max-width;
@@ -211,7 +219,7 @@ export component FFDock inherits Rectangle {
             frame-remove-requested(i) => { root.images-frame-remove-requested(i); }
             frame-drag-pointer(i, kind, y) => { root.images-frame-drag-pointer(i, kind, y); }
             viewport-scrolled(offset) => { root.images-viewport-scrolled(offset); }
-            frame-wheel(delta) => { root.images-frame-wheel(delta); }
+            frame-wheel(row, delta) => { return root.images-frame-wheel(row, delta); }
             scrollbar-pointer(kind, y) => { root.images-scrollbar-pointer(kind, y); }
             scrollbar-dragged(y) => { root.images-scrollbar-dragged(y); }
             viewport-height-changed(h) => { root.images-viewport-height-changed(h); }

@@ -665,3 +665,82 @@ fn assert_rejected(test: impl FnOnce() + std::panic::UnwindSafe) {
         "mutated oracle was accepted"
     );
 }
+
+#[test]
+fn info_binned_preview_writes_a_half_size_rgb_tiff() {
+    let out_dir = tempfile::tempdir().expect("temp dir");
+    for (bits, cfa, crop, size) in [
+        (12, [0, 1, 1, 2], None, (4, 4)),
+        (14, [1, 0, 2, 1], Some([2, 2, 6, 4]), (3, 2)),
+    ] {
+        let mut spec = DngSpec::new(bits, 64, (1 << bits) - 1, cfa, vec![900; 64]);
+        spec.crop = crop;
+        let dng = write_dng(&spec, false);
+        let out = out_dir.path().join(format!("binned-{bits}.tif"));
+        let run = info(&[
+            "info",
+            dng.path().to_str().unwrap(),
+            "--binned-preview",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            run.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let written = focusforge_core::io::TiffStack::open_files(&[out]).expect("a TIFF");
+        assert_eq!(written.dimensions(), size);
+        let header = written.header(0);
+        assert_eq!(header.samples_per_pixel, 3);
+        assert_eq!(*header.bits_per_sample, [16; 3]);
+    }
+
+    let tiff = out_dir.path().join("binned-12.tif");
+    let refusals = [
+        (out_dir.path().to_path_buf(), "directory"),
+        (tiff.clone(), "RAW"),
+    ];
+    for (input, reason) in refusals {
+        let out = out_dir.path().join("refused.tif");
+        let run = info(&[
+            "info",
+            input.to_str().unwrap(),
+            "--binned-preview",
+            out.to_str().unwrap(),
+        ]);
+        assert!(!run.status.success(), "{} is refused", input.display());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains(reason), "{reason} named in: {stderr}");
+        assert!(!out.exists(), "nothing is written for {}", input.display());
+    }
+}
+
+#[test]
+fn info_binned_preview_reads_a_linear_dng() {
+    let out_dir = tempfile::tempdir().expect("temp dir");
+    for ((width, height), size) in [((11, 7), (5, 3)), ((8, 6), (4, 3))] {
+        let samples = (0..width * height * 3)
+            .map(|i| 2000 + (i % 97) as u16 * 40)
+            .collect();
+        let mut spec = DngSpec::linear(3, 64, 65535, samples);
+        (spec.width, spec.height) = (width, height);
+        let dng = write_dng(&spec, false);
+        let out = out_dir.path().join(format!("linear-{width}x{height}.tif"));
+        let run = info(&[
+            "info",
+            dng.path().to_str().unwrap(),
+            "--binned-preview",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            run.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let written = focusforge_core::io::TiffStack::open_files(&[out]).expect("a TIFF");
+        assert_eq!(written.dimensions(), size);
+        let header = written.header(0);
+        assert_eq!(header.samples_per_pixel, 3);
+        assert_eq!(*header.bits_per_sample, [16; 3]);
+    }
+}

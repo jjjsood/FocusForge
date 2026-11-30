@@ -4,10 +4,12 @@
 //! a per-frame transform without touching the scheduler. Not a
 //! [`crate::tile::FramePreprocess`] impl: that hook is unused here.
 
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 use crate::algorithm::{AlgorithmError, TileReader};
-use crate::align::warp::warp_tile_samples;
+use crate::align::warp::{warp_lattice_samples, warp_tile_samples_into};
 use crate::align::{SourceFootprint, Transform};
 use crate::equalize::{Equalization, UNIT_GAIN};
 use crate::job::stage_cache::{transform_from_bits, transform_to_bits};
@@ -131,13 +133,7 @@ impl WarpingReader<'_> {
         out: &mut [S],
     ) -> Result<Option<Vec<bool>>, AlgorithmError> {
         let _scope = measurement_scope("warp_read");
-        let t = self
-            .transforms
-            .get(frame)
-            .ok_or(AlgorithmError::FrameOutOfRange {
-                frame,
-                frame_count: self.transforms.len(),
-            })?;
+        let t = self.transform(frame)?;
 
         // Identity short-circuit: bit-identical to a direct read, because
         // the Catmull-Rom kernel is exactly `[0, 1, 0, 0]` at `t == 0`
@@ -151,35 +147,80 @@ impl WarpingReader<'_> {
             return S::read_tile(self.inner, frame, rect, out).map(|()| None);
         }
 
-        let (samples, covered) = warp_tile_samples::<S>(
+        let covered = warp_tile_samples_into(
             self.inner,
             frame,
             self.frame,
             self.samples_per_pixel,
             rect,
             t,
+            out,
         )
         .map_err(|source| AlgorithmError::Failed {
             algorithm: "warp".to_string(),
             detail: source.to_string(),
         })?;
+        record_timing(TimingCounter::WarpBytes, std::mem::size_of_val(out) as u64);
+        Ok(covered)
+    }
 
-        if out.len() != samples.len() {
-            return Err(AlgorithmError::Failed {
-                algorithm: "warp".to_string(),
-                detail: format!(
-                    "buffer size mismatch: expected {} samples, got {}",
-                    samples.len(),
-                    out.len()
-                ),
-            });
+    /// [`TileReader::read_tile_step_into`] in `f32` samples.
+    pub fn read_tile_step_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        if step.get() == 1 {
+            return self.read_tile_f32_into(frame, rect, out);
         }
-        out.copy_from_slice(&samples);
-        let bytes = std::mem::size_of_val(out) as u64;
-        record_timing(TimingCounter::WarpBytes, bytes);
-        record_timing(TimingCounter::CopyBytes, bytes);
-        record_timing(TimingCounter::CopyOperations, 1);
-        Ok(covered.contains(&false).then_some(covered))
+        self.read_step(frame, rect, step, out, |out| {
+            self.inner
+                .read_tile_step_f32_into(frame, rect, step, self.samples_per_pixel, out)
+        })
+    }
+
+    /// A stepped read in sample type `S`: `identity` serves a unit transform
+    /// from the inner reader, any other transform warps only the lattice.
+    fn read_step<S: Sample>(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        out: &mut [S],
+        identity: impl FnOnce(&mut [S]) -> Result<(), AlgorithmError>,
+    ) -> Result<(), AlgorithmError> {
+        let _scope = measurement_scope("warp_read");
+        let t = self.transform(frame)?;
+        if *t == Transform::identity() {
+            return identity(out);
+        }
+        warp_lattice_samples(
+            self.inner,
+            frame,
+            self.frame,
+            self.samples_per_pixel,
+            rect,
+            step,
+            t,
+            out,
+        )
+        .map_err(|source| AlgorithmError::Failed {
+            algorithm: "warp".to_string(),
+            detail: source.to_string(),
+        })?;
+        record_timing(TimingCounter::WarpBytes, std::mem::size_of_val(out) as u64);
+        Ok(())
+    }
+
+    fn transform(&self, frame: usize) -> Result<&Transform, AlgorithmError> {
+        self.transforms
+            .get(frame)
+            .ok_or(AlgorithmError::FrameOutOfRange {
+                frame,
+                frame_count: self.transforms.len(),
+            })
     }
 
     /// The `width x height` rect centred in the frame, clamped to it.
@@ -214,18 +255,19 @@ impl TileReader for WarpingReader<'_> {
     }
 
     /// The inner reader's own scratch, or for a non-identity transform the
-    /// source buffer over the footprint of a centred rect this size, the
-    /// warped samples with coverage and the inner scratch at that footprint,
-    /// all at the inner reader's sample width.
+    /// source buffer over the footprint of a centred rect this size at the
+    /// inner reader's sample width, one coverage byte per destination pixel
+    /// and the inner scratch at that footprint. The warp writes into the
+    /// caller's buffer, so the warped samples are not counted.
     fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
         let sample_bytes = u64::from(self.samples_per_pixel) * self.inner.sample_format().bytes();
         let dst = self.centred(width, height);
-        let warped = u64::from(dst.width) * u64::from(dst.height) * (sample_bytes + 1);
+        let mask = u64::from(dst.width) * u64::from(dst.height);
         let mut largest = self.inner.read_scratch_bytes(dst.width, dst.height);
         for read in self.source_reads(dst) {
             let pixels = u64::from(read.width) * u64::from(read.height);
             let inner = self.inner.read_scratch_bytes(read.width, read.height);
-            largest = largest.max(pixels * sample_bytes + warped + inner);
+            largest = largest.max(pixels * sample_bytes + mask + inner);
         }
         largest
     }
@@ -261,8 +303,40 @@ impl TileReader for WarpingReader<'_> {
         self.read_coverage(frame, rect, out).map(drop)
     }
 
+    /// Reads the sampled lattice's source footprint once per band of rows and
+    /// warps only the lattice points, instead of one full-width warped row
+    /// per sampled row; the identity transform is the inner reader's own
+    /// stepped read.
+    fn read_tile_step_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        samples_per_pixel: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        if step.get() == 1 {
+            return self.read_tile_into(frame, rect, out);
+        }
+        self.read_step(frame, rect, step, out, |out| {
+            self.inner
+                .read_tile_step_into(frame, rect, step, samples_per_pixel, out)
+        })
+    }
+
+    fn read_tile_step_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        _samples_per_pixel: u32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        WarpingReader::read_tile_step_f32_into(self, frame, rect, step, out)
+    }
+
     /// `None` for an identity transform and for a warp that covered every
-    /// pixel of `rect`; otherwise the mask `warp_tile_samples` produced.
+    /// pixel of `rect`; otherwise the mask `warp_tile_samples_into` produced.
     fn read_tile_coverage_into(
         &self,
         frame: usize,

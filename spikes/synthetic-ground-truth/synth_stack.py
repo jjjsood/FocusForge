@@ -40,7 +40,7 @@ SPP = 3
 NFRAMES = 8
 SIGMA_QUANT = 0.2  # blur-bank resolution, in sigma
 OUT = ".scratch/spike-synth"
-CLI = os.path.join("target", "debug", "focusforge-cli" + (".exe" if os.name == "nt" else ""))
+CLI = os.environ.get("CLI") or os.path.join("target", "debug", "focusforge-cli" + (".exe" if os.name == "nt" else ""))
 HARNESS_LIB = "tools/lib"  # from the repository root; override with --harness
 
 ZMAP_UNSET = 0xFFFF  # core::zmap reserves u16::MAX

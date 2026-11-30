@@ -28,7 +28,7 @@
 # that isn't already going through a script that sources this.
 #
 # Never wrap a script that already takes a lock itself (check-all.sh takes
-# the build lock per gate) in with-lock.sh again from the outside -- the
+# the build lock once for the whole run) in with-lock.sh again from the outside -- the
 # outer call holds the lock for the whole run, so the inner call asks for a
 # lock its own ancestor holds. The held-resource marker refuses that shape;
 # FF_LOCK_TIMEOUT (default 1800s) bounds other waits.
@@ -48,8 +48,10 @@
 # `target` symlink points into. Walk up from the resolved link to the
 # `cargo-target` directory itself (not into a pool slot below it), then use
 # its containing Git checkout when present. Non-Git pools keep `.locks` next
-# to the pool.
+# to the pool. A non-empty FF_LOCK_DIR names the lock directory and skips the
+# derivation; build.conf, the build queue and quiet mode follow it.
 _lock_dir() {
+  [ -n "${FF_LOCK_DIR:-}" ] && { echo "$FF_LOCK_DIR"; return; }
   if [ -L target ]; then
     local p pool repo
     p="$(cd -P target && pwd)"
@@ -236,9 +238,36 @@ _lock_owner_is_ancestor() {  # _lock_owner_is_ancestor <file>
   [ -n "$holder" ] && _lock_is_ancestor "$holder"
 }
 
+# Quiet mode: a measurer writes `pid epoch who reason` into quiet.owner and
+# holds quiet.lock exclusively. While that pid lives, a command waits here;
+# otherwise it holds quiet.lock shared while it runs, so the measurer starts
+# only after running commands have ended. An ancestor's hold (FF_QUIET_PASS,
+# its live pid) passes straight through. No timeout: the holder is alive.
+_lock_quiet_gate() {  # _lock_quiet_gate <lock dir>
+  local dir="$1" pid who reason said=""
+  _lock_quiet_fd=""
+  if [ -n "${FF_QUIET_PASS:-}" ] && kill -0 "$FF_QUIET_PASS" 2>/dev/null; then return 0; fi
+  exec {_lock_quiet_fd}>>"$dir/quiet.lock"
+  while :; do
+    pid=""
+    if [ -s "$dir/quiet.owner" ]; then read -r pid _ who reason <"$dir/quiet.owner" || true; fi
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+      if flock -n -s "$_lock_quiet_fd"; then
+        [ -z "$said" ] || echo ">>> quiet mode ended -- running now" >&2
+        return 0
+      fi
+    fi
+    [ -n "$said" ] || { echo ">>> quiet mode -- ${who:-someone} is measuring (${reason:-no reason given}); this command starts when they finish (still waiting, do not restart)" >&2; said=1; }
+    sleep 1
+  done
+}
+
 _with_flock() {  # _with_flock <resource> <file> <command...>
-  local name="$1" f="$2" owner="$2.owner" fd status holder ignored held
+  local name="$1" f="$2" owner="$2.owner" fd status holder ignored held quiet_fd quiet_pass="${FF_QUIET_PASS:-}"
   shift 2
+  _lock_quiet_gate "$(dirname "$f")"
+  quiet_fd="$_lock_quiet_fd"
+  [ -z "$quiet_fd" ] || quiet_pass="$$"
   exec {fd}>"$f"
   if ! flock -n "$fd"; then
     holder=""
@@ -246,6 +275,7 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     if [ -n "$holder" ] && _lock_is_ancestor "$holder"; then
       echo "with_lock: refusing to wait for the $name lock ($f) -- held by an ancestor of this process" >&2
       exec {fd}>&-
+      [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
       return 3
     fi
     echo ">>> waiting for the $name lock ($f) -- another process holds it (still waiting, do not restart)" >&2
@@ -253,6 +283,7 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     if ! flock -w "$FF_LOCK_TIMEOUT" "$fd"; then
       echo "with_lock: timed out after ${FF_LOCK_TIMEOUT}s waiting for the $name lock ($f)" >&2
       exec {fd}>&-
+      [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
       return 4
     fi
     echo ">>> got the $name lock after $((SECONDS - waited))s -- running now" >&2
@@ -264,6 +295,7 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     if ! _lock_take_slot "$(dirname "$f")" "$(_lock_target_key)"; then
       rm -f "$owner"
       exec {fd}>&-
+      [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
       return 4
     fi
     slot_fd="$_lock_slot_fd"
@@ -271,11 +303,12 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     slot_held=1
   fi
   held="$(_lock_held_with "$f")"
-  FF_LOCK_HELD="$held" FF_BUILD_SLOT_HELD="$slot_held" "$@"
+  FF_QUIET_PASS="$quiet_pass" FF_LOCK_HELD="$held" FF_BUILD_SLOT_HELD="$slot_held" "$@"
   status=$?
   rm -f "$owner" ${slot_owner:+"$slot_owner"}
   [ -z "$slot_fd" ] || exec {slot_fd}>&-
   exec {fd}>&-
+  [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
   return "$status"
 }
 

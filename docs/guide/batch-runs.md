@@ -81,7 +81,7 @@ work anywhere in the window, also while the overview is closed:
 
 These four shortcuts are fixed: they are not part of the keyboard bindings you
 can change in the settings window (see
-[Fixed shortcuts](settings-window.md#fixed-shortcuts)), and they do nothing while a question or the
+[Default bindings](settings-window.md#default-bindings)), and they do nothing while a question or the
 settings window is open.
 
 ### Reopen a recent project
@@ -115,7 +115,7 @@ same folder opens successfully.
 
 **Locate frames…** asks for the folder where the frames are now and checks
 that they are the same frames before the project uses them; see
-[Locate frames…](first-stack.md#locate-frames) in *Your first stack*.
+[Locate frames…](open-and-fuse.md#locate-frames) in *Opening and fusing in detail*.
 
 ### Run a stack again
 
@@ -141,7 +141,7 @@ question appears.
 When you open a folder that holds more than one stack, the window asks how to
 split it, for example "This folder holds 2 stacks of 3 frames each." The
 question and its answers are explained in
-[A folder with several stacks](first-stack.md#a-folder-with-several-stacks).
+[A folder with several stacks](open-and-fuse.md#a-folder-with-several-stacks).
 
 If you answer **Open as 2 projects** (the number follows your folder), each
 stack opens as a project of its own: one tab and one card per stack. A stack
@@ -162,7 +162,7 @@ any other tab reads **Queued**: click it and that project waits in line, with
 its place shown in the bottom bar ("Queued (2)"). The tab strip marks the
 fusing tab with a small play triangle and a waiting tab with three dots. How
 the line works, and how to take a project out of it, is explained in
-[Fuse several stacks: the queue](first-stack.md#fuse-several-stacks-the-queue).
+[Fuse several stacks: the queue](open-and-fuse.md#fuse-several-stacks-the-queue).
 
 Each project asks its own **Keep this fused result?** question when its fuse
 ends, and only while its tab is selected, so you can let several projects fuse
@@ -173,7 +173,7 @@ overview to see which projects are done: a card that gained a checkpoint reads
 ### Stop a run: the Cancelled card
 
 **Cancel** in the toolbar stops a running fuse (see
-[Pause, resume and cancel](first-stack.md#pause-resume-and-cancel)). Nothing is
+[Pause, resume and cancel](open-and-fuse.md#pause-resume-and-cancel)). Nothing is
 written and the project stays as it was before the run. Its card in the
 overview then reads "Cancelled", with the stage you stopped in and a
 **Run again** button.

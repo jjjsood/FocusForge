@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes a [`slint::Window::take_snapshot`] buffer to a PNG file. Not
-//! feature-gated: `i-slint-core` 1.17.1's `Window::take_snapshot` carries
-//! no `cfg` -- <https://docs.rs/slint/1.17.1/slint/struct.Window.html>'s
-//! "Available on crate feature `raw-window-handle-06` only" against
-//! `take_snapshot` belongs to the neighbouring `window_handle` method, not
-//! to this one. Do not add that feature on the strength of the rendered
-//! docs.
+//! Writes a [`slint::Window::take_snapshot`] buffer to a PNG file. Slint
+//! 1.19.1 gates `take_snapshot` only on its `std` feature, which this crate
+//! enables.
 
 use std::fs;
 use std::path::Path;

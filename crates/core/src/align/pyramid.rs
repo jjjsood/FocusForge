@@ -27,8 +27,8 @@
 use crate::align::error::AlignError;
 use crate::fuse::PyramidError;
 pub use crate::fuse::pyramid::max_levels;
-use crate::fuse::pyramid::{KERNEL, Plane, gaussian_levels};
-use crate::tile::{Rect, Sample, Tile};
+use crate::fuse::pyramid::{Plane, gaussian_levels, reduce_sum};
+use crate::tile::{Rect, Sample, SampleFormat, Tile};
 use crate::timing::{TimingCounter, record_timing};
 
 /// Assembles a single-channel luminance [`Plane`] out of tiles pushed in
@@ -83,15 +83,10 @@ impl LumaAssembler {
         }
 
         let spp = samples_per_pixel as usize;
-        for y in 0..rect.height {
-            for x in 0..rect.width {
-                let pixel_start = (y as usize * rect.width as usize + x as usize) * spp;
-                let pixel = &samples[pixel_start..pixel_start + spp];
-                let v = crate::fuse::metrics::luma(pixel, samples_per_pixel) as f32;
-                let out_x = rect.x + x;
-                let out_y = rect.y + y;
-                self.data[out_y as usize * self.width as usize + out_x as usize] = v;
-            }
+        let row_len = rect.width as usize * spp;
+        for (y, row) in (rect.y as usize..).zip(samples.chunks_exact(row_len)) {
+            let start = y * self.width as usize + rect.x as usize;
+            luma_row(row, spp, &mut self.data[start..start + rect.width as usize]);
         }
         Ok(())
     }
@@ -121,20 +116,73 @@ pub struct AlignPyramid {
     height: u32,
 }
 
+/// Luminance of each `spp`-sample pixel of `row` into `out`, bit-equal to
+/// `fuse::metrics::luma(pixel, spp) as f32`. For `u16` samples the sum is an
+/// exact integer in `f32` and one correctly rounded `f32` division matches
+/// the `f64` quotient rounded once; `f32` samples keep the `f64` arithmetic.
+fn luma_row<S: Sample>(row: &[S], spp: usize, out: &mut [f32]) {
+    // A literal `spp` lets each pixel loop unroll and vectorise.
+    match spp {
+        1 => luma_pixels(row, 1, out),
+        2 => luma_pixels(row, 2, out),
+        3 => luma_pixels(row, 3, out),
+        4 => luma_pixels(row, 4, out),
+        _ => luma_pixels(row, spp, out),
+    }
+}
+
+#[inline(always)]
+fn luma_pixels<S: Sample>(row: &[S], spp: usize, out: &mut [f32]) {
+    match S::FORMAT {
+        SampleFormat::U16 => {
+            let divisor = spp as f32;
+            for (o, pixel) in out.iter_mut().zip(row.chunks_exact(spp)) {
+                let mut sum = 0.0f32;
+                for &s in pixel {
+                    sum += s.widen();
+                }
+                *o = sum / divisor;
+            }
+        }
+        SampleFormat::F32 => {
+            let divisor = spp as f64;
+            for (o, pixel) in out.iter_mut().zip(row.chunks_exact(spp)) {
+                // The start of `Iterator::sum`: an all `-0.0` pixel stays `-0.0`.
+                let mut sum = -0.0f64;
+                for &s in pixel {
+                    sum += f64::from(s.widen());
+                }
+                *o = (sum / divisor) as f32;
+            }
+        }
+    }
+}
+
 /// Horizontal 5-tap reduce of one luma row into `ceil(w / 2)` samples:
-/// clamp-to-edge taps added in ascending order, exactly as
-/// [`crate::fuse::pyramid::reduce`]'s first pass.
+/// clamp-to-edge taps summed by [`reduce_sum`], as
+/// [`crate::fuse::pyramid::reduce`]'s first pass. Only the outputs whose taps
+/// leave the row clamp; the interior reads five shifted slices.
 fn reduce_row(src: &[f32], dst: &mut [f32]) {
     let last = src.len() - 1;
-    for (x, d) in dst.iter_mut().enumerate() {
-        let at = |k: usize| src[(2 * x + k).saturating_sub(2).min(last)];
-        let mut acc = 0.0f32;
-        acc += KERNEL[0] * at(0);
-        acc += KERNEL[1] * at(1);
-        acc += KERNEL[2] * at(2);
-        acc += KERNEL[3] * at(3);
-        acc += KERNEL[4] * at(4);
-        *d = acc;
+    let clamped = |x: usize| {
+        reduce_sum(std::array::from_fn(|k| {
+            src[(2 * x + k).saturating_sub(2).min(last)]
+        }))
+    };
+    // Output `x` reads `2x - 2 ..= 2x + 2`: inside the row for `1 <= x < hi`.
+    let hi = if src.len() >= 3 {
+        (src.len() - 3) / 2 + 1
+    } else {
+        0
+    }
+    .max(1);
+    dst[0] = clamped(0);
+    let (interior, edge) = dst[1..].split_at_mut(hi - 1);
+    for (d, w) in interior.iter_mut().zip(src.windows(5).step_by(2)) {
+        *d = reduce_sum([w[0], w[1], w[2], w[3], w[4]]);
+    }
+    for (x, d) in (hi..).zip(edge) {
+        *d = clamped(x);
     }
 }
 
@@ -189,11 +237,11 @@ impl AlignPyramid {
         // taps span.
         let mut raw = vec![S::default(); (2 * band_rows + 3).min(height) as usize * wu * spp_u];
         let mut ring = vec![0.0f32; (2 * band_rows + 5).min(height) as usize * w1u];
-        let mut luma_row = vec![0.0f32; wu];
+        let mut luma_buf = vec![0.0f32; wu];
         record_timing(
             TimingCounter::AllocationBytes,
             (raw.capacity() * std::mem::size_of::<S>()
-                + (ring.capacity() + luma_row.capacity()) * std::mem::size_of::<f32>())
+                + (ring.capacity() + luma_buf.capacity()) * std::mem::size_of::<f32>())
                 as u64,
         );
         record_timing(TimingCounter::AllocationOperations, 1);
@@ -225,10 +273,8 @@ impl AlignPyramid {
                 )
                 .map_err(StreamError::Read)?;
                 for (i, raw_row) in rows.chunks_exact(wu * spp_u).enumerate() {
-                    for (l, pixel) in luma_row.iter_mut().zip(raw_row.chunks_exact(spp_u)) {
-                        *l = crate::fuse::metrics::luma(pixel, spp) as f32;
-                    }
-                    reduce_row(&luma_row, &mut ring[(kept as usize + i) * w1u..][..w1u]);
+                    luma_row(raw_row, spp_u, &mut luma_buf);
+                    reduce_row(&luma_buf, &mut ring[(kept as usize + i) * w1u..][..w1u]);
                 }
             }
             (lo, hi) = (need_lo, need_hi);
@@ -240,13 +286,7 @@ impl AlignPyramid {
                 };
                 let (t0, t1, t2, t3, t4) = (tap(0), tap(1), tap(2), tap(3), tap(4));
                 for (x, out) in level1[r as usize * w1u..][..w1u].iter_mut().enumerate() {
-                    let mut acc = 0.0f32;
-                    acc += KERNEL[0] * t0[x];
-                    acc += KERNEL[1] * t1[x];
-                    acc += KERNEL[2] * t2[x];
-                    acc += KERNEL[3] * t3[x];
-                    acc += KERNEL[4] * t4[x];
-                    *out = acc;
+                    *out = reduce_sum([t0[x], t1[x], t2[x], t3[x], t4[x]]);
                 }
             }
             r0 = r1;
@@ -281,6 +321,7 @@ impl AlignPyramid {
 mod tests {
     use super::*;
     use crate::fuse::metrics::luma;
+    use crate::fuse::pyramid::KERNEL;
     use crate::tile::Rect;
 
     fn constant_tile(rect: Rect, spp: u32, value: u16) -> Tile {
@@ -317,37 +358,162 @@ mod tests {
         }
     }
 
+    /// Five-tap horizontal reduce that clamps every tap: the definition the
+    /// split `reduce_row` must equal.
+    fn reduce_row_clamped(src: &[f32], dst: &mut [f32]) {
+        let last = src.len() - 1;
+        for (x, d) in dst.iter_mut().enumerate() {
+            let at = |k: usize| src[(2 * x + k).saturating_sub(2).min(last)];
+            let mut acc = 0.0f32;
+            acc += KERNEL[0] * at(0);
+            acc += KERNEL[1] * at(1);
+            acc += KERNEL[2] * at(2);
+            acc += KERNEL[3] * at(3);
+            acc += KERNEL[4] * at(4);
+            *d = acc;
+        }
+    }
+
+    /// `n` seeded `f32` values that carry rounding: fractions, values above
+    /// 65535, mixed magnitudes, subnormals and `-0.0`.
+    fn awkward_f32(n: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..n)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let r = (state >> 40) as u32;
+                match i % 7 {
+                    0 => r as f32 / 7.0,
+                    1 => 65535.0 + r as f32 / 3.0,
+                    2 => -0.0,
+                    3 => f32::from_bits(r & 0x007f_ffff),
+                    4 => r as f32 * 1.0e3,
+                    5 => r as f32 * 1.0e-6,
+                    _ => -(r as f32) / 11.0,
+                }
+            })
+            .collect()
+    }
+
+    /// The pixel-by-pixel plane of [`luma`], independent of `LumaAssembler`
+    /// and of the row path under test.
+    fn oracle_plane<S: Sample>(samples: &[S], (width, height, spp): (u32, u32, u32)) -> Plane {
+        let data = samples
+            .chunks_exact(spp as usize)
+            .map(|pixel| luma(pixel, spp) as f32)
+            .collect();
+        Plane::from_f32_vec(data, width, height, 1).unwrap()
+    }
+
+    #[test]
+    fn split_reduce_row_equals_the_clamped_reduce() {
+        let widths = (1usize..=64).chain([8192]);
+        for width in widths {
+            let integral: Vec<f32> = noise(width as u32, 1, 1, width as u64)
+                .iter()
+                .map(|s| f32::from(*s))
+                .collect();
+            for (kind, src) in [
+                ("integral", integral),
+                ("awkward", awkward_f32(width, width as u64)),
+                ("all -0.0", vec![-0.0; width]),
+            ] {
+                let mut expected = vec![0.0f32; width.div_ceil(2)];
+                let mut actual = vec![f32::NAN; width.div_ceil(2)];
+                reduce_row_clamped(&src, &mut expected);
+                reduce_row(&src, &mut actual);
+                for (x, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), e.to_bits(), "{kind} width {width} output {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn luma_path_equals_the_pinned_luma() {
+        for spp in 1u32..=4 {
+            // Every attainable sum of `spp` `u16` samples, as one pixel each.
+            let sums = spp * u32::from(u16::MAX);
+            let mut row = Vec::new();
+            for sum in 0..=sums {
+                let mut left = sum;
+                for _ in 0..spp {
+                    let part = left.min(u32::from(u16::MAX));
+                    row.push(part as u16);
+                    left -= part;
+                }
+            }
+            let mut out = vec![f32::NAN; row.len() / spp as usize];
+            luma_row(&row, spp as usize, &mut out);
+            for (i, (pixel, got)) in row.chunks_exact(spp as usize).zip(&out).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    (luma(pixel, spp) as f32).to_bits(),
+                    "u16 spp {spp} sum {i}"
+                );
+            }
+
+            let mut pixels = awkward_f32(4096 * spp as usize, u64::from(spp));
+            pixels.extend(std::iter::repeat_n(-0.0f32, 8 * spp as usize));
+            pixels.extend(std::iter::repeat_n(f32::from_bits(1), 8 * spp as usize));
+            let mut out = vec![f32::NAN; pixels.len() / spp as usize];
+            luma_row(&pixels, spp as usize, &mut out);
+            for (i, (pixel, got)) in pixels.chunks_exact(spp as usize).zip(&out).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    (luma(pixel, spp) as f32).to_bits(),
+                    "f32 spp {spp} pixel {i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn streamed_levels_equal_the_whole_frame_reduce_chain() {
-        let sizes = [
-            (8u32, 8u32),
-            (9, 8),
-            (8, 9),
+        let mut sizes: Vec<(u32, u32)> =
+            (1..=9).flat_map(|w| (1..=9).map(move |h| (w, h))).collect();
+        sizes.extend([
             (64, 9),
             (31, 70),
+            (63, 65),
+            (64, 64),
+            (65, 63),
+            (64, 130),
+            (129, 128),
             (64, 1030),
             (1031, 777),
-        ];
+        ]);
         for (width, height) in sizes {
+            let depth = max_levels(width, height).min(4);
+            if depth == 0 {
+                let refused = AlignPyramid::stream::<u16, ()>((width, height, 1), 1, 4, |_, _| {
+                    panic!("a refused depth must not read")
+                });
+                assert!(
+                    matches!(
+                        refused,
+                        Err(StreamError::Pyramid(PyramidError::LevelsTooDeep { .. }))
+                    ),
+                    "{width}x{height} streams no level"
+                );
+                continue;
+            }
             for spp in [1u32, 3, 4] {
-                let samples = noise(width, height, spp, u64::from(width) * 31 + u64::from(spp));
+                let seed = u64::from(width) * 31 + u64::from(spp);
+                let count = width as usize * height as usize * spp as usize;
+                let samples = noise(width, height, spp, seed);
                 let wide: Vec<f32> = samples.iter().map(|s| f32::from(*s)).collect();
-                let mut assembler = LumaAssembler::new(width, height);
-                let whole = Tile {
-                    rect: Rect {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                    },
-                    samples_per_pixel: spp,
-                    samples: samples.clone(),
-                };
-                assembler.push_tile(&whole).unwrap();
-                let depth = max_levels(width, height).min(4);
-                assert!(depth >= 1, "{width}x{height} streams no level");
-                let expected = gaussian_levels(assembler.finish().unwrap(), depth).unwrap();
+                let awkward = awkward_f32(count, seed);
                 let row = width as usize * spp as usize;
+
+                let expected_u16 =
+                    gaussian_levels(oracle_plane(&samples, (width, height, spp)), depth).unwrap();
+                let expected_wide =
+                    gaussian_levels(oracle_plane(&wide, (width, height, spp)), depth).unwrap();
+                let expected_awkward =
+                    gaussian_levels(oracle_plane(&awkward, (width, height, spp)), depth).unwrap();
 
                 for band_rows in [1u32, 2, 3, 5, 32, 64, 256] {
                     let narrow = AlignPyramid::stream(
@@ -357,23 +523,39 @@ mod tests {
                         read_from(&samples, (width, spp)),
                     )
                     .unwrap_or_else(|_| panic!("{width}x{height} spp {spp} band {band_rows}"));
-                    let widened = AlignPyramid::stream::<_, ()>(
-                        (width, height, spp),
-                        depth,
-                        band_rows,
-                        |rect, out: &mut [f32]| {
-                            out.copy_from_slice(&wide[rect.y as usize * row..][..out.len()]);
-                            Ok(())
-                        },
-                    )
-                    .unwrap_or_else(|_| panic!("f32 {width}x{height} spp {spp} band {band_rows}"));
-                    for pyramid in [&narrow, &widened] {
+                    let from_f32 = |source: &[f32]| {
+                        AlignPyramid::stream::<_, ()>(
+                            (width, height, spp),
+                            depth,
+                            band_rows,
+                            |rect, out: &mut [f32]| {
+                                out.copy_from_slice(&source[rect.y as usize * row..][..out.len()]);
+                                Ok(())
+                            },
+                        )
+                        .unwrap_or_else(|_| {
+                            panic!("f32 {width}x{height} spp {spp} band {band_rows}")
+                        })
+                    };
+                    let widened = from_f32(&wide);
+                    let unrounded = from_f32(&awkward);
+                    for (pyramid, expected) in [
+                        (&narrow, &expected_u16),
+                        (&widened, &expected_wide),
+                        (&unrounded, &expected_awkward),
+                    ] {
                         assert_eq!(pyramid.depth(), depth);
                         assert_eq!(pyramid.dimensions(), (width, height));
                         for (k, level) in expected.iter().enumerate().skip(1) {
+                            let got: Vec<u32> = pyramid
+                                .level(k)
+                                .data()
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect();
+                            let want: Vec<u32> = level.data().iter().map(|v| v.to_bits()).collect();
                             assert_eq!(
-                                pyramid.level(k).data(),
-                                level.data(),
+                                got, want,
                                 "{width}x{height} spp {spp} band {band_rows} level {k}"
                             );
                         }
@@ -385,33 +567,55 @@ mod tests {
 
     #[test]
     fn stream_reads_every_input_row_exactly_once_in_order() {
-        let width = 8u32;
-        for height in [8u32, 9, 70, 200] {
-            for band_rows in [1u32, 2, 5, 32, 64] {
-                let mut reads: Vec<Rect> = Vec::new();
-                AlignPyramid::stream::<u16, ()>((width, height, 1), 1, band_rows, |rect, out| {
-                    reads.push(rect);
-                    out.fill(7);
-                    Ok(())
-                })
-                .unwrap_or_else(|_| panic!("{width}x{height} band {band_rows}"));
+        for width in [8u32, 9] {
+            for height in [8u32, 9, 70, 200] {
+                for band_rows in [1u32, 2, 5, 32, 64] {
+                    let mut reads: Vec<Rect> = Vec::new();
+                    AlignPyramid::stream::<u16, ()>(
+                        (width, height, 1),
+                        1,
+                        band_rows,
+                        |rect, out| {
+                            reads.push(rect);
+                            out.fill(7);
+                            Ok(())
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{width}x{height} band {band_rows}: {e:?}"));
 
-                let mut next = 0u32;
-                for rect in &reads {
-                    assert_eq!(
-                        (rect.x, rect.width, rect.y),
-                        (0, width, next),
-                        "{width}x{height} band {band_rows}: reads abut in order"
-                    );
-                    assert!(
-                        rect.height >= 1 && rect.height <= 2 * band_rows + 5,
-                        "{width}x{height} band {band_rows}: read of {} rows",
-                        rect.height
-                    );
-                    next += rect.height;
+                    let mut next = 0u32;
+                    for rect in &reads {
+                        assert_eq!(
+                            (rect.x, rect.width, rect.y),
+                            (0, width, next),
+                            "{width}x{height} band {band_rows}: reads abut in order"
+                        );
+                        assert!(
+                            rect.height >= 1 && rect.height <= 2 * band_rows + 5,
+                            "{width}x{height} band {band_rows}: read of {} rows",
+                            rect.height
+                        );
+                        next += rect.height;
+                    }
+                    assert_eq!(next, height, "{width}x{height} band {band_rows}: rows read");
                 }
-                assert_eq!(next, height, "{width}x{height} band {band_rows}: rows read");
             }
+        }
+    }
+
+    #[test]
+    fn frames_narrower_than_eight_are_refused_before_any_read() {
+        for width in 1u32..=7 {
+            let refused = AlignPyramid::stream::<u16, ()>((width, 200, 1), 1, 4, |_, _| {
+                panic!("a refused frame must not read")
+            });
+            assert!(
+                matches!(
+                    refused,
+                    Err(StreamError::Pyramid(PyramidError::LevelsTooDeep { .. }))
+                ),
+                "width {width}"
+            );
         }
     }
 
@@ -474,91 +678,132 @@ mod tests {
 
     #[test]
     fn luma_matches_fuse_metrics() {
+        let (width, height) = (13u32, 7u32);
         let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
-        let spp = 3u32;
-        let mut samples = Vec::with_capacity(4 * 4 * 3);
-        // Deterministic, non-constant RGB content.
-        for i in 0..(4 * 4) {
-            samples.push((i * 100) as u16);
-            samples.push((i * 100 + 7) as u16);
-            samples.push((i * 100 + 23) as u16);
-        }
-        let tile = Tile {
-            rect,
-            samples_per_pixel: spp,
-            samples: samples.clone(),
-        };
-
-        let mut assembler = LumaAssembler::new(4, 4);
-        assembler.push_tile(&tile).unwrap();
-        let plane = assembler.finish().unwrap();
-
-        for i in 0..(4 * 4) {
-            let expected = luma(&samples[i * 3..i * 3 + 3], spp) as f32;
-            assert_eq!(plane.data()[i], expected, "pixel {i} luma mismatch");
-        }
-    }
-
-    #[test]
-    fn tiles_assemble_into_the_same_plane() {
-        let spp = 3u32;
-        let (width, height) = (8u32, 8u32);
-        let mut whole_samples = Vec::with_capacity(8 * 8 * 3);
-        for i in 0..(8 * 8) {
-            whole_samples.push(((i * 37) % 65536) as u16);
-            whole_samples.push(((i * 53 + 11) % 65536) as u16);
-            whole_samples.push(((i * 71 + 5) % 65536) as u16);
-        }
-        let whole_rect = Rect {
             x: 0,
             y: 0,
             width,
             height,
         };
-        let whole_tile = Tile {
-            rect: whole_rect,
-            samples_per_pixel: spp,
-            samples: whole_samples.clone(),
-        };
-        let mut whole_assembler = LumaAssembler::new(width, height);
-        whole_assembler.push_tile(&whole_tile).unwrap();
-        let whole_plane = whole_assembler.finish().unwrap();
-
-        // Four 4x4 quadrants, each cropped out of the same source data.
-        let mut quad_assembler = LumaAssembler::new(width, height);
-        for &(qx, qy) in &[(0u32, 0u32), (4, 0), (0, 4), (4, 4)] {
-            let qrect = Rect {
-                x: qx,
-                y: qy,
-                width: 4,
-                height: 4,
-            };
-            let mut qsamples = Vec::with_capacity(4 * 4 * 3);
-            for dy in 0..4u32 {
-                for dx in 0..4u32 {
-                    let src_x = qx + dx;
-                    let src_y = qy + dy;
-                    let idx = (src_y as usize * width as usize + src_x as usize) * 3;
-                    qsamples.push(whole_samples[idx]);
-                    qsamples.push(whole_samples[idx + 1]);
-                    qsamples.push(whole_samples[idx + 2]);
+        for spp in 1u32..=4 {
+            let count = width as usize * height as usize * spp as usize;
+            let shapes = [
+                (
+                    "u16",
+                    noise(width, height, spp, 5)
+                        .iter()
+                        .map(|s| f32::from(*s))
+                        .collect(),
+                ),
+                ("f32", awkward_f32(count, 9)),
+            ];
+            for (kind, values) in shapes {
+                let mut assembler = LumaAssembler::new(width, height);
+                if kind == "u16" {
+                    let samples: Vec<u16> = values.iter().map(|v| *v as u16).collect();
+                    assembler.push_samples(rect, spp, &samples).unwrap();
+                } else {
+                    assembler.push_samples(rect, spp, &values).unwrap();
+                }
+                let plane = assembler.finish().unwrap();
+                let expected = oracle_plane(&values, (width, height, spp));
+                for (i, (got, want)) in plane.data().iter().zip(expected.data()).enumerate() {
+                    assert_eq!(got.to_bits(), want.to_bits(), "{kind} spp {spp} pixel {i}");
                 }
             }
-            let qtile = Tile {
-                rect: qrect,
-                samples_per_pixel: spp,
-                samples: qsamples,
-            };
-            quad_assembler.push_tile(&qtile).unwrap();
         }
-        let quad_plane = quad_assembler.finish().unwrap();
+    }
 
-        assert_eq!(whole_plane.data(), quad_plane.data());
+    #[test]
+    fn tiles_assemble_into_the_same_plane() {
+        let (width, height) = (13u32, 9u32);
+        let tile_rects = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 2,
+            },
+            Rect {
+                x: 5,
+                y: 0,
+                width: 8,
+                height: 2,
+            },
+            Rect {
+                x: 0,
+                y: 2,
+                width: 5,
+                height: 7,
+            },
+            Rect {
+                x: 5,
+                y: 2,
+                width: 8,
+                height: 7,
+            },
+        ];
+        fn crop<S: Sample>(frame: &[S], (width, spp): (u32, u32), rect: Rect) -> Vec<S> {
+            let (width, spp) = (width as usize, spp as usize);
+            (rect.y..rect.y + rect.height)
+                .flat_map(|y| {
+                    let start = (y as usize * width + rect.x as usize) * spp;
+                    frame[start..start + rect.width as usize * spp]
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        }
+        fn assemble<S: Sample>(
+            frame: &[S],
+            (width, height, spp): (u32, u32, u32),
+            rects: &[Rect],
+        ) -> Plane {
+            let mut assembler = LumaAssembler::new(width, height);
+            for rect in rects {
+                assembler
+                    .push_samples(*rect, spp, &crop(frame, (width, spp), *rect))
+                    .unwrap();
+            }
+            assembler.finish().unwrap()
+        }
+        let whole = [Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }];
+        let reversed: Vec<Rect> = tile_rects.iter().rev().copied().collect();
+
+        for spp in [1u32, 3, 4] {
+            let dims = (width, height, spp);
+            let samples = noise(width, height, spp, 17);
+            let expected = oracle_plane(&samples, dims);
+            assert_eq!(
+                assemble(&samples, dims, &whole),
+                expected,
+                "u16 spp {spp} whole"
+            );
+            assert_eq!(
+                assemble(&samples, dims, &reversed),
+                expected,
+                "u16 spp {spp} tiles"
+            );
+
+            let values = awkward_f32(width as usize * height as usize * spp as usize, 3);
+            let expected = oracle_plane(&values, dims);
+            let bits = |plane: &Plane| plane.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&assemble(&values, dims, &whole)),
+                bits(&expected),
+                "f32 spp {spp} whole"
+            );
+            assert_eq!(
+                bits(&assemble(&values, dims, &reversed)),
+                bits(&expected),
+                "f32 spp {spp} tiles"
+            );
+        }
     }
 
     #[test]

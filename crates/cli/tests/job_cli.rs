@@ -25,12 +25,11 @@ use std::process::{Child, Command, Stdio};
 use common::{CliOutput, bin, export_composite, mantis_512_dir, read_pixels, tmp_dir};
 
 fn run_cli_in(dir: &Path, args: &[&str]) -> CliOutput {
-    common::run_in(bin().env("FOCUSFORGE_SHOW_ETA", "1"), dir, args)
+    common::run_in(&mut bin(), dir, args)
 }
 
 fn spawn_piped(dir: &Path, args: &[&str]) -> Child {
     bin()
-        .env("FOCUSFORGE_SHOW_ETA", "1")
         .args(args)
         .current_dir(dir)
         .stdout(Stdio::piped())
@@ -163,7 +162,9 @@ fn count_lines(stderr: &str) -> Vec<&str> {
         .lines()
         .filter(|line| {
             let counts_frames = ["develop ", "prepare ", "align "].iter().any(|stage| {
-                line.starts_with(stage) && line.contains("/") && line.contains(" frames")
+                line.starts_with(stage)
+                    && line.contains("/")
+                    && (line.contains(" frames") || line.contains(" strips"))
             });
             counts_frames || (line.starts_with("fuse ") && line.contains(" tiles"))
         })
@@ -171,9 +172,9 @@ fn count_lines(stderr: &str) -> Vec<&str> {
 }
 
 #[test]
-fn stage_lines_carry_no_eta_unless_the_eta_display_is_on() {
-    let dir = tmp_dir("job_cli_eta_display");
+fn stage_lines_never_carry_an_eta() {
     let frames = common::fixtures_dir().join("mantis-64");
+    let dir = tmp_dir("job_cli_stage_lines");
     let args = common::push_no_gpu(vec![
         "stack",
         frames.to_str().unwrap(),
@@ -186,51 +187,25 @@ fn stage_lines_carry_no_eta_unless_the_eta_display_is_on() {
         "--set",
         "equalize=true",
     ]);
-
-    let off = common::run_in(bin().env_remove("FOCUSFORGE_SHOW_ETA"), &dir, &args);
-    assert!(off.success, "stderr: {}", off.stderr);
-    assert!(!off.stderr.contains(" eta "), "display off: {}", off.stderr);
-    let counts = count_lines(&off.stderr);
+    let run = common::run_in(&mut bin(), &dir, &args);
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert!(!run.stderr.contains(" eta "), "{}", run.stderr);
+    let counts = count_lines(&run.stderr);
     assert!(
         counts.iter().any(|line| line.starts_with("prepare 0/")),
-        "no `prepare 0/N frames` line: {}",
-        off.stderr
+        "no `prepare 0/N strips` line: {}",
+        run.stderr
     );
     assert!(
         counts.iter().any(|line| line.starts_with("fuse ")),
         "no fuse count line: {}",
-        off.stderr
+        run.stderr
     );
     for line in &counts {
-        let ends_at_count = line.ends_with(" frames") || line.ends_with('%');
+        let ends_at_count =
+            line.ends_with(" frames") || line.ends_with(" strips") || line.ends_with('%');
         assert!(ends_at_count, "line does not end at its count: {line:?}");
     }
-
-    let on = common::run_in(bin().env("FOCUSFORGE_SHOW_ETA", "1"), &dir, &args);
-    assert!(on.success, "stderr: {}", on.stderr);
-    let counts = count_lines(&on.stderr);
-    assert!(!counts.is_empty(), "no count lines: {}", on.stderr);
-    let mut numeric = 0;
-    for line in &counts {
-        let (_, token) = line
-            .rsplit_once(" eta ")
-            .unwrap_or_else(|| panic!("count line without an eta token: {line:?}"));
-        let is_clock = token.split_once(':').is_some_and(|(minutes, seconds)| {
-            !minutes.is_empty()
-                && minutes.bytes().all(|b| b.is_ascii_digit())
-                && seconds.len() == 2
-                && seconds.bytes().all(|b| b.is_ascii_digit())
-        });
-        let is_seconds = token
-            .strip_suffix('s')
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        assert!(
-            matches!(token, "--" | "<1s") || is_seconds || is_clock,
-            "unknown eta token in {line:?}"
-        );
-        numeric += usize::from(token != "--");
-    }
-    assert!(numeric > 0, "every token read `--`: {}", on.stderr);
 }
 
 #[test]
@@ -259,15 +234,15 @@ fn prepare_progress_reaches_a_redirected_log() {
     let prepare: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| line.starts_with("prepare ") && line.contains(" frames eta "))
+        .filter(|(_, line)| line.starts_with("prepare ") && line.ends_with(" strips"))
         .filter(|(_, line)| line.contains('/'))
         .map(|(at, _)| at)
         .collect();
     let first = prepare
         .first()
-        .unwrap_or_else(|| panic!("no `prepare <k>/<N> frames eta` line: {}", out.stderr));
+        .unwrap_or_else(|| panic!("no `prepare <k>/<N> strips` line: {}", out.stderr));
     assert!(
-        lines[*first].starts_with("prepare 0/8 frames"),
+        lines[*first].starts_with("prepare 0/8 strips"),
         "the first count line: {}",
         lines[*first]
     );
@@ -282,7 +257,7 @@ fn prepare_progress_reaches_a_redirected_log() {
     );
 }
 
-/// `fuse <done>/<total> tiles <pct>% eta <...>` -> `(done, total)`, for
+/// `fuse <done>/<total> tiles <pct>%` -> `(done, total)`, for
 /// every progress line on a captured stderr.
 fn fuse_counts(stderr: &str) -> Vec<(usize, usize)> {
     stderr
@@ -295,7 +270,7 @@ fn fuse_counts(stderr: &str) -> Vec<(usize, usize)> {
 }
 
 /// One single-worker run read three ways: the scheduler tuning
-/// flags reach the plan, the progress lines carry units, stage and an ETA and
+/// flags reach the plan, the progress lines carry units and stage and
 /// climb mid-run, and the redirected stderr holds no escape sequences within
 /// the renderer's line budget. Each block names the claim it checks.
 ///
@@ -346,7 +321,7 @@ fn interruptible_stack_honours_tuning_flags_and_reports_live_progress() {
         default_plan["tiles"]
     );
 
-    // Every fuse line carries units, stage and an ETA field.
+    // Every fuse line carries units and a percentage.
     let fuse_lines: Vec<&str> = out
         .stderr
         .lines()
@@ -355,14 +330,12 @@ fn interruptible_stack_honours_tuning_flags_and_reports_live_progress() {
     assert!(!fuse_lines.is_empty(), "stderr: {}", out.stderr);
     for line in &fuse_lines {
         assert!(
-            line.contains('/') && line.contains("tiles") && line.contains("eta "),
-            "a fuse line must read `fuse <done>/<total> tiles <pct>% eta <eta>`: {line}"
+            line.contains('/') && line.contains("tiles") && line.ends_with('%'),
+            "a fuse line must read `fuse <done>/<total> tiles <pct>%`: {line}"
         );
     }
-    assert!(!out.stderr.contains("eta 0s"), "stderr: {}", out.stderr);
 
-    // Progress is live: units done climb mid-run, never `0/<total>` until the end,
-    // and `eta --` is honest only before the first unit finishes.
+    // Progress is live: units done climb mid-run, never `0/<total>` until the end.
     let counts = fuse_counts(&out.stderr);
     assert!(
         counts.len() >= 2,
@@ -377,14 +350,6 @@ fn interruptible_stack_honours_tuning_flags_and_reports_live_progress() {
          not a counter frozen at 0 until the run ends: {}",
         out.stderr
     );
-    for (line, &(done, _)) in fuse_lines.iter().zip(&counts) {
-        if done > 0 {
-            assert!(
-                !line.contains("eta --"),
-                "a line with {done} unit(s) done must carry an ETA: {line}"
-            );
-        }
-    }
 
     // A redirected stderr holds no escape sequences, and stays within the
     // renderer's line budget, with the grouping proposal (printed once,
@@ -433,6 +398,160 @@ fn quiet_prints_no_progress() {
         out.stderr
     );
     assert!(output.exists());
+}
+
+/// Creating the `--cancel-file` path ends the run like the first SIGINT, on
+/// every platform, and the printed recipe resumes it verbatim with the file
+/// still in place.
+#[test]
+fn cancel_file_cancels_like_sigint() {
+    let dir = tmp_dir("job_cli_cancel_file");
+    let output = dir.join("mantis-512.ffp");
+    let status_path = dir.join("status.ndjson");
+    let stop = dir.join("stop");
+    let progress_path = dir.join("progress.ndjson");
+    let mantis = mantis_512_dir();
+    let mut args = interruptible_stack_args(
+        mantis.to_str().unwrap(),
+        output.parent().unwrap().to_str().unwrap(),
+    );
+    args.extend([
+        "--status",
+        status_path.to_str().unwrap(),
+        "--cancel-file",
+        stop.to_str().unwrap(),
+        "--progress-file",
+        progress_path.to_str().unwrap(),
+    ]);
+    let mut child = spawn_piped(&dir, &args);
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let first = read_work_line(&mut stderr, "fuse ");
+    assert!(first.starts_with("fuse "), "first line: {first}");
+
+    std::fs::File::create(&stop).unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let exit = child.wait().expect("child must exit");
+
+    assert_eq!(exit.code(), Some(130), "status: {exit:?}; stderr: {rest}");
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(!output.exists(), "named output must not exist");
+    assert_eq!(
+        staged_composites(&dir).len(),
+        1,
+        "the staged composite must survive a cancel"
+    );
+    let resume_dir = dir.join(".scratch").join("resume");
+    let entries = std::fs::read_dir(&resume_dir)
+        .expect("resume dir must exist")
+        .count();
+    assert_eq!(entries, 1, "exactly one ledger must survive");
+
+    let text = std::fs::read_to_string(&status_path).expect("the status file must exist");
+    assert_eq!(text.lines().count(), 1, "status file: {text}");
+    let record: serde_json::Value =
+        serde_json::from_str(text.trim_end()).expect("the record must parse");
+    assert_eq!(record["outcome"], "cancelled");
+    assert_eq!(record["command"], "stack");
+
+    let stages_written = || -> Vec<String> {
+        std::fs::read_to_string(&progress_path)
+            .expect("the progress file must exist")
+            .lines()
+            .map(|l| {
+                let record: serde_json::Value =
+                    serde_json::from_str(l).expect("every progress line must parse");
+                record["stage"].as_str().unwrap().to_string()
+            })
+            .collect()
+    };
+    let cancelled_stages = stages_written();
+    assert_eq!(
+        cancelled_stages.last().map(String::as_str),
+        Some("fuse"),
+        "a cancelled run ends in its fuse stage: {cancelled_stages:?}"
+    );
+
+    let recipe = rest
+        .lines()
+        .find_map(|l| l.split_once("resume with: ").map(|(_, r)| r))
+        .unwrap_or_else(|| panic!("no resume recipe in stderr: {rest}"));
+    assert!(!recipe.contains("--cancel-file"), "recipe: {recipe}");
+    let tokens: Vec<&str> = recipe.split_whitespace().collect();
+    assert_eq!(tokens[0], env!("CARGO_BIN_EXE_focusforge-cli"));
+    // Any text the resumed run kept would fail to parse below.
+    std::fs::write(&progress_path, "stale text\n").unwrap();
+    let resumed = run_cli_in(&dir, &tokens[1..]);
+    assert!(resumed.success, "stderr: {}", resumed.stderr);
+    assert!(output.exists(), "the resumed run must seal the project");
+    assert!(stop.exists(), "the cancel file is only observed");
+    let resumed_stages = stages_written();
+    assert_eq!(
+        resumed_stages.last().map(String::as_str),
+        Some("seal"),
+        "the resumed run rewrites the file through to seal: {resumed_stages:?}"
+    );
+    let remaining = std::fs::read_dir(&resume_dir)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(remaining, 0, "a completed run must discard its ledger");
+}
+
+/// A cancel file present at start is refused before the grouping proposal is
+/// printed, with and without `--dry-run`, so a leftover file never silently
+/// cancels a new run.
+#[test]
+fn existing_cancel_file_is_refused() {
+    let dir = tmp_dir("job_cli_cancel_file_exists");
+    let frames = dir.join("no-such-frames");
+    let status_path = dir.join("status.ndjson");
+    let stop = dir.join("stop");
+    std::fs::write(&stop, b"left over").unwrap();
+
+    for dry_run in [false, true] {
+        let mut args = common::push_no_gpu(vec![
+            "stack",
+            frames.to_str().unwrap(),
+            "--algorithm",
+            "laplacian",
+            "--status",
+            status_path.to_str().unwrap(),
+            "--cancel-file",
+            stop.to_str().unwrap(),
+        ]);
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let out = run_cli_in(&dir, &args);
+        assert_eq!(out.code, Some(1), "dry_run {dry_run}: {}", out.stderr);
+        assert!(
+            out.stderr.contains(stop.to_str().unwrap()),
+            "dry_run {dry_run}: {}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.lines().any(|l| l.starts_with("grouping ")),
+            "dry_run {dry_run}: {}",
+            out.stderr
+        );
+    }
+    assert_eq!(std::fs::read(&stop).unwrap(), b"left over");
+    let text = std::fs::read_to_string(&status_path).expect("the status file must exist");
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("the record must parse"))
+        .collect();
+    assert_eq!(records.len(), 2, "status file: {text}");
+    for record in &records {
+        assert_eq!(record["outcome"], "failed");
+    }
 }
 
 #[cfg(unix)]
@@ -1259,14 +1378,14 @@ mod unix_signals {
         }
     }
 
-    /// `run_plan` in the `--json` report records what the driver resolved: the
-    /// stage-cache hit of a second identical run, and the ledger units a
-    /// resume kept. The cancelled run prints no document.
+    /// The `--json` report records what the driver resolved: the stage-cache
+    /// hit of a second identical run, and the tiles a resume kept. The
+    /// cancelled run prints no document.
     #[test]
-    fn run_plan_counts_cache_and_resume_hits() {
+    fn json_report_counts_cache_and_resume_hits() {
         let mantis = mantis_512_dir();
 
-        let cached = tmp_dir("job_cli_run_plan_cache");
+        let cached = tmp_dir("job_cli_json_report_cache");
         let cached_out = cached.join("out");
         std::fs::create_dir_all(&cached_out).unwrap();
         let mut cache_args = vec![
@@ -1290,14 +1409,11 @@ mod unix_signals {
             serde_json::from_str(&out.stdout).expect("--json must parse")
         };
         let first = run_json(&cached, &cache_args);
-        assert_eq!(first["run_plan"]["align_cache_hit"], false, "{first}");
         assert_eq!(first["align_source"], "computed", "{first}");
-        assert_eq!(first["run_plan"]["resumed_units"], 0, "{first}");
         let second = run_json(&cached, &cache_args);
-        assert_eq!(second["run_plan"]["align_cache_hit"], true, "{second}");
         assert_eq!(second["align_source"], "cached", "{second}");
 
-        let dir = tmp_dir("job_cli_run_plan_resume");
+        let dir = tmp_dir("job_cli_json_report_resume");
         let out_dir = dir.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
         let mut args =
@@ -1327,18 +1443,12 @@ mod unix_signals {
 
         args.push("--resume");
         let resumed = run_json(&dir, &args);
-        let kept = resumed["run_plan"]["resumed_units"]
-            .as_u64()
-            .expect("count");
         let tiles = resumed["tiles"].as_u64().expect("tiles");
+        let fused = resumed["fuse_tiles"].as_array().expect("fuse_tiles").len() as u64;
+        let kept = tiles - fused;
         assert!(
             kept > 0 && kept < tiles,
             "kept {kept} of {tiles}: {resumed}"
-        );
-        assert_eq!(
-            resumed["fuse_tiles"].as_array().map(Vec::len),
-            Some((tiles - kept) as usize),
-            "a resumed run lists only the tiles it fused: {resumed}"
         );
     }
 }

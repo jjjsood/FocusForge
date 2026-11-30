@@ -29,7 +29,7 @@ use focusforge_core::algorithm::TileReader;
 use focusforge_core::align::WarpingReader;
 use focusforge_core::equalize::GainReader;
 use focusforge_core::host;
-use focusforge_core::io::{Rect, TiffSpec, TiffWriter, open_frame_set};
+use focusforge_core::io::{Rect, TiffSpec, TiffWriter, open_frame_set_at};
 use focusforge_core::params::{ParamValue, ParamValues};
 use focusforge_core::project::export::{
     ExportFormat, ExportOptions, IccStatus, METADATA_PARAMS, MetadataOptions, MetadataOutcome,
@@ -372,10 +372,9 @@ pub fn run(
         .collect();
     if !unresolved.is_empty() {
         let warning = format!(
-            "warning: {} source frame(s) unresolved -- not reachable from this project, either \
-             because the path was recorded as given or because it is no longer there. An \
-             unedited image export reads no source frame; an edited one re-reads its fused \
-             ancestor's frames and fails below if one is missing or changed:",
+            "warning: {} source frame(s) unresolved -- not found where this project looks for \
+             them. An unedited image export reads no source frame; exporting an edited \
+             checkpoint needs them:",
             unresolved.len()
         );
         eprintln!("{warning}");
@@ -419,7 +418,14 @@ pub fn run(
         let metadata = metadata_options
             .as_ref()
             .expect("metadata_options is Some whenever output is Some");
-        match project::export_checkpoint(&mut project, &checkpoint.id, path, options, metadata) {
+        match project::export_checkpoint(
+            &mut project,
+            &checkpoint.id,
+            path,
+            options,
+            metadata,
+            Some(Path::new(".scratch")),
+        ) {
             Ok(outcome) => {
                 for warning in &outcome.warnings {
                     let warning = format!("warning: {warning}");
@@ -543,7 +549,8 @@ fn export_frame(
         .collect();
 
     let budget = HostBudget::host_derived(&host::snapshot());
-    let frame_set = open_frame_set(&paths, budget).map_err(|err| err.to_string())?;
+    let frame_set = open_frame_set_at(&paths, budget, project.manifest().raw_precision())
+        .map_err(|err| err.to_string())?;
     let frame_dims = frame_set.reader.dimensions();
     let transforms = registration.transforms(frame_set.reader.len());
     let gained = GainReader::new(frame_set.reader.as_ref(), registration.gains());

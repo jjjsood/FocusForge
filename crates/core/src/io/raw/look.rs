@@ -5,10 +5,15 @@
 //! frame. Nothing is clipped, so values above white and below black survive
 //! the round trip.
 
+use std::sync::LazyLock;
+
 use rawler::imgop::chromatic_adaption::adapt_bradford;
 use rawler::imgop::matrix::transform_1d;
 use rawler::imgop::xyz::{Illuminant, SRGB_TO_XYZ_D65};
 use rawler::rawimage::RawImage;
+
+use crate::pool::for_each_chunk_mut;
+use crate::tile::Sample;
 
 type Matrix = [[f64; 3]; 3];
 
@@ -100,7 +105,8 @@ impl LookTransform {
     }
 
     /// [`Self::forward`] in `f32`, within 1e-6 of it scaled by the larger of 1
-    /// and the input's largest magnitude: the per-pixel form for reads.
+    /// and the input's largest magnitude, plus a quarter of a 16-bit step (the
+    /// bound of `encode_f32`): the per-pixel form for reads.
     #[inline]
     pub fn forward_f32(&self, rgb: [f32; 3]) -> [f32; 3] {
         self.balanced_to_srgb.map(|row| {
@@ -129,6 +135,123 @@ impl LookTransform {
     }
 }
 
+/// The look space on the 16-bit scale a RAW document stores.
+const WHITE: f64 = 65535.0;
+
+/// A sensor channel counts as clipped from this fraction of the saturation
+/// point up. A camera's practical clip can sit below its declared white level
+/// (0.99365 of it on a 6960x4640 linear DNG), and demosaiced borders sit a
+/// little under the clip, so the band is 2 %; a saturated sample returns from
+/// the `f32` store within about 1e-5 relative.
+const DETECTION_FRACTION: f64 = 1.0 - 0.02;
+
+/// Fraction of the saturation point where the largest camera channel starts
+/// pulling a pixel toward neutral white, and where it has pulled it fully. A
+/// demosaiced edge between a saturated area and its surroundings keeps its
+/// largest channel at 0.96 to 0.99 of the clip.
+const KNEE_START: f64 = 0.85;
+const KNEE_END: f64 = 0.95;
+
+/// Balanced weakest channel, as a fraction of the neutral white level, where
+/// the pull toward white starts and where it is complete.
+const HEADROOM_START: f64 = 0.4;
+const HEADROOM_END: f64 = 0.55;
+
+/// 0 at `from` and below, 1 at `to` and above, linear between.
+fn ramp(x: f64, from: f64, to: f64) -> f64 {
+    ((x - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+/// Narrows look-space samples of a RAW document to `u16`, clipping pixels
+/// whose sensor saturated in camera space so they come out neutral instead of
+/// tinted by the per-channel clamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HighlightClip {
+    look: LookTransform,
+    saturation: f64,
+}
+
+impl HighlightClip {
+    /// A clip for documents in `look` whose sensor saturates at `saturation`
+    /// camera-linear (1.0 unless the frames were scaled by an equalization
+    /// gain).
+    pub fn new(look: LookTransform, saturation: f64) -> Self {
+        Self { look, saturation }
+    }
+
+    /// Narrows one look-space triple on the 16-bit scale. A channel within the
+    /// detection tolerance of the saturation point counts as clipped at it and
+    /// the balanced channels clamp to the least-amplified one's saturation
+    /// point. Between 0.85 and 0.95 of saturation in the
+    /// largest channel the result moves toward the neutral white that clamp
+    /// gives, by how close the weakest balanced channel is to it, so a colour
+    /// with other channels well below white keeps its hue. A pixel under the
+    /// knee, and any triple with a non-finite value, narrows as `u16::narrow`.
+    pub fn narrow(&self, rgb: [f32; 3]) -> [u16; 3] {
+        let plain = rgb.map(<u16 as Sample>::narrow);
+        if !rgb.iter().all(|value| value.is_finite()) {
+            return plain;
+        }
+        let camera = self.look.inverse(rgb.map(|value| f64::from(value) / WHITE));
+        let top = camera.iter().copied().fold(f64::NEG_INFINITY, f64::max) / self.saturation;
+        if top < KNEE_START {
+            return plain;
+        }
+        let balance = self.look.balance;
+        let level = self.saturation * balance.iter().copied().fold(f64::INFINITY, f64::min);
+        let to_u16 = |camera: [f64; 3]| {
+            self.look
+                .forward(camera)
+                .map(|channel| <u16 as Sample>::narrow((channel * WHITE) as f32))
+        };
+        let threshold = self.saturation * DETECTION_FRACTION;
+        let base = if camera.iter().any(|channel| *channel >= threshold) {
+            to_u16(std::array::from_fn(|c| {
+                if camera[c] >= threshold {
+                    level / balance[c]
+                } else {
+                    camera[c].min(level / balance[c])
+                }
+            }))
+        } else {
+            plain
+        };
+        let weakest = (0..3)
+            .map(|c| camera[c] * balance[c])
+            .fold(f64::INFINITY, f64::min)
+            / level;
+        let weight = ramp(top, KNEE_START, KNEE_END) * ramp(weakest, HEADROOM_START, HEADROOM_END);
+        if weight == 0.0 {
+            return base;
+        }
+        let white = to_u16(std::array::from_fn(|c| level / balance[c]));
+        std::array::from_fn(|c| {
+            let (from, to) = (f64::from(base[c]), f64::from(white[c]));
+            (from + (to - from) * weight).round() as u16
+        })
+    }
+
+    /// [`Self::narrow`] over an interleaved RGB band, spread over rayon
+    /// workers in `NARROW_CHUNK_PIXELS` pixel tasks, or run in order when
+    /// the caller is itself a rayon worker (a tile body holding an admission
+    /// permit); `out` has `samples`' length.
+    pub fn narrow_band(&self, samples: &[f32], out: &mut [u16]) {
+        assert_eq!(samples.len(), out.len(), "one output sample per input");
+        let chunk = 3 * NARROW_CHUNK_PIXELS;
+        let Ok(()) = for_each_chunk_mut(out, chunk, |index, out| {
+            let samples = &samples[index * chunk..][..out.len()];
+            for (rgb, narrowed) in samples.chunks_exact(3).zip(out.chunks_exact_mut(3)) {
+                narrowed.copy_from_slice(&self.narrow([rgb[0], rgb[1], rgb[2]]));
+            }
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+}
+
+/// Pixels per rayon task of [`HighlightClip::narrow_band`]: at about 40 ns a
+/// pixel a task runs long against the scheduling.
+const NARROW_CHUNK_PIXELS: usize = 2048;
+
 /// Linear value where the sRGB line `12.92 x` meets the power segment, so the
 /// curve is continuous to rounding.
 const KNEE: f64 = 0.003_130_668_442_500_537;
@@ -146,12 +269,57 @@ fn encode(x: f64) -> f64 {
     encoded.copysign(x)
 }
 
-/// [`encode`] in `f32`.
+/// Mantissa bits of the table index: each octave of the power segment holds
+/// `1 << CHORD_BITS` chords.
+const CHORD_BITS: u32 = 7;
+const CHORD_SHIFT: u32 = 23 - CHORD_BITS;
+
+/// One chord of the power segment per cell of the `f32` bit pattern (exponent
+/// and the top [`CHORD_BITS`] mantissa bits), from the cell holding [`KNEE`]
+/// to the cell starting at 1.0, as `[intercept, slope]` for `y = a + b * x`.
+/// Cells are in `f32` bit order, so the steep end just above the knee gets as
+/// many chords per octave as the top; the largest chord error is 0.1 of a
+/// 16-bit step.
+static CHORDS: LazyLock<Box<[[f32; 2]]>> = LazyLock::new(|| {
+    let curve = |x: f64| 1.055 * x.powf(1.0 / 2.4) - 0.055;
+    let first = (KNEE as f32).to_bits() >> CHORD_SHIFT;
+    let last = 1.0f32.to_bits() >> CHORD_SHIFT;
+    (first..=last)
+        .map(|cell| {
+            let start = f64::from(f32::from_bits(cell << CHORD_SHIFT));
+            let end = f64::from(f32::from_bits((cell + 1) << CHORD_SHIFT));
+            let slope = (curve(end) - curve(start)) / (end - start);
+            [(curve(start) - slope * start) as f32, slope as f32]
+        })
+        .collect()
+});
+
+/// [`encode`] in `f32`: within a quarter of a 16-bit step of the exact curve,
+/// which a chord table stands in for between the knee and 1.0. NaN and
+/// infinity pass through, and values above 1.0 take the exact curve.
 #[inline]
-pub(super) fn encode_f32(x: f32) -> f32 {
+fn encode_f32(x: f32) -> f32 {
+    encode_with(&CHORDS, x)
+}
+
+/// Replaces each of `values` with its [`encode_f32`] times `white`, reading
+/// the chord table once for the whole slice.
+pub(super) fn encode_scaled(values: &mut [f32], white: f32) {
+    let chords: &[[f32; 2]] = &CHORDS;
+    for value in values {
+        *value = encode_with(chords, *value) * white;
+    }
+}
+
+#[inline(always)]
+fn encode_with(chords: &[[f32; 2]], x: f32) -> f32 {
     let magnitude = x.abs();
     let encoded = if magnitude <= KNEE as f32 {
         12.92 * magnitude
+    } else if magnitude <= 1.0 {
+        let cell = (magnitude.to_bits() >> CHORD_SHIFT) - ((KNEE as f32).to_bits() >> CHORD_SHIFT);
+        let [intercept, slope] = chords[cell as usize];
+        intercept + slope * magnitude
     } else {
         1.055 * magnitude.powf(1.0 / 2.4) - 0.055
     };
@@ -239,7 +407,7 @@ mod look_transform {
     }
 
     #[test]
-    fn forward_f32_stays_within_1e6_of_the_f64_forward() {
+    fn forward_f32_stays_within_a_quarter_lsb_of_the_f64_forward() {
         let look = camera();
         for rgb in triples() {
             let exact = look.forward(rgb);
@@ -247,9 +415,63 @@ mod look_transform {
             let scale = rgb.iter().fold(1.0f64, |m, v| m.max(v.abs()));
             for channel in 0..3 {
                 let error = (f64::from(fast[channel]) - exact[channel]).abs();
-                let limit = 1e-6 * scale;
+                let limit = 1e-6 * scale + 0.25 / 65_535.0;
                 assert!(error < limit, "{rgb:?}: {fast:?} against {exact:?}");
             }
+        }
+    }
+
+    /// The sRGB curve as one `powf` per sample, the value `encode_f32` is held to.
+    fn power_curve(x: f32) -> f32 {
+        let magnitude = x.abs();
+        let encoded = if magnitude <= KNEE as f32 {
+            12.92 * magnitude
+        } else {
+            1.055 * magnitude.powf(1.0 / 2.4) - 0.055
+        };
+        encoded.copysign(x)
+    }
+
+    #[test]
+    fn encode_matches_the_power_curve_over_the_input_range() {
+        /// Largest allowed deviation on the 16-bit scale, before narrowing.
+        const BOUND: f64 = 0.25;
+        let f16_patterns = (0..=u16::MAX).map(|bits| half::f16::from_bits(bits).to_f32());
+        let unit_steps = (0..=1u32 << 24).map(|step| step as f32 / (1u32 << 24) as f32);
+        let mut worst = (0.0f64, 0.0f32);
+        for x in f16_patterns.chain(unit_steps) {
+            let got = encode_f32(x);
+            let want = power_curve(x);
+            if x.is_nan() {
+                assert!(got.is_nan(), "NaN gave {got}");
+                continue;
+            }
+            if x.is_infinite() {
+                assert_eq!(got, want, "{x}");
+                continue;
+            }
+            let deviation = (f64::from(got) - f64::from(want)).abs() * 65_535.0;
+            if deviation > worst.0 {
+                worst = (deviation, x);
+            }
+            assert_eq!(encode_f32(-x).to_bits(), (-got).to_bits(), "odd at {x}");
+        }
+        println!("largest deviation {} at {:e}", worst.0, worst.1);
+        assert!(worst.0 <= BOUND, "{} at {:e}", worst.0, worst.1);
+    }
+
+    #[test]
+    fn encode_scaled_equals_encode_f32_times_white() {
+        let f16_patterns = (0..=u16::MAX).map(|bits| half::f16::from_bits(bits).to_f32());
+        let unit_steps = (0..=1u32 << 24)
+            .step_by(251)
+            .map(|step| step as f32 / (1u32 << 24) as f32);
+        let inputs: Vec<f32> = f16_patterns.chain(unit_steps).collect();
+        let mut values = inputs.clone();
+        encode_scaled(&mut values, 65_535.0);
+        for (x, got) in inputs.iter().zip(&values) {
+            let want = encode_f32(*x) * 65_535.0;
+            assert_eq!(got.to_bits(), want.to_bits(), "{x:e}");
         }
     }
 
@@ -349,6 +571,189 @@ mod look_transform {
         let back = look.inverse(look.forward(rgb));
         for channel in 0..3 {
             assert!((back[channel] - rgb[channel]).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_highlight_clip {
+    use super::*;
+
+    const XYZ_TO_CAMERA: [[f32; 3]; 3] = [
+        [0.72, -0.21, -0.08],
+        [-0.31, 1.12, 0.12],
+        [-0.02, 0.19, 0.55],
+    ];
+    /// As-shot multipliers: one with red and blue above green, one with red
+    /// below it.
+    const MULTIPLIERS: [[f32; 3]; 2] = [[2.1, 1.0, 1.6], [0.6, 1.0, 2.4]];
+    const SATURATIONS: [f64; 2] = [1.0, 0.8];
+
+    fn looks() -> Vec<LookTransform> {
+        MULTIPLIERS
+            .iter()
+            .map(|m| LookTransform::new([m[0], m[1], m[2], f32::NAN], XYZ_TO_CAMERA))
+            .collect()
+    }
+
+    fn camera_of(look: &LookTransform, rgb: [f32; 3]) -> [f64; 3] {
+        look.inverse(rgb.map(|v| f64::from(v) / WHITE))
+    }
+
+    /// Look-space triples on the 16-bit scale from below black to well above
+    /// white, plus the non-finite and out-of-range edges.
+    fn triples() -> Vec<[f32; 3]> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 0.3) as f32 * 65535.0
+        };
+        let mut all: Vec<[f32; 3]> = (0..20_000).map(|_| [next(), next(), next()]).collect();
+        all.extend([
+            [f32::NAN, 40_000.0, 40_000.0],
+            [70_000.0, f32::INFINITY, 100.0],
+            [f32::NEG_INFINITY, 65_535.0, 65_535.0],
+            [-5.0, -70_000.0, 0.4],
+            [90_000.0, 80_000.0, 70_000.0],
+            [0.0; 3],
+            [65_535.0; 3],
+        ]);
+        all
+    }
+
+    #[test]
+    fn a_pixel_below_the_saturation_point_narrows_as_u16_narrow() {
+        let mut compared = 0;
+        let mut clipped = 0;
+        for look in looks() {
+            for saturation in SATURATIONS {
+                let clip = HighlightClip::new(look.clone(), saturation);
+                let knee = saturation * KNEE_START;
+                let mut near_threshold = 0;
+                for rgb in triples() {
+                    let plain = rgb.map(<u16 as Sample>::narrow);
+                    let finite = rgb.iter().all(|v| v.is_finite());
+                    let camera = camera_of(&look, rgb);
+                    let below = camera.iter().all(|c| *c < knee);
+                    if !finite || below {
+                        assert_eq!(clip.narrow(rgb), plain, "{rgb:?} at {saturation}");
+                        compared += 1;
+                        if finite && camera.iter().any(|c| *c >= 0.97 * knee) {
+                            near_threshold += 1;
+                        }
+                    } else if clip.narrow(rgb) != plain {
+                        clipped += 1;
+                    }
+                }
+                assert!(
+                    near_threshold > 0,
+                    "no compared triple sits just under the knee at {saturation}"
+                );
+            }
+        }
+        assert!(
+            compared > 20_000,
+            "only {compared} triples stayed unclipped"
+        );
+        assert!(clipped > 5_000, "only {clipped} triples were clipped");
+    }
+
+    #[test]
+    fn a_pixel_saturated_in_every_channel_comes_out_neutral() {
+        for look in looks() {
+            let lowest = look.balance.iter().copied().fold(f64::INFINITY, f64::min);
+            for saturation in SATURATIONS {
+                let clip = HighlightClip::new(look.clone(), saturation);
+                let expected =
+                    <u16 as Sample>::narrow((encode(saturation * lowest) * WHITE) as f32);
+                for scale in [0.95, 0.97, 0.9801, 0.99, 0.99365, 1.0, 1.2] {
+                    let triple = look
+                        .forward([saturation * scale; 3])
+                        .map(|v| (v * WHITE) as f32);
+                    let [r, g, b] = clip.narrow(triple);
+                    assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1, "{r} {g} {b}");
+                    assert!(g.abs_diff(expected) <= 1, "{g} against {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pixel_saturated_in_one_channel_loses_that_channel_and_raises_none() {
+        for look in looks() {
+            let lowest = look.balance.iter().copied().fold(f64::INFINITY, f64::min);
+            for saturation in SATURATIONS {
+                let clip = HighlightClip::new(look.clone(), saturation);
+                for (channel, top) in (0..3)
+                    .filter(|c| look.balance[*c] > lowest)
+                    .flat_map(|c| [0.99, 1.0].map(|top| (c, top)))
+                {
+                    // Balanced just under where the pull toward white starts.
+                    let mut camera: [f64; 3] = std::array::from_fn(|c| {
+                        0.97 * HEADROOM_START * saturation * lowest / look.balance[c]
+                    });
+                    camera[channel] = top * saturation;
+                    let triple = look.forward(camera).map(|v| (v * WHITE) as f32);
+                    let narrowed = clip.narrow(triple);
+                    assert_ne!(narrowed, triple.map(<u16 as Sample>::narrow));
+                    // The 16-bit ceiling can only lower the camera values
+                    // read back, never hide a raise from below.
+                    assert!(narrowed.iter().all(|v| *v > 0), "{narrowed:?}");
+                    let after = camera_of(&look, narrowed.map(f32::from));
+                    for c in 0..3 {
+                        assert!(after[c] <= camera[c] + 2e-3, "{after:?} against {camera:?}");
+                    }
+                    assert!(after[channel] < camera[channel] - 1e-3 || narrowed.contains(&65535));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mixed_boundary_pixel_comes_out_neutral() {
+        for look in looks() {
+            let lowest = look.balance.iter().copied().fold(f64::INFINITY, f64::min);
+            for saturation in SATURATIONS {
+                let clip = HighlightClip::new(look.clone(), saturation);
+                let expected =
+                    <u16 as Sample>::narrow((encode(saturation * lowest) * WHITE) as f32);
+                // The other channels sit where the demosaiced edge of a
+                // saturated area leaves them: 0.95, 0.7 and 0.6 of the white
+                // level after balance.
+                for (channel, top, weakest) in (0..3).flat_map(|c| {
+                    [0.96, 0.99, 1.0]
+                        .into_iter()
+                        .flat_map(move |top| [0.95, 0.7, 0.6].map(move |weakest| (c, top, weakest)))
+                }) {
+                    let camera: [f64; 3] = std::array::from_fn(|c| {
+                        if c == channel {
+                            top * saturation
+                        } else {
+                            weakest * saturation * lowest / look.balance[c]
+                        }
+                    });
+                    let triple = look.forward(camera).map(|v| (v * WHITE) as f32);
+                    let [r, g, b] = clip.narrow(triple);
+                    let label =
+                        format!("channel {channel} at {top}, others at {weakest}: {r} {g} {b}");
+                    assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1, "{label}");
+                    assert!(g.abs_diff(expected) <= 1, "{label}, wanted {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_narrows_each_triple_as_narrow_does() {
+        let clip = HighlightClip::new(looks().remove(0), 1.0);
+        let triples = triples();
+        let samples: Vec<f32> = triples.iter().flatten().copied().collect();
+        let mut out = vec![0u16; samples.len()];
+        clip.narrow_band(&samples, &mut out);
+        for (rgb, narrowed) in triples.iter().zip(out.chunks_exact(3)) {
+            assert_eq!(narrowed, clip.narrow(*rgb), "{rgb:?}");
         }
     }
 }

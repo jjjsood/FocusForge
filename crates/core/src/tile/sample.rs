@@ -35,6 +35,10 @@ pub trait Sample: Copy + Default + Send + Sync + 'static {
 
     fn narrow(value: f32) -> Self;
 
+    /// Writes this sample's little-endian bytes into `out`, which is exactly
+    /// `size_of::<Self>()` long.
+    fn to_le(self, out: &mut [u8]);
+
     /// [`TileReader::read_tile_into`] in this sample type.
     fn read_tile(
         reader: &dyn TileReader,
@@ -72,7 +76,11 @@ impl Sample for u16 {
     }
 
     fn narrow(value: f32) -> Self {
-        (value.clamp(0.0, 65535.0) + 0.5).floor() as u16
+        (value.clamp(0.0, 65535.0) + 0.5) as u16
+    }
+
+    fn to_le(self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
     }
 
     fn read_tile(
@@ -123,6 +131,10 @@ impl Sample for f32 {
 
     fn narrow(value: f32) -> Self {
         value
+    }
+
+    fn to_le(self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
     }
 
     fn read_tile(

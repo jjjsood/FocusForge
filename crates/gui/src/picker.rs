@@ -130,9 +130,10 @@ fn ensure_extension(path: PathBuf, format: ExportFormat) -> Option<PathBuf> {
     }
 }
 
-/// Opens the OS file picker, multi-select, filtered to TIFF frames, JPEG
-/// frames and camera RAW -- the `Images` panel's Add path. `None` on cancel
-/// (or a missing dialog backend, rfd#320), the same as its two siblings.
+/// Opens the OS file picker, multi-select, on every supported image, with
+/// TIFF frames, JPEG frames and camera RAW as narrower filters -- the
+/// `Images` panel's Add path. `None` on cancel (or a missing dialog backend,
+/// rfd#320), the same as its two siblings.
 pub fn pick_frames() -> Option<Vec<PathBuf>> {
     with_frame_filters(rfd::FileDialog::new().set_title("Add frames")).pick_files()
 }
@@ -146,9 +147,15 @@ fn both_cases(extensions: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The filters of every file the entry path reads as a frame, one per kind.
-fn frame_filters() -> [(&'static str, Vec<String>); 3] {
+/// The filters of every file the entry path reads as a frame: all of them
+/// first, since Linux and Windows dialogs open on the first filter, then one
+/// per kind.
+fn frame_filters() -> [(&'static str, Vec<String>); 4] {
     [
+        (
+            "All supported images",
+            both_cases(&[TIFF_EXTENSIONS, JPEG_EXTENSIONS, RAW_EXTENSIONS].concat()),
+        ),
         ("TIFF frames", both_cases(TIFF_EXTENSIONS)),
         ("JPEG frames", both_cases(JPEG_EXTENSIONS)),
         ("Camera RAW", both_cases(RAW_EXTENSIONS)),
@@ -163,9 +170,9 @@ fn with_frame_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
         })
 }
 
-/// Opens the OS file picker, multi-select, filtered to TIFF frames, JPEG
-/// frames and camera RAW -- the empty state's `Open…`. `None` on cancel (or a
-/// missing dialog backend, rfd#320).
+/// Opens the OS file picker, multi-select, on every supported image, with
+/// TIFF frames, JPEG frames and camera RAW as narrower filters -- the empty
+/// state's `Open…`. `None` on cancel (or a missing dialog backend, rfd#320).
 pub fn pick_images() -> Option<Vec<PathBuf>> {
     with_frame_filters(rfd::FileDialog::new().set_title("Open images")).pick_files()
 }
@@ -177,9 +184,11 @@ pub enum DialogRequest {
     Entry,
     /// The `.ffp` file picker.
     Project,
-    /// The multi-select TIFF, JPEG and camera RAW frame picker.
+    /// The multi-select frame picker, opening on TIFF, JPEG and camera RAW
+    /// together.
     Frames,
-    /// The multi-select TIFF, JPEG and camera RAW picker that starts a project.
+    /// The multi-select picker that starts a project, opening on TIFF, JPEG
+    /// and camera RAW together.
     Images,
     /// The project save dialog, starting at the proposed path.
     SaveProject(PathBuf),
@@ -296,21 +305,37 @@ mod tests {
     }
 
     #[test]
-    fn frame_filters_cover_every_frame_extension() {
+    fn frame_filters_open_on_every_frame_extension() {
         let filters = frame_filters();
-        let mut offered: Vec<&str> = filters
-            .iter()
-            .flat_map(|(_, extensions)| extensions.iter().map(String::as_str))
-            .collect();
+        let (_, first) = &filters[0];
+        assert_eq!(
+            first[0], "tif",
+            "Windows takes the default extension from it"
+        );
+        let mut offered: Vec<&str> = first.iter().map(String::as_str).collect();
+        offered.sort_unstable();
         let mut expected: Vec<String> = [TIFF_EXTENSIONS, JPEG_EXTENSIONS, RAW_EXTENSIONS]
             .into_iter()
             .flatten()
             .flat_map(|ext| [ext.to_string(), ext.to_uppercase()])
             .collect();
-        offered.sort_unstable();
         expected.sort_unstable();
-        assert_eq!(offered, expected);
+        expected.dedup();
+        assert_eq!(offered, expected, "each frame extension exactly once");
         assert!(!offered.contains(&"png") && !offered.contains(&"PNG"));
+    }
+
+    #[test]
+    fn frame_filters_follow_the_union_with_one_per_kind() {
+        let kinds: Vec<(&str, Vec<String>)> = frame_filters().into_iter().skip(1).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("TIFF frames", both_cases(TIFF_EXTENSIONS)),
+                ("JPEG frames", both_cases(JPEG_EXTENSIONS)),
+                ("Camera RAW", both_cases(RAW_EXTENSIONS)),
+            ]
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! opened where the check allows it (algorithm id, `--set` values), and
 //! before a tile is read otherwise.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -14,18 +15,15 @@ use std::time::Instant;
 
 use focusforge_core::algorithm::StackAlgorithm;
 use focusforge_core::align::ReferencePolicy;
+use focusforge_core::defect_repair::{DefectReport, DefectSettings};
 use focusforge_core::equalize::{EqualizationReport, EqualizeSettings};
 use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
-    DevelopStore, FrameReader, Group, Proposal, Rect, open_frame_set, propose,
-    source_bits_per_sample,
+    DevelopStore, FrameReader, Group, Proposal, Rect, open_frame_set_at, propose,
 };
-use focusforge_core::job::prediction::{RawSource, RunPrediction, predict_run};
-use focusforge_core::job::{JobControl, StageCache};
+use focusforge_core::job::{JobControl, JobStage, StageCache};
 use focusforge_core::params::{self, ParamValue, ParamValues, Provenance};
-use focusforge_core::pipeline::{
-    FuseTileTiming, RunPlanFeatures, develop_tile_share, host_workers,
-};
+use focusforge_core::pipeline::{FuseTileTiming, develop_tile_share, host_workers, plan_tile_size};
 use focusforge_core::project::{self, PROJECT_EXTENSION};
 use focusforge_core::registry;
 use focusforge_core::tile::{InFlightBound, TileScheduler, TileSchedulerOptions};
@@ -37,7 +35,7 @@ use crate::align::{AlignOptions, AlignmentEntry, resolve_align_algo};
 use crate::groups::{self, GroupArgs};
 use crate::job::{self, JobOptions};
 use crate::preset::{self, PresetOptions};
-use crate::progress::{ProgressMode, ProgressRenderer};
+use crate::progress::{ProgressMode, ProgressRecorder, ProgressRenderer};
 use crate::set::{SetArgs, merge_preset, parse_settings};
 use crate::signals;
 use crate::status::StatusSink;
@@ -82,8 +80,9 @@ pub struct StackReport {
     pub peak_in_flight: usize,
     /// The host in-flight-byte budget actually in force for this run.
     pub max_bytes_in_flight: u64,
-    /// Where the RAW frames were developed to: `memory` or `scratch_file`;
-    /// `null` for input that is not developed.
+    /// Where RAW frames were developed or JPEG or compressed TIFF frames
+    /// decoded to: `memory` or `scratch_file`; `null` for input read in
+    /// place or through the decoded-segment cache.
     pub developed_store: Option<DevelopStore>,
     /// The bytes the scheduler accounted for at its in-flight limit
     /// (`in_flight_limit` tiles, reader scratch included): the figure
@@ -126,31 +125,38 @@ pub struct StackReport {
     /// went through the device; `null` on the CPU path.
     pub device_peak_in_flight: Option<usize>,
     /// Why the run fused on the host although a device was available: the
-    /// message naming the tile that did not fit the device budget. `null`
-    /// when the device ran, or no device was in use. On a fallback `backend`
-    /// is `cpu` and the three device fields above are `null`.
+    /// message naming the tile that did not fit the device budget, or the
+    /// loss of the device during alignment or fusion with its reason and the
+    /// stage. `null` when the device ran throughout, or no device was in use.
+    /// A run that fused no tile on the device reports `backend` as `cpu` and
+    /// the three device fields above as `null`; one that fused tiles on it
+    /// before the loss keeps the adapter as `backend` and those fields.
     pub gpu_fallback: Option<String>,
+    /// `true` only when the brightness estimate came out of the stage cache;
+    /// `false` for a computed one, or when equalization was off.
+    pub equalization_cached: bool,
+    /// How many sensor positions the defect repair replaced in every frame,
+    /// with the shares found by hot-pixel detection and read from the mask
+    /// file; `null` when defect removal was off.
+    pub defects: Option<DefectReport>,
     /// `true` only when the alignment came out of the stage cache;
     /// `false` for a computed one, a `--resume` ledger-peeked one, or a
     /// `--no-align` run.
     pub align_cached: bool,
     /// Wall-clock stage breakdown -- `setup`/`develop`/`align`/`fuse`/`finalize`
-    /// as seconds, `develop` a number only when a RAW stack was developed up
-    /// front and `warp_write` always `null` (`stack` never enters it). Every
-    /// figure is wall clock, never CPU time; the non-null stages sum
-    /// exactly to `wall_seconds`, because the spans are contiguous and
-    /// disjoint by construction -- see
+    /// as seconds, `develop` a number only when a RAW, JPEG or compressed
+    /// TIFF stack was developed or decoded up front and `warp_write` always
+    /// `null` (`stack` never enters it). Every figure is wall clock, never
+    /// CPU time; the
+    /// non-null stages sum exactly to `wall_seconds`, because the spans are
+    /// contiguous and disjoint by construction -- see
     /// [`focusforge_core::timing::StageTimings`]'s own rustdoc for the full
     /// contract, including what a parallel stage's number means.
     pub stages: focusforge_core::timing::StageTimings,
-    /// Full-frame RAW develops per frame, in frame order, across every stage
-    /// of this group; `null` for TIFF and JPEG stacks.
+    /// Full-frame RAW develops or JPEG or compressed TIFF decodes per frame,
+    /// in frame order, across every stage of this group; `null` for
+    /// uncompressed TIFF stacks.
     pub develop_counts: Option<Vec<u64>>,
-    /// The run-plan inputs, known before the first stage: frame count and
-    /// pixels, source bit depth, reader (the input format), planned backend,
-    /// worker count, blend method. `align_cache_hit` and `resumed_units`
-    /// carry what the run resolved, not the cold values a dry run reports.
-    pub run_plan: RunPlanFeatures,
     /// The bounded trace-accounting counters, `null` unless accounting was on
     /// (`--trace-accounting`). They are process-wide and cumulative: in a
     /// multi-group run each group's document holds the totals at the end of
@@ -311,16 +317,10 @@ pub struct DryRunPlan {
     /// Host bytes available to the tile scheduler after input caching and any
     /// frames kept in memory.
     pub max_bytes_in_flight: u64,
-    /// Where the RAW frames would be developed to: `memory` or `scratch_file`;
-    /// `null` for input that is not developed.
+    /// Where RAW frames would be developed or JPEG or compressed TIFF frames
+    /// decoded to: `memory` or `scratch_file`; `null` for input read in place
+    /// or through the decoded-segment cache.
     pub developed_store: Option<DevelopStore>,
-    /// The run-plan inputs as a cold run would start: no alignment cache hit,
-    /// nothing resumed.
-    pub run_plan: RunPlanFeatures,
-    /// Seconds on the reference machine for a cold run; a stage the plan does
-    /// not enter is `null`, and `calibrated` says whether the input matches
-    /// a measured class. `null` when the stack has no frames or pixels.
-    pub prediction: Option<RunPrediction>,
     pub backend: String,
     /// The paths this invocation *would* write. None of them exists.
     pub would_write: Vec<String>,
@@ -351,6 +351,7 @@ pub fn run(
     algo_id: Option<&str>,
     json: bool,
     set: &SetArgs,
+    defect_mask: Option<&Path>,
     align_opts: &AlignOptions<'_>,
     job_opts: &JobOptions,
     preset_opts: &PresetOptions<'_>,
@@ -372,7 +373,15 @@ pub fn run(
     // and its two-stage Ctrl-C mechanism depends on that registration
     // order, so it is installed once here and passed down: a per-group call
     // would stack N handler pairs and break the second-Ctrl-C kill.
-    let signals = match signals::install(true) {
+    if let Some(path) = job_opts.cancel_file.as_deref()
+        && path.exists()
+    {
+        return refuse(format!(
+            "cancel file {} already exists; remove it or name a path that does not exist yet",
+            path.display()
+        ));
+    }
+    let signals = match signals::install(true, job_opts.cancel_file.as_deref()) {
         Ok(signals) => signals,
         Err(msg) => return refuse(msg),
     };
@@ -450,6 +459,13 @@ pub fn run(
         }
     };
 
+    // A mask file is a source of the repair step; without the switch it
+    // would be ignored, so it is refused before any frame is read.
+    let defects = project::defect_settings(&project_schema, &project_values, defect_mask);
+    if defect_mask.is_some() && defects.is_none() {
+        return refuse("--defect-mask needs --set defect-removal=true".to_string());
+    }
+
     // The `align` project value (`--set align=false`, a preset's `[stack]`
     // table) switches alignment off like `--no-align`.
     let aligns = align_opts.align
@@ -481,6 +497,18 @@ pub fn run(
     if let Err(msg) = check_output_dir(output) {
         return refuse(msg);
     }
+    let progress_file = match job_opts.progress_file.as_deref() {
+        None => None,
+        Some(path) => match open_progress_file(
+            path,
+            preset_opts.status,
+            job_opts.cancel_file.as_deref(),
+            preset_opts.dry_run,
+        ) {
+            Ok(file) => file,
+            Err(msg) => return refuse(msg),
+        },
+    };
 
     // The grouping, before any work starts. `propose` reads
     // directory entries and header tags only -- no tile, no pixel -- and
@@ -562,6 +590,7 @@ pub fn run(
         align_choice,
         explicit,
         equalize: project::equalization_settings(&project_schema, &project_values),
+        defects,
         project_values,
         file,
         align_opts,
@@ -571,16 +600,20 @@ pub fn run(
         argv,
         signals: &signals,
         input: dir,
+        progress: progress_file.as_ref(),
     };
 
     let mut results: Vec<GroupResult> = Vec::new();
     let mut manifest = Vec::new();
     let mut failed = false;
     let mut cancelled = false;
+    let processed = selected.iter().filter(|sel| **sel).count();
+    let mut ordinal = 0;
     for (i, group) in proposal.groups.iter().enumerate() {
         if !selected[i] {
             continue;
         }
+        ordinal += 1;
         let group_output = project_path(output, group);
         let identity = identities[i].clone();
         let group_start = Instant::now();
@@ -589,7 +622,13 @@ pub fn run(
         // unwinding run's own status sink never emitted, so the verdict
         // needs a fresh one.
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_group(&setup, group, &group_output, identity.clone())
+            run_group(
+                &setup,
+                group,
+                &group_output,
+                identity.clone(),
+                (ordinal, processed),
+            )
         })) {
             Ok(result) => result,
             Err(payload) => {
@@ -613,7 +652,7 @@ pub fn run(
         manifest.push(manifest_entry(group, identity, &result));
         match &result {
             GroupResult::Failed { .. } => failed = true,
-            // A SIGINT stops the whole run, not one group.
+            // A cancel stops the whole run, not one group.
             GroupResult::Cancelled { .. } => cancelled = true,
             _ => {}
         }
@@ -683,6 +722,8 @@ struct RunSetup<'a> {
     /// What brightness equalization runs with, `None` when off: resolved
     /// against the fusion method's own project defaults.
     equalize: Option<EqualizeSettings>,
+    /// What sensor defect repair runs with, `None` when off.
+    defects: Option<DefectSettings>,
     file: preset::Preset,
     align_opts: &'a AlignOptions<'a>,
     job_opts: &'a JobOptions,
@@ -696,6 +737,9 @@ struct RunSetup<'a> {
     /// The directory the run was pointed at, as the user wrote it: what
     /// `StackReport::input` reports, for every group.
     input: &'a Path,
+    /// The run's progress file, shared by every group; `None` without
+    /// `--progress-file` and on a dry run.
+    progress: Option<&'a File>,
 }
 
 /// What one group's run ended as. The outer driver owns every print of a
@@ -985,7 +1029,13 @@ fn print_document<T: Serialize>(value: &T, json: bool, human: fn(&T) -> String) 
 /// assertion is per instance, so one record per group), one
 /// `ProgressRenderer`, and one `Instant` -- so `wall_seconds` stays per
 /// stack rather than per run.
-fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: String) -> GroupResult {
+fn run_group(
+    setup: &RunSetup<'_>,
+    group: &Group,
+    output: &Path,
+    identity: String,
+    (ordinal, processed): (usize, usize),
+) -> GroupResult {
     let RunSetup {
         algo,
         backend,
@@ -995,6 +1045,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         explicit,
         project_values,
         equalize,
+        defects,
         file,
         align_opts,
         job_opts,
@@ -1003,6 +1054,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         argv,
         signals,
         input: dir,
+        progress,
     } = setup;
     let (algo, backend, device_budget_report, device_peak, explicit, file) = (
         *algo,
@@ -1028,10 +1080,8 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
     let _stack = tracing::debug_span!("stack", identity = %identity).entered();
     // Inside the span, so a forced crash carries this run's own context.
     focusforge_diagnostics::force_crash("stack");
-    let renderer = ProgressRenderer::new(
-        ProgressMode::choose(job_opts.no_progress),
-        job_opts.show_eta,
-    );
+    let renderer = ProgressRenderer::new(ProgressMode::choose(job_opts.no_progress));
+    let recorder = ProgressRecorder::new(*progress, identity.clone(), ordinal, processed);
     let status = StatusSink::new(preset_opts.status, identity, "stack");
     status.set_algorithm(algo.id());
 
@@ -1049,7 +1099,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
     let preflight_budget = TileSchedulerOptions::new(".scratch")
         .budget
         .capped_to(max_host_memory);
-    let opened = match open_frame_set(&paths, preflight_budget) {
+    let opened = match open_frame_set_at(&paths, preflight_budget, job_opts.raw_precision) {
         Ok(opened) => opened,
         Err(err) => return failed(&status, start, err),
     };
@@ -1084,20 +1134,6 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         Ok(resolved) => resolved,
         Err(err) => return failed(&status, start, err),
     };
-    let source_bits = match source_bits_per_sample(opened.kind, &paths[0]) {
-        Ok(bits) => bits,
-        Err(err) => return failed(&status, start, err),
-    };
-    // The CLI sets no worker cap on its jobs.
-    let run_plan = RunPlanFeatures::new(
-        &stack_ctx,
-        opened.kind,
-        source_bits,
-        backend.is_some(),
-        align_choice.backend.is_some(),
-        algo.id(),
-        usize::MAX,
-    );
 
     // Resolving the alignment algorithm and its parameters is pure --
     // registry lookup, `--align-set`/`[align]` validation, `auto`
@@ -1179,15 +1215,29 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         options.apply_support(support);
         options.working_bytes_per_pixel =
             algo.working_bytes_per_pixel(&values, spp, frame_reader.sample_format());
-        if let Some(tile_size) = job_opts.tile_size {
-            options.tile_size = tile_size;
-        }
         // A developed stack's scheduler keeps the whole budget less any frames
         // held in memory, as in the run.
         let developed_bytes = match frame_reader.develop_scratch_bytes() {
             Ok(bytes) => bytes,
             Err(err) => return failed(&status, start, err),
         };
+        options.budget = if developed_bytes == 0 {
+            opened.scheduler_budget
+        } else {
+            preflight_budget
+        };
+        let plan_size = |options: &TileSchedulerOptions| {
+            plan_tile_size(
+                options,
+                job_opts.tile_size,
+                frame_reader,
+                (width, height),
+                spp,
+                align_prepared.is_some(),
+                backend,
+            )
+        };
+        options.tile_size = plan_size(&options);
         let workers = host_workers(frame_reader.len(), usize::MAX);
         let share = develop_tile_share(
             &options,
@@ -1207,6 +1257,10 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
             None => opened.scheduler_budget,
         };
         options.budget = scheduler_budget;
+        let cache_path = developed_store.is_none() && developed_bytes != 0;
+        if developed_store == Some(DevelopStore::Memory) || cache_path {
+            options.tile_size = plan_size(&options);
+        }
         let scheduler = match TileScheduler::new(frame_reader, stack_ctx, spp, &options) {
             Ok(scheduler) => scheduler,
             Err(err) => return failed(&status, start, err),
@@ -1214,12 +1268,6 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         let geometry = scheduler.plan();
         // One project, and nothing else: a run writes no image at all.
         let would_write = vec![output.display().to_string()];
-        let raw = developed_store.zip(paths[0].extension().and_then(|ext| ext.to_str()));
-        let prediction = predict_run(
-            &run_plan,
-            align_prepared.is_some(),
-            raw.map(|(store, extension)| RawSource { extension, store }),
-        );
         let plan = DryRunPlan {
             dry_run: true,
             input: dir.display().to_string(),
@@ -1256,8 +1304,6 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
             },
             max_bytes_in_flight: scheduler_budget.bytes(),
             developed_store,
-            run_plan,
-            prediction,
             backend: backend
                 .map(|b| b.info().to_string())
                 .unwrap_or_else(|| "cpu".to_string()),
@@ -1273,9 +1319,8 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         return GroupResult::DryRun(Box::new(plan));
     }
 
-    // The real run: hand the whole align -> fuse -> seal spine to
-    // `focusforge_core::pipeline::run`, exactly the call `crates/gui`'s own
-    // worker makes -- one driver, two front ends.
+    // The real run: hand the whole align -> fuse -> seal spine, with the
+    // frame set opened above, to `focusforge_core::pipeline::run_with_frames`.
     let align_request = align_prepared.map(|(align_algo, align_explicit, _)| {
         focusforge_core::pipeline::AlignRequest {
             algorithm: align_algo,
@@ -1312,6 +1357,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
                 .and_then(ParamValue::as_bool)
                 .unwrap_or(true),
         equalize: *equalize,
+        defects: defects.clone(),
         tile_size: job_opts.tile_size,
         max_host_memory,
         backend,
@@ -1320,6 +1366,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         cache: job_opts.cache,
         poll: job::POLL,
         free_space: None,
+        raw_precision: job_opts.raw_precision,
     };
 
     // Resolved once: the report's `backend` field, and the ledger's own
@@ -1335,6 +1382,7 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
     };
     let observer = CliObserver {
         renderer: Mutex::new(renderer),
+        recorder: Mutex::new(recorder),
         signals,
         control: Arc::clone(&control),
     };
@@ -1348,8 +1396,9 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
         peak.reset_peak();
     }
 
-    let outcome = focusforge_core::pipeline::run(
+    let outcome = focusforge_core::pipeline::run_with_frames(
         &request,
+        opened,
         &observer,
         Arc::clone(&control),
         Some(&stage_cache),
@@ -1382,7 +1431,6 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
                 device_peak,
                 align_opts,
                 align_choice,
-                run_plan,
                 *report,
             );
             GroupResult::Completed(Box::new(stack_report))
@@ -1398,25 +1446,56 @@ fn run_group(setup: &RunSetup<'_>, group: &Group, output: &Path, identity: Strin
 /// until a resume or a cancel.
 struct CliObserver<'a> {
     renderer: Mutex<ProgressRenderer>,
+    recorder: Mutex<ProgressRecorder<'a>>,
     signals: &'a signals::Signals,
     control: Arc<JobControl>,
 }
 
 impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
     fn stage(&self, stage: focusforge_core::pipeline::RunStage) {
-        use focusforge_core::pipeline::{AlignSource, RunStage};
+        use focusforge_core::pipeline::{AlignSource, PrepareSource, RunStage};
         let mut renderer = self
             .renderer
             .lock()
             .expect("no thread panicked while rendering");
+        let mut recorder = self
+            .recorder
+            .lock()
+            .expect("no thread panicked while recording");
+        let now = self.control.progress();
         match stage {
             RunStage::Develop { frames } => {
-                renderer.stage(&format!("develop {frames} frames (RAW)"));
+                renderer.stage(&format!("develop {frames} frames"));
                 renderer.start(&self.control.progress());
+                recorder.enter("develop", Some(JobStage::Develop), &now);
             }
-            RunStage::Prepare { frames } => {
+            RunStage::Prepare {
+                frames,
+                source: PrepareSource::Computed,
+                ..
+            } => {
                 renderer.stage(&format!("prepare {frames} frames (brightness)"));
                 renderer.start(&self.control.progress());
+                recorder.enter("prepare", Some(JobStage::Prepare), &now);
+            }
+            RunStage::Prepare {
+                frames,
+                source: PrepareSource::Cached,
+                ..
+            } => {
+                renderer.stage(&format!(
+                    "prepare {frames} frames (reused from the stage cache)"
+                ));
+                recorder.enter("prepare", None, &now);
+            }
+            RunStage::Prepare {
+                frames,
+                source: PrepareSource::HotPixels,
+                ..
+            } => {
+                renderer.stage(&format!("prepare {frames} frames (hot pixels)"));
+                renderer.start(&self.control.progress());
+                recorder.enter("prepare", Some(JobStage::Prepare), &now);
             }
             // A peeked (resumed) alignment prints nothing -- it cost no
             // wall time and is not a stage a viewer is waiting through.
@@ -1427,21 +1506,36 @@ impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
             RunStage::Align {
                 frames,
                 source: AlignSource::Cached,
-            } => renderer.stage(&format!(
-                "align {frames} frames (reused from the stage cache)"
-            )),
+            } => {
+                renderer.stage(&format!(
+                    "align {frames} frames (reused from the stage cache)"
+                ));
+                recorder.enter("align", None, &now);
+            }
             RunStage::Align {
                 frames,
                 source: AlignSource::Computed,
-            } => renderer.stage(&format!("align {frames} frames")),
-            // A fuse-stage entry line, unconditional and immediate, carrying
-            // the whole run's remaining time: it gives a script or a human
-            // watching a redirected log a fact the instant the job starts.
-            RunStage::Fuse => renderer.start(&self.control.progress()),
-            RunStage::Seal => renderer.stage("seal project"),
+            } => {
+                renderer.stage(&format!("align {frames} frames"));
+                recorder.enter("align", Some(JobStage::Align), &now);
+            }
+            // A fuse-stage entry line, unconditional and immediate: it gives
+            // a script or a human watching a redirected log a fact the
+            // instant the job starts.
+            RunStage::Fuse => {
+                renderer.start(&self.control.progress());
+                recorder.enter("fuse", Some(JobStage::Fuse), &now);
+            }
+            RunStage::Seal => {
+                renderer.stage("seal project");
+                recorder.enter("seal", None, &now);
+            }
             // The completion line's exact wording is what `job_cli.rs`
             // watches for.
-            RunStage::Finished => renderer.finish("stack complete"),
+            RunStage::Finished => {
+                renderer.finish("stack complete");
+                recorder.finish(&now);
+            }
         }
     }
 
@@ -1462,13 +1556,16 @@ impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
         // outside a counted develop or prepare stage, and with a cached or
         // absent alignment (`align_total == 0`) carries a stale or zeroed
         // total.
-        use focusforge_core::job::JobStage;
         let developing = progress.stage == JobStage::Develop && progress.develop_total > 0;
         let preparing = progress.stage == JobStage::Prepare && progress.prepare_total > 0;
         if progress.stage == JobStage::Fuse || developing || preparing || progress.align_total > 0 {
             self.renderer
                 .lock()
                 .expect("no thread panicked while rendering")
+                .tick(progress);
+            self.recorder
+                .lock()
+                .expect("no thread panicked while recording")
                 .tick(progress);
         }
     }
@@ -1520,17 +1617,17 @@ fn build_stack_report(
     device_peak: Option<&'static dyn DevicePeak>,
     align_opts: &AlignOptions<'_>,
     align_choice: &AlignBackendChoice,
-    run_plan: RunPlanFeatures,
     report: focusforge_core::pipeline::FuseReport,
 ) -> StackReport {
     let outputs = vec![sealed_path(&report)];
-    // A run that fell back never touched the device: its budget and peak
-    // describe a path that did not run.
-    let (backend_id, device_budget_report, device_peak) = if report.gpu_fallback.is_some() {
-        ("cpu".to_string(), None, None)
-    } else {
-        (backend_id, device_budget_report, device_peak)
-    };
+    // A run that fused no tile on the device reports the CPU and no device
+    // figures: its budget and peak describe a path that did not run.
+    let (backend_id, device_budget_report, device_peak) =
+        if report.gpu_fallback.is_some() && report.device_tiles == 0 {
+            ("cpu".to_string(), None, None)
+        } else {
+            (backend_id, device_budget_report, device_peak)
+        };
     let align = report.align.map(|a| {
         let failure_count = a.alignment.failure_count();
         let reference = a.alignment.reference;
@@ -1610,14 +1707,11 @@ fn build_stack_report(
         device_budget_provenance: device_budget_report.as_ref().map(|r| r.provenance),
         device_peak_in_flight: device_peak.map(|p| p.peak_in_flight()),
         gpu_fallback: report.gpu_fallback,
+        equalization_cached: report.equalization_cached,
+        defects: report.defects,
         align_cached: report.align_cached,
         stages: report.stages,
         develop_counts: report.develop_counts,
-        run_plan: RunPlanFeatures {
-            align_cache_hit: report.align_cached,
-            resumed_units: report.resumed_units,
-            ..run_plan
-        },
         trace_accounting: timing_snapshot(),
         fuse_tiles: report.fuse_tiles,
         align_source: report.align_source,
@@ -1626,6 +1720,48 @@ fn build_stack_report(
         align_accounted_bytes: report.align_accounted_bytes,
         align_backend,
     }
+}
+
+/// Checks the `--progress-file` path and empties it, creating it when it is
+/// missing. A dry run writes nothing, so it gets the checks alone.
+fn open_progress_file(
+    path: &Path,
+    status: Option<&Path>,
+    cancel_file: Option<&Path>,
+    dry_run: bool,
+) -> Result<Option<File>, String> {
+    let display = path.display();
+    if !parent_of(path).is_dir() {
+        return Err(format!(
+            "--progress-file {display}: the directory it names does not exist"
+        ));
+    }
+    for (flag, other) in [("--status", status), ("--cancel-file", cancel_file)] {
+        if other.is_some_and(|other| same_destination(path, other)) {
+            return Err(format!(
+                "--progress-file {display} is the same file as {flag}; name a different path"
+            ));
+        }
+    }
+    if dry_run {
+        return Ok(None);
+    }
+    File::create(path)
+        .map(Some)
+        .map_err(|err| format!("cannot write --progress-file {display}: {err}"))
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Whether two paths name one file, comparing each file name under its
+/// canonical directory; a directory that does not resolve compares unequal.
+fn same_destination(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| Some(parent_of(path).canonicalize().ok()?.join(path.file_name()?));
+    matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Refuses an `-o` that is not an existing directory.
@@ -1711,7 +1847,7 @@ fn render(report: &StackReport) -> String {
     lines.push(match &report.equalization {
         None => "equalization=off".to_string(),
         Some(eq) => format!(
-            "equalization=on max_gain={} target_stops={} neutral={:.1} target={:.1} clamped={} black={} clipped={} (scales encoded code values, not a linear-light correction)",
+            "equalization=on max_gain={} target_stops={} neutral={:.1} target={:.1} clamped={} black={} clipped={} ({})",
             eq.max_gain,
             eq.target_stops,
             eq.neutral,
@@ -1719,7 +1855,24 @@ fn render(report: &StackReport) -> String {
             eq.frames.iter().filter(|f| f.clamped).count(),
             eq.frames.iter().filter(|f| f.black).count(),
             eq.frames.iter().filter(|f| f.clipped_samples > 0).count(),
+            if report.working_space == "encoded-srgb" {
+                "a linear-light correction, applied before encoding"
+            } else {
+                "scales encoded code values, not a linear-light correction"
+            },
         ),
+    });
+    lines.push(match &report.defects {
+        None => "defects=off".to_string(),
+        Some(defects) => {
+            let share = |count: Option<usize>| count.map_or("-".to_string(), |n| n.to_string());
+            format!(
+                "defects=on repaired={} detected={} file={}",
+                defects.repaired,
+                share(defects.detected),
+                share(defects.file),
+            )
+        }
     });
     lines.push(format!("backend: {}", report.backend));
     if let Some(counts) = report.develop_counts.as_deref().filter(|c| !c.is_empty()) {
@@ -1828,17 +1981,6 @@ fn render_plan(plan: &DryRunPlan) -> String {
     for output in &plan.would_write {
         lines.push(format!("would write: {output}"));
     }
-    lines.push(match &plan.prediction {
-        Some(p) if p.calibrated => format!(
-            "predicted duration: {:.1} s (estimate for the reference machine, cold run)",
-            p.total_seconds
-        ),
-        Some(p) => format!(
-            "predicted duration: ~{:.1} s (not calibrated for this input)",
-            p.total_seconds
-        ),
-        None => "predicted duration: unknown".to_string(),
-    });
     lines.push("crop: not computed -- --dry-run stops before alignment".to_string());
     lines.push("output size: not computed -- it follows from the crop".to_string());
     lines.join("\n")
@@ -1894,6 +2036,8 @@ mod tests {
             device_budget_provenance: None,
             device_peak_in_flight: None,
             gpu_fallback: None,
+            equalization_cached: false,
+            defects: None,
             align_cached: false,
             stages: focusforge_core::timing::StageTimings {
                 setup: Some(0.012),
@@ -1904,15 +2048,6 @@ mod tests {
                 finalize: Some(0.038),
             },
             develop_counts: None,
-            run_plan: RunPlanFeatures::new(
-                &focusforge_core::params::StackContext::new(8, 512, 512, 3),
-                focusforge_core::io::ReaderKind::Mmap,
-                16,
-                false,
-                false,
-                "example-stack",
-                usize::MAX,
-            ),
             trace_accounting: None,
             fuse_tiles: None,
             align_source: "computed".to_string(),
@@ -1957,6 +2092,37 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle:?} in: {text}");
         }
+    }
+
+    #[test]
+    fn render_names_the_equalization_space() {
+        let equalization_line = |working_space: &'static str| {
+            let mut sample = sample_report();
+            sample.working_space = working_space;
+            sample.equalization = Some(EqualizationReport {
+                max_gain: 1.25,
+                target_stops: 0.0,
+                neutral: 100.0,
+                target: 100.0,
+                frames: Vec::new(),
+            });
+            render(&sample)
+                .lines()
+                .find(|line| line.starts_with("equalization=on"))
+                .expect("an equalized run names its equalization")
+                .to_string()
+        };
+        let raw = equalization_line("encoded-srgb");
+        assert!(
+            raw.ends_with("(a linear-light correction, applied before encoding)"),
+            "{raw}"
+        );
+        assert!(!raw.contains("encoded code values"), "{raw}");
+        let tiff = equalization_line("encoded-unknown-transfer");
+        assert!(
+            tiff.ends_with("(scales encoded code values, not a linear-light correction)"),
+            "{tiff}"
+        );
     }
 
     #[test]
@@ -2083,6 +2249,7 @@ mod tests {
             gap: std::time::Duration::from_secs(60),
             time_signal_available: false,
             skipped: Vec::new(),
+            capture_times: Default::default(),
         };
         let identities = vec!["a".to_string(), "b".to_string()];
         let message = only_no_match_refusal("c", &proposal, &identities);

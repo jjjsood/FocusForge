@@ -15,16 +15,19 @@ use std::time::Duration;
 use focusforge_core::host;
 use focusforge_core::io::open_frame_set;
 use focusforge_core::params::ParamValues;
-use focusforge_core::sharp_areas::{count_sharp_areas, count_sharp_areas_reporting};
+use focusforge_core::sharp_areas::{SharpAreas, count_sharp_areas, count_sharp_areas_reporting};
 use focusforge_core::tile::plan::DEFAULT_TILE_SIZE;
 use focusforge_core::tile::{HostBudget, NoControl};
 use focusforge_core::zmap::source_color;
-use focusforge_gui::analytics::{AnalyticsRow, AnalyticsView, CountPriority, RowValue};
+use focusforge_gui::Theme;
+use focusforge_gui::analytics::{
+    AnalyticsRow, AnalyticsView, CountPriority, OverlapSegment, RowValue,
+};
 use focusforge_gui::input_map::Modifiers;
 use focusforge_gui::{AppController, AppWindow, ChromeKey, ShellMode};
-use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery, mock_elapsed_time};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, Model};
+use slint::{ComponentHandle, Global, Model};
 
 type SharedController = Arc<Mutex<AppController>>;
 
@@ -69,13 +72,19 @@ impl Rig {
     fn pump(&self) {
         focusforge_gui::bridge::push_projects(&self.app, &self.controller);
         focusforge_gui::bridge::push_overlays(&self.app, &self.controller);
+        common::republish_after_layout(&self.app, &self.controller);
         slint::platform::update_timers_and_animations();
     }
 
     fn click(&self, handle: &ElementHandle) {
         let (pos, size) = (handle.absolute_position(), handle.size());
-        let position =
-            slint::LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+        self.click_at(slint::LogicalPosition::new(
+            pos.x + size.width / 2.0,
+            pos.y + size.height / 2.0,
+        ));
+    }
+
+    fn click_at(&self, position: slint::LogicalPosition) {
         self.event(WindowEvent::PointerMoved { position });
         self.event(WindowEvent::PointerPressed {
             position,
@@ -126,7 +135,7 @@ impl Rig {
 }
 
 /// `count_sharp_areas` over `paths` with the command line's defaults.
-fn core_counts(paths: &[PathBuf]) -> Vec<u32> {
+fn core_areas(paths: &[PathBuf]) -> SharpAreas {
     let set = open_frame_set(paths, HostBudget::host_derived(&host::snapshot()))
         .expect("the fixture frames open");
     let reader = set.reader.as_ref();
@@ -140,7 +149,10 @@ fn core_counts(paths: &[PathBuf]) -> Vec<u32> {
         &NoControl,
     )
     .expect("the fixture frames count")
-    .counts
+}
+
+fn core_counts(paths: &[PathBuf]) -> Vec<u32> {
+    core_areas(paths).counts
 }
 
 fn fixture_frames(count: usize) -> Vec<PathBuf> {
@@ -161,7 +173,15 @@ fn count_now(controller: &mut AppController) {
 
 fn rows_of(controller: &AppController) -> Vec<AnalyticsRow> {
     match controller.analytics_view() {
-        AnalyticsView::Rows(rows) => rows.clone(),
+        AnalyticsView::Rows(rows, _) => rows.clone(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// The overlap segments of a finished view.
+fn segments_of(controller: &AppController) -> Vec<OverlapSegment> {
+    match controller.analytics_view() {
+        AnalyticsView::Rows(_, segments) => segments.clone(),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -475,7 +495,14 @@ fn unreadable_frame_shows_the_error() {
     assert_eq!(rig.app.get_analytics_state(), "failed");
     assert_eq!(rig.app.get_analytics_error(), message.as_str());
     assert_eq!(rig.app.get_analytics_rows().row_count(), 0);
-    assert_eq!(labelled(&rig, "Counting failed"), 1);
+    assert_eq!(rig.app.get_analytics_segments().row_count(), 0);
+    assert!(overlap_bar(&rig).is_none(), "a failure draws no bar");
+    assert_eq!(labelled(&rig, "Analysis failed"), 1);
+    assert_eq!(
+        labelled(&rig, "SHARP AREAS PER IMAGE"),
+        0,
+        "a failure shows the panel without the list heading"
+    );
     assert_eq!(
         labelled(&rig, &message),
         1,
@@ -628,6 +655,7 @@ fn analytics_opens_without_a_stack() {
         rig.open() && rig.app.get_analytics_open(),
         "the button opens it"
     );
+    common::settle_slide();
     assert_eq!(
         *rig.controller.lock().unwrap().analytics_view(),
         AnalyticsView::Waiting
@@ -635,7 +663,7 @@ fn analytics_opens_without_a_stack() {
     assert_eq!(rig.app.get_analytics_state(), "waiting");
     assert_eq!(rig.app.get_analytics_rows().row_count(), 0);
     assert_eq!(labelled(&rig, "No stack loaded"), 1);
-    assert_eq!(labelled(&rig, "Load a stack to count its sharp areas."), 1);
+    assert_eq!(labelled(&rig, "Load a stack to analyse it."), 1);
     assert_eq!(spinners(&rig), 0, "the waiting panel has no spinner");
     assert!(
         rig.controller
@@ -985,6 +1013,66 @@ fn analytics_overlay(rig: &Rig) -> ElementHandle {
         .expect("the window has the Analytics overlay")
 }
 
+/// The `FFOverlapBar` the overlay draws, if any.
+fn overlap_bar(rig: &Rig) -> Option<ElementHandle> {
+    analytics_overlay(rig)
+        .query_descendants()
+        .match_type_name("FFOverlapBar")
+        .find_all()
+        .into_iter()
+        .next()
+}
+
+/// How many `FFOverlapSegment`s the bar draws.
+fn drawn_segments(rig: &Rig) -> usize {
+    analytics_overlay(rig)
+        .query_descendants()
+        .match_type_name("FFOverlapSegment")
+        .find_all()
+        .len()
+}
+
+/// The segment views the window holds, as the view they came from.
+fn shown_segments(rig: &Rig) -> Vec<OverlapSegment> {
+    rig.app
+        .get_analytics_segments()
+        .iter()
+        .map(|view| OverlapSegment {
+            scale: view.scale,
+            has_data: view.has_data,
+            dimmed: view.dimmed,
+            percent: view.percent.to_string(),
+            tooltip: view.tooltip.to_string(),
+        })
+        .collect()
+}
+
+/// The bar's boundary numbers with the x of each, left to right.
+fn boundary_numbers(rig: &Rig) -> Vec<(u32, f32)> {
+    let bar = overlap_bar(rig).expect("the overlay draws the bar");
+    let mut numbers: Vec<(u32, f32)> = bar
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .into_iter()
+        .filter_map(|text| {
+            let number = text.accessible_label()?.parse().ok()?;
+            Some((number, text.absolute_position().x))
+        })
+        .collect();
+    numbers.sort_by(|a, b| a.1.total_cmp(&b.1));
+    numbers
+}
+
+/// The y of the heading over the per-image list.
+fn list_heading_y(rig: &Rig) -> f32 {
+    ElementHandle::find_by_accessible_label(&rig.app, "SHARP AREAS PER IMAGE")
+        .next()
+        .expect("the overlay has the list heading")
+        .absolute_position()
+        .y
+}
+
 /// The UI driver's hover: a drag with the `Other` button from the centre of
 /// the Analytics overlay onto the centre of dock image row `row`.
 fn hover_dock_row(rig: &Rig, row: usize) {
@@ -1032,6 +1120,62 @@ fn a_click_after_a_dock_hover_switches_the_tab() {
         assert!(
             rig.open() && rig.app.get_analytics_open(),
             "{at}: stays open"
+        );
+        gate.finish(&rig);
+    }
+}
+
+/// A tab press, `pushes` window refreshes, then the tab release.
+#[test]
+fn a_tab_click_survives_a_tab_refresh_between_press_and_release() {
+    for (n, (state, tab, pushes)) in [
+        (CountState::Pending, 1, 1),
+        (CountState::Pending, 1, 2),
+        (CountState::Pending, 0, 1),
+        (CountState::Counting, 1, 1),
+        (CountState::Done, 1, 1),
+        (CountState::Done, 0, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("{state:?}, tab {tab}, {pushes} pushes");
+        let (rig, gate) = rig_counting(
+            &format!("analytics_tab_refresh_{n}"),
+            ["s0.tif", "s1.tif"],
+            state,
+        );
+        // The second stack (tab 1) starts active; the clicked tab must differ.
+        if tab == 1 {
+            rig.click(&common::tab(&rig.app, 0));
+        }
+        hover_dock_row(&rig, 0);
+        let position = common::element_center(&common::tab(&rig.app, tab));
+        rig.event(WindowEvent::PointerMoved { position });
+        rig.event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        for _ in 0..pushes {
+            rig.pump();
+        }
+        rig.event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        rig.pump();
+
+        let rows = if tab == 0 { 3 } else { 2 };
+        assert_eq!(
+            rig.controller.lock().unwrap().active_project(),
+            Some(tab),
+            "{at}: the tab is selected"
+        );
+        assert_eq!(dock_rows(&rig), rows, "{at}: the dock lists its rows");
+        assert_eq!(
+            rig.app.get_analytics_rows().row_count(),
+            rows,
+            "{at}: the overlay follows"
         );
         gate.finish(&rig);
     }
@@ -1230,6 +1374,8 @@ fn cached_counts_show_at_once() {
     let mut controller = background_controller("analytics_bg_cache", 3, Duration::ZERO);
     finish_count(&mut controller);
     let counted = rows_of(&controller);
+    let counted_segments = segments_of(&controller);
+    assert_eq!(counted_segments.len(), 2);
 
     assert!(controller.toggle_analytics().is_none(), "no new worker");
     assert!(controller.take_analytics_worker().is_none());
@@ -1238,6 +1384,7 @@ fn cached_counts_show_at_once() {
     assert_eq!(rig.app.get_analytics_state(), "rows");
     assert_eq!(row_states(&rig), ["final"; 3]);
     assert_eq!(spinners(&rig), 0);
+    assert_eq!(shown_segments(&rig), counted_segments, "reopened");
 
     // A second stack counts on its own; the first shows its kept rows again.
     {
@@ -1246,6 +1393,7 @@ fn cached_counts_show_at_once() {
         assert_eq!(controller.active_project(), Some(1));
         controller.select_project(0);
         assert_eq!(rows_of(&controller), counted);
+        assert_eq!(segments_of(&controller), counted_segments);
         if let Some(stale) = controller.take_analytics_worker() {
             stale.join().unwrap();
         }
@@ -1255,8 +1403,14 @@ fn cached_counts_show_at_once() {
             counted,
             "the cancelled count lands nowhere"
         );
+        assert_eq!(segments_of(&controller), counted_segments);
     }
     rig.pump();
+    assert_eq!(
+        shown_segments(&rig),
+        counted_segments,
+        "after a tab round trip"
+    );
     assert_eq!(row_states(&rig), ["final"; 3]);
     assert_eq!(spinners(&rig), 0);
 }
@@ -1287,7 +1441,13 @@ fn frame_list_change_drops_the_cache() {
 
 #[test]
 fn opening_another_stack_restarts_the_count() {
-    let mut controller = background_controller("analytics_bg_other_a", 3, HOLD);
+    let mut controller = AppController::new();
+    controller.set_analytics_background(true);
+    controller.set_analytics_hold(Duration::ZERO);
+    // A pending exact read holds each count before its first frame read.
+    controller.set_exact_read_pending(true);
+    common::open_mantis64_tab(&mut controller, "analytics_bg_other_a", 3);
+    controller.set_scratch_root_for_test(common::tree("analytics_bg_other_a_scratch"));
     let first = controller.take_analytics_worker().expect("a count for A");
 
     common::open_frames_from(&mut controller, "mantis-64", "analytics_bg_other_b", 2);
@@ -1307,6 +1467,7 @@ fn opening_another_stack_restarts_the_count() {
     let again = controller
         .take_analytics_worker()
         .expect("A has no cached counts");
+    controller.set_exact_read_pending(false);
     second.join().unwrap();
     again.join().unwrap();
     controller.settle_analytics();
@@ -1353,4 +1514,1140 @@ fn stacking_holds_the_background_count() {
     controller.settle_analytics();
     let rows = rows_of(&controller);
     assert!(rows.iter().all(|r| r.value == RowValue::Final), "{rows:?}");
+}
+
+/// The share of one pair as the bar words it.
+fn percent_of(share: Option<f64>) -> String {
+    share.map_or_else(String::new, |s| format!("{} %", (s * 100.0).round()))
+}
+
+#[test]
+fn overlap_bar_matches_the_core_overlaps() {
+    let mut controller =
+        common::controller_with_frames_from("mantis-512", "analytics_overlap_core", 8);
+    count_now(&mut controller);
+    let overlaps = core_areas(&fixture_frames(8)).overlaps;
+    let segments = segments_of(&controller);
+
+    assert_eq!(segments.len(), 7, "one segment per neighbour pair");
+    let (mut expected_share, mut expected_scale) = (Vec::new(), Vec::new());
+    for (k, (segment, pair)) in segments.iter().zip(&overlaps).enumerate() {
+        let at = format!("pair {}-{}", k + 1, k + 2);
+        let share = pair.share();
+        assert_eq!(segment.has_data, share.is_some(), "{at}: has data");
+        assert_eq!(segment.dimmed, pair.either < 10, "{at}: dimmed");
+        assert_eq!(segment.percent, percent_of(share), "{at}: percent");
+        assert!(
+            segment.tooltip.starts_with(&format!(
+                "Images {} and {} \u{b7} {k:02}.tif, {:02}.tif\n",
+                k + 1,
+                k + 2,
+                k + 1
+            )),
+            "{at}: {}",
+            segment.tooltip
+        );
+        expected_share.push(share);
+        expected_scale.push(segment.scale);
+    }
+    // The values of the 8 mantis-512 frames: pairs 1-2 to 4-5 and 6-7 share
+    // nothing, 5-6 has no sharp area, 7-8 shares all.
+    assert_eq!(
+        expected_share,
+        [
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+            None,
+            Some(0.0),
+            Some(1.0)
+        ]
+    );
+    assert_eq!(expected_scale, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
+    assert_eq!(
+        segments.iter().map(|s| s.dimmed).collect::<Vec<_>>(),
+        [true, true, false, false, true, true, true],
+        "pairs 1-2, 2-3, 5-6 (no data), 6-7 and 7-8 rest on few sharp areas"
+    );
+}
+
+#[test]
+fn overlap_bar_renders_one_segment_per_pair() {
+    let mut controller =
+        common::controller_with_frames_from("mantis-512", "analytics_overlap_render", 8);
+    count_now(&mut controller);
+    let expected = segments_of(&controller);
+    let rig = rig_with(controller);
+    rig.pump();
+
+    assert_eq!(rig.app.get_analytics_state(), "rows");
+    assert_eq!(drawn_segments(&rig), 7, "one segment per pair");
+    assert_eq!(shown_segments(&rig), expected, "the views, in order");
+    let numbers: Vec<u32> = boundary_numbers(&rig).iter().map(|n| n.0).collect();
+    assert_eq!(numbers, (1..=8).collect::<Vec<_>>());
+}
+
+#[test]
+fn overlap_bar_thins_boundary_numbers() {
+    for frames in [61, 30] {
+        let mut controller =
+            controller_with_identical_frames(&format!("analytics_overlap_thin_{frames}"), frames);
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        rig.pump();
+
+        let at = format!("{frames} frames");
+        assert_eq!(drawn_segments(&rig), frames - 1, "{at}");
+        let numbers = boundary_numbers(&rig);
+        let shown: Vec<u32> = numbers.iter().map(|n| n.0).collect();
+        assert_eq!(shown[0], 1, "{at}: the first number shows");
+        assert_eq!(
+            *shown.last().unwrap(),
+            frames as u32,
+            "{at}: the last shows"
+        );
+        assert!(shown.len() < frames, "{at}: {shown:?}");
+        let inner = &shown[1..shown.len() - 1];
+        assert!(
+            [1, 2, 5, 10, 20]
+                .iter()
+                .any(|step| inner.iter().all(|k| k % step == 0)),
+            "{at}: one step from 1, 2, 5, 10, 20 in {shown:?}"
+        );
+        for pair in numbers.windows(2) {
+            assert!(
+                pair[1].1 - pair[0].1 >= 40.0,
+                "{at}: {} and {} are {} px apart",
+                pair[0].0,
+                pair[1].0,
+                pair[1].1 - pair[0].1
+            );
+        }
+        if frames == 61 {
+            let expected: Vec<u32> = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 61].into();
+            assert_eq!(shown, expected, "{at}");
+        }
+        let ticks = analytics_overlay(&rig)
+            .query_descendants()
+            .match_type_name("Rectangle")
+            .find_all()
+            .into_iter()
+            .filter(|r| r.size() == slint::LogicalSize::new(1.0, 3.0))
+            .count();
+        assert_eq!(ticks, shown.len(), "{at}: a tick under each shown number");
+    }
+}
+
+#[test]
+fn overlap_bar_absent_without_pairs() {
+    // No stack: the waiting panel alone, without a bar.
+    let mut waiting = AppController::new();
+    waiting.toggle_analytics();
+    let rig = rig_with(waiting);
+    rig.pump();
+    assert_eq!(rig.app.get_analytics_state(), "waiting");
+    assert!(overlap_bar(&rig).is_none());
+    assert_eq!(rig.app.get_analytics_segments().row_count(), 0);
+    assert_eq!(
+        labelled(&rig, "SHARP AREAS PER IMAGE"),
+        0,
+        "the waiting panel stands alone, without the list heading"
+    );
+
+    // One frame: no pair, so an info panel stands in for the headings and
+    // the list.
+    let mut controller = controller_with_identical_frames("analytics_overlap_one", 1);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    assert_eq!(rig.app.get_analytics_state(), "rows");
+    assert_eq!(rig.app.get_analytics_rows().row_count(), 1);
+    assert!(overlap_bar(&rig).is_none(), "a lone frame has no pair");
+    assert_eq!(rig.app.get_analytics_segments().row_count(), 0);
+    assert_eq!(labelled(&rig, "Not enough images"), 1);
+    assert_eq!(labelled(&rig, "SHARP AREAS PER IMAGE"), 0);
+
+    // Two frames: the bar block sits above the list heading.
+    let mut controller = controller_with_identical_frames("analytics_overlap_two", 2);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    let bar = overlap_bar(&rig).expect("two frames show the bar");
+    assert_eq!(labelled(&rig, "Not enough images"), 0);
+    assert_eq!(list_heading_y(&rig) - bar.absolute_position().y, 54.0);
+}
+
+#[test]
+fn overlap_bar_settles_when_the_count_ends() {
+    let (rig, gate) = rig_counting(
+        "analytics_overlap_settle",
+        ["s0.tif", "s1.tif"],
+        CountState::Counting,
+    );
+    common::settle_slide();
+    // Two frames: one pair, pending until the last tile.
+    assert_eq!(rig.app.get_analytics_state(), "counting");
+    assert_eq!(drawn_segments(&rig), 1);
+    let pending = shown_segments(&rig);
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].percent.is_empty() && pending[0].tooltip.is_empty() && !pending[0].has_data,
+        "{pending:?}"
+    );
+    let bar = overlap_bar(&rig).expect("the bar shows while counting");
+    assert_eq!(
+        bar.query_descendants()
+            .match_type_name("FFSpinner")
+            .find_all()
+            .len(),
+        0,
+        "no spinner in the bar block"
+    );
+
+    for _ in 0..200 {
+        if rig.app.get_analytics_state() == "rows" {
+            break;
+        }
+        gate.settle_next(&rig);
+    }
+    assert_eq!(rig.app.get_analytics_state(), "rows", "the count ended");
+    assert_eq!(drawn_segments(&rig), 1);
+    let finished = segments_of(&rig.controller.lock().unwrap());
+    assert_eq!(shown_segments(&rig), finished);
+    assert_ne!(shown_segments(&rig), pending, "the final view replaced it");
+    gate.finish(&rig);
+}
+
+#[test]
+fn the_entry_runs_with_and_without_reduced_motion() {
+    // The percent text of the last pair shows once the segments have entered.
+    let shown = |rig: &Rig| labelled(rig, "100 %");
+    for reduced in [false, true] {
+        let mut controller = common::controller_with_frames_from(
+            "mantis-512",
+            &format!("analytics_overlap_entry_{reduced}"),
+            8,
+        );
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        Theme::get(&rig.app).set_reduce_motion(reduced);
+        let advance = |ms: u64| {
+            mock_elapsed_time(Duration::from_millis(ms));
+            slint::platform::update_timers_and_animations();
+        };
+        let entry = |at: &str| {
+            if reduced {
+                advance(1);
+            } else {
+                assert_eq!(shown(&rig), 0, "{at}: the entry waits");
+                advance(100);
+                assert_eq!(shown(&rig), 0, "{at}: still waiting at 100 ms");
+                advance(100);
+            }
+            assert_eq!(shown(&rig), 1, "{at}: the segments entered");
+        };
+        rig.pump();
+        entry(&format!("reduced motion {reduced}"));
+
+        let at = format!("reduced motion {reduced}, closing");
+        // A drawn frame reads the overlay's fade; this headless window
+        // draws none, so the test reads it where a frame would.
+        let overlay = analytics_overlay(&rig);
+        overlay.computed_opacity();
+        rig.escape();
+        overlay.computed_opacity();
+        if !reduced {
+            advance(50);
+            assert_eq!(shown(&rig), 1, "{at}: the segments hold through the exit");
+            advance(100);
+        }
+        assert_eq!(
+            shown(&rig),
+            0,
+            "{at}: the entry is reset once the overlay is gone"
+        );
+
+        rig.click(&rig.button("Analytics"));
+        assert!(rig.open(), "{at}: the button opens it again");
+        entry(&format!("reduced motion {reduced}, reopened"));
+    }
+}
+
+/// The window position `dy` below the bar's top and `dx` right of the centre
+/// of boundary `k`'s tick (1-based) on a bar over `frames` images.
+fn boundary_point(
+    bar: &ElementHandle,
+    frames: usize,
+    k: usize,
+    dx: f32,
+    dy: f32,
+) -> slint::LogicalPosition {
+    let (pos, width) = (bar.absolute_position(), bar.size().width);
+    // The segments sit `pitch` apart with a 1 px gap; ticks are 1 px wide.
+    let pitch = (width + 1.0) / (frames - 1) as f32;
+    let tick_x = match k {
+        1 => 0.0,
+        k if k == frames => width - 1.0,
+        k => (k - 1) as f32 * pitch - 1.0,
+    };
+    slint::LogicalPosition::new(pos.x + tick_x + 0.5 + dx, pos.y + dy)
+}
+
+/// The window position `dy` below the bar's top in the middle of segment
+/// `i` (0-based) on a bar over `frames` images.
+fn segment_point(bar: &ElementHandle, frames: usize, i: usize, dy: f32) -> slint::LogicalPosition {
+    let (pos, width) = (bar.absolute_position(), bar.size().width);
+    let pitch = (width + 1.0) / (frames - 1) as f32;
+    slint::LogicalPosition::new(pos.x + i as f32 * pitch + (pitch - 1.0) / 2.0, pos.y + dy)
+}
+
+/// The overlay's per-image rows, top to bottom.
+fn analytics_rows(rig: &Rig) -> Vec<ElementHandle> {
+    let mut rows = analytics_overlay(rig)
+        .query_descendants()
+        .match_type_name("FFAnalyticsRow")
+        .find_all();
+    rows.sort_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
+    rows
+}
+
+/// What a frame selection leaves behind: the selected frame, what the frame
+/// pane shows, the image list and its scroll offset.
+fn selection(
+    controller: &AppController,
+) -> (
+    Option<PathBuf>,
+    Option<focusforge_gui::canvas::FrameView>,
+    focusforge_gui::images::ImagesModel,
+    f32,
+) {
+    (
+        controller.selected_frame_path(),
+        controller.selected_frame_view(),
+        controller.images_panel(),
+        controller.images_scroll_y(),
+    )
+}
+
+/// The file name of the selected frame.
+fn selected_name(controller: &AppController) -> String {
+    controller
+        .selected_frame_path()
+        .expect("a frame is selected")
+        .file_name()
+        .expect("a frame path names a file")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A click on frame `frame`'s row of the image list.
+fn dock_click(controller: &mut AppController, frame: usize) {
+    let row = controller
+        .images_panel()
+        .row_of_frame(frame)
+        .expect("the frame has a row");
+    controller.select_image_row(row);
+}
+
+/// Asserts the selection an Analytics click on `frame` left equals the one a
+/// dock click on the same frame's row leaves, coming from frame `other`.
+fn assert_dock_equivalent(controller: &mut AppController, frame: usize, other: usize, at: &str) {
+    let after = selection(controller);
+    dock_click(controller, other);
+    dock_click(controller, frame);
+    assert_eq!(selection(controller), after, "{at}: as a dock click");
+}
+
+#[test]
+fn overlap_bar_ticks_every_boundary() {
+    // (frames, numbered boundaries)
+    for (frames, numbered) in [(8, 8), (61, 13)] {
+        let mut controller =
+            controller_with_identical_frames(&format!("analytics_ticks_{frames}"), frames);
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        rig.pump();
+
+        let at = format!("{frames} frames");
+        let ticks = |w: f32, h: f32| -> Vec<f32> {
+            overlap_bar(&rig)
+                .expect("the overlay draws the bar")
+                .query_descendants()
+                .match_type_name("Rectangle")
+                .find_all()
+                .into_iter()
+                .filter(|r| r.size() == slint::LogicalSize::new(w, h))
+                .map(|r| r.absolute_position().x)
+                .collect()
+        };
+        let (marked, plain) = (ticks(1.0, 3.0), ticks(1.0, 2.0));
+        assert_eq!(boundary_numbers(&rig).len(), numbered, "{at}");
+        assert_eq!(marked.len(), numbered, "{at}: a 1 x 3 tick per number");
+        assert_eq!(
+            plain.len(),
+            frames - numbered,
+            "{at}: a 1 x 2 tick on the rest"
+        );
+        let mut xs: Vec<f32> = marked.into_iter().chain(plain).collect();
+        xs.sort_by(f32::total_cmp);
+        xs.dedup();
+        assert_eq!(xs.len(), frames, "{at}: one tick per boundary");
+    }
+}
+
+#[test]
+fn boundary_click_selects_its_frame() {
+    // Per bar: (boundary, x from its tick's centre, y below the bar's top,
+    // what the click lands on). The bar is 20 px high, its ticks start at
+    // y 20 and its numbers fill y 22 to 36.
+    type Click = (usize, f32, f32, &'static str);
+    let cases: [(usize, &[Click]); 2] = [
+        (
+            8,
+            &[
+                (8, 0.0, 10.0, "the last boundary at the bar's right end"),
+                (1, 0.0, 10.0, "boundary 1 at the bar's left end"),
+                (5, 8.0, 29.0, "the number 5 beside its tick"),
+                (3, 0.0, 10.0, "the gap between segments 2-3 and 3-4"),
+            ],
+        ),
+        (61, &[(12, 0.0, 21.0, "the plain tick of boundary 12")]),
+    ];
+    for (frames, clicks) in cases {
+        let mut controller =
+            controller_with_identical_frames(&format!("analytics_boundary_click_{frames}"), frames);
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        rig.pump();
+        common::settle_slide();
+        let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+
+        for &(k, dx, dy, what) in clicks {
+            let at = format!("{frames} frames, {what}");
+            let expected = format!("{:02}.tif", k - 1);
+            assert_ne!(
+                selected_name(&rig.controller.lock().unwrap()),
+                expected,
+                "{at}: not selected before"
+            );
+            rig.click_at(boundary_point(&bar, frames, k, dx, dy));
+            assert!(rig.open(), "{at}: the overlay stays open");
+            let mut controller = rig.controller.lock().unwrap();
+            assert_eq!(selected_name(&controller), expected, "{at}");
+            assert_dock_equivalent(&mut controller, k - 1, k % frames, &at);
+        }
+    }
+}
+
+#[test]
+fn row_click_selects_its_frame() {
+    let mut controller = controller_with_identical_frames("analytics_row_click", 8);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    let rows = analytics_rows(&rig);
+    assert_eq!(rows.len(), 8);
+    rig.click(&rows[5]);
+    assert!(rig.open(), "finished rows: the overlay stays open");
+    let mut controller = rig.controller.lock().unwrap();
+    assert_eq!(selected_name(&controller), "05.tif", "finished rows");
+    assert_dock_equivalent(&mut controller, 5, 0, "finished rows");
+    drop(controller);
+
+    let (rig, gate) = rig_counting(
+        "analytics_row_click_counting",
+        ["s0.tif", "s1.tif"],
+        CountState::Pending,
+    );
+    common::settle_slide();
+    assert_eq!(rig.app.get_analytics_state(), "counting");
+    assert_eq!(selected_name(&rig.controller.lock().unwrap()), "s0.tif");
+    rig.click(&analytics_rows(&rig)[1]);
+    assert!(rig.open(), "counting rows: the overlay stays open");
+    assert_eq!(
+        selected_name(&rig.controller.lock().unwrap()),
+        "s1.tif",
+        "counting rows"
+    );
+    gate.finish(&rig);
+}
+
+#[test]
+fn analytics_click_scrolls_the_image_list_to_the_frame() {
+    let mut controller = controller_with_identical_frames("analytics_click_scroll", 20);
+    count_now(&mut controller);
+    let panel = controller.images_panel();
+    let span = |frame: usize| {
+        let row = &panel.rows[panel.row_of_frame(frame).expect("every frame has a row")];
+        (row.top, row.top + row.height)
+    };
+    let viewport = 4.5 * (span(0).1 - span(0).0);
+    controller.set_images_viewport_height(viewport);
+    assert_eq!(controller.images_scroll_y(), 0.0);
+
+    controller.select_analytics_frame(15);
+    assert_eq!(selected_name(&controller), "15.tif");
+    assert_eq!(
+        controller.images_scroll_y(),
+        span(15).1 - viewport,
+        "down: the row's bottom meets the viewport's"
+    );
+    let shown = controller.images_scroll_y();
+    controller.select_analytics_frame(13);
+    assert_eq!(selected_name(&controller), "13.tif");
+    assert_eq!(
+        controller.images_scroll_y(),
+        shown,
+        "a row in view: no move"
+    );
+    controller.select_analytics_frame(3);
+    assert_eq!(
+        controller.images_scroll_y(),
+        span(3).0,
+        "up: the row's top meets the viewport's"
+    );
+    assert!(controller.analytics_open());
+
+    // A folded Frames group unfolds, then scrolls to the row.
+    let mut controller = common::fused_tab("analytics_click_unfold", 1);
+    count_now(&mut controller);
+    let names: Vec<String> = common::frame_rows(&controller)
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    let heading = controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == focusforge_gui::images::RowKind::FramesHeading)
+        .expect("a fused tab lists its frames under a heading");
+    controller.select_image_row(heading);
+    assert_eq!(controller.images_panel().row_of_frame(2), None, "folded");
+    let viewport = controller.images_panel().rows[heading].height;
+    controller.set_images_viewport_height(viewport);
+
+    controller.select_analytics_frame(2);
+    assert_eq!(selected_name(&controller), names[2]);
+    let panel = controller.images_panel();
+    let row = &panel.rows[panel.row_of_frame(2).expect("the click unfolds Frames")];
+    assert_eq!(
+        controller.images_scroll_y(),
+        row.top + row.height - viewport,
+        "unfolded: the row scrolls into view"
+    );
+}
+
+#[test]
+fn analytics_clicks_outside_a_boundary_or_row_are_ignored() {
+    // A segment body: its tooltip on hover, no selection on a click.
+    let mut controller = controller_with_identical_frames("analytics_ignored_body", 8);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+    let tooltip = rig
+        .app
+        .get_analytics_segments()
+        .row_data(2)
+        .unwrap()
+        .tooltip;
+    assert!(!tooltip.is_empty());
+    let before = selection(&rig.controller.lock().unwrap());
+    let body = segment_point(&bar, 8, 2, 10.0);
+    rig.event(WindowEvent::PointerMoved { position: body });
+    assert_eq!(
+        labelled(&rig, &tooltip),
+        1,
+        "the pair's tooltip shows on hover"
+    );
+    rig.click_at(body);
+    assert_eq!(
+        selection(&rig.controller.lock().unwrap()),
+        before,
+        "a segment body"
+    );
+    assert_eq!(labelled(&rig, &tooltip), 1, "the tooltip stays");
+    rig.app.invoke_analytics_frame_chosen(-1);
+    rig.pump();
+    assert_eq!(
+        selection(&rig.controller.lock().unwrap()),
+        before,
+        "no image"
+    );
+
+    // A pending bar: a click on its last boundary changes nothing.
+    let (rig, gate) = rig_counting(
+        "analytics_ignored_pending",
+        ["s0.tif", "s1.tif"],
+        CountState::Pending,
+    );
+    common::settle_slide();
+    let bar = overlap_bar(&rig).expect("the pending bar shows");
+    let before = selection(&rig.controller.lock().unwrap());
+    rig.click_at(boundary_point(&bar, 2, 2, 0.0, 10.0));
+    assert!(rig.open());
+    assert_eq!(
+        selection(&rig.controller.lock().unwrap()),
+        before,
+        "a pending bar"
+    );
+    gate.finish(&rig);
+
+    // Past the frame count, and a view counted for another tab.
+    let mut controller = common::controller_with_two_stacks("analytics_ignored_stale");
+    count_now(&mut controller);
+    let before = selection(&controller);
+    controller.select_analytics_frame(2);
+    controller.select_analytics_frame(usize::MAX);
+    assert_eq!(selection(&controller), before, "past the last frame");
+    assert!(
+        controller.toggle_analytics().is_none(),
+        "closing starts nothing"
+    );
+    controller.select_project(0);
+    assert_eq!(
+        rows_of(&controller).len(),
+        2,
+        "the view still counts the second tab"
+    );
+    let before = selection(&controller);
+    controller.select_analytics_frame(1);
+    assert_eq!(selection(&controller), before, "another tab's view");
+
+    // One frame: no bar, and an info panel in place of the list.
+    let mut controller = controller_with_identical_frames("analytics_ignored_one", 1);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    assert!(overlap_bar(&rig).is_none());
+    assert_eq!(labelled(&rig, "Not enough images"), 1);
+}
+
+/// The overlap bar's selection marker as drawn now: the x of its 2 x 23 line
+/// from the bar's left edge, `None` without a bar or a marker. The read is a
+/// drawn frame's, so a slide a change started runs from here.
+fn marker_x(rig: &Rig) -> Option<f32> {
+    let bar = overlap_bar(rig)?;
+    let origin = bar.absolute_position();
+    let lines: Vec<ElementHandle> = bar
+        .query_descendants()
+        .match_type_name("Rectangle")
+        .find_all()
+        .into_iter()
+        .filter(|r| r.size() == slint::LogicalSize::new(2.0, 23.0))
+        .collect();
+    let triangles = bar.query_descendants().match_type_name("Path").find_all();
+    assert!(
+        lines.len() <= 1 && triangles.len() == lines.len(),
+        "one marker at most, a line and a triangle: {} lines, {} triangles",
+        lines.len(),
+        triangles.len()
+    );
+    let (line, triangle) = (lines.first()?, &triangles[0]);
+    let (line_at, triangle_at) = (line.absolute_position(), triangle.absolute_position());
+    assert_eq!(triangle.size(), slint::LogicalSize::new(12.0, 9.0));
+    assert!(
+        (line_at.y - origin.y).abs() < 0.01,
+        "the line starts at the bar's top"
+    );
+    assert!(
+        (triangle_at.y + 10.0 - origin.y).abs() < 0.01,
+        "the triangle's apex sits 1 px above the bar"
+    );
+    assert!(
+        (triangle_at.x + 6.0 - (line_at.x + 1.0)).abs() < 0.01,
+        "the triangle is centred on the line"
+    );
+    Some(line_at.x - origin.x)
+}
+
+/// Where the marker's line sits on boundary `k` (1-based) of `bar` over
+/// `frames` images: centred on the tick, kept inside the bar.
+fn marker_line_x(bar: &ElementHandle, frames: usize, k: usize) -> f32 {
+    let tick_centre = boundary_point(bar, frames, k, 0.0, 0.0).x - bar.absolute_position().x;
+    (tick_centre - 1.0).clamp(0.0, bar.size().width - 2.0)
+}
+
+/// The boundary (1-based) the marker rests on once its slide has settled.
+fn marker(rig: &Rig) -> Option<usize> {
+    marker_x(rig);
+    common::settle_slide();
+    let x = marker_x(rig)?;
+    let bar = overlap_bar(rig)?;
+    let frames = rig.app.get_analytics_rows().row_count();
+    let k = (1..=frames).find(|&k| (marker_line_x(&bar, frames, k) - x).abs() < 0.01);
+    Some(k.unwrap_or_else(|| panic!("the marker at x {x} sits on no boundary of {frames}")))
+}
+
+/// The overlay's rows, top to bottom, that draw the selected look's 4 px
+/// chip bar at their left edge.
+fn highlighted_rows(rig: &Rig) -> Vec<usize> {
+    analytics_rows(rig)
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            let (x, height) = (row.absolute_position().x, row.size().height);
+            row.query_descendants()
+                .match_type_name("Rectangle")
+                .find_all()
+                .iter()
+                .any(|r| {
+                    r.size() == slint::LogicalSize::new(4.0, height) && r.absolute_position().x == x
+                })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Asserts frame `frame` is the marked one: the controller's read, the
+/// marker on boundary `frame + 1` with its number shown, the row highlight.
+fn assert_marked(rig: &Rig, frame: usize, at: &str) {
+    assert_eq!(
+        rig.controller.lock().unwrap().analytics_selected_frame(),
+        Some(frame),
+        "{at}"
+    );
+    assert_eq!(marker(rig), Some(frame + 1), "{at}: the marker");
+    assert_eq!(highlighted_rows(rig), [frame], "{at}: the highlighted row");
+    assert!(
+        boundary_numbers(rig)
+            .iter()
+            .any(|&(n, _)| n as usize == frame + 1),
+        "{at}: the marked boundary's number shows"
+    );
+}
+
+/// Asserts no frame is marked, in the controller and in the window.
+fn assert_unmarked(rig: &Rig, at: &str) {
+    assert_eq!(
+        rig.controller.lock().unwrap().analytics_selected_frame(),
+        None,
+        "{at}"
+    );
+    assert_eq!(marker(rig), None, "{at}: no marker");
+    assert!(highlighted_rows(rig).is_empty(), "{at}: no highlighted row");
+}
+
+/// Runs `f` on the rig's controller and pushes the result to the window.
+fn with(rig: &Rig, f: impl FnOnce(&mut AppController)) {
+    f(&mut rig.controller.lock().unwrap());
+    rig.pump();
+}
+
+/// A click on the first Results row of the image list.
+fn results_click(controller: &mut AppController) {
+    let row = controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == focusforge_gui::images::RowKind::Checkpoint)
+        .expect("the image list shows a Results row");
+    controller.select_image_row(row);
+}
+
+/// Joins the count the last frame list or tab change started, if any, and
+/// shows its result.
+fn settle_recount(rig: &Rig) {
+    let worker = rig.controller.lock().unwrap().take_analytics_worker();
+    if let Some(worker) = worker {
+        worker.join().expect("the count worker did not panic");
+    }
+    with(rig, |c| c.settle_analytics());
+}
+
+#[test]
+fn selected_frame_marks_its_boundary_and_row() {
+    // Stacking, eight counted frames: each way to select a frame.
+    let mut controller = controller_with_identical_frames("analytics_marks_8", 8);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_marked(&rig, 0, "the first frame, selected on load");
+    with(&rig, |c| dock_click(c, 7));
+    assert_marked(&rig, 7, "a dock click on the last frame");
+    with(&rig, |c| c.select_frame(3));
+    assert_marked(&rig, 3, "select_frame on an inner frame");
+    with(&rig, |c| c.select_adjacent_image_row(1));
+    assert_marked(&rig, 4, "an arrow step down");
+    rig.click(&analytics_rows(&rig)[2]);
+    assert_marked(&rig, 2, "an Analytics row click");
+    let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+    rig.click_at(boundary_point(&bar, 8, 1, 0.0, 10.0));
+    assert_marked(&rig, 0, "an Analytics click on boundary 1");
+
+    // 61 frames: a selected plain boundary shows its number, the shown
+    // numbers within 40 px of it hide, every tick stays.
+    let mut controller = controller_with_identical_frames("analytics_marks_61", 61);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    let numbers = |rig: &Rig| -> Vec<u32> {
+        let mut numbers: Vec<u32> = boundary_numbers(rig).into_iter().map(|(n, _)| n).collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    let unselected = numbers(&rig);
+    assert!(!unselected.contains(&12), "boundary 12 is a plain tick");
+    with(&rig, |c| c.select_frame(11));
+    assert_marked(&rig, 11, "61 frames, plain boundary 12");
+    let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+    let tick = |k: u32| boundary_point(&bar, 61, k as usize, 0.0, 0.0).x;
+    let mut expected: Vec<u32> = unselected
+        .iter()
+        .copied()
+        .filter(|&k| (tick(k) - tick(12)).abs() >= 40.0)
+        .chain([12])
+        .collect();
+    expected.sort_unstable();
+    assert!(
+        expected.len() <= unselected.len(),
+        "a number near boundary 12 hides: {expected:?}"
+    );
+    assert_eq!(numbers(&rig), expected, "61 frames, boundary 12 selected");
+    let mut ticks: Vec<f32> = bar
+        .query_descendants()
+        .match_type_name("Rectangle")
+        .find_all()
+        .into_iter()
+        .filter(|r| r.size().width == 1.0 && [2.0, 3.0].contains(&r.size().height))
+        .map(|r| r.absolute_position().x)
+        .collect();
+    ticks.sort_by(f32::total_cmp);
+    ticks.dedup();
+    assert_eq!(ticks.len(), 61, "61 frames: every tick stays");
+
+    // The counting state: the marker sits on the pending bar.
+    let mut controller = controller_with_identical_frames("analytics_marks_counting", 8);
+    controller.set_analytics_hold(Duration::from_secs(30));
+    controller
+        .toggle_analytics()
+        .expect("opening over a stack starts a count");
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_eq!(rig.app.get_analytics_state(), "counting");
+    for frame in [7, 0, 5] {
+        with(&rig, |c| c.select_frame(frame));
+        assert_marked(&rig, frame, &format!("counting, frame {frame}"));
+    }
+
+    // Editor mode, three frames.
+    let mut controller = common::editor_controller("analytics_marks_editor");
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    for frame in [2, 0] {
+        with(&rig, |c| dock_click(c, frame));
+        assert_marked(
+            &rig,
+            frame,
+            &format!("editor, a dock click on frame {frame}"),
+        );
+    }
+    rig.click(&analytics_rows(&rig)[1]);
+    assert_marked(&rig, 1, "editor, an Analytics row click");
+}
+
+#[test]
+fn selection_change_keeps_the_rows() {
+    let mut controller = controller_with_identical_frames("analytics_selection_keeps_rows", 8);
+    controller.select_frame(3);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_marked(&rig, 3, "the start");
+    let models = || {
+        (
+            rig.app.get_analytics_rows(),
+            rig.app.get_analytics_segments(),
+            rig.app.get_analytics_boundary_tooltips(),
+        )
+    };
+    let data = || {
+        let (rows, segments, tooltips) = models();
+        (
+            rows.iter().collect::<Vec<_>>(),
+            segments.iter().collect::<Vec<_>>(),
+            tooltips.iter().collect::<Vec<_>>(),
+        )
+    };
+    let (before, before_data, handles) = (models(), data(), analytics_rows(&rig));
+
+    type Step = (&'static str, fn(&mut AppController), usize);
+    let steps: [Step; 2] = [
+        ("a dock click", |c| dock_click(c, 6), 6),
+        ("an arrow step up", |c| c.select_adjacent_image_row(-1), 5),
+    ];
+    for (at, step, frame) in steps {
+        with(&rig, step);
+        assert_marked(&rig, frame, at);
+        let after = models();
+        assert!(
+            after.0 == before.0 && after.1 == before.1 && after.2 == before.2,
+            "{at}: the same row, segment and tooltip models"
+        );
+        assert_eq!(data(), before_data, "{at}: the same row data");
+        assert!(
+            handles.iter().all(ElementHandle::is_valid),
+            "{at}: the row elements stay"
+        );
+        assert_eq!(
+            rig.app.get_analytics_state(),
+            "rows",
+            "{at}: no entry restart"
+        );
+    }
+}
+
+#[test]
+fn marker_follows_tab_switch_and_reorder() {
+    // The second tab (two frames, active) selects frame 1, the first tab
+    // (three frames) frame 2.
+    let mut controller = common::controller_with_two_stacks("analytics_marker_tabs");
+    controller.select_frame(1);
+    controller.select_project(0);
+    controller.select_frame(2);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_marked(&rig, 2, "the first tab");
+    with(&rig, |c| c.select_project(1));
+    assert_marked(&rig, 1, "switched to the second tab");
+    settle_recount(&rig);
+    assert_marked(&rig, 1, "the second tab, counted");
+    with(&rig, |c| c.select_project(0));
+    settle_recount(&rig);
+    assert_marked(&rig, 2, "back on the first tab");
+
+    // A reorder: the marker follows the selected file through the recount.
+    let name = selected_name(&rig.controller.lock().unwrap());
+    let position = |rig: &Rig| {
+        let controller = rig.controller.lock().unwrap();
+        assert_eq!(
+            selected_name(&controller),
+            name,
+            "the same file stays selected"
+        );
+        controller
+            .frame_paths()
+            .expect("a tab is open")
+            .iter()
+            .position(|path| {
+                path.file_name()
+                    .is_some_and(|n| n.to_string_lossy() == name)
+            })
+            .expect("the file is in the list")
+    };
+    type Reorder = (&'static str, fn(&mut AppController), usize);
+    let reorders: [Reorder; 2] = [
+        ("moved to the top", |c| c.move_frame(2, 0), 0),
+        (
+            "sorted by name",
+            |c| c.set_frame_sort(focusforge_gui::images::FrameSort::Name),
+            2,
+        ),
+    ];
+    for (at, reorder, frame) in reorders {
+        with(&rig, reorder);
+        assert_eq!(position(&rig), frame, "{at}");
+        assert_eq!(
+            rig.app.get_analytics_state(),
+            "counting",
+            "{at}: recounting"
+        );
+        assert_marked(&rig, frame, &format!("{at}, counting"));
+        settle_recount(&rig);
+        assert_marked(&rig, frame, &format!("{at}, counted"));
+    }
+}
+
+#[test]
+fn no_marker_without_a_selected_frame() {
+    // No tab: the waiting panel.
+    let mut controller = AppController::new();
+    controller.toggle_analytics();
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_eq!(rig.app.get_analytics_state(), "waiting");
+    assert_unmarked(&rig, "waiting");
+
+    // A failed count.
+    let root = common::tree("analytics_no_marker_failed_frames");
+    for i in 0..3 {
+        common::copy_frame(&root, &format!("{i:02}.tif"), i);
+    }
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, std::slice::from_ref(&root)),
+        focusforge_gui::OpenOutcome::Opened(_)
+    ));
+    controller.set_scratch_root_for_test(common::tree("analytics_no_marker_failed_scratch"));
+    std::fs::remove_file(root.join("01.tif")).unwrap();
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    assert_eq!(rig.app.get_analytics_state(), "failed");
+    assert_unmarked(&rig, "failed");
+
+    // One frame: the info panel.
+    let mut controller = controller_with_identical_frames("analytics_no_marker_one", 1);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    assert_eq!(labelled(&rig, "Not enough images"), 1);
+    assert_unmarked(&rig, "one frame");
+
+    // The editor's brush source is a checkpoint; a frame click brings the
+    // marker back.
+    let mut controller = common::editor_controller("analytics_no_marker_editor");
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    with(&rig, results_click);
+    assert!(rig.controller.lock().unwrap().source_checkpoint().is_some());
+    assert_unmarked(&rig, "editor, a checkpoint as the source");
+    with(&rig, |c| dock_click(c, 1));
+    assert_marked(&rig, 1, "editor, a frame click after the checkpoint");
+
+    // A Results choice is shared by both modes: it survives a mode switch in
+    // both directions without a marker; a frame click brings the marker back.
+    let mut controller = common::fused_tab("analytics_no_marker_view", 1);
+    common::stop_editing(&mut controller);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    with(&rig, results_click);
+    assert_unmarked(&rig, "stacking, a chosen result");
+    with(&rig, |c| assert!(c.set_mode(ShellMode::Editor)));
+    assert_unmarked(&rig, "editor, after the stacking choice");
+    assert!(rig.controller.lock().unwrap().source_checkpoint().is_some());
+    with(&rig, common::stop_editing);
+    assert_unmarked(&rig, "stacking, after the editor");
+    with(&rig, results_click);
+    assert_unmarked(&rig, "stacking, a second choice");
+    with(&rig, |c| dock_click(c, 2));
+    assert_marked(&rig, 2, "stacking, a frame click after the choice");
+}
+
+#[test]
+fn marker_across_exclusion() {
+    let mut controller = controller_with_identical_frames("analytics_marker_exclusion", 8);
+    controller.select_frame(5);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    common::settle_slide();
+    assert_marked(&rig, 5, "before");
+    with(&rig, |c| c.toggle_frame_excluded(5));
+    assert!(common::frame_rows(&rig.controller.lock().unwrap())[5].excluded);
+    assert_marked(&rig, 5, "excluded");
+    with(&rig, |c| c.toggle_frame_excluded(5));
+    assert!(!common::frame_rows(&rig.controller.lock().unwrap())[5].excluded);
+    assert_marked(&rig, 5, "included again");
+}
+
+#[test]
+fn the_marker_slides_between_boundaries() {
+    let advance = |ms: u64| {
+        mock_elapsed_time(Duration::from_millis(ms));
+        slint::platform::update_timers_and_animations();
+    };
+    let near = |x: Option<f32>, expected: f32| x.is_some_and(|x| (x - expected).abs() < 0.01);
+    for reduced in [false, true] {
+        let at = format!("reduced motion {reduced}");
+        let mut controller = common::fused_tab(&format!("analytics_marker_slide_{reduced}"), 1);
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        Theme::get(&rig.app).set_reduce_motion(reduced);
+        rig.pump();
+        common::settle_slide();
+        let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+        let line = |k: usize| marker_line_x(&bar, 3, k);
+        assert!(near(marker_x(&rig), line(1)), "{at}: at rest on boundary 1");
+
+        with(&rig, |c| c.select_frame(2));
+        let start = marker_x(&rig);
+        if reduced {
+            assert!(near(start, line(3)), "{at}: jumps, at {start:?}");
+        } else {
+            assert!(
+                near(start, line(1)),
+                "{at}: starts on boundary 1, at {start:?}"
+            );
+            advance(50);
+            let mid = marker_x(&rig).expect("the marker stays while it slides");
+            assert!(
+                mid > line(1) && mid < line(3),
+                "{at}: mid-slide at {mid}, from {} to {}",
+                line(1),
+                line(3)
+            );
+            advance(100);
+            let end = marker_x(&rig);
+            assert!(
+                near(end, line(3)),
+                "{at}: on boundary 3 after 150 ms: {end:?}"
+            );
+        }
+
+        // From no marker the marker appears in place.
+        with(&rig, results_click);
+        assert_eq!(marker_x(&rig), None, "{at}: a checkpoint as the source");
+        with(&rig, |c| dock_click(c, 1));
+        let shown = marker_x(&rig);
+        assert!(
+            near(shown, line(2)),
+            "{at}: appears on boundary 2, at {shown:?}"
+        );
+    }
+}
+
+/// A refresh that changes no tab notifies no row and keeps the tab model.
+#[test]
+fn project_tab_refresh_notifies_no_unchanged_row() {
+    if common::ran_in_child("project_tab_refresh_notifies_no_unchanged_row") {
+        return;
+    }
+    focusforge_core::timing::enable_trace_accounting();
+    let notified = || {
+        focusforge_core::timing::timing_snapshot()
+            .expect("trace accounting is enabled")
+            .row_updates
+    };
+    for tabs in [3usize, 1] {
+        let mut controller = AppController::new();
+        for tab in 0..tabs {
+            let root = common::tree(&format!("tab_refresh_{tabs}_{tab}"));
+            for i in 0..2 {
+                std::fs::copy(
+                    common::fixture_frame("mantis-64", i),
+                    root.join(format!("{i:02}.tif")),
+                )
+                .expect("fixture frame must copy");
+            }
+            common::open_and_settle(&mut controller, &[root]);
+        }
+        let rig = rig_with(controller);
+        rig.pump();
+        let model = rig.app.get_project_tabs();
+        assert_eq!(model.row_count(), tabs, "{tabs} tabs");
+        let start = notified();
+        focusforge_gui::bridge::push_projects(&rig.app, &rig.controller);
+        assert_eq!(notified() - start, 0, "{tabs} tabs: no row notified");
+        assert!(
+            rig.app.get_project_tabs() == model,
+            "{tabs} tabs: the tab model is kept"
+        );
+    }
 }

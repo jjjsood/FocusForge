@@ -26,11 +26,11 @@ headings: TODAY, YESTERDAY, then the date.
 
 *Two checkpoints: a fused result (bottom) and a retouched version of it (top, selected). The pointer is over the top row, so its trash icon shows.*
 
-The row you are looking at has a raised background and an accent bar at its
-left edge. Before the first fuse, the list reads "None yet — fuse a stack".
+The selected row has a raised background and an accent bar at its left
+edge. Before the first fuse, the list reads "None yet — fuse a stack".
 
-The **Export image** button in the list's heading writes the checkpoint you
-are looking at as an image file; see [Exporting an image](export.md).
+The **Export image** button in the list's heading writes the selected
+checkpoint as an image file; see [Exporting an image](export.md).
 
 ## Go back to a checkpoint
 
@@ -73,10 +73,15 @@ are not in a checkpoint yet, and greyed out otherwise. See
 
 *Deleting one of two checkpoints. Cancel, the close button at the top right and Escape all delete nothing.*
 
+- If strokes in another checkpoint were painted from this one, the dialog
+  instead says "This checkpoint is the source of" followed by the number of
+  strokes and where they are, then "It is hidden and kept in the project, so
+  those strokes keep their pixels." The checkpoint leaves the list but stays
+  in the project file.
 - The last remaining checkpoint cannot be deleted: with only one row in the
   list, the trash icon does not appear.
-- If you delete the checkpoint you are looking at, the window shows the
-  newest remaining one, unless you have unsaved strokes on screen.
+- If you delete the selected checkpoint, the newest remaining one is
+  selected, unless you have unsaved strokes on screen.
 - Like a new checkpoint, a deletion is written into the project file when you
   save the project. Until then the project file on disk still holds the
   checkpoint.
@@ -168,7 +173,7 @@ until you save the project.
 When a project cannot be opened, or its frames were moved or changed since it
 was saved, the window explains what is wrong and offers **Locate frames…** to
 point it at the frames' new folder. What each message means and what to do is
-in [Damaged or moved projects](first-stack.md#damaged-or-moved-projects) in *Your first stack*; the command-line side (accepting
+in [Damaged or moved projects](open-and-fuse.md#damaged-or-moved-projects) in *Opening and fusing in detail*; the command-line side (accepting
 changed frames, exit codes) is in [Troubleshooting](../troubleshooting.md#source-frames-changed-since-this-project-was-written).
 
 ## From the command line

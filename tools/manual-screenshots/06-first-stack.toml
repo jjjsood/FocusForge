@@ -1,4 +1,4 @@
-# Installing FocusForge and Your first stack (docs/getting-started.md, docs/guide/first-stack.md).
+# Installing FocusForge and Your first stack (docs/getting-started.md, docs/guide/first-stack.md, docs/guide/open-and-fuse.md).
 # The plain main window right after opening mantis-512 is "main-window" in 00-intro.toml.
 # Every refusal is reached through the fixture that really raises it; each shot waits for the
 # dialog's own text, so a fixture that stops raising its dialog fails the run by name.

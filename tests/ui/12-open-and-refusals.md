@@ -1,23 +1,23 @@
 # Open a camera RAW folder, a single TIFF file and an 8-bit compressed stack, then reach the empty start
-Start: --open fixtures/blackmagic-micro-dng --open fixtures/mantis8-64-lzw-p2-tile-ii --open fixtures/mantis-64/frames/00.tif --open fixtures/retouch --slow-open 20
+Start: --open fixtures/panasonic-lx7-rw2 --open fixtures/mantis8-64-lzw-p2-tile-ii --open fixtures/mantis-64/frames/00.tif --open fixtures/retouch --slow-open 20
 ## While the folders load
 1. Click **Zoom in** (`FFZoomCluster::zoom-in`) within a few seconds of launch, while the first folder is still loading.
-   Expect: the canvas shows the text "Loading…" with a spinner and the zoom readout (`FFZoomCluster::zoom-readout`) reads "—".
+   Expect: the canvas shows the text "Loading…" with a spinner and the zoom readout, the text between **Zoom out** and **Zoom in** (`FFZoomCluster::zoom-readout`), reads "—" (a "65%" elsewhere is the overlay opacity, not the readout).
 ## Three inputs, three projects
 2. Click **Fit** (`FFZoomCluster::zoom-fit`) and wait for the fourth input, a folder that holds no frames, to be read.
-   Expect: (within 180 s) the tab strip shows three tabs, the canvas no longer shows "Loading…" and a dialog titled "No frames here" with the text "FocusForge reads TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) and camera RAW files. This folder holds none." and the button "Pick another folder…" is on screen.
+   Expect: (within 180 s; take a fresh screenshot every 10 s for the full 180 s before calling a mismatch: the fourth input is read about 60–90 s after launch, and two tabs with "Loading…" before then is the expected in-between state) the tab strip shows three tabs, the canvas no longer shows "Loading…" and a dialog titled "No frames here" with the text "FocusForge reads TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) and camera RAW files. This folder holds none." and the button "Pick another folder…" is on screen.
 ## The refusal is dismissed with a key
 3. Press Escape.
-   Expect: the dialog "No frames here" is gone, no file chooser is on screen and the tab strip still shows three tabs.
+   Expect: (within 3 s; the dialog fades out, so a half-transparent dialog is still fading: shoot again) the dialog "No frames here" is gone, no file chooser is on screen and the tab strip still shows three tabs.
 4. Click **Projects** (`FFTabStrip::projects-button`).
-   Expect: the overlay (`AppWindow::projects-overlay`) shows four cards and the count "4 · 1 did not open"; the first card is named "frame" with the second line "1 frame · no checkpoint yet", the second card is named "mantis8-64-lzw-p2-tile-ii" with "3 frames · no checkpoint yet", the third is named "00" with "1 frame · no checkpoint yet", the fourth is headed "Not a project" and named "retouch" with the line "not read · not changed"; the "CURRENT" chip is on the third card and not on the first.
+   Expect: (within 3 s; the overlay fades in, so a ghosted overlay is still fading: shoot again) the overlay (`AppWindow::projects-overlay`) shows four cards and the count "4 · 1 did not open"; the first card is named "frame" with the second line "1 frame · no checkpoint yet", the second card is named "mantis8-64-lzw-p2-tile-ii" with "3 frames · no checkpoint yet", the third is named "00" with "1 frame · no checkpoint yet", the fourth is headed "Not a project" and named "retouch" with the line "not read · not changed"; the "CURRENT" chip is on the third card and not on the first.
 ## A camera RAW folder opens as a one-frame project
 5. Click the first card, "frame" (`FFProjectCard::card-area` 0).
-   Expect: the overlay is gone, the tab strip shows three tabs and no dialog "No frames here" is on screen; the left pane label (`FFCanvas::pane-left`) reads "frame.dng".
+   Expect: (within 3 s; the overlay fades out, so a ghosted overlay is still fading: shoot again) the overlay is gone, the tab strip shows three tabs and no dialog "No frames here" is on screen; the left pane label (`FFCanvas::pane-left`) reads "frame.rw2" and shows the picture.
 6. Click **Images** (`FFDockTabs::images-tab`).
-   Expect: the dock header reads "1 frame · 0 excluded" and the list shows 1 row, "frame.dng".
+   Expect: the dock header reads "1 frame · 0 excluded" and the list shows 1 row, "frame.rw2", with a small picture and not "Preview unavailable".
 7. Click the first frame row (`FFImageRow::area` 0).
-   Expect: the left pane label still reads "frame.dng" and the list still shows 1 row.
+   Expect: the left pane label still reads "frame.rw2" and the list still shows 1 row.
 8. Click **Fuse stack** (`FFToolbar::fuse-button`) while only this one frame is open.
    Expect: Must not: a fuse starts or a dialog opens; the bottom bar status still reads "No job running" and **Fuse stack** is greyed out (read with `buttons AppWindow::toolbar`: its line starts with `x`).
 ## A single TIFF file opens as a one-frame project

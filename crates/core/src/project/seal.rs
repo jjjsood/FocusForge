@@ -19,20 +19,20 @@
 //! beside them.
 
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::blob::{self, Plane, StagedBlob, ZSTD_LEVEL};
-use super::checkpoint::{Checkpoint, FuseRecord, Op};
+use super::blob::{self, Plane, PlaneBlob, StagedBlob};
+use super::checkpoint::{Checkpoint, FuseRecord, Op, StrokeSource};
 use super::container::{ContainerWriter, PartialFile};
 use super::error::ProjectError;
 use super::manifest::{
     AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
     SourceResolution,
 };
-use super::{HASH_ALGORITHM, Project, blob_entry, checkpoint_entry};
+use super::{HASH_ALGORITHM, Project, checkpoint_entry};
 use crate::align::Registration;
+use crate::io::{RAW_EXTENSIONS, RawPrecision, has_extension};
 use crate::params::ParamValues;
 use crate::tile::SampleFormat;
 
@@ -81,7 +81,25 @@ pub fn seal(request: SealRequest<'_>) -> Result<SealedProject, ProjectError> {
 /// same inputs, which makes this the entry point a reproducibility check
 /// uses.
 pub fn seal_at(request: SealRequest<'_>, created_at: i64) -> Result<SealedProject, ProjectError> {
-    seal_with(request, created_at, None)
+    seal_at_precision(request, created_at, RawPrecision::default())
+}
+
+/// [`seal_at`] for sources developed at `precision`: a project made from RAW
+/// frames records it. Half precision also raises the project's format
+/// version to 3, so a build that reads RAW sources at full precision refuses
+/// the project.
+pub fn seal_at_precision(
+    request: SealRequest<'_>,
+    created_at: i64,
+    precision: RawPrecision,
+) -> Result<SealedProject, ProjectError> {
+    seal_with(request, created_at, None, precision)
+}
+
+/// Whether `path` is a RAW frame, the only sources a develop precision
+/// applies to.
+pub(super) fn is_raw_path(path: &Path) -> bool {
+    has_extension(path, RAW_EXTENSIONS)
 }
 
 /// [`seal_at`] with the composite's blob already staged: it is written as
@@ -90,43 +108,7 @@ pub(super) fn seal_with(
     request: SealRequest<'_>,
     created_at: i64,
     composite: Option<&StagedBlob>,
-) -> Result<SealedProject, ProjectError> {
-    let staging = request
-        .staged_composite
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
-    let mut staged: Vec<StagedBlob> = Vec::new();
-    let result = seal_staged(&request, created_at, composite, &staging, &mut staged);
-    for blob in &staged {
-        blob.remove();
-    }
-    result
-}
-
-/// The composite's blob: `ready` as it is, else `file` compressed into
-/// `staging` and recorded in `staged` for cleanup.
-pub(super) fn composite_blob(
-    ready: Option<&StagedBlob>,
-    file: &Path,
-    staging: &Path,
-    staged: &mut Vec<StagedBlob>,
-) -> Result<StagedBlob, ProjectError> {
-    if let Some(blob) = ready {
-        return Ok(blob.clone());
-    }
-    let blob = blob::stage_plane(file, Plane::Composite, ZSTD_LEVEL, staging)?;
-    staged.push(blob.clone());
-    Ok(blob)
-}
-
-fn seal_staged(
-    request: &SealRequest<'_>,
-    created_at: i64,
-    composite: Option<&StagedBlob>,
-    staging: &Path,
-    staged: &mut Vec<StagedBlob>,
+    precision: RawPrecision,
 ) -> Result<SealedProject, ProjectError> {
     let project_dir = request
         .project_path
@@ -139,9 +121,15 @@ fn seal_staged(
     }
     let stack_fingerprint = blob::stack_fingerprint(&sources);
 
-    let composite = composite_blob(composite, request.staged_composite, staging, staged)?;
-    let zmap = blob::stage_plane(request.staged_zmap, Plane::ZMap, ZSTD_LEVEL, staging)?;
-    staged.push(zmap.clone());
+    let mut writer = ContainerWriter::create(request.project_path)?;
+    let composite = match composite {
+        Some(ready) => {
+            blob::put_staged(&mut writer, ready)?;
+            ready.blob.clone()
+        }
+        None => blob::put_plane(&mut writer, request.staged_composite, Plane::Composite)?,
+    };
+    let zmap = blob::put_plane(&mut writer, request.staged_zmap, Plane::ZMap)?;
     let frame_count = blob::zmap_frame_count(request.staged_zmap)?;
 
     let composite_record = record(&composite);
@@ -149,6 +137,10 @@ fn seal_staged(
     let checkpoint_id = Checkpoint::derive_id(&stack_fingerprint, &zmap.hash, created_at);
     let blobs = blob_records(&composite_record, &zmap_record);
 
+    let raw = request
+        .sources
+        .first()
+        .is_some_and(|path| is_raw_path(path));
     let manifest = Manifest {
         producer: format!("FocusForge {}", env!("CARGO_PKG_VERSION")),
         created_at,
@@ -180,6 +172,8 @@ fn seal_staged(
         blobs,
         metrics: request.metrics,
         checkpoint: checkpoint_id.clone(),
+        format_version: (raw && precision == RawPrecision::F16).then_some(3),
+        raw_precision: raw.then_some(precision),
     };
 
     let checkpoint = Checkpoint {
@@ -200,14 +194,9 @@ fn seal_staged(
             metrics: manifest.metrics,
         }),
         hidden: false,
+        colour_index: Some(0),
     };
 
-    let mut writer = ContainerWriter::create(request.project_path)?;
-    for staged in [&composite, &zmap] {
-        let mut source =
-            File::open(&staged.path).map_err(|err| ProjectError::io(&staged.path, err))?;
-        writer.put(&blob_entry(&staged.hash), &mut source)?;
-    }
     let to_json = |err| ProjectError::container(request.project_path, err);
     writer.put_bytes(
         &checkpoint_entry(&checkpoint_id),
@@ -248,6 +237,9 @@ pub struct HeldCheckpoint {
     pub metrics: Metrics,
     /// Unix seconds, UTC, stamped when the run finished.
     pub created_at: i64,
+    /// The width the RAW sources were developed at.
+    #[serde(default)]
+    pub raw_precision: RawPrecision,
     /// The composite already compressed and hashed, beside the held planes.
     /// A save writes it as it is instead of reading the composite again. Not
     /// persisted: the file it names belongs to the process that made it.
@@ -293,9 +285,61 @@ impl InMemoryCheckpoint {
     }
 }
 
+/// The name a stroke paints from entry `index` of an in-memory list by:
+/// `StrokeSource::Checkpoint(held_key(index))`. No stored checkpoint id can
+/// take this form, and [`seal_in_memory`] rewrites it to the id the entry is
+/// written under, so it never reaches a file.
+pub fn held_key(index: usize) -> String {
+    format!("held:{index}")
+}
+
+/// The name a stroke keeps once the entry it painted from is gone without
+/// being written. It is neither a [`held_key`] nor a stored checkpoint id, so
+/// a render or a save refuses the stroke as naming no checkpoint.
+pub const GONE_KEY: &str = "unsaved:gone";
+
+/// [`held_key`]'s index back; `None` for a saved checkpoint's id.
+pub fn held_index(key: &str) -> Option<usize> {
+    key.strip_prefix("held:")?.parse().ok()
+}
+
+/// The ops of in-memory entry `index` and of the op-bearing entries it
+/// descends from, oldest first, up to the first fused entry or saved
+/// checkpoint. `None` when `index` is not an op-bearing entry.
+pub fn stroke_chain(held: &[InMemoryCheckpoint], index: usize) -> Option<Vec<Op>> {
+    let mut levels = Vec::new();
+    let mut entry = held.get(index)?;
+    while let InMemoryKind::Ops { ops, .. } = &entry.kind {
+        levels.push(ops);
+        match &entry.parent {
+            Some(ParentRef::Entry(parent)) => entry = held.get(*parent)?,
+            _ => break,
+        }
+    }
+    if levels.is_empty() {
+        return None;
+    }
+    Some(levels.into_iter().rev().flatten().cloned().collect())
+}
+
+/// The colour number entry `entry` of a list written onto a target whose next
+/// free number is `next` keeps: `next + entry`, whether or not the entries
+/// before it are written.
+pub fn entry_colour_index(next: u32, entry: usize) -> u32 {
+    next + u32::try_from(entry).expect("an entry list is far shorter than u32::MAX")
+}
+
+/// Whether a stroke of `entry` paints from the entry named `key`.
+fn paints_from(entry: &InMemoryCheckpoint, key: &str) -> bool {
+    match &entry.kind {
+        InMemoryKind::Ops { ops, .. } => ops.iter().any(|op| op.checkpoint_source() == Some(key)),
+        InMemoryKind::Fused(_) => false,
+    }
+}
+
 /// Which of `entries` [`seal_in_memory`] writes: every one except an entry
-/// `deletes` names that is not `keep` and that no written entry is recorded
-/// under.
+/// `deletes` names that is not `keep`, that no written entry is recorded under
+/// and that no written entry's stroke paints from.
 pub fn kept_entries(
     entries: &[InMemoryCheckpoint],
     deletes: &[ParentRef],
@@ -304,23 +348,29 @@ pub fn kept_entries(
     let mut written = vec![true; entries.len()];
     for i in (0..entries.len()).rev() {
         let this = ParentRef::Entry(i);
+        let key = held_key(i);
         written[i] = !deletes.contains(&this)
             || keep == Some(&this)
             || entries[i + 1..]
                 .iter()
                 .zip(&written[i + 1..])
-                .any(|(entry, written)| *written && entry.parent.as_ref() == Some(&this));
+                .any(|(entry, written)| {
+                    *written && (entry.parent.as_ref() == Some(&this) || paints_from(entry, &key))
+                });
     }
     written
 }
 
-/// Writes the [`kept_entries`], each under its own parent, hides `deletes`
+/// Writes the [`kept_entries`], each under its own parent and with the colour
+/// number [`entry_colour_index`] gives it, a stroke's `held_key` source
+/// rewritten to the id of the entry it names; hides `deletes`
 /// (see [`super::delete_checkpoint`]) and stops listing hidden checkpoints
-/// nothing visible is built on, sparing `keep` and its ancestors. Everything
-/// is appended to `target` (the project there when `onto_existing`) and
-/// committed at once. Returns the id written per written entry. On error
-/// `target` is left as it was; bad references and unknown deletes are refused
-/// before any write.
+/// nothing visible is built on and no kept checkpoint's stroke paints from,
+/// sparing `keep` and its ancestors. Everything is appended to `target` (the
+/// project there when `onto_existing`) and committed at once. Returns the id
+/// written per written entry. On error `target` is left as it was; bad
+/// references, strokes painting from an entry that is not before theirs and
+/// unknown deletes are refused before any write.
 pub fn seal_in_memory(
     target: &Path,
     entries: &[InMemoryCheckpoint],
@@ -328,14 +378,28 @@ pub fn seal_in_memory(
     keep: Option<&ParentRef>,
     onto_existing: bool,
 ) -> Result<Vec<String>, ProjectError> {
+    seal_in_memory_opened(target, entries, deletes, keep, onto_existing).map(|(_, ids)| ids)
+}
+
+/// [`seal_in_memory`], returning the written project as well, opened once
+/// and with its head's Z-Map not yet hashed.
+pub fn seal_in_memory_opened(
+    target: &Path,
+    entries: &[InMemoryCheckpoint],
+    deletes: &[ParentRef],
+    keep: Option<&ParentRef>,
+    onto_existing: bool,
+) -> Result<(Project, Vec<String>), ProjectError> {
     let kept = kept_entries(entries, deletes, keep);
     let mut ids: Vec<Option<String>> = vec![None; entries.len()];
-    if onto_existing {
-        let mut project = Project::open(target)?;
+    let project = if onto_existing {
+        let mut project = Project::open_unhashed(target)?;
         plan_in_memory(target, entries, deletes, keep, Some(&project))?;
-        write_entries(&mut project, entries, &kept, &mut ids)?;
+        let base = project.history().next_colour_index();
+        write_entries(&mut project, entries, &kept, base, &mut ids)?;
         apply_deletes(&mut project, deletes, keep, &ids)?;
         project.commit()?;
+        project
     } else {
         plan_in_memory(target, entries, deletes, keep, None)?;
         let guard = PartialFile::new(target);
@@ -343,17 +407,27 @@ pub fn seal_in_memory(
             unreachable!("plan_in_memory refuses a first entry that is not a fuse");
         };
         ids[0] = Some(seal_root(guard.path(), root)?);
-        if kept[1..].iter().any(|&written| written) || !deletes.is_empty() {
-            let mut project = Project::open(guard.path())?;
-            write_entries(&mut project, entries, &kept, &mut ids)?;
+        let written = if kept[1..].iter().any(|&written| written) || !deletes.is_empty() {
+            let mut project = Project::open_unhashed(guard.path())?;
+            write_entries(&mut project, entries, &kept, 0, &mut ids)?;
             apply_deletes(&mut project, deletes, keep, &ids)?;
             project.commit()?;
-        }
+            Some(project)
+        } else {
+            None
+        };
         guard
             .commit()
             .map_err(|source| ProjectError::io(target, source))?;
-    }
-    Ok(ids.into_iter().flatten().collect())
+        match written {
+            Some(mut project) => {
+                project.path = target.to_path_buf();
+                project
+            }
+            None => Project::open_unhashed(target)?,
+        }
+    };
+    Ok((project, ids.into_iter().flatten().collect()))
 }
 
 fn plan_in_memory(
@@ -370,6 +444,17 @@ fn plan_in_memory(
     }
 
     for (i, entry) in entries.iter().enumerate() {
+        if let InMemoryKind::Ops { ops, .. } = &entry.kind {
+            for source in ops.iter().filter_map(Op::checkpoint_source) {
+                if let Some(j) = held_index(source)
+                    && j >= i
+                {
+                    return Err(refuse(format!(
+                        "checkpoint {i} paints from checkpoint {j}, which is not before it"
+                    )));
+                }
+            }
+        }
         let root = !onto_existing && i == 0;
         if root && (entry.parent.is_some() || !matches!(entry.kind, InMemoryKind::Fused(_))) {
             return Err(refuse(
@@ -423,11 +508,13 @@ fn plan_in_memory(
 }
 
 /// Appends every `kept` entry not yet in `ids` to `project`, each under its
-/// own parent, recording the id written.
+/// own parent and numbered from `base` by [`entry_colour_index`], recording
+/// the id written.
 fn write_entries(
     project: &mut Project,
     entries: &[InMemoryCheckpoint],
     kept: &[bool],
+    base: u32,
     ids: &mut [Option<String>],
 ) -> Result<(), ProjectError> {
     for (i, entry) in entries.iter().enumerate() {
@@ -446,10 +533,26 @@ fn write_entries(
         let parent = parent
             .as_deref()
             .expect("an entry after the root has a parent");
+        let colour = Some(entry_colour_index(base, i));
         let id = match &entry.kind {
-            InMemoryKind::Fused(held) => append_held(project, held, parent)?,
+            InMemoryKind::Fused(held) => append_held(project, held, parent, colour)?,
             InMemoryKind::Ops { ops, created_at } => {
-                super::append::append_ops_on(project, parent, ops.clone(), None, *created_at)?
+                let ops = ops
+                    .iter()
+                    .cloned()
+                    .map(|mut op| {
+                        let Op::BrushStroke { source, .. } = &mut op;
+                        if let StrokeSource::Checkpoint(key) = source
+                            && let Some(j) = held_index(key)
+                        {
+                            *key = ids[j]
+                                .clone()
+                                .expect("an entry a kept stroke paints from is written before it");
+                        }
+                        op
+                    })
+                    .collect();
+                super::append::append_ops_on(project, parent, ops, None, *created_at, colour)?
                     .checkpoint
             }
         };
@@ -459,7 +562,8 @@ fn write_entries(
 }
 
 /// Hides `deletes` on `project`, then stops listing hidden checkpoints
-/// nothing visible is built on, sparing `keep` and its ancestors.
+/// nothing visible is built on and no kept checkpoint's stroke paints from,
+/// sparing `keep` and its ancestors.
 fn apply_deletes(
     project: &mut Project,
     deletes: &[ParentRef],
@@ -501,6 +605,7 @@ fn seal_root(path: &Path, held: &HeldCheckpoint) -> Result<String, ProjectError>
         },
         held.created_at,
         held.compressed_composite.as_deref(),
+        held.raw_precision,
     )?
     .checkpoint)
 }
@@ -510,6 +615,7 @@ fn append_held(
     project: &mut Project,
     held: &HeldCheckpoint,
     parent: &str,
+    colour_index: Option<u32>,
 ) -> Result<String, ProjectError> {
     let path = project.path().to_path_buf();
     let written = super::append::append_onto(
@@ -530,6 +636,8 @@ fn append_held(
         Some(parent),
         held.created_at,
         held.compressed_composite.as_deref(),
+        colour_index,
+        held.raw_precision,
     )?;
     Ok(written.checkpoint)
 }
@@ -545,7 +653,7 @@ fn blob_records(composite: &BlobRecord, zmap: &BlobRecord) -> Vec<BlobRecord> {
     }
 }
 
-pub(super) fn record(blob: &StagedBlob) -> BlobRecord {
+pub(super) fn record(blob: &PlaneBlob) -> BlobRecord {
     BlobRecord {
         hash: blob.hash.clone(),
         kind: match blob.format {
@@ -562,7 +670,7 @@ pub(super) fn record(blob: &StagedBlob) -> BlobRecord {
 ///
 /// **Relative means descendant**: a frame under the project file's own
 /// directory is recorded relative to it; anything else is recorded as an
-/// absolute path with `AsGiven`, and reported on open. An `-o <dir>` run
+/// absolute path with `AsGiven`. An `-o <dir>` run
 /// therefore routinely produces `AsGiven` projects -- that is the intended
 /// behaviour, not a defect.
 pub(super) fn source_ref(path: &Path, project_dir: &Path) -> Result<SourceRef, ProjectError> {

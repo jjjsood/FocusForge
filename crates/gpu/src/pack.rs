@@ -5,10 +5,11 @@
 //! appears here, so this arithmetic is testable without the `gpu` feature
 //! and without a GPU.
 //!
-//! Explicit `to_le_bytes` / `from_le_bytes`, never a `bytemuck`-style
-//! transmute: the workspace denies `unsafe_code`, and
-//! `Tile::samples` is native-endian -- an explicit byte order is the only
-//! spelling that stays honest about that.
+//! Explicit `to_le_bytes` / `from_le_bytes`: `Tile::samples` is
+//! native-endian, so a pack states its byte order. On a little-endian host the
+//! packed bytes of an even sample count are the sample slice itself, which
+//! `transfer::write_samples` uploads through a safe `bytemuck` byte view
+//! instead of calling [`pack_samples`]; a big-endian host packs.
 //!
 //! `transfer.rs` documents the exact `map_async` / `get_mapped_range`
 //! alignment rule this module's output satisfies by construction: packing to

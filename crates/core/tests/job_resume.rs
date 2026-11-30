@@ -107,6 +107,8 @@ fn job_record(
         align: None,
         crop: None,
         equalization: None,
+        defects: None,
+        raw_precision: Default::default(),
         composite_output: composite_path.to_path_buf(),
         zmap_output: zmap_path.map(|p| p.to_path_buf()),
     }
@@ -518,6 +520,125 @@ fn kill_and_resume_matches_uninterrupted_output() {
         std::fs::read(&ref_path).unwrap(),
         std::fs::read(&composite_path).unwrap(),
         "a killed-then-resumed run must match an uninterrupted one byte-for-byte, header included"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn finished_unsealed_run_resumes_to_the_same_bytes() {
+    let stack = open_stack();
+    let (width, height) = stack.dimensions();
+    let stack_ctx = StackContext::new(stack.len(), width, height, 3);
+    let values = resolved_laplacian_values(stack_ctx);
+    let algo = registry::find_stack("laplacian").unwrap();
+
+    // Reference: an uninterrupted run with a Z-Map.
+    let ref_opts = options("finished-unsealed-reference", 1 << 30);
+    let ref_scheduler = build_scheduler(&stack, &ref_opts);
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let ref_path = target.join("finished_unsealed_reference.tif");
+    let ref_zmap = target.join("finished_unsealed_reference_zmap.tif");
+    let ref_consumer = FusionConsumer::create(
+        algo,
+        values.clone(),
+        &ref_path,
+        Some(&ref_zmap),
+        geometry(stack_ctx),
+    )
+    .unwrap();
+    ref_scheduler
+        .run(&NoopPreprocess, &ref_consumer)
+        .expect("reference run must succeed");
+    ref_consumer.finish().unwrap();
+
+    // First "process": run the whole plan and finish the consumer, then
+    // drop everything without sealing, `discard()` or any later step.
+    let scratch = scratch_base("finished-unsealed-job");
+    let composite_path = scratch.join("out.tif");
+    let zmap_path = scratch.join("zmap.tif");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let job_opts = {
+        let mut o = TileSchedulerOptions::explicit_budget(scratch.clone(), 1_u64);
+        o.tile_size = 200;
+        o.levels = 3;
+        o
+    };
+    {
+        let scheduler = build_scheduler(&stack, &job_opts);
+        let record = job_record(&stack, &values, &composite_path, Some(&zmap_path));
+        let store = ResumeStore::open(&scratch).unwrap();
+        let ledger = store.begin(&record).unwrap();
+        let consumer = FusionConsumer::create(
+            algo,
+            values.clone(),
+            &composite_path,
+            Some(&zmap_path),
+            geometry(stack_ctx),
+        )
+        .unwrap();
+        let recording = focusforge_core::job::RecordingConsumer {
+            inner: &consumer,
+            ledger: &ledger,
+        };
+        let outcome = Job::new(&scheduler)
+            .run(&NoopPreprocess, &recording)
+            .expect("the whole plan must run");
+        assert_eq!(outcome, JobOutcome::Completed);
+        consumer.finish().unwrap();
+    }
+
+    // Second "process": resume finds every unit done.
+    let stack2 = open_stack();
+    let scheduler2 = build_scheduler(&stack2, &job_opts);
+    let record2 = job_record(&stack2, &values, &composite_path, Some(&zmap_path));
+    let store2 = ResumeStore::open(&scratch).unwrap();
+    let ledger2 = match store2.find(&record2).unwrap() {
+        Resumable::Ledger(ledger) => ledger,
+        other => panic!("expected Resumable::Ledger, got {other:?}"),
+    };
+    let completed = ledger2.completed().to_vec();
+    assert_eq!(completed.len(), scheduler2.plan().len());
+
+    let (resumed_consumer, surviving) = FusionConsumer::resume(
+        scheduler2.plan(),
+        &completed,
+        algo,
+        values.clone(),
+        &composite_path,
+        Some(&zmap_path),
+        geometry(stack_ctx),
+    )
+    .unwrap();
+    assert_eq!(
+        surviving.len(),
+        scheduler2.plan().len(),
+        "a finished file holds every recorded unit"
+    );
+    let counting = CountingWrap {
+        inner: &resumed_consumer,
+        calls: AtomicUsize::new(0),
+    };
+    let outcome2 = Job::resuming(&scheduler2, &surviving)
+        .run(&NoopPreprocess, &counting)
+        .expect("resumed run must succeed");
+    assert_eq!(outcome2, JobOutcome::Completed);
+    assert_eq!(
+        counting.calls.load(Ordering::SeqCst),
+        0,
+        "nothing to recompute"
+    );
+    resumed_consumer.finish().unwrap();
+    ledger2.discard().unwrap();
+
+    assert_eq!(
+        std::fs::read(&ref_path).unwrap(),
+        std::fs::read(&composite_path).unwrap(),
+        "composite bytes differ from an uninterrupted run"
+    );
+    assert_eq!(
+        std::fs::read(&ref_zmap).unwrap(),
+        std::fs::read(&zmap_path).unwrap(),
+        "Z-Map bytes differ from an uninterrupted run"
     );
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -1428,6 +1549,8 @@ fn resume_on_the_reference_stack() {
             align: None,
             crop: None,
             equalization: None,
+            defects: None,
+            raw_precision: Default::default(),
             composite_output: composite_path.clone(),
             zmap_output: None,
         };
@@ -1488,6 +1611,8 @@ fn resume_on_the_reference_stack() {
         align: None,
         crop: None,
         equalization: None,
+        defects: None,
+        raw_precision: Default::default(),
         composite_output: composite_path.clone(),
         zmap_output: None,
     };

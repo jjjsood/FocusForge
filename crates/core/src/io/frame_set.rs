@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     DecodedTiffStack, FrameError, FrameReader, JPEG_EXTENSIONS, JpegStack, RAW_EXTENSIONS,
-    RawStack, TiffError, TiffHeader, TiffStack, has_extension,
+    RawPrecision, RawStack, TiffError, TiffHeader, TiffStack, has_extension,
 };
 use crate::tile::HostBudget;
 
@@ -63,22 +63,30 @@ fn format_name(path: &Path) -> &'static str {
     }
 }
 
-/// The bit depth of the samples a `kind` reader's source holds: the first
-/// TIFF channel's depth for the TIFF readers, 8 for JPEG, and 32 for RAW
-/// (developed to `f32`). Reads only `first_frame`'s header.
-pub fn source_bits_per_sample(kind: ReaderKind, first_frame: &Path) -> Result<u16, TiffError> {
-    match kind {
-        ReaderKind::Mmap | ReaderKind::Decoded => {
-            let header = TiffHeader::open(first_frame)?;
-            Ok(header.bits_per_sample.first().copied().unwrap_or(16))
-        }
-        ReaderKind::Jpeg => Ok(8),
-        ReaderKind::Raw => Ok(32),
-    }
+/// Open `paths` with the reader their headers permit. A RAW set opened this
+/// way has no precision: it stores at half precision and serves a cached
+/// develop unrounded.
+pub fn open_frame_set(paths: &[PathBuf], budget: HostBudget) -> Result<FrameSet, FrameError> {
+    open_frame_set_with(paths, budget, None)
 }
 
-/// Open `paths` with the reader their headers permit.
-pub fn open_frame_set(paths: &[PathBuf], budget: HostBudget) -> Result<FrameSet, FrameError> {
+/// [`open_frame_set`] for a RAW set developed at `precision`: its develop
+/// store is written at that width and its reads equal a store's at it. A TIFF
+/// or JPEG set ignores the precision.
+pub fn open_frame_set_at(
+    paths: &[PathBuf],
+    budget: HostBudget,
+    precision: RawPrecision,
+) -> Result<FrameSet, FrameError> {
+    open_frame_set_with(paths, budget, Some(precision))
+}
+
+fn open_frame_set_with(
+    paths: &[PathBuf],
+    budget: HostBudget,
+    precision: Option<RawPrecision>,
+) -> Result<FrameSet, FrameError> {
+    let _open = crate::timing::measurement_scope("frame_set_open");
     let Some(first_path) = paths.first() else {
         return Err(TiffError::NoFrames {
             path: PathBuf::new(),
@@ -100,7 +108,7 @@ pub fn open_frame_set(paths: &[PathBuf], budget: HostBudget) -> Result<FrameSet,
     if first_format == "RAW" {
         let (reader, scheduler_budget) = RawStack::open_files_for_budget(paths, budget)?;
         return Ok(FrameSet {
-            reader: Box::new(reader),
+            reader: Box::new(reader.with_precision(precision)),
             kind: ReaderKind::Raw,
             scheduler_budget,
         });

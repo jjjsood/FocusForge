@@ -10,26 +10,43 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use focusforge_core::algorithm::{StackAlgorithm, TileCtx, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileReader};
 use focusforge_core::align::{Transform, WarpingReader};
+use focusforge_core::equalize::GainReader;
 use focusforge_core::fuse::laplacian::{Laplacian, score_plane, score_radius};
 use focusforge_core::fuse::pyramid;
 use focusforge_core::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
 use focusforge_core::gpu::TileBackend;
-use focusforge_core::io::TiffStack;
+use focusforge_core::io::{StripCompression, StripSpec, StripWriter, TiffStack};
 use focusforge_core::params::{ParamValue, ParamValues, StackContext};
-use focusforge_core::tile::{NoopPreprocess, Rect, Tile, TileScheduler, TileSchedulerOptions};
+use focusforge_core::project::Project;
+use focusforge_core::tile::{
+    NoopPreprocess, Rect, SampleFormat, Tile, TileScheduler, TileSchedulerOptions,
+};
+use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 use focusforge_core::zmap::ZMapReader;
+use focusforge_gpu::fuse::{FusionPipelines, TileBatch, fuse_tile_gpu, select};
 use focusforge_gpu::harness::gpu_backend;
-use focusforge_gpu::transfer::readback_count;
+use focusforge_gpu::pack::packed_len;
+use focusforge_gpu::stack_tile::warp_fuse_tile_gpu;
+use focusforge_gpu::transfer::{download_f32, readback_count, upload_f32};
+use focusforge_gpu::warp::{WarpPipelines, warp_tile_gpu};
 
-use crate::common::{NEAR_TIE_REL, non_identity_transforms, open_stack};
+use crate::common::{
+    InMemoryFrames, NEAR_TIE_REL, derived_tile_size, non_identity_transforms, open_stack,
+    worst_delta,
+};
+use crate::full_frame_render_identity::core_common;
 
 const LEVELS: u32 = 5;
 
 fn laplacian_cfg() -> ParamValues {
+    levels_cfg(LEVELS)
+}
+
+fn levels_cfg(levels: u32) -> ParamValues {
     let mut cfg = ParamValues::new();
-    cfg.insert("levels".to_string(), ParamValue::Int(LEVELS as i64));
+    cfg.insert("levels".to_string(), ParamValue::Int(levels as i64));
     cfg
 }
 
@@ -74,15 +91,13 @@ struct WinnerRunnerUp {
     runner_up: usize,
 }
 
-/// Builds a [`LevelPixel`] for level-0 destination `pixel` at pyramid level
-/// `level`, against level 0's own `width`. Pyramid levels here are always
-/// exact power-of-two halvings of `fixtures/mantis-512`'s 512x512 canvas, so
-/// the simple `>> level` used here lands on exactly the same plane
-/// dimensions `pyramid::build`'s own `div_ceil(2)` reduce chain produces.
+/// Builds a [`LevelPixel`] for level-0 destination `pixel` of a `width`-wide
+/// plane at pyramid level `level`. Level widths follow `pyramid::build`'s
+/// `div_ceil(2)` reduce chain, which equals one `div_ceil(2^level)`.
 fn level_pixel(pixel: usize, width: u32, level: u32) -> LevelPixel {
     let x0 = pixel as u32 % width;
     let y0 = pixel as u32 / width;
-    let width_k = width >> level;
+    let width_k = width.div_ceil(1 << level);
     let mapped_pixel = ((y0 >> level) * width_k + (x0 >> level)) as usize;
     LevelPixel {
         level,
@@ -91,28 +106,104 @@ fn level_pixel(pixel: usize, width: u32, level: u32) -> LevelPixel {
     }
 }
 
-/// Every frame's whole warped plane, read through the `WarpingReader` once
+/// Every frame's warped plane over `rect` (frame coordinates, origin on the
+/// `2^levels` grid) with its coverage, read through the `WarpingReader` once
 /// per comparison. The near-tie proof perturbs copies of these planes and
 /// never re-runs the bicubic resample for a probe.
 struct WarpedPlanes {
     geom: CanvasGeom,
+    rect: Rect,
+    levels: u32,
     frames: Vec<Vec<u16>>,
+    coverage: Vec<Option<Vec<bool>>>,
 }
 
 impl WarpedPlanes {
-    fn read(reader: &WarpingReader, frame_count: usize, geom: CanvasGeom) -> Self {
-        let rect = full_rect(geom.width, geom.height);
+    fn read(reader: &WarpingReader, frame_count: usize, rect: Rect, spp: u32, levels: u32) -> Self {
+        let mut coverage = Vec::with_capacity(frame_count);
         let frames = (0..frame_count)
             .map(|frame| {
-                let mut samples = vec![0u16; (geom.width * geom.height * geom.spp) as usize];
-                reader
-                    .read_tile_into(frame, rect, &mut samples)
-                    .expect("read warped frame for the near-tie proof");
+                let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
+                coverage.push(
+                    reader
+                        .read_tile_coverage_into(frame, rect, &mut samples)
+                        .expect("read warped frame for the near-tie proof"),
+                );
                 samples
             })
             .collect();
-        Self { geom, frames }
+        Self {
+            geom: CanvasGeom {
+                width: rect.width,
+                height: rect.height,
+                spp,
+            },
+            rect,
+            levels,
+            frames,
+            coverage,
+        }
     }
+
+    /// Plane pixel `pixel`'s dependency cone in plane coordinates: the
+    /// composite reach on every side, both ends on the `2^levels` grid,
+    /// clamped to the plane.
+    fn cone(&self, pixel: usize) -> Rect {
+        let CanvasGeom { width, height, .. } = self.geom;
+        let (x, cone_width) = grid_span(pixel as u32 % width, 1, width, self.levels);
+        let (y, cone_height) = grid_span(pixel as u32 / width, 1, height, self.levels);
+        Rect {
+            x,
+            y,
+            width: cone_width,
+            height: cone_height,
+        }
+    }
+
+    /// Frame `frame`'s samples over `cone` with every `(pixel, delta)` of
+    /// `deltas` applied to each channel, clamped to `0..=65535`. A pixel
+    /// outside the cone lies beyond its reach and is skipped.
+    fn cone_samples(&self, frame: usize, cone: Rect, deltas: &[(usize, i32)]) -> Vec<u16> {
+        let CanvasGeom { width, spp, .. } = self.geom;
+        let mut samples = crop_samples(&self.frames[frame], width, spp, cone);
+        let spp = spp as usize;
+        for &(pixel, delta) in deltas {
+            let Some(local) = cone_pixel(cone, width as usize, pixel) else {
+                continue;
+            };
+            for sample in &mut samples[local * spp..(local + 1) * spp] {
+                *sample = (i32::from(*sample) + delta).clamp(0, 65535) as u16;
+            }
+        }
+        samples
+    }
+
+    fn cone_coverage(&self, frame: usize, cone: Rect) -> Option<Vec<bool>> {
+        self.coverage[frame]
+            .as_ref()
+            .map(|covered| crop_samples(covered, self.geom.width, 1, cone))
+    }
+}
+
+/// `at..at + len` grown by the composite reach on each side, both ends on
+/// the `2^levels` grid, clamped to `end`: `(start, length)`.
+fn grid_span(at: u32, len: u32, end: u32, levels: u32) -> (u32, u32) {
+    let reach = Laplacian.tile_support(&levels_cfg(levels)).reach_px;
+    let grid = 1u32 << levels;
+    let start = at.saturating_sub(reach) / grid * grid;
+    (
+        start,
+        (at + len + reach).next_multiple_of(grid).min(end) - start,
+    )
+}
+
+/// Pixel `pixel` of a `width`-wide plane as an index into `cone`, `None`
+/// outside it.
+fn cone_pixel(cone: Rect, width: usize, pixel: usize) -> Option<usize> {
+    let (x, y) = ((pixel % width) as u32, (pixel / width) as u32);
+    let inside =
+        (cone.x..cone.x + cone.width).contains(&x) && (cone.y..cone.y + cone.height).contains(&y);
+    inside.then(|| ((y - cone.y) * cone.width + x - cone.x) as usize)
 }
 
 fn scratch_base(label: &str) -> PathBuf {
@@ -137,15 +228,24 @@ struct RunOutputs {
     zmap_path: PathBuf,
 }
 
-fn run_cpu(label: &str, transforms: Vec<Transform>) -> RunOutputs {
-    let stack = open_stack();
-    let (width, height) = stack.dimensions();
-    let spp = stack.header(0).samples_per_pixel;
-    let frame_count = stack.len();
-    let stack_ctx = StackContext::new(frame_count, width, height, spp);
+/// The CPU twin over `frames`, described by `stack_ctx`, planned at `tile_size`.
+fn run_cpu(
+    label: &str,
+    frames: &dyn TileReader,
+    stack_ctx: StackContext,
+    tile_size: u32,
+    transforms: Vec<Transform>,
+) -> RunOutputs {
+    let (width, height, spp) = (
+        stack_ctx.width,
+        stack_ctx.height,
+        stack_ctx.samples_per_pixel,
+    );
+    let frame_count = stack_ctx.frame_count;
 
-    let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
-    let options = laplacian_options(scratch_base(&format!("{label}_cpu")));
+    let reader = WarpingReader::new(frames, (width, height), spp, transforms);
+    let mut options = laplacian_options(scratch_base(&format!("{label}_cpu")));
+    options.tile_size = tile_size;
     let scheduler =
         TileScheduler::new(&reader, stack_ctx, spp, &options).expect("scheduler must build");
 
@@ -183,19 +283,27 @@ fn run_cpu(label: &str, transforms: Vec<Transform>) -> RunOutputs {
 /// `None`, printing the skip reason themselves via [`focusforge_gpu::device::shared_device_or_skip`].
 /// A run in which any tile fell back to the host path fails: the GPU is then
 /// not what was compared.
-fn run_gpu(label: &str, transforms: Vec<Transform>) -> Option<RunOutputs> {
+fn run_gpu(
+    label: &str,
+    frames: &dyn TileReader,
+    stack_ctx: StackContext,
+    tile_size: u32,
+    transforms: Vec<Transform>,
+) -> Option<RunOutputs> {
     focusforge_gpu::device::shared_device_or_skip()?;
     let backend = gpu_backend().expect("gpu backend");
 
-    let stack = open_stack();
-    let (width, height) = stack.dimensions();
-    let spp = stack.header(0).samples_per_pixel;
-    let frame_count = stack.len();
-    let stack_ctx = StackContext::new(frame_count, width, height, spp);
+    let (width, height, spp) = (
+        stack_ctx.width,
+        stack_ctx.height,
+        stack_ctx.samples_per_pixel,
+    );
+    let frame_count = stack_ctx.frame_count;
 
-    let options = laplacian_options(scratch_base(&format!("{label}_gpu")));
+    let mut options = laplacian_options(scratch_base(&format!("{label}_gpu")));
+    options.tile_size = tile_size;
     let scheduler =
-        TileScheduler::new(&stack, stack_ctx, spp, &options).expect("scheduler must build");
+        TileScheduler::new(frames, stack_ctx, spp, &options).expect("scheduler must build");
 
     let composite_path = tmp_path(&format!("parity_pipeline_{label}_gpu_composite.tif"));
     let zmap_path = tmp_path(&format!("parity_pipeline_{label}_gpu_zmap.tif"));
@@ -218,7 +326,7 @@ fn run_gpu(label: &str, transforms: Vec<Transform>) -> Option<RunOutputs> {
     .expect("create must succeed");
     let consumer = BackendFusionConsumer::new(
         backend,
-        &stack,
+        frames,
         (width, height),
         transforms,
         spp,
@@ -264,18 +372,19 @@ fn read_zmap(path: &Path) -> Vec<u16> {
     out
 }
 
-/// Every frame's level-`level` windowed score over the whole canvas (the
-/// 512x512x3x8 fixture fits in memory), from the frames' warped planes, so a
-/// pixel's near-tie margin is a lookup. Builds the full `LEVELS`-deep pyramid;
-/// runs once per level via [`level_scores_cached`].
+/// Every frame's level-`level` windowed score over the whole plane, from the
+/// frames' warped planes, so a pixel's near-tie margin is a lookup. Builds
+/// the planes' full `levels`-deep pyramid; runs once per level via
+/// [`level_scores_cached`].
 fn whole_canvas_level_scores(planes: &WarpedPlanes, level: u32) -> Vec<Vec<f32>> {
     let CanvasGeom { width, height, spp } = planes.geom;
-    let radius = score_radius(LEVELS, level);
+    let radius = score_radius(planes.levels, level);
     planes
         .frames
         .iter()
         .map(|samples| {
-            let pyr = pyramid::build(samples, width, height, spp, LEVELS).expect("build pyramid");
+            let pyr =
+                pyramid::build(samples, width, height, spp, planes.levels).expect("build pyramid");
             score_plane(&pyr.levels()[level as usize], radius)
         })
         .collect()
@@ -306,15 +415,7 @@ fn perturbed_frame_score_at(
     lp: LevelPixel,
     delta: i32,
 ) -> f32 {
-    let CanvasGeom { width, height, spp } = planes.geom;
-    score_from_samples(
-        &planes.frames[frame],
-        width,
-        height,
-        spp,
-        lp,
-        &[(lp.raw_pixel, delta)],
-    )
+    score_from_samples(planes, frame, lp, &[(lp.raw_pixel, delta)])
 }
 
 /// Which way a full-window worst-case search pushes a frame's score: helping
@@ -357,59 +458,58 @@ fn score_at_pixel_fast(level: &pyramid::Plane, radius: u32, pixel: usize) -> f32
     acc
 }
 
-/// `base` (one frame's already-warped plane, from [`WarpedPlanes`])
-/// with every `(tap, delta)` pair in `deltas` applied (every channel,
-/// clamped `0..=65535`) -- a cheap in-memory copy-and-perturb, never a
-/// re-read.
-fn samples_with_deltas(base: &[u16], spp: u32, deltas: &[(usize, i32)]) -> Vec<u16> {
-    let mut samples = base.to_vec();
-    for &(tap, delta) in deltas {
-        for c in 0..spp as usize {
-            let idx = tap * spp as usize + c;
-            let perturbed = i32::from(samples[idx]) + delta;
-            samples[idx] = perturbed.clamp(0, 65535) as u16;
-        }
-    }
-    samples
+/// `score` of frame `frame`'s level `lp.level` at `lp.raw_pixel`, after
+/// applying `deltas` to the frame's plane over the pixel's cone
+/// ([`WarpedPlanes::cone`]) and rebuilding a `lp.level + 1`-level pyramid of
+/// it (level `k`'s Laplacian needs only `G_k` and `G_{k+1}`).
+fn probe_score(
+    planes: &WarpedPlanes,
+    frame: usize,
+    lp: LevelPixel,
+    deltas: &[(usize, i32)],
+    score: impl Fn(&pyramid::Plane, u32, usize) -> f32,
+) -> f32 {
+    let cone = planes.cone(lp.raw_pixel);
+    let samples = planes.cone_samples(frame, cone, deltas);
+    let pyr = pyramid::build(
+        &samples,
+        cone.width,
+        cone.height,
+        planes.geom.spp,
+        lp.level + 1,
+    )
+    .expect("build pyramid for probe");
+    let local = cone_pixel(cone, planes.geom.width as usize, lp.raw_pixel)
+        .expect("a pixel lies in its own cone");
+    let mapped = level_pixel(local, cone.width, lp.level).mapped_pixel;
+    let radius = score_radius(planes.levels, lp.level);
+    score(&pyr.levels()[lp.level as usize], radius, mapped)
 }
 
-/// The real `score_plane` value at `lp.mapped_pixel` (level `lp.level`)
-/// after applying `deltas` to `base` and rebuilding a `lp.level + 1`-level
-/// pyramid (level `k`'s Laplacian needs only `G_k` and `G_{k+1}`).
-/// Every number the full-window search reports goes through this, never
-/// [`score_from_samples_fast`].
+/// The real `score_plane` value at `lp` after applying `deltas` to frame
+/// `frame` ([`probe_score`]). Every number the full-window search reports
+/// goes through this, never [`score_from_samples_fast`].
 fn score_from_samples(
-    base: &[u16],
-    width: u32,
-    height: u32,
-    spp: u32,
+    planes: &WarpedPlanes,
+    frame: usize,
     lp: LevelPixel,
     deltas: &[(usize, i32)],
 ) -> f32 {
-    let samples = samples_with_deltas(base, spp, deltas);
-    let pyr = pyramid::build(&samples, width, height, spp, lp.level + 1)
-        .expect("build pyramid for probe");
-    let radius = score_radius(LEVELS, lp.level);
-    score_plane(&pyr.levels()[lp.level as usize], radius)[lp.mapped_pixel]
+    probe_score(planes, frame, lp, deltas, |level, radius, pixel| {
+        score_plane(level, radius)[pixel]
+    })
 }
 
-/// [`score_at_pixel_fast`] after applying `deltas` to `base` and rebuilding
-/// a `lp.level + 1`-level pyramid -- the ranking phase's inner probe
-/// (hundreds of calls per frame), never used for a number this module
-/// actually reports.
+/// [`score_at_pixel_fast`] at `lp` after applying `deltas` to frame `frame`
+/// ([`probe_score`]) -- the ranking phase's inner probe (hundreds of calls
+/// per frame), never used for a number this module actually reports.
 fn score_from_samples_fast(
-    base: &[u16],
-    width: u32,
-    height: u32,
-    spp: u32,
+    planes: &WarpedPlanes,
+    frame: usize,
     lp: LevelPixel,
     deltas: &[(usize, i32)],
 ) -> f32 {
-    let samples = samples_with_deltas(base, spp, deltas);
-    let pyr = pyramid::build(&samples, width, height, spp, lp.level + 1)
-        .expect("build pyramid for probe");
-    let radius = score_radius(LEVELS, lp.level);
-    score_at_pixel_fast(&pyr.levels()[lp.level as usize], radius, lp.mapped_pixel)
+    probe_score(planes, frame, lp, deltas, score_at_pixel_fast)
 }
 
 /// Every raw position `score_plane`'s `(2*radius+1)`-square window at
@@ -422,8 +522,9 @@ fn score_from_samples_fast(
 /// ±1 LSB tolerance this search perturbs is a raw-sample property, so the
 /// search space of candidate taps never changes with the pyramid level
 /// being read back.
-fn window_taps(width: u32, height: u32, pixel: usize) -> Vec<usize> {
-    let radius = score_radius(LEVELS, 0) as i64;
+fn window_taps(planes: &WarpedPlanes, pixel: usize) -> Vec<usize> {
+    let CanvasGeom { width, height, .. } = planes.geom;
+    let radius = score_radius(planes.levels, 0) as i64;
     let px = (pixel as u32 % width) as i64;
     let py = (pixel as u32 / width) as i64;
     let mut taps = Vec::new();
@@ -459,7 +560,7 @@ fn neighbor_pixel(width: u32, height: u32, pixel: usize, dx: i32, dy: i32) -> us
 
 /// For each raw tap in the raw-coordinate window around `lp.raw_pixel`, the
 /// isolated `{-1, +1}` LSB perturbation (tried alone, one rebuild each via
-/// [`score_from_samples_fast`]) that moves this frame's (`base`'s) score at
+/// [`score_from_samples_fast`]) that moves frame `frame`'s score at
 /// `lp.mapped_pixel` (level `lp.level`) furthest in `direction`'s sense --
 /// kept only if it actually helps (a tap whose best isolated delta doesn't
 /// move the score the wanted way is dropped, never forced), sorted by the
@@ -468,19 +569,17 @@ fn neighbor_pixel(width: u32, height: u32, pixel: usize, dx: i32, dy: i32) -> us
 /// resulting list is what reads the real, combined effect (`score_plane`
 /// sums `|L0|`, not `L0`, so isolated deltas don't superpose exactly).
 fn ranked_tap_deltas(
-    base: &[u16],
-    width: u32,
-    height: u32,
-    spp: u32,
+    planes: &WarpedPlanes,
+    frame: usize,
     lp: LevelPixel,
     baseline: f32,
     direction: ScoreDirection,
 ) -> Vec<(usize, i32, f32)> {
-    let mut ranked: Vec<(usize, i32, f32)> = window_taps(width, height, lp.raw_pixel)
+    let mut ranked: Vec<(usize, i32, f32)> = window_taps(planes, lp.raw_pixel)
         .into_iter()
         .filter_map(|tap| {
-            let plus = score_from_samples_fast(base, width, height, spp, lp, &[(tap, 1)]);
-            let minus = score_from_samples_fast(base, width, height, spp, lp, &[(tap, -1)]);
+            let plus = score_from_samples_fast(planes, frame, lp, &[(tap, 1)]);
+            let minus = score_from_samples_fast(planes, frame, lp, &[(tap, -1)]);
             let (delta, score) = match direction {
                 ScoreDirection::Maximize if plus >= minus => (1, plus),
                 ScoreDirection::Maximize => (-1, minus),
@@ -498,7 +597,7 @@ fn ranked_tap_deltas(
     ranked
 }
 
-/// The full-window worst-case reachable score for this frame (`base`) at
+/// The full-window worst-case reachable score for frame `frame` at
 /// `lp.mapped_pixel` (level `lp.level`): every window tap's own best
 /// `{-1, +1}` LSB direction ([`ranked_tap_deltas`]), applied all at once and
 /// the pyramid rebuilt once more with the real `score_plane`
@@ -510,17 +609,15 @@ fn ranked_tap_deltas(
 /// `window_taps(..).len()` as the "how much of the window actually moved"
 /// fraction.
 fn full_window_worst_case(
-    base: &[u16],
-    width: u32,
-    height: u32,
-    spp: u32,
+    planes: &WarpedPlanes,
+    frame: usize,
     lp: LevelPixel,
     direction: ScoreDirection,
 ) -> (f32, Vec<(usize, i32, f32)>) {
-    let baseline = score_from_samples(base, width, height, spp, lp, &[]);
-    let ranked = ranked_tap_deltas(base, width, height, spp, lp, baseline, direction);
+    let baseline = score_from_samples(planes, frame, lp, &[]);
+    let ranked = ranked_tap_deltas(planes, frame, lp, baseline, direction);
     let deltas: Vec<(usize, i32)> = ranked.iter().map(|&(t, d, _)| (t, d)).collect();
-    let score = score_from_samples(base, width, height, spp, lp, &deltas);
+    let score = score_from_samples(planes, frame, lp, &deltas);
     (score, ranked)
 }
 
@@ -533,14 +630,12 @@ fn full_window_worst_case(
 /// list reaches it (the full worst case in [`full_window_worst_case`]
 /// already didn't flip, so this is never called in that case).
 fn minimal_symmetric_taps(
-    winner_base: &[u16],
-    challenger_base: &[u16],
-    geom: CanvasGeom,
+    planes: &WarpedPlanes,
+    frames: WinnerRunnerUp,
     lp: LevelPixel,
     winner_ranked: &[(usize, i32, f32)],
     challenger_ranked: &[(usize, i32, f32)],
 ) -> Option<usize> {
-    let CanvasGeom { width, height, spp } = geom;
     let max_k = winner_ranked.len().max(challenger_ranked.len());
     (1..=max_k).find(|&k| {
         let w_deltas: Vec<(usize, i32)> = winner_ranked
@@ -553,8 +648,8 @@ fn minimal_symmetric_taps(
             .take(k)
             .map(|&(t, d, _)| (t, d))
             .collect();
-        let w_score = score_from_samples(winner_base, width, height, spp, lp, &w_deltas);
-        let c_score = score_from_samples(challenger_base, width, height, spp, lp, &c_deltas);
+        let w_score = score_from_samples(planes, frames.winner, lp, &w_deltas);
+        let c_score = score_from_samples(planes, frames.runner_up, lp, &c_deltas);
         c_score > w_score
     })
 }
@@ -574,28 +669,13 @@ fn full_window_reachable_near_tie(
     recorded_winner: usize,
     disputed_winner: usize,
 ) -> bool {
-    let CanvasGeom { width, height, spp } = planes.geom;
     let raw_pixel = lp.raw_pixel;
     let level = lp.level;
-    let winner_base = &planes.frames[recorded_winner];
-    let challenger_base = &planes.frames[disputed_winner];
-    let window_size = window_taps(width, height, raw_pixel).len();
-    let (winner_worst, winner_ranked) = full_window_worst_case(
-        winner_base,
-        width,
-        height,
-        spp,
-        lp,
-        ScoreDirection::Minimize,
-    );
-    let (challenger_best, challenger_ranked) = full_window_worst_case(
-        challenger_base,
-        width,
-        height,
-        spp,
-        lp,
-        ScoreDirection::Maximize,
-    );
+    let window_size = window_taps(planes, raw_pixel).len();
+    let (winner_worst, winner_ranked) =
+        full_window_worst_case(planes, recorded_winner, lp, ScoreDirection::Minimize);
+    let (challenger_best, challenger_ranked) =
+        full_window_worst_case(planes, disputed_winner, lp, ScoreDirection::Maximize);
     let flip_reached = challenger_best > winner_worst;
     println!(
         "pixel {raw_pixel} level {level} full-window search: winner(frame {recorded_winner}) \
@@ -606,9 +686,11 @@ fn full_window_reachable_near_tie(
     );
     if flip_reached {
         let minimal_k = minimal_symmetric_taps(
-            winner_base,
-            challenger_base,
-            planes.geom,
+            planes,
+            WinnerRunnerUp {
+                winner: recorded_winner,
+                runner_up: disputed_winner,
+            },
             lp,
             &winner_ranked,
             &challenger_ranked,
@@ -717,39 +799,44 @@ fn near_tie_status(
 
 /// Rebuilds the real CPU composite at `pixel` (every channel) after applying
 /// each `(frame, tap, delta)` in `perturbations` to that frame's warped raw
-/// samples ([`samples_with_deltas`]'s clamp), through the actual
-/// [`Laplacian::fuse`] over the whole canvas; other frames stay unperturbed.
+/// samples ([`WarpedPlanes::cone_samples`]'s clamp), through the actual
+/// [`Laplacian::fuse`] with coverage over the pixel's cone
+/// ([`WarpedPlanes::cone`]); other frames stay unperturbed.
 fn rebuild_composite_pixel_with_perturbations(
     planes: &WarpedPlanes,
     perturbations: &[(usize, usize, i32)],
     pixel: usize,
 ) -> Vec<u16> {
-    let CanvasGeom { width, height, spp } = planes.geom;
-    let rect = full_rect(width, height);
-    let tiles: Vec<Tile> = planes
-        .frames
-        .iter()
-        .enumerate()
-        .map(|(f, base)| {
+    let cone = planes.cone(pixel);
+    let rect = Rect {
+        x: planes.rect.x + cone.x,
+        y: planes.rect.y + cone.y,
+        ..cone
+    };
+    let spp = planes.geom.spp;
+    let (tiles, coverage): (Vec<Tile>, Vec<Option<Vec<bool>>>) = (0..planes.frames.len())
+        .map(|f| {
             let deltas: Vec<(usize, i32)> = perturbations
                 .iter()
                 .filter(|&&(frame, _, _)| frame == f)
                 .map(|&(_, tap, delta)| (tap, delta))
                 .collect();
-            Tile {
+            let tile = Tile {
                 rect,
                 samples_per_pixel: spp,
-                samples: samples_with_deltas(base, spp, &deltas),
-            }
+                samples: planes.cone_samples(f, cone, &deltas),
+            };
+            (tile, planes.cone_coverage(f, cone))
         })
-        .collect();
-    let ctx = TileCtx::new(rect, &tiles);
-    let cfg = laplacian_cfg();
+        .unzip();
+    let ctx = TileCtx::new(rect, &tiles).with_coverage(&coverage);
     let output = Laplacian
-        .fuse(&ctx, &cfg)
+        .fuse(&ctx, &levels_cfg(planes.levels))
         .expect("cpu fuse must succeed for the warp-noise-propagation probe");
-    let start = pixel * spp as usize;
-    output.tile.samples[start..start + spp as usize].to_vec()
+    let local =
+        cone_pixel(cone, planes.geom.width as usize, pixel).expect("a pixel lies in its own cone");
+    let spp = spp as usize;
+    output.tile.samples[local * spp..(local + 1) * spp].to_vec()
 }
 
 /// [`rebuild_composite_pixel_with_perturbations`] for a single source.
@@ -897,69 +984,239 @@ fn combined_warp_noise_reachable(
     )
 }
 
-/// The Z-Map parity contract at every pixel: the GPU's winner equals the
-/// CPU's, or the pixel is a ±1 LSB-reachable near-tie ([`near_tie_status`]).
-/// This is a different proof from `common::assert_matches_cpu_outside_near_ties`,
-/// which classifies by score margin alone; here the CPU run goes through the
-/// warp stage, so the margin must account for the warp's own ±1 LSB tolerance.
-/// Returns the differing pixels, each now a proven near-tie.
-fn assert_zmap_exact_or_near_tie(
-    gpu_zmap: &[u16],
-    cpu_zmap: &[u16],
-    scores: &[Vec<f32>],
+/// Pixels and worst `|delta|` of one divergence class; `worst_at` is the
+/// worst sample's index in the compared region.
+#[derive(Clone, Copy, Debug, Default)]
+struct ClassFigure {
+    pixels: usize,
+    worst: i32,
+    worst_at: usize,
+}
+
+impl ClassFigure {
+    /// Counts one pixel whose channel deltas are `deltas`, its first sample
+    /// at `first_sample`.
+    fn count(&mut self, deltas: &[i32], first_sample: usize) {
+        self.pixels += 1;
+        for (channel, &delta) in deltas.iter().enumerate() {
+            if delta > self.worst {
+                self.worst = delta;
+                self.worst_at = first_sample + channel;
+            }
+        }
+    }
+}
+
+/// Every composite pixel more than 1 LSB apart, in exactly one class: a
+/// ±1 LSB-reachable near-tie at the first level that explains it, the warp's
+/// ±1 LSB tolerance carried through `collapse` from one or from two sources,
+/// or unexplained.
+#[derive(Debug, Default)]
+struct DivergenceClasses {
+    near_tie: Vec<ClassFigure>,
+    warp_noise_single: ClassFigure,
+    warp_noise_two_source: ClassFigure,
+    unexplained: ClassFigure,
+    /// Z-Map pixels that differ with no reachable near-tie at level 0.
+    zmap_unproven: usize,
+}
+
+impl std::fmt::Display for DivergenceClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let figure = |class: &ClassFigure| {
+            format!(
+                "{} px, worst {} at sample {}",
+                class.pixels, class.worst, class.worst_at
+            )
+        };
+        for (level, class) in self.near_tie.iter().enumerate() {
+            write!(f, "near-tie level {level}: {}; ", figure(class))?;
+        }
+        write!(
+            f,
+            "single-source warp noise: {}; two-source warp noise: {}; unexplained: {}; Z-Map \
+             pixels with no reachable near-tie: {}",
+            figure(&self.warp_noise_single),
+            figure(&self.warp_noise_two_source),
+            figure(&self.unexplained),
+            self.zmap_unproven
+        )
+    }
+}
+
+/// Both twins' composites and Z-Maps over `rect`, a rect of the planes the
+/// classifier probes.
+struct ComparedRegion<'a> {
+    rect: Rect,
+    cpu: &'a [u16],
+    gpu: &'a [u16],
+    cpu_zmap: &'a [u16],
+    gpu_zmap: &'a [u16],
+}
+
+/// Classifies every pixel of `region` more than 1 LSB apart. Level 0 uses
+/// the GPU Z-Map; levels `1..levels` have no GPU winner read back, so they
+/// use the CPU's own winner/runner-up margin ([`top_two_frames`]). A pixel
+/// no level explains is tried as warp noise from one source, then two.
+fn classify_composite_divergence(
     planes: &WarpedPlanes,
-) -> HashSet<usize> {
+    region: &ComparedRegion,
+) -> DivergenceClasses {
     let width = planes.geom.width;
-    let mut near_ties = HashSet::new();
-    for (p, (&g, &c)) in gpu_zmap.iter().zip(cpu_zmap.iter()).enumerate() {
+    let spp = planes.geom.spp as usize;
+    let levels = planes.levels;
+    let rect = region.rect;
+    let plane_pixel = |i: usize| -> usize {
+        let (x, y) = (i as u32 % rect.width, i as u32 / rect.width);
+        ((rect.y + y) * width + rect.x + x) as usize
+    };
+    let mut level_scores: Vec<Option<Vec<Vec<f32>>>> = (0..levels).map(|_| None).collect();
+    let mut classes = DivergenceClasses {
+        near_tie: vec![ClassFigure::default(); levels as usize],
+        ..DivergenceClasses::default()
+    };
+
+    let mut zmap_near_ties = HashSet::new();
+    for (i, (&g, &c)) in region.gpu_zmap.iter().zip(region.cpu_zmap).enumerate() {
         if g == c {
             continue;
         }
-        near_ties.insert(p);
-        let recorded_winner = c as usize;
-        let disputed_winner = g as usize;
-        let lp = level_pixel(p, width, 0);
+        let pixel = plane_pixel(i);
+        let lp = level_pixel(pixel, width, 0);
+        let scores = level_scores_cached(&mut level_scores, planes, 0);
         let (is_near_tie, best, runner_up) =
-            near_tie_status(planes, scores, lp, recorded_winner, disputed_winner);
-        let static_bound = NEAR_TIE_REL * best;
+            near_tie_status(planes, scores, lp, c as usize, g as usize);
         println!(
-            "whole-pipeline zmap parity: pixel {p} differs (gpu={g}, cpu={c}), \
-             cpu margin={} static_bound={static_bound} reachable_near_tie={is_near_tie}",
-            best - runner_up
+            "whole-pipeline zmap parity: pixel {pixel} differs (gpu={g}, cpu={c}), cpu margin={} \
+             static_bound={} reachable_near_tie={is_near_tie}",
+            best - runner_up,
+            NEAR_TIE_REL * best
         );
-        assert!(
-            is_near_tie,
-            "pixel {p} differs (gpu={g}, cpu={c}) but no ±1 LSB perturbation on any \
-             contributing frame reaches the flip: best={best} runner_up={runner_up} \
-             static_bound={static_bound}"
-        );
+        if is_near_tie {
+            zmap_near_ties.insert(i);
+        } else {
+            classes.zmap_unproven += 1;
+        }
     }
-    println!(
-        "whole-pipeline zmap parity: {} differing index(es), all proven near-ties",
-        near_ties.len()
-    );
-    near_ties
+
+    for i in 0..region.cpu_zmap.len() {
+        let samples = i * spp..(i + 1) * spp;
+        let deltas: Vec<i32> = region.gpu[samples.clone()]
+            .iter()
+            .zip(&region.cpu[samples.clone()])
+            .map(|(&g, &c)| (i32::from(g) - i32::from(c)).abs())
+            .collect();
+        let pixel_worst_delta = deltas.iter().copied().max().unwrap_or(0);
+        if pixel_worst_delta <= 1 {
+            continue;
+        }
+        let pixel = plane_pixel(i);
+
+        let mut explaining_level = None;
+        if zmap_near_ties.contains(&i) {
+            println!(
+                "pixel {pixel} level 0: cpu_zmap={} gpu_zmap={} reachable_near_tie=true",
+                region.cpu_zmap[i], region.gpu_zmap[i]
+            );
+            explaining_level = Some(0);
+        }
+        // A tight CPU margin at a coarser level means the selection there is
+        // unstable under the warp's ±1 LSB tolerance, so a float-reassociation
+        // difference at that level can explain a delta the level-0 Z-Map
+        // never showed.
+        if explaining_level.is_none() {
+            for level in 1..levels {
+                let lp = level_pixel(pixel, width, level);
+                let scores = level_scores_cached(&mut level_scores, planes, level);
+                let (recorded_winner, disputed_winner) = top_two_frames(scores, lp.mapped_pixel);
+                let (found, best, runner_up) =
+                    near_tie_status(planes, scores, lp, recorded_winner, disputed_winner);
+                println!(
+                    "pixel {pixel} level {level}: cpu winner={recorded_winner} \
+                     runner_up={disputed_winner} margin={} reachable_near_tie={found}",
+                    best - runner_up
+                );
+                if found {
+                    explaining_level = Some(level);
+                    break;
+                }
+            }
+        }
+
+        let class = match explaining_level {
+            Some(level) => &mut classes.near_tie[level as usize],
+            None => {
+                // No level flips here, so the recorded winner is the one
+                // relevant frame.
+                let winner = region.cpu_zmap[i] as usize;
+                let baseline = &region.cpu[samples];
+                let (found, reach) = warp_noise_propagation_reachable(
+                    planes,
+                    winner,
+                    pixel,
+                    baseline,
+                    pixel_worst_delta,
+                );
+                println!(
+                    "pixel {pixel}: warp-noise-propagation probe (winner frame {winner}) observed \
+                     delta={pixel_worst_delta} reachable_delta={reach} explained={found}"
+                );
+                if found {
+                    &mut classes.warp_noise_single
+                } else {
+                    let level0_scores = level_scores_cached(&mut level_scores, planes, 0);
+                    let runner_up = runner_up_frame(level0_scores, pixel, winner);
+                    let (combined_found, combined_reach, mechanism) = combined_warp_noise_reachable(
+                        planes,
+                        WinnerRunnerUp { winner, runner_up },
+                        pixel,
+                        baseline,
+                        pixel_worst_delta,
+                    );
+                    println!(
+                        "pixel {pixel}: combined two-source warp-noise probe (winner frame \
+                         {winner}, runner-up frame {runner_up}) observed delta={pixel_worst_delta} \
+                         reachable_delta={combined_reach} mechanism={mechanism:?} \
+                         explained={combined_found}"
+                    );
+                    if combined_found {
+                        &mut classes.warp_noise_two_source
+                    } else {
+                        &mut classes.unexplained
+                    }
+                }
+            }
+        };
+        class.count(&deltas, i * spp);
+    }
+    classes
 }
 
-/// The one whole-pipeline CPU/GPU comparison. The Z-Map must match at every
-/// pixel except proven near-ties ([`assert_zmap_exact_or_near_tie`]). A
-/// composite delta of more than 1 LSB is checked whether or not the
-/// level-0 Z-Map disagrees -- level 0 is tried first (cheapest, and the
-/// only level with an actual observed GPU winner), then levels `1..LEVELS`
-/// in order, each via CPU's own winner/runner-up margin at that level
-/// ([`top_two_frames`]), since no per-level GPU winner is ever read back
-/// (`fuse_planes_gpu`'s tail only reads back level 0). The pixel is
-/// exempted from the tight assertion the moment any level explains it; the
-/// explaining level is counted and logged, never silently dropped.
-/// Returns the GPU Z-Map.
+/// The one whole-pipeline CPU/GPU comparison over the whole canvas: every
+/// differing Z-Map pixel is a reachable near-tie, and every composite pixel
+/// more than 1 LSB apart is a near-tie or warp noise
+/// ([`classify_composite_divergence`]). Returns the GPU Z-Map.
 fn assert_gpu_matches_cpu_stack(label: &str, transforms: Vec<Transform>) -> Vec<u16> {
     let stack = open_stack();
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let frame_count = stack.len();
 
-    let cpu = run_cpu(&format!("{label}_composite"), transforms.clone());
-    let Some(gpu) = run_gpu(&format!("{label}_composite"), transforms.clone()) else {
+    let stack_ctx = StackContext::new(frame_count, width, height, spp);
+    let cpu = run_cpu(
+        &format!("{label}_composite"),
+        &stack,
+        stack_ctx,
+        512,
+        transforms.clone(),
+    );
+    let Some(gpu) = run_gpu(
+        &format!("{label}_composite"),
+        &stack,
+        stack_ctx,
+        512,
+        transforms.clone(),
+    ) else {
         return Vec::new();
     };
 
@@ -971,192 +1228,32 @@ fn assert_gpu_matches_cpu_stack(label: &str, transforms: Vec<Transform>) -> Vec<
     let gpu_zmap = read_zmap(&gpu.zmap_path);
     assert_eq!(cpu_zmap.len(), gpu_zmap.len());
 
+    let canvas = full_rect(width, height);
     let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
-    let planes = WarpedPlanes::read(
-        &reader,
-        frame_count,
-        CanvasGeom {
-            width,
-            height,
-            spp: cspp,
+    let planes = WarpedPlanes::read(&reader, frame_count, canvas, cspp, LEVELS);
+    let classes = classify_composite_divergence(
+        &planes,
+        &ComparedRegion {
+            rect: canvas,
+            cpu: &cpu_samples,
+            gpu: &gpu_samples,
+            cpu_zmap: &cpu_zmap,
+            gpu_zmap: &gpu_zmap,
         },
     );
-    let mut level_scores: Vec<Option<Vec<Vec<f32>>>> = (0..LEVELS).map(|_| None).collect();
-    let zmap_near_ties = assert_zmap_exact_or_near_tie(
-        &gpu_zmap,
-        &cpu_zmap,
-        level_scores_cached(&mut level_scores, &planes, 0),
-        &planes,
+    println!("whole-pipeline composite parity: {classes}");
+    assert_eq!(
+        classes.zmap_unproven, 0,
+        "{label}: Z-Map pixels differ where no ±1 LSB perturbation on any contributing frame \
+         reaches the flip"
     );
-
-    let spp_usize = cspp as usize;
-    let pixel_count = cpu_zmap.len();
-    let mut worst = 0i32;
-    let mut worst_index = 0usize;
-    let mut near_tie_pixels = 0usize;
-    let mut worst_near_tie = 0i32;
-    let mut worst_near_tie_index = 0usize;
-    let mut explained_by_level = vec![0usize; LEVELS as usize];
-    let mut warp_noise_single_pixels = 0usize;
-    let mut warp_noise_combined_pixels = 0usize;
-    let mut worst_warp_noise = 0i32;
-    let mut worst_warp_noise_index = 0usize;
-
-    for pixel in 0..pixel_count {
-        let mut pixel_worst_delta = 0i32;
-        for c in 0..spp_usize {
-            let idx = pixel * spp_usize + c;
-            let delta = (i32::from(gpu_samples[idx]) - i32::from(cpu_samples[idx])).abs();
-            pixel_worst_delta = pixel_worst_delta.max(delta);
-        }
-
-        let mut explaining_level: Option<u32> = None;
-        if pixel_worst_delta > 1 {
-            // Level 0 first: the only level with an observed GPU Z-Map value
-            // to compare against. Every pixel where the Z-Maps differ was
-            // proven a near-tie by `assert_zmap_exact_or_near_tie` above.
-            if zmap_near_ties.contains(&pixel) {
-                println!(
-                    "pixel {pixel} level 0: cpu_zmap={} gpu_zmap={} reachable_near_tie=true",
-                    cpu_zmap[pixel], gpu_zmap[pixel]
-                );
-                explaining_level = Some(0);
-            }
-
-            // Levels 1..LEVELS have no per-level GPU Z-Map to compare
-            // against, only CPU's own winner/runner-up margin at that level:
-            // a tight margin means CPU's own selection is unstable enough,
-            // under the same already-verified ±1 LSB warp tolerance, that a
-            // WGSL float-reassociation difference at that level plausibly
-            // explains a composite delta the level-0 Z-Map never showed.
-            if explaining_level.is_none() {
-                for level in 1..LEVELS {
-                    let lp = level_pixel(pixel, width, level);
-                    let scores = level_scores_cached(&mut level_scores, &planes, level);
-                    let (recorded_winner, disputed_winner) =
-                        top_two_frames(scores, lp.mapped_pixel);
-                    let (found, best, runner_up) =
-                        near_tie_status(&planes, scores, lp, recorded_winner, disputed_winner);
-                    println!(
-                        "pixel {pixel} level {level}: cpu winner={recorded_winner} \
-                         runner_up={disputed_winner} margin={} reachable_near_tie={found}",
-                        best - runner_up
-                    );
-                    if found {
-                        explaining_level = Some(level);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Second, cheaper exemption class, tried only when the
-        // level-aware near-tie search above found nothing. The Z-Map
-        // winner is known to agree at every level in that case (the level 0
-        // branch above only runs the near-tie search when the Z-Map itself
-        // disagrees, and no level 1..LEVELS branch found a flip either), so
-        // there is exactly one relevant frame -- `cpu_zmap[pixel]`.
-        let mut explained_by_single_warp_noise = false;
-        let mut explained_by_combined_warp_noise = false;
-        if pixel_worst_delta > 1 && explaining_level.is_none() {
-            let winner = cpu_zmap[pixel] as usize;
-            let baseline: Vec<u16> = (0..spp_usize)
-                .map(|c| cpu_samples[pixel * spp_usize + c])
-                .collect();
-            let (found, reach) = warp_noise_propagation_reachable(
-                &planes,
-                winner,
-                pixel,
-                &baseline,
-                pixel_worst_delta,
-            );
-            println!(
-                "pixel {pixel}: warp-noise-propagation probe (winner frame {winner}) observed \
-                 delta={pixel_worst_delta} reachable_delta={reach} explained={found}"
-            );
-            explained_by_single_warp_noise = found;
-
-            // Third, still cheaper-than-full-window exemption class,
-            // tried only when the single-source probe above also failed.
-            if !found {
-                let level0_scores = level_scores_cached(&mut level_scores, &planes, 0);
-                let runner_up = runner_up_frame(level0_scores, pixel, winner);
-                let (combined_found, combined_reach, mechanism) = combined_warp_noise_reachable(
-                    &planes,
-                    WinnerRunnerUp { winner, runner_up },
-                    pixel,
-                    &baseline,
-                    pixel_worst_delta,
-                );
-                println!(
-                    "pixel {pixel}: combined two-source warp-noise probe (winner frame {winner}, \
-                     runner-up frame {runner_up}) observed delta={pixel_worst_delta} \
-                     reachable_delta={combined_reach} mechanism={mechanism:?} \
-                     explained={combined_found}"
-                );
-                explained_by_combined_warp_noise = combined_found;
-            }
-        }
-
-        let is_near_tie = explaining_level.is_some();
-        if let Some(level) = explaining_level {
-            explained_by_level[level as usize] += 1;
-        }
-        if is_near_tie {
-            near_tie_pixels += 1;
-        }
-        if explained_by_single_warp_noise {
-            warp_noise_single_pixels += 1;
-        } else if explained_by_combined_warp_noise {
-            warp_noise_combined_pixels += 1;
-        }
-        let explained_by_warp_noise =
-            explained_by_single_warp_noise || explained_by_combined_warp_noise;
-
-        for c in 0..spp_usize {
-            let idx = pixel * spp_usize + c;
-            let delta = (i32::from(gpu_samples[idx]) - i32::from(cpu_samples[idx])).abs();
-            if is_near_tie {
-                if delta > worst_near_tie {
-                    worst_near_tie = delta;
-                    worst_near_tie_index = idx;
-                }
-            } else if explained_by_warp_noise {
-                if delta > worst_warp_noise {
-                    worst_warp_noise = delta;
-                    worst_warp_noise_index = idx;
-                }
-            } else if delta > worst {
-                worst = delta;
-                worst_index = idx;
-            }
-        }
-    }
-
-    let explained_summary = if near_tie_pixels == 0 {
-        "none".to_string()
-    } else {
-        explained_by_level
-            .iter()
-            .enumerate()
-            .filter(|&(_, &n)| n > 0)
-            .map(|(level, &n)| format!("{n} explained at level {level}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    println!(
-        "whole-pipeline composite parity: worst |delta| (unexplained pixels)={worst} at sample \
-         index {worst_index}; near-tie pixels={near_tie_pixels} ({explained_summary}); worst \
-         |delta| among near-tie pixels={worst_near_tie} at sample index {worst_near_tie_index}; \
-         single-source warp-noise-propagation pixels={warp_noise_single_pixels}; combined \
-         two-source warp-noise-propagation pixels={warp_noise_combined_pixels}; worst |delta| \
-         among warp-noise-propagation pixels (either class)={worst_warp_noise} at sample index \
-         {worst_warp_noise_index}"
-    );
+    let unexplained = classes.unexplained;
     assert!(
-        worst <= 1,
+        unexplained.worst <= 1,
         "whole-pipeline composite parity exceeded 1 LSB at a pixel that is neither a proven \
-         near-tie nor explained by warp-noise propagation: worst={worst} at index {worst_index}"
+         near-tie nor explained by warp-noise propagation: worst={} at index {}",
+        unexplained.worst,
+        unexplained.worst_at
     );
     gpu_zmap
 }
@@ -1230,7 +1327,7 @@ fn warp_to_fusion_never_reads_back() {
 
     // Every one of the 8 frames is genuinely warped (no identity
     // short-circuit anywhere), so a per-frame readback would show up as 8
-    // extra reads on top of the 2-readback fusion tail -- 10 total.
+    // extra reads on top of the 1-readback fusion tail -- 9 total.
     let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
     let transforms = vec![t; frame_count];
     let rect = Rect {
@@ -1248,8 +1345,8 @@ fn warp_to_fusion_never_reads_back() {
 
     assert_eq!(
         after - before,
-        2,
-        "an 8-frame warped tile must cost exactly 2 readbacks (composite + Z-Map), not one per frame"
+        1,
+        "an 8-frame warped tile must cost exactly 1 readback (composite + Z-Map together), not one per frame"
     );
 }
 
@@ -1265,20 +1362,19 @@ fn warp_noise_propagation_reachable_bounds_a_boundary_pixel() {
     let frame_count = stack.len();
     let transforms = non_identity_transforms(frame_count);
 
-    let cpu = run_cpu("warp_noise_unit", transforms.clone());
+    let stack_ctx = StackContext::new(frame_count, width, height, spp);
+    let cpu = run_cpu(
+        "warp_noise_unit",
+        &stack,
+        stack_ctx,
+        512,
+        transforms.clone(),
+    );
     let (cpu_samples, _, _, cspp) = read_composite(&cpu.composite_path);
     let cpu_zmap = read_zmap(&cpu.zmap_path);
 
     let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
-    let planes = WarpedPlanes::read(
-        &reader,
-        frame_count,
-        CanvasGeom {
-            width,
-            height,
-            spp: cspp,
-        },
-    );
+    let planes = WarpedPlanes::read(&reader, frame_count, full_rect(width, height), cspp, LEVELS);
 
     let pixel = 68615usize;
     let winner = cpu_zmap[pixel] as usize;
@@ -1308,5 +1404,827 @@ fn warp_noise_propagation_reachable_bounds_a_boundary_pixel() {
         !large_found,
         "a 60000 LSB observed delta must not be reachable from a single ±1 LSB perturbation \
          (reached {large_reach})"
+    );
+}
+
+/// The near-tie and warp-noise probes rebuild one pixel at a time; each
+/// rebuild equals the whole-canvas fuse with every frame's coverage, at the
+/// corners, an edge pixel off the decimation grid, an uncovered rim and the
+/// centre, and each probe score equals the whole-canvas score at every level.
+#[test]
+fn pixel_rebuild_matches_the_whole_canvas_fuse() {
+    let stack = open_stack();
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let frame_count = stack.len();
+    let reader = WarpingReader::new(
+        &stack,
+        (width, height),
+        spp,
+        non_identity_transforms(frame_count),
+    );
+    let rect = full_rect(width, height);
+    let planes = WarpedPlanes::read(&reader, frame_count, rect, spp, LEVELS);
+    let mut coverage = Vec::new();
+    let tiles: Vec<Tile> = (0..frame_count)
+        .map(|frame| {
+            let mut samples = vec![0u16; (width * height * spp) as usize];
+            coverage.push(
+                reader
+                    .read_tile_coverage_into(frame, rect, &mut samples)
+                    .expect("read warped frame with coverage"),
+            );
+            Tile {
+                rect,
+                samples_per_pixel: spp,
+                samples,
+            }
+        })
+        .collect();
+    let whole = Laplacian
+        .fuse(
+            &TileCtx::new(rect, &tiles).with_coverage(&coverage),
+            &laplacian_cfg(),
+        )
+        .expect("whole-canvas fuse");
+
+    let at = |x: u32, y: u32| (y * width + x) as usize;
+    let pixels = [
+        at(0, 0),
+        at(width - 1, 0),
+        at(width - 1, height - 1),
+        at(width - 3, 301),
+        at(7, 134),
+        at(width / 2, height / 2),
+    ];
+    let spp_usize = spp as usize;
+    for pixel in pixels {
+        let rebuilt = rebuild_composite_pixel_with_perturbations(&planes, &[], pixel);
+        assert_eq!(
+            rebuilt,
+            whole.tile.samples[pixel * spp_usize..(pixel + 1) * spp_usize],
+            "composite at pixel {pixel}"
+        );
+        for level in 0..LEVELS {
+            let lp = level_pixel(pixel, width, level);
+            let whole_scores = whole_canvas_level_scores(&planes, level);
+            for frame in [0, frame_count - 1] {
+                let probed = score_from_samples(&planes, frame, lp, &[]);
+                assert_eq!(
+                    probed, whole_scores[frame][lp.mapped_pixel],
+                    "frame {frame} score at pixel {pixel}, level {level}"
+                );
+            }
+        }
+    }
+}
+
+/// On a 1500 x 1600 canvas the size a run derives (two threads, the device's
+/// cap and budget) fuses on the GPU to the bytes of the 704 px run, composite
+/// and Z-Map, with identity and with warped transforms. With identity
+/// transforms the GPU result is also within 1 LSB of the CPU twin; with warped
+/// transforms the CPU twin's composite and Z-Map are byte-identical at 704 px
+/// and at the derived size, and the GPU-to-CPU gap is only printed.
+#[test]
+fn derived_tile_size_gpu_matches_704_and_the_cpu_twin() {
+    if focusforge_gpu::device::shared_device_or_skip().is_none() {
+        return;
+    }
+    let backend = gpu_backend().expect("gpu backend");
+    let frames = InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = frames.dimensions();
+    let stack_ctx = StackContext::new(frames.len(), width, height, frames.spp);
+    let options = laplacian_options(scratch_base("derived_size"));
+    let derived = derived_tile_size(&options, &frames, (width, height), frames.spp, backend);
+    assert!(derived > 704, "derived {derived} px does not exceed 704");
+
+    for (name, transforms) in [
+        ("identity", vec![Transform::identity(); frames.len()]),
+        ("warped", non_identity_transforms(frames.len())),
+    ] {
+        let gpu = |tile_size: u32| {
+            run_gpu(
+                &format!("derived_{name}_{tile_size}"),
+                &frames,
+                stack_ctx,
+                tile_size,
+                transforms.clone(),
+            )
+            .expect("an adapter is present")
+        };
+        let (base, larger) = (gpu(704), gpu(derived));
+        let (base_samples, ..) = read_composite(&base.composite_path);
+        let (larger_samples, ..) = read_composite(&larger.composite_path);
+        assert!(
+            base_samples == larger_samples,
+            "{name}: composites differ at {derived} px"
+        );
+        assert!(
+            read_zmap(&base.zmap_path) == read_zmap(&larger.zmap_path),
+            "{name}: Z-Maps differ at {derived} px"
+        );
+
+        let cpu = run_cpu(
+            &format!("derived_{name}_{derived}"),
+            &frames,
+            stack_ctx,
+            derived,
+            transforms.clone(),
+        );
+        let (cpu_samples, ..) = read_composite(&cpu.composite_path);
+        let (worst, at) = worst_delta(&larger_samples, &cpu_samples);
+        println!("{name}: {derived} px GPU against the CPU twin: worst |delta|={worst} at {at}");
+        if name == "identity" {
+            assert!(
+                worst <= 1,
+                "{name}: GPU differs from the CPU twin by {worst} at {at}"
+            );
+        } else {
+            // Warped sources leave near-tied pixels where the two paths pick
+            // different frames (`assert_gpu_matches_cpu_stack` proves them on
+            // the fixture); the gap must not move with the tile size.
+            let cpu_base = run_cpu(
+                &format!("derived_{name}_704"),
+                &frames,
+                stack_ctx,
+                704,
+                transforms.clone(),
+            );
+            let (cpu_base_samples, ..) = read_composite(&cpu_base.composite_path);
+            assert!(
+                cpu_base_samples == cpu_samples,
+                "{name}: CPU twin differs between 704 and {derived} px"
+            );
+            assert!(
+                read_zmap(&cpu_base.zmap_path) == read_zmap(&cpu.zmap_path),
+                "{name}: CPU twin Z-Maps differ between 704 and {derived} px"
+            );
+        }
+    }
+}
+
+/// A synthetic reader of one sample format whose frames differ per pixel,
+/// recording whether each read found the buffer it was handed non-zero.
+struct ProbeReader {
+    format: SampleFormat,
+    spp: u32,
+    stale_on_entry: std::sync::Mutex<Vec<bool>>,
+}
+
+impl ProbeReader {
+    fn new(format: SampleFormat, spp: u32) -> Self {
+        Self {
+            format,
+            spp,
+            stale_on_entry: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sample(&self, frame: usize, rect: Rect, index: usize) -> u32 {
+        let pixel = index / self.spp as usize;
+        let x = rect.x + (pixel % rect.width as usize) as u32;
+        let y = rect.y + (pixel / rect.width as usize) as u32;
+        let hash = (x * 73 + y * 151 + frame as u32 * 389 + (index as u32 % self.spp) * 17)
+            .wrapping_mul(2654435761);
+        1000 + (hash >> 20) % 50_000
+    }
+
+    fn entered(&self, stale: bool) {
+        self.stale_on_entry
+            .lock()
+            .expect("no probe panicked")
+            .push(stale);
+    }
+
+    fn stale_reads(&self) -> Vec<bool> {
+        self.stale_on_entry
+            .lock()
+            .expect("no probe panicked")
+            .clone()
+    }
+}
+
+impl TileReader for ProbeReader {
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.entered(out.iter().any(|&sample| sample != 0));
+        for (index, sample) in out.iter_mut().enumerate() {
+            *sample = self.sample(frame, rect, index) as u16;
+        }
+        Ok(())
+    }
+
+    fn sample_format(&self) -> SampleFormat {
+        self.format
+    }
+
+    fn read_tile_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.entered(out.iter().any(|&sample| sample != 0.0));
+        for (index, sample) in out.iter_mut().enumerate() {
+            *sample = self.sample(frame, rect, index) as f32;
+        }
+        Ok(())
+    }
+}
+
+const PROBE_FRAME: (u32, u32) = (48, 40);
+const PROBE_RECT: Rect = Rect {
+    x: 5,
+    y: 3,
+    width: 21,
+    height: 17,
+};
+
+fn accounting() -> focusforge_core::timing::TimingSnapshot {
+    timing_snapshot().expect("accounting is enabled")
+}
+
+/// `(readback submissions, readback bytes)` that `run` adds.
+fn readbacks_of(run: impl FnOnce()) -> (u64, u64) {
+    let (reads, bytes) = (readback_count(), accounting().readback_bytes);
+    run();
+    (
+        readback_count() - reads,
+        accounting().readback_bytes - bytes,
+    )
+}
+
+#[test]
+fn fuse_tail_reads_back_once_per_tile() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    enable_trace_accounting();
+    let warp_pipelines = WarpPipelines::new();
+    let fuse_pipelines = FusionPipelines::new();
+    let pixels = u64::from(PROBE_RECT.width * PROBE_RECT.height);
+    let frames = 3;
+
+    for spp in [1u32, 3] {
+        let samples = (pixels * u64::from(spp)) as usize;
+        assert_eq!(samples % 2, 1, "an odd read-rect sample count");
+        let winners = 8 * pixels;
+        for (what, transform) in [
+            ("identity", Transform::identity()),
+            ("warped", Transform::translation(1.5, -0.5)),
+        ] {
+            let transforms = vec![transform; frames];
+            let reader = ProbeReader::new(SampleFormat::U16, spp);
+            let (reads, bytes) = readbacks_of(|| {
+                let tile = warp_fuse_tile_gpu::<u16>(
+                    shared,
+                    &warp_pipelines,
+                    &fuse_pipelines,
+                    &reader,
+                    PROBE_FRAME,
+                    &transforms,
+                    PROBE_RECT,
+                    spp,
+                    2,
+                    false,
+                )
+                .expect("u16 tile");
+                assert_eq!(tile.zmap.len() as u64, pixels);
+            });
+            let label = format!("{what} u16 spp {spp}");
+            assert_eq!(reads, 1, "{label}: one readback per tile");
+            assert_eq!(
+                bytes,
+                packed_len(samples) as u64 + winners,
+                "{label}: the packed composite plus 8 bytes per pixel"
+            );
+
+            let reader = ProbeReader::new(SampleFormat::F32, spp);
+            let (reads, bytes) = readbacks_of(|| {
+                let tile = warp_fuse_tile_gpu::<f32>(
+                    shared,
+                    &warp_pipelines,
+                    &fuse_pipelines,
+                    &reader,
+                    PROBE_FRAME,
+                    &transforms,
+                    PROBE_RECT,
+                    spp,
+                    2,
+                    false,
+                )
+                .expect("f32 tile");
+                assert_eq!(tile.zmap.len() as u64, pixels);
+            });
+            let label = format!("{what} f32 spp {spp}");
+            assert_eq!(reads, 1, "{label}: one readback per tile");
+            assert_eq!(
+                bytes,
+                4 * samples as u64 + winners,
+                "{label}: the f32 composite plus 8 bytes per pixel"
+            );
+        }
+
+        let reader = ProbeReader::new(SampleFormat::U16, spp);
+        let (reads, bytes) = readbacks_of(|| {
+            fuse_tile_gpu(
+                shared,
+                &reader,
+                &fuse_pipelines,
+                frames,
+                PROBE_RECT,
+                spp,
+                2,
+                &[],
+            )
+            .expect("fuse_tile_gpu");
+        });
+        assert_eq!(reads, 1, "fuse_tile_gpu spp {spp}: one readback per tile");
+        assert_eq!(bytes, packed_len(samples) as u64 + winners);
+    }
+}
+
+#[test]
+fn tile_frames_reuse_one_host_read_buffer() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let warp_pipelines = WarpPipelines::new();
+    let fuse_pipelines = FusionPipelines::new();
+    let frames = 3;
+    let identity = vec![Transform::identity(); frames];
+
+    let u16_identity = ProbeReader::new(SampleFormat::U16, 3);
+    warp_fuse_tile_gpu::<u16>(
+        shared,
+        &warp_pipelines,
+        &fuse_pipelines,
+        &u16_identity,
+        PROBE_FRAME,
+        &identity,
+        PROBE_RECT,
+        3,
+        2,
+        false,
+    )
+    .expect("identity u16 tile");
+    let f32_identity = ProbeReader::new(SampleFormat::F32, 3);
+    warp_fuse_tile_gpu::<f32>(
+        shared,
+        &warp_pipelines,
+        &fuse_pipelines,
+        &f32_identity,
+        PROBE_FRAME,
+        &identity,
+        PROBE_RECT,
+        3,
+        2,
+        false,
+    )
+    .expect("identity f32 tile");
+    let direct = ProbeReader::new(SampleFormat::U16, 3);
+    fuse_tile_gpu(
+        shared,
+        &direct,
+        &fuse_pipelines,
+        frames,
+        PROBE_RECT,
+        3,
+        2,
+        &[],
+    )
+    .expect("fuse_tile_gpu");
+
+    for (path, reader) in [
+        ("identity u16", &u16_identity),
+        ("identity f32", &f32_identity),
+        ("fuse_tile_gpu", &direct),
+    ] {
+        assert_eq!(
+            reader.stale_reads(),
+            [false, true, true],
+            "{path}: frame 0 gets a fresh buffer, later frames the previous frame's samples"
+        );
+    }
+}
+
+/// `rect` of a `width`-wide row-major buffer of `spp` samples per pixel.
+fn crop_samples<T: Copy>(samples: &[T], width: u32, spp: u32, rect: Rect) -> Vec<T> {
+    let spp = spp as usize;
+    let row = rect.width as usize * spp;
+    (rect.y..rect.y + rect.height)
+        .flat_map(|y| {
+            let start = (y as usize * width as usize + rect.x as usize) * spp;
+            samples[start..start + row].iter().copied()
+        })
+        .collect()
+}
+
+/// The worst `|a - b|` and the number of samples more than 1 apart.
+fn delta_figure(a: &[u16], b: &[u16]) -> (i32, usize) {
+    let over = a
+        .iter()
+        .zip(b)
+        .filter(|&(&x, &y)| (i32::from(x) - i32::from(y)).abs() > 1)
+        .count();
+    (worst_delta(a, b).0, over)
+}
+
+/// Per level, the GPU score kernel against `score_plane` on the same CPU
+/// pyramid level of every frame: the largest relative gap, and the pixels
+/// whose winning frame differs.
+fn score_figures(
+    shared: &focusforge_gpu::device::SharedDevice,
+    pipelines: &FusionPipelines,
+    planes: &WarpedPlanes,
+) -> Vec<(f32, usize)> {
+    let CanvasGeom { width, height, spp } = planes.geom;
+    let (device, queue) = (shared.device(), shared.queue());
+    let pyramids: Vec<_> = planes
+        .frames
+        .iter()
+        .map(|samples| {
+            pyramid::build(samples, width, height, spp, planes.levels).expect("build pyramid")
+        })
+        .collect();
+    (0..planes.levels)
+        .map(|level| {
+            let radius = score_radius(planes.levels, level);
+            let (cpu, gpu): (Vec<Vec<f32>>, Vec<Vec<f32>>) = pyramids
+                .iter()
+                .map(|pyr| {
+                    let plane = &pyr.levels()[level as usize];
+                    let cpu = score_plane(plane, radius);
+                    let buffer = upload_f32(device, queue, plane.data());
+                    let mut batch = TileBatch::new(device, queue);
+                    let scores = select::score(
+                        &mut batch,
+                        pipelines,
+                        &buffer,
+                        plane.width(),
+                        plane.height(),
+                        plane.samples_per_pixel(),
+                        radius,
+                    );
+                    batch.submit();
+                    let gpu = download_f32(device, queue, &scores, cpu.len())
+                        .expect("download the GPU scores");
+                    (cpu, gpu)
+                })
+                .unzip();
+            let gap = cpu
+                .iter()
+                .zip(&gpu)
+                .flat_map(|(c, g)| c.iter().zip(g))
+                .map(|(&c, &g)| (g - c).abs() / c.max(f32::MIN_POSITIVE))
+                .fold(0.0f32, f32::max);
+            let flips = (0..cpu[0].len())
+                .filter(|&pixel| top_two_frames(&cpu, pixel).0 != top_two_frames(&gpu, pixel).0)
+                .count();
+            (gap, flips)
+        })
+        .collect()
+}
+
+/// The crops of `path`, one `x y w h` line each, in composite coordinates.
+fn parse_crops(path: &Path) -> Vec<Rect> {
+    std::fs::read_to_string(path)
+        .expect("read the crop list")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let v: Vec<u32> = line
+                .split_whitespace()
+                .map(|n| n.parse().expect("a crop is four integers: x y w h"))
+                .collect();
+            assert_eq!(v.len(), 4, "a crop is four integers: x y w h, got {line:?}");
+            Rect {
+                x: v[0],
+                y: v[1],
+                width: v[2],
+                height: v[3],
+            }
+        })
+        .collect()
+}
+
+fn write_crop_tiff(path: &Path, rect: Rect, spp: u32, samples: &[u16]) {
+    let mut writer = StripWriter::create(
+        path,
+        StripSpec {
+            width: rect.width,
+            height: rect.height,
+            samples_per_pixel: spp,
+            bits_per_sample: 16,
+            compression: StripCompression::None,
+            description: None,
+            metadata: Default::default(),
+        },
+    )
+    .expect("create the crop image");
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    writer.write_rows(&bytes).expect("write the crop rows");
+    writer.finish().expect("finish the crop image");
+}
+
+/// On crops of a CPU and a GPU run of the reference stack, both legs
+/// reproduce their exports and every pixel more than 1 LSB apart is
+/// classified. `FOCUSFORGE_PARITY_DIR` holds `cpu.ffp`, both exports with
+/// their Z-Maps and `crops.txt` (`x y w h` per line, composite coordinates).
+#[test]
+#[ignore = "reads the 16 GB reference stack"]
+fn reference_stack_crop_divergence_is_classified() {
+    if core_common::reference_stack_dir().is_none() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("FOCUSFORGE_PARITY_DIR").map(PathBuf::from) else {
+        println!("skip: FOCUSFORGE_PARITY_DIR is not set");
+        return;
+    };
+    let shared = focusforge_gpu::device::shared_device_or_skip().expect("a usable GPU adapter");
+
+    let project = Project::open(&dir.join("cpu.ffp")).expect("open cpu.ffp");
+    let head = project.checkpoint();
+    let fuse = project
+        .fuse_record(&head.id)
+        .expect("the head checkpoint has a fuse");
+    let levels = head
+        .params
+        .get("levels")
+        .and_then(ParamValue::as_i64)
+        .expect("the project records its levels") as u32;
+    let sources: Vec<PathBuf> = fuse
+        .sources
+        .iter()
+        .map(|s| project.source_path(s))
+        .collect();
+    let stack = TiffStack::open_files(&sources).expect("open the source frames");
+    let frame = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let frame_count = stack.len();
+    let registration = &fuse.registration;
+    let gained = GainReader::new(&stack, registration.gains());
+    let transforms = registration.transforms(frame_count);
+    let warping = WarpingReader::new(&gained, frame, spp, transforms.clone());
+    let (origin_x, origin_y) = registration.origin();
+    let warp_pipelines = WarpPipelines::new();
+    let fuse_pipelines = FusionPipelines::new();
+    let out_dir = dir.join("crops");
+    std::fs::create_dir_all(&out_dir).expect("create the crop image directory");
+
+    let export = |name: &str, rect: Rect| -> Vec<u16> {
+        let path = dir.join(name);
+        TiffStack::open_files(std::slice::from_ref(&path))
+            .expect("open the export")
+            .read_tile(0, rect)
+            .expect("read the export crop")
+            .samples
+    };
+    let export_zmap = |name: &str, rect: Rect| -> Vec<u16> {
+        let mut out = vec![0u16; (rect.width * rect.height) as usize];
+        ZMapReader::open(&dir.join(name))
+            .expect("open the Z-Map")
+            .read_tile_into(rect, &mut out)
+            .expect("read the Z-Map crop");
+        out
+    };
+
+    let mut not_reproduced = Vec::new();
+    let mut unexplained = 0usize;
+    for (n, crop) in parse_crops(&dir.join("crops.txt")).into_iter().enumerate() {
+        // The run plans tiles on the frame grid; a read rect grown by the
+        // reach, with its origin on the `2^levels` grid, fuses the crop's
+        // pixels as the run did.
+        let (x, y) = (crop.x + origin_x, crop.y + origin_y);
+        let (read_x, read_width) = grid_span(x, crop.width, frame.0, levels);
+        let (read_y, read_height) = grid_span(y, crop.height, frame.1, levels);
+        let read = Rect {
+            x: read_x,
+            y: read_y,
+            width: read_width,
+            height: read_height,
+        };
+        let inner = Rect {
+            x: x - read_x,
+            y: y - read_y,
+            ..crop
+        };
+        let planes = WarpedPlanes::read(&warping, frame_count, read, spp, levels);
+        let cut = |samples: &[u16], spp: u32| crop_samples(samples, read.width, spp, inner);
+
+        // A: CPU warp, CPU fuse. B: CPU warp, GPU fuse. C: GPU warp, GPU fuse.
+        let tiles: Vec<Tile> = planes
+            .frames
+            .iter()
+            .map(|samples| Tile {
+                rect: read,
+                samples_per_pixel: spp,
+                samples: samples.clone(),
+            })
+            .collect();
+        let a = Laplacian
+            .fuse(
+                &TileCtx::new(read, &tiles).with_coverage(&planes.coverage),
+                &levels_cfg(levels),
+            )
+            .expect("cpu fuse of the crop");
+        let b = fuse_tile_gpu(
+            shared,
+            &warping,
+            &fuse_pipelines,
+            frame_count,
+            read,
+            spp,
+            levels,
+            &planes.coverage,
+        )
+        .expect("gpu fuse of the cpu-warped crop");
+        let c = warp_fuse_tile_gpu::<u16>(
+            shared,
+            &warp_pipelines,
+            &fuse_pipelines,
+            &gained,
+            frame,
+            &transforms,
+            read,
+            spp,
+            levels,
+            false,
+        )
+        .expect("gpu warp and fuse of the crop");
+        let (a_crop, b_crop, c_crop) = (
+            cut(&a.tile.samples, spp),
+            cut(&b.tile.samples, spp),
+            cut(&c.tile.samples, spp),
+        );
+        let (a_zmap, c_zmap) = (cut(&a.zmap, 1), cut(&c.zmap, 1));
+
+        let cpu_reproduced =
+            a_crop == export("cpu.tif", crop) && a_zmap == export_zmap("cpu-zmap.tif", crop);
+        let gpu_reproduced =
+            c_crop == export("gpu.tif", crop) && c_zmap == export_zmap("gpu-zmap.tif", crop);
+        if !cpu_reproduced {
+            not_reproduced.push(format!("crop {n}: the CPU leg against cpu.tif"));
+        }
+        if !gpu_reproduced {
+            not_reproduced.push(format!("crop {n}: the GPU leg against gpu.tif"));
+        }
+
+        // The GPU warp's coverage as the fused GPU run passes it: a mask only
+        // where some pixel is uncovered.
+        let mut gpu_coverage = Vec::with_capacity(frame_count);
+        let (warp_worst, warp_over) = (0..frame_count)
+            .map(|f| {
+                let warped = warp_tile_gpu(
+                    shared,
+                    &warp_pipelines,
+                    &gained,
+                    f,
+                    frame,
+                    spp,
+                    read,
+                    &transforms[f],
+                )
+                .expect("gpu warp of the crop");
+                let covered = warped.covered;
+                gpu_coverage.push(covered.contains(&false).then_some(covered));
+                delta_figure(&warped.tile.samples, &planes.frames[f])
+            })
+            .fold((0, 0), |(worst, over), (w, o)| (worst.max(w), over + o));
+        let pixel_count = (read.width * read.height) as usize;
+        let mask_of =
+            |mask: &Option<Vec<bool>>| mask.clone().unwrap_or_else(|| vec![true; pixel_count]);
+        let coverage_diffs: Vec<(usize, usize)> = planes
+            .coverage
+            .iter()
+            .zip(&gpu_coverage)
+            .enumerate()
+            .map(|(f, (cpu, gpu))| {
+                let differing = mask_of(cpu)
+                    .iter()
+                    .zip(&mask_of(gpu))
+                    .filter(|(c, g)| c != g)
+                    .count();
+                (f, differing)
+            })
+            .filter(|&(_, differing)| differing > 0)
+            .collect();
+        let uncovered_frames = planes.coverage.iter().filter(|m| m.is_some()).count();
+
+        // {CPU fuse, GPU fuse} x {CPU warp masks, GPU warp masks} on the same
+        // CPU-warped samples.
+        let a_gpu_masks = Laplacian
+            .fuse(
+                &TileCtx::new(read, &tiles).with_coverage(&gpu_coverage),
+                &levels_cfg(levels),
+            )
+            .expect("cpu fuse of the crop with the gpu warp's masks");
+        drop(tiles);
+        let b_gpu_masks = fuse_tile_gpu(
+            shared,
+            &warping,
+            &fuse_pipelines,
+            frame_count,
+            read,
+            spp,
+            levels,
+            &gpu_coverage,
+        )
+        .expect("gpu fuse of the cpu-warped crop with the gpu warp's masks");
+        let (a2_crop, b2_crop) = (
+            cut(&a_gpu_masks.tile.samples, spp),
+            cut(&b_gpu_masks.tile.samples, spp),
+        );
+        let zmap_ab = cut(&a.zmap, 1)
+            .iter()
+            .zip(&cut(&b.zmap, 1))
+            .filter(|(x, y)| x != y)
+            .count();
+        let score_ab = match (&a.sharpness, &b.sharpness) {
+            (Some(sa), Some(sb)) => (0..pixel_count)
+                .map(|p| {
+                    let (x, y) = (sa.score(p), sb.score(p));
+                    if x == y { 0.0 } else { (x - y).abs() }
+                })
+                .fold(0.0f64, f64::max),
+            _ => f64::NAN,
+        };
+        let matrix = [
+            ("A-B", &a_crop, &b_crop),
+            ("A'-B'", &a2_crop, &b2_crop),
+            ("A-A'", &a_crop, &a2_crop),
+            ("B-B'", &b_crop, &b2_crop),
+            ("B'-C", &b2_crop, &c_crop),
+        ]
+        .iter()
+        .map(|(name, x, y)| {
+            let (worst, over) = delta_figure(x, y);
+            format!("{name} max {worst}, {over} over 1")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+        println!(
+            "crop {n} eligibility: {uncovered_frames} frame(s) with uncovered pixels; CPU against \
+             GPU warp coverage differs in {} frame(s) {coverage_diffs:?}; A-B z-map {zmap_ab} \
+             px differ, level-0 score max |delta| {score_ab:e}; masks matrix (' = GPU warp \
+             masks): {matrix}",
+            coverage_diffs.len()
+        );
+        let scores = score_figures(shared, &fuse_pipelines, &planes)
+            .iter()
+            .enumerate()
+            .map(|(level, (gap, flips))| format!("level {level} gap {gap:e} flips {flips}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (ab, bc, ac) = (
+            delta_figure(&a_crop, &b_crop),
+            delta_figure(&b_crop, &c_crop),
+            delta_figure(&a_crop, &c_crop),
+        );
+        let classes = classify_composite_divergence(
+            &planes,
+            &ComparedRegion {
+                rect: inner,
+                cpu: &a_crop,
+                gpu: &c_crop,
+                cpu_zmap: &a_zmap,
+                gpu_zmap: &c_zmap,
+            },
+        );
+        println!(
+            "crop {n} {crop:?} read {read:?}: reproduced cpu={cpu_reproduced} \
+             gpu={gpu_reproduced}; GPU warp against CPU warp max {warp_worst}, {warp_over} \
+             samples over 1; scores {scores}; A-B max {}, {} over 1; B-C max {}, {} over 1; \
+             A-C max {}, {} over 1; classes: {classes}",
+            ab.0, ab.1, bc.0, bc.1, ac.0, ac.1
+        );
+        unexplained += classes.unexplained.pixels;
+
+        let scale = 65535 / ac.0.max(1);
+        let diff: Vec<u16> = a_crop
+            .iter()
+            .zip(&c_crop)
+            .map(|(&a, &c)| ((i32::from(a) - i32::from(c)).abs() * scale).min(65535) as u16)
+            .collect();
+        for (name, samples) in [("cpu", &a_crop), ("gpu", &c_crop), ("diff", &diff)] {
+            write_crop_tiff(
+                &out_dir.join(format!("crop{n}-{name}.tif")),
+                crop,
+                spp,
+                samples,
+            );
+        }
+    }
+    assert!(
+        not_reproduced.is_empty(),
+        "crops that do not reproduce their run: {not_reproduced:?}"
+    );
+    assert_eq!(
+        unexplained, 0,
+        "composite pixels more than 1 LSB apart that no near-tie or warp noise explains"
     );
 }

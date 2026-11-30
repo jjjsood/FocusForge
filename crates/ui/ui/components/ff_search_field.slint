@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The closed function search on the editor bar: a trigger showing the search
+// glyph, a hint and the caps of the key that opens the search.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
+
+export component FFSearchField inherits Rectangle {
+    // Keyboard focus.
+    in property <bool> focused: false;
+    in property <[string]> key-caps: ["Ctrl", "K"];
+    callback clicked();
+
+    width: ShellGeometry.search-field-width;
+    height: ShellGeometry.toolbar-button-height;
+    background: Theme.surface-base;
+    border-width: 1px;
+    border-color: root.focused ? Theme.accent-default : Theme.border-strong;
+
+    glyph := Image {
+        x: ShellGeometry.search-field-inset;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+        source: @image-url("../../../../assets/icons/search.svg");
+        colorize: Theme.text-muted;
+    }
+    hint := Text {
+        x: ShellGeometry.search-field-inset + Theme.icon-md + ShellGeometry.search-field-inset;
+        height: parent.height;
+        text: "Search functions";
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: center;
+    }
+    caps := HorizontalLayout {
+        x: parent.width - self.preferred-width - ShellGeometry.search-field-inset;
+        y: (parent.height - ShellGeometry.key-cap-height) / 2;
+        spacing: ShellGeometry.key-cap-gap;
+        for cap in root.key-caps: FFKeyCap { text: cap; }
+    }
+
+    TouchArea {
+        accessible-role: button;
+        accessible-label: "Search functions";
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

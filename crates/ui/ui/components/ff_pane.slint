@@ -9,6 +9,9 @@ import { FFUndockControl } from "ff_undock_control.slint";
 export component FFPane inherits Rectangle {
     in property <image> source;
     in property <string> label: "";
+    in property <bool> label-icon: false;
+    in property <bool> label-swatch: false;
+    in property <color> label-icon-color;
     in property <[string]> message-lines: [];
     in property <bool> undock-enabled: true;
     in property <bool> dock-back: false;
@@ -35,57 +38,77 @@ export component FFPane inherits Rectangle {
 
     background: Theme.surface-canvas;
     border-radius: Theme.radius-md;
-    border-width: root.accent-border ? 1px : 0px;
-    border-color: Theme.accent-default;
-    clip: true;
 
-    Image {
-        source: root.backdrop;
-        x: root.backdrop-x;
-        y: root.backdrop-y;
-        width: root.backdrop-w;
-        height: root.backdrop-h;
-        image-fit: fill;
-        image-rendering: ImageRendering.smooth;
-    }
-
-    image-crop := Rectangle {
-        x: root.crop-x;
-        y: root.crop-y;
-        width: root.crop-w;
-        height: root.crop-h;
+    // A square clip keeps the pane's contents out of an offscreen layer; the
+    // corner caps below restore the rounded outline.
+    content := Rectangle {
+        width: 100%;
+        height: 100%;
         clip: true;
 
         Image {
-            source: root.source;
-            x: root.image-x - root.crop-x;
-            y: root.image-y - root.crop-y;
-            width: root.image-w;
-            height: root.image-h;
+            source: root.backdrop;
+            x: root.backdrop-x;
+            y: root.backdrop-y;
+            width: root.backdrop-w;
+            height: root.backdrop-h;
             image-fit: fill;
-            image-rendering: root.pixelated ? ImageRendering.pixelated : ImageRendering.smooth;
+            image-rendering: ImageRendering.smooth;
+        }
+
+        image-crop := Rectangle {
+            x: root.crop-x;
+            y: root.crop-y;
+            width: root.crop-w;
+            height: root.crop-h;
+            clip: true;
+
+            Image {
+                source: root.source;
+                x: root.image-x - root.crop-x;
+                y: root.image-y - root.crop-y;
+                width: root.image-w;
+                height: root.image-h;
+                image-fit: fill;
+                image-rendering: root.pixelated ? ImageRendering.pixelated : ImageRendering.smooth;
+            }
+        }
+
+        if root.message-lines.length > 0 : VerticalLayout {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: parent.width - 2 * Theme.space-6;
+            height: self.preferred-height;
+
+            for line in root.message-lines : FFErrorRow {
+                message: line;
+                horizontal-alignment: center;
+            }
+        }
+
+        // Content that fills the pane, drawn under the label and the undock control.
+        @children
+
+        // Fills the four corners outside the rounded outline with the colour
+        // behind the pane.
+        Rectangle {
+            x: -Theme.radius-md;
+            y: -Theme.radius-md;
+            width: parent.width + 2 * Theme.radius-md;
+            height: parent.height + 2 * Theme.radius-md;
+            border-width: Theme.radius-md;
+            border-radius: 2 * Theme.radius-md;
+            border-color: Theme.surface-base;
         }
     }
-
-    if root.message-lines.length > 0 : VerticalLayout {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: parent.width - 2 * Theme.space-6;
-        height: self.preferred-height;
-
-        for line in root.message-lines : FFErrorRow {
-            message: line;
-            horizontal-alignment: center;
-        }
-    }
-
-    // Content that fills the pane, drawn under the label and the undock control.
-    @children
 
     pane-label := FFPaneLabel {
         x: ShellGeometry.pane-chrome-inset;
         y: ShellGeometry.pane-chrome-inset;
         label: root.label;
+        show-icon: root.label-icon;
+        show-swatch: root.label-swatch;
+        icon-color: root.label-icon-color;
         visible: root.project-loaded;
     }
 
@@ -96,5 +119,11 @@ export component FFPane inherits Rectangle {
         dock-back: root.dock-back;
         visible: root.project-loaded && root.undock-enabled;
         triggered => { root.undock-requested(); }
+    }
+
+    Rectangle {
+        border-radius: Theme.radius-md;
+        border-width: root.accent-border ? 1px : 0px;
+        border-color: Theme.accent-default;
     }
 }

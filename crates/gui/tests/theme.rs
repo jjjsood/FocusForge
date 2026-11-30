@@ -12,12 +12,11 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
 
-use focusforge_gui::{Theme, ThemeProbe, ThemeSheet};
-use i_slint_backend_testing::{ElementQuery, mock_elapsed_time};
-use slint::{Color, ComponentHandle, Global};
+use focusforge_gui::{Theme, ThemeProbe};
+use slint::{Color, Global};
 
 /// A headless `ThemeProbe` instance; the shared per-thread backend guard
 /// makes a repeat call on the same thread safe.
@@ -303,6 +302,453 @@ fn the_colour_scanner_catches_a_literal() {
     );
 }
 
+/// A rounded clip or a group opacity that [`layer_hits`] found: the line of
+/// the binding, its trimmed text, and which of the two it is.
+struct LayerHit {
+    line: usize,
+    text: String,
+    pattern: &'static str,
+}
+
+/// `source` with comments and string contents replaced by spaces, so braces
+/// and colons inside them are not code. Offsets and line breaks stay.
+fn blank_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, at: usize| {
+        if out[at] != b'\n' {
+            out[at] = b' ';
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'/', Some(b'/')) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    blank(&mut out, i);
+                    i += 1;
+                }
+            }
+            (b'/', Some(b'*')) => {
+                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                    blank(&mut out, i);
+                    i += 1;
+                }
+                for _ in 0..2 {
+                    if i < bytes.len() {
+                        blank(&mut out, i);
+                        i += 1;
+                    }
+                }
+            }
+            (b'"', _) => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        blank(&mut out, i);
+                        i += 1;
+                    }
+                    blank(&mut out, i);
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).expect("blanking ASCII bytes keeps UTF-8 valid")
+}
+
+/// Names after `component ` in `source`, every component the tree defines.
+fn defined_components(source: &str) -> impl Iterator<Item = String> + '_ {
+    source.split("component ").skip(1).map(|rest| {
+        rest.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    })
+}
+
+/// The element type a `{` opens, or `None` for a code, struct or state block.
+/// An element opens on `[id :=] Type`, `if cond : Type`, `for x in m : Type`
+/// or as the base of a `component X inherits Type` root.
+fn element_type(header: &str) -> Option<&str> {
+    let header = header.trim();
+    let header = header.strip_prefix("export ").unwrap_or(header);
+    let kind = if let Some(rest) = header.strip_prefix("component ") {
+        rest.split_once(" inherits ")?.1
+    } else if header.starts_with("if ") || header.starts_with("for ") {
+        header.rsplit_once(':')?.1.trim_start_matches('=')
+    } else {
+        header.rsplit_once(":=").map_or(header, |(_, kind)| kind)
+    }
+    .trim();
+    (kind.starts_with(char::is_uppercase)
+        && kind
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.'))
+    .then_some(kind)
+}
+
+/// One element's bindings while its body is scanned.
+struct ScannedElement {
+    kind: String,
+    has_child: bool,
+    rounded: bool,
+    clip: Option<(usize, String)>,
+    opacity: Option<(usize, String)>,
+}
+
+/// Every `clip: true` on an element with a non-zero `border-radius`, and
+/// every `opacity` other than 1 on an element with a rendered child or on an
+/// instance of one of `components`, whose own children this scan cannot see.
+fn layer_hits(source: &str, components: &HashSet<String>) -> Vec<LayerHit> {
+    let code = blank_comments_and_strings(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let line_of = |at: usize| code[..at].matches('\n').count();
+    // `None` is a block that is not an element.
+    let mut stack: Vec<Option<ScannedElement>> = Vec::new();
+    let mut hits = Vec::new();
+    let mut start = 0;
+    for (at, c) in code.char_indices() {
+        if !matches!(c, '{' | '}' | ';') {
+            continue;
+        }
+        let segment = &code[start..at];
+        if segment.contains("@children")
+            && let Some(Some(element)) = stack.last_mut()
+        {
+            element.has_child = true;
+        }
+        match c {
+            '{' => {
+                let header = segment.replace("@children", "");
+                let element = element_type(&header).map(|kind| ScannedElement {
+                    kind: kind.to_string(),
+                    has_child: false,
+                    rounded: false,
+                    clip: None,
+                    opacity: None,
+                });
+                // A `Timer` draws nothing and is not a rendered child.
+                if element.as_ref().is_some_and(|e| e.kind != "Timer")
+                    && let Some(Some(parent)) = stack.last_mut()
+                {
+                    parent.has_child = true;
+                }
+                stack.push(element);
+            }
+            ';' => {
+                if let Some(Some(element)) = stack.last_mut()
+                    && let Some((name, value)) = segment.split_once(':')
+                {
+                    let value = value.trim();
+                    let first = start + segment.len() - segment.trim_start().len();
+                    let binding = (line_of(first) + 1, lines[line_of(first)].trim().to_string());
+                    match name.trim() {
+                        "clip" if value == "true" => element.clip = Some(binding),
+                        "border-radius" => element.rounded = !matches!(value, "0" | "0px"),
+                        "opacity" if !matches!(value, "1" | "1.0") => {
+                            element.opacity = Some(binding)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                if let Some(Some(element)) = stack.pop() {
+                    if let Some((line, text)) = element.clip
+                        && element.rounded
+                    {
+                        hits.push(LayerHit {
+                            line,
+                            text,
+                            pattern: "rounded clip",
+                        });
+                    }
+                    if let Some((line, text)) = element.opacity
+                        && (element.has_child || components.contains(&element.kind))
+                    {
+                        hits.push(LayerHit {
+                            line,
+                            text,
+                            pattern: "group opacity",
+                        });
+                    }
+                }
+            }
+        }
+        start = at + 1;
+    }
+    hits
+}
+
+const FADE: &str = "transient fade; the element is at full opacity once settled";
+const SMALL_CONTROL: &str = "small control; layer measured without gain in an A/B (2026-11-18)";
+const SMALL_CLIP: &str = "small rounded clip; layer measured without gain in an A/B (2026-11-18)";
+const TEXT_ONLY: &str =
+    "a text without children draws no layer; the scan counts every component instance";
+
+/// Layer patterns that stay, as (file name, trimmed binding line, reason).
+///
+/// No entry may name `ff_pane.slint` or an element that holds a canvas pane.
+/// A layer over a pane caches what the pane drew, so an in-place rewrite of
+/// its texture (the overlay toggle, a live stroke, a full-quality re-read)
+/// stays hidden until the next zoom, pan or new texture.
+const ALLOWED_LAYERS: &[(&str, &str, &str)] = &[
+    (
+        "ff_appear.slint",
+        "opacity: root.started && root.shown ? 1 : 0;",
+        FADE,
+    ),
+    (
+        "loading.slint",
+        "opacity: (root.load-active && gate.shown) ? 1.0 : 0.0;",
+        "transient fade; `visible` drops the faded panel from the render tree",
+    ),
+    (
+        "ff_stage_view.slint",
+        "opacity: root.mosaic-fading ? 0 : 1;",
+        "landing fade; the view leaves the tree after the composite is drawn",
+    ),
+    (
+        "ff_stage_inset.slint",
+        "opacity: root.fading ? 0 : 1;",
+        "landing fade; the inset leaves the tree after the composite is drawn",
+    ),
+    (
+        "ff_error_row.slint",
+        "opacity: 0;",
+        "transient fade-in; the row sets opacity 1 on init",
+    ),
+    (
+        "ff_image_row.slint",
+        "opacity: root.floating ? 0.75 : 1.0;",
+        "transient; a row is translucent only while it is dragged",
+    ),
+    (
+        "ff_modal_panel.slint",
+        "opacity: root.close-dimmed ? 0.5 : 1.0;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_icon_button.slint",
+        "opacity: root.enabled || root.filled ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_field.slint",
+        "opacity: root.disabled ? 0.5 : 1.0;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_dialog_footer.slint",
+        "opacity: root.dimmed ? 0.5 : 1.0;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_overlap_segment.slint",
+        "opacity: root.presence;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_toggle.slint",
+        "opacity: root.disabled ? 0.5 : 1.0;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_button.slint",
+        "opacity: root.dim-label-only ? 1.0 : (root.enabled ? 1.0 : root.kind == \"secondary\" ? 0.4 : 0.5);",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_undock_control.slint",
+        "opacity: root.enabled ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    (
+        "ff_text_field.slint",
+        "opacity: root.enabled ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    (
+        "zoom_cluster.slint",
+        "opacity: root.project-loaded ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    (
+        "rail.slint",
+        "opacity: root.enabled ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    (
+        "tab_strip.slint",
+        "opacity: root.enabled ? 1.0 : 0.5;",
+        SMALL_CONTROL,
+    ),
+    ("ff_progress_bar.slint", "clip: true;", SMALL_CLIP),
+    ("ff_segmented.slint", "clip: true;", SMALL_CLIP),
+    (
+        "ff_segmented.slint",
+        "opacity: root.disabled ? 0.5 : 1.0;",
+        "small control, dimmed only while a muted function's flyout is open; layer not measured",
+    ),
+    ("ff_overlap_segment.slint", "clip: true;", SMALL_CLIP),
+    ("ff_manifest_list.slint", "clip: true;", SMALL_CLIP),
+    ("ff_text_field.slint", "clip: true;", SMALL_CLIP),
+    ("ff_project_card.slint", "clip: true;", SMALL_CLIP),
+    (
+        "diagnostics_panel.slint",
+        "opacity: root.include-minidumps ? 1.0 : 0.0;",
+        TEXT_ONLY,
+    ),
+    (
+        "diagnostics_panel.slint",
+        "opacity: root.is-writing ? 0.0 : 1.0;",
+        TEXT_ONLY,
+    ),
+    (
+        "diagnostics_panel.slint",
+        "opacity: root.is-writing ? 1.0 : 0.0;",
+        "a progress bar shown only while the diagnostics dialog writes; the dialog is no settled shell state",
+    ),
+];
+
+/// A rounded clip or a group opacity makes the renderer draw the element's
+/// children into an offscreen layer. No such element is on screen in a
+/// settled state unless listed in [`ALLOWED_LAYERS`] with its reason, and a
+/// listed entry that matches nothing fails.
+#[test]
+fn no_offscreen_layer_pattern_in_the_shell() {
+    let sources: Vec<(String, String)> = common::find_slint_files(&common::ui_dir())
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, fs::read_to_string(&path).unwrap())
+        })
+        .collect();
+    let components: HashSet<String> = sources
+        .iter()
+        .flat_map(|(_, source)| defined_components(source))
+        .collect();
+
+    let mut used = vec![false; ALLOWED_LAYERS.len()];
+    let mut unlisted = Vec::new();
+    for (name, source) in &sources {
+        for hit in layer_hits(source, &components) {
+            match ALLOWED_LAYERS
+                .iter()
+                .position(|(file, text, _)| file == name && *text == hit.text)
+            {
+                Some(entry) => used[entry] = true,
+                None => unlisted.push(format!(
+                    "{name}:{}: {}: {}",
+                    hit.line, hit.pattern, hit.text
+                )),
+            }
+        }
+    }
+    let stale: Vec<_> = ALLOWED_LAYERS
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| !**used)
+        .map(|((file, text, _), _)| format!("{file}: {text}"))
+        .collect();
+
+    assert!(
+        unlisted.is_empty(),
+        "offscreen-layer pattern(s) outside the allow list: {unlisted:#?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "allow-list entr(ies) matching nothing: {stale:#?}"
+    );
+}
+
+#[test]
+fn the_layer_scanner_catches_a_rounded_clip_and_a_group_opacity() {
+    let components = HashSet::from(["Card".to_string()]);
+    let found = |source: &str| -> Vec<String> {
+        layer_hits(source, &components)
+            .into_iter()
+            .map(|hit| hit.text)
+            .collect()
+    };
+
+    // A rounded clip, in either property order.
+    assert_eq!(
+        found("component A inherits Rectangle {\n border-radius: 4px;\n clip: true;\n Text {}\n}"),
+        ["clip: true;"],
+        "a rounded clip is a layer"
+    );
+    assert_eq!(
+        found("component A inherits Rectangle {\n clip: true;\n border-radius: 4px;\n}"),
+        ["clip: true;"],
+        "the order of the two properties does not matter"
+    );
+    // A square clip is a scissor.
+    for radius in ["border-radius: 0px;", "border-radius: 0;", ""] {
+        assert!(
+            found(&format!(
+                "component A inherits Rectangle {{\n {radius}\n clip: true;\n}}"
+            ))
+            .is_empty(),
+            "a clip with `{radius}` is no layer"
+        );
+    }
+
+    // A group opacity: any value but 1 on an element with a child.
+    for child in [
+        "Text {}",
+        "@children",
+        "if x : Text {}",
+        "for i in m : Text {}",
+    ] {
+        assert_eq!(
+            found(&format!(
+                "component A inherits Rectangle {{\n opacity: 0.5;\n {child}\n}}"
+            )),
+            ["opacity: 0.5;"],
+            "opacity on an element with child `{child}` is a layer"
+        );
+    }
+    assert!(
+        found("component A inherits Text {\n opacity: 0.5;\n}").is_empty(),
+        "a childless Text draws without a layer"
+    );
+    assert!(
+        found("component A inherits Rectangle {\n opacity: 0.5;\n Timer {}\n}").is_empty(),
+        "a Timer is no rendered child"
+    );
+    for one in ["1", "1.0"] {
+        assert!(
+            found(&format!(
+                "component A inherits Rectangle {{\n opacity: {one};\n Text {{}}\n}}"
+            ))
+            .is_empty(),
+            "opacity {one} is no layer"
+        );
+    }
+    // An instance of a component hides its own children from the scan.
+    assert_eq!(
+        found("component A inherits Rectangle {\n Card {\n opacity: 0.5;\n }\n}"),
+        ["opacity: 0.5;"],
+        "opacity on a component instance counts as a group opacity"
+    );
+    assert!(
+        found("component A inherits Rectangle {\n Card {\n opacity: 1.0;\n }\n}").is_empty(),
+        "opacity 1.0 on a component instance is no layer"
+    );
+
+    // Comments and string contents are not code.
+    assert!(
+        found(
+            "component A inherits Rectangle {\n // opacity: 0.5;\n Text { text: \"}{ opacity: 0.5;\"; }\n}"
+        )
+        .is_empty(),
+        "a comment or a string holds no binding"
+    );
+}
+
 /// `EnumVariant.label` is the translatable string a GUI combo box shows,
 /// so no type role may fix a control's width to an English string's
 /// measured size.
@@ -404,12 +850,33 @@ fn motion_tokens(theme: &Theme<'_>) -> (i64, i64, i64) {
     )
 }
 
+/// The Analytics entry motion in milliseconds: wait, zoom, zoom stagger, zoom
+/// span, fill, fill stagger, fill span, then the loading band's fade and
+/// stagger.
+fn entry_tokens(theme: &Theme<'_>) -> [i64; 9] {
+    [
+        theme.get_entry_wait(),
+        theme.get_entry_zoom(),
+        theme.get_entry_zoom_stagger(),
+        theme.get_entry_zoom_span(),
+        theme.get_entry_fill(),
+        theme.get_entry_fill_stagger(),
+        theme.get_entry_fill_span(),
+        theme.get_sweep_fade(),
+        theme.get_sweep_stagger(),
+    ]
+}
+
 #[test]
 fn motion_tokens_are_zero_with_reduced_motion() {
     let probe = probe();
     let theme = Theme::get(&probe);
     assert!(!theme.get_reduce_motion());
     assert_eq!(motion_tokens(&theme), (150, 400, 150));
+    assert_eq!(
+        entry_tokens(&theme),
+        [150, 180, 40, 600, 350, 30, 500, 150, 15]
+    );
 
     theme.set_reduce_motion(true);
     assert_eq!(
@@ -417,56 +884,227 @@ fn motion_tokens_are_zero_with_reduced_motion() {
         (0, 0, 150),
         "reduced motion zeroes the fades and keeps the flash hold"
     );
+    assert_eq!(entry_tokens(&theme), [0; 9], "the entry motion is a cut");
 
     theme.set_reduce_motion(false);
     assert_eq!(motion_tokens(&theme), (150, 400, 150));
+    assert_eq!(
+        entry_tokens(&theme),
+        [150, 180, 40, 600, 350, 30, 500, 150, 15]
+    );
 }
 
-/// `(spinner angle, sweep at the right)` at the current mock time.
-fn motion_sample(theme: &Theme<'_>) -> (f32, bool) {
-    slint::platform::update_timers_and_animations();
-    (theme.get_spinner_angle(), theme.get_sweep_right())
-}
+/// The sheet is generated only with the `theme-sheet` feature.
+#[cfg(feature = "theme-sheet")]
+mod sheet {
+    use std::time::Duration;
 
-/// The sample at 0 ms and at `at` ms later.
-fn motion_samples(theme: &Theme<'_>, at: u64) -> ((f32, bool), (f32, bool)) {
-    let start = motion_sample(theme);
-    mock_elapsed_time(Duration::from_millis(at));
-    (start, motion_sample(theme))
-}
+    use super::common;
+    use focusforge_gui::theme_sheet::{Theme, ThemeSheet};
+    use i_slint_backend_testing::{ElementQuery, mock_elapsed_time};
+    use slint::{ComponentHandle, Global};
 
-#[test]
-fn spinner_and_sweep_stand_still_with_reduced_motion() {
-    common::init_window_backend();
-    let sheet = ThemeSheet::new().unwrap();
-    // The element query skips what the window clips away, and the sheet is
-    // a long column.
-    sheet
-        .window()
-        .set_size(slint::PhysicalSize::new(1300, 20_000));
-    sheet.show().unwrap();
-    let theme = Theme::get(&sheet);
-    let spinners = || {
-        ElementQuery::from_root(&sheet)
-            .match_descendants()
-            .match_type_name("FFSpinner")
-            .find_all()
-            .len()
-    };
+    /// `(spinner angle, loading band pass)` at the current mock time.
+    fn motion_sample(theme: &Theme<'_>) -> (f32, f32) {
+        slint::platform::update_timers_and_animations();
+        (theme.get_spinner_angle(), theme.get_sweep_progress())
+    }
 
-    assert!(!theme.get_reduce_motion());
-    let drawn = spinners();
-    assert!(drawn > 0, "the sheet draws no FFSpinner");
-    // 450 ms is no whole spinner turn; the sweep flips sides every 900 ms.
-    let (start, later) = motion_samples(&theme, 450);
-    assert_ne!(start.0, later.0, "the spinner turns with motion on");
-    let (start, later) = motion_samples(&theme, 900);
-    assert_ne!(start.1, later.1, "the sweep changes sides with motion on");
+    /// The sample at 0 ms and at `at` ms later.
+    fn motion_samples(theme: &Theme<'_>, at: u64) -> ((f32, f32), (f32, f32)) {
+        let start = motion_sample(theme);
+        mock_elapsed_time(Duration::from_millis(at));
+        (start, motion_sample(theme))
+    }
 
-    theme.set_reduce_motion(true);
-    let (start, later) = motion_samples(&theme, 450);
-    assert_eq!(start, later, "the spinner stands still");
-    let (start, later) = motion_samples(&theme, 900);
-    assert_eq!(start, later, "the sweep is a fixed segment");
-    assert_eq!(spinners(), drawn, "the spinner stays drawn");
+    /// The generated sheet is one large struct that debug builds move by value;
+    /// it does not fit the 2 MiB stack of a test thread, so the test runs on a
+    /// thread of its own.
+    #[test]
+    fn spinner_and_sweep_stand_still_with_reduced_motion() {
+        let finished = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(reduced_motion_body)
+            .unwrap()
+            .join();
+        assert!(
+            finished.is_ok(),
+            "the reduced-motion checks panicked on their thread; its message is above"
+        );
+    }
+
+    /// Runs `body` over the Controls tab on a thread with room for the
+    /// generated sheet.
+    fn on_controls_tab(body: fn(&ThemeSheet)) {
+        let finished = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                common::init_window_backend();
+                let sheet = ThemeSheet::new().unwrap();
+                sheet.set_tab("Controls".into());
+                sheet
+                    .window()
+                    .set_size(slint::PhysicalSize::new(1300, 20_000));
+                sheet.show().unwrap();
+                body(&sheet);
+            })
+            .unwrap()
+            .join();
+        assert!(finished.is_ok(), "the sheet checks panicked; message above");
+    }
+
+    type Element = i_slint_backend_testing::ElementHandle;
+
+    /// One handle per element: a query can list the same element more than
+    /// once, so handles are kept by position.
+    fn distinct(mut found: Vec<Element>) -> Vec<Element> {
+        let mut seen = Vec::new();
+        found.retain(|e| {
+            let at = e.absolute_position();
+            let new = !seen.contains(&(at.x as i32, at.y as i32));
+            seen.push((at.x as i32, at.y as i32));
+            new
+        });
+        found
+    }
+
+    /// The accessible buttons inside one element, in document order.
+    fn buttons(root: &Element) -> Vec<Element> {
+        distinct(
+            root.query_descendants()
+                .match_descendants()
+                .match_accessible_role(i_slint_backend_testing::AccessibleRole::Button)
+                .find_all(),
+        )
+    }
+
+    fn all(sheet: &ThemeSheet, type_name: &str) -> Vec<Element> {
+        distinct(
+            ElementQuery::from_root(sheet)
+                .match_descendants()
+                .match_type_name(type_name)
+                .find_all(),
+        )
+    }
+
+    /// A chip's body button is named for its function and its chevron button
+    /// "<function> settings". Of the 19 specimens two are active (Brush,
+    /// Pipette) and four have their flyout open (open and muted open, each
+    /// for both). Hover, focus, muted, temporary and the chevron's turn show
+    /// only as colours and an angle, which the element query cannot read.
+    #[test]
+    fn function_chip_active_and_open_flags_follow_the_specimens() {
+        on_controls_tab(|sheet| {
+            let labelled = |text: &str, suffix: bool| -> Vec<Element> {
+                let text = text.to_string();
+                distinct(
+                    ElementQuery::from_root(sheet)
+                        .match_descendants()
+                        .match_accessible_role(i_slint_backend_testing::AccessibleRole::Button)
+                        .match_predicate(move |b| {
+                            b.accessible_label().is_some_and(|l| {
+                                if suffix {
+                                    l.ends_with(" settings")
+                                } else {
+                                    l == text
+                                }
+                            })
+                        })
+                        .find_all(),
+                )
+            };
+            let chevrons = labelled("", true);
+            assert_eq!(
+                chevrons.len(),
+                19,
+                "eight states for two functions and three dots"
+            );
+            let open = chevrons
+                .iter()
+                .filter(|c| c.accessible_expanded() == Some(true))
+                .count();
+            assert_eq!(open, 4, "open and muted open, for Brush and Pipette");
+            let active = ["Brush", "Pipette"]
+                .into_iter()
+                .flat_map(|name| labelled(name, false))
+                .filter(|b| b.accessible_checked() == Some(true))
+                .count();
+            assert_eq!(active, 2, "one active chip per function");
+        });
+    }
+
+    #[test]
+    fn function_flyout_is_280_wide_and_locks_its_rows_when_muted() {
+        on_controls_tab(|sheet| {
+            let flyouts = all(sheet, "FFFunctionFlyout");
+            assert_eq!(flyouts.len(), 3, "Brush, Pipette, Brush muted");
+            for flyout in &flyouts {
+                assert_eq!(flyout.size().width, 280.0);
+            }
+            let enabled = |i: usize| -> Vec<Option<bool>> {
+                buttons(&flyouts[i])
+                    .iter()
+                    .map(|b| b.accessible_enabled())
+                    .collect()
+            };
+            assert_eq!(enabled(0), vec![Some(true); 5], "four modes and the switch");
+            assert!(enabled(1).is_empty(), "Pipette has no controls");
+            assert_eq!(
+                enabled(2),
+                vec![Some(false); 5],
+                "the muted settings refuse input"
+            );
+        });
+    }
+
+    fn reduced_motion_body() {
+        common::init_window_backend();
+        let sheet = ThemeSheet::new().unwrap();
+        // The spinner specimen sits in the Controls tab; a hidden tab draws nothing.
+        sheet.set_tab("Controls".into());
+        // The element query skips what the window clips away, and the sheet is
+        // a long column.
+        sheet
+            .window()
+            .set_size(slint::PhysicalSize::new(1300, 20_000));
+        sheet.show().unwrap();
+        let theme = Theme::get(&sheet);
+        let spinners = || {
+            ElementQuery::from_root(&sheet)
+                .match_descendants()
+                .match_type_name("FFSpinner")
+                .find_all()
+                .len()
+        };
+
+        assert!(!theme.get_reduce_motion());
+        let drawn = spinners();
+        assert!(drawn > 0, "the sheet draws no FFSpinner");
+        // 450 ms is no whole spinner turn.
+        let (start, later) = motion_samples(&theme, 450);
+        assert_ne!(start.0, later.0, "the spinner turns with motion on");
+        // A pass takes 1600 ms, so three samples 400 ms apart each advance a
+        // quarter pass in the one direction (the pass wraps from 1 to 0).
+        let mut pass = vec![motion_sample(&theme).1];
+        for _ in 0..3 {
+            mock_elapsed_time(Duration::from_millis(400));
+            pass.push(motion_sample(&theme).1);
+        }
+        for step in pass.windows(2) {
+            let advance = (step[1] - step[0]).rem_euclid(1.0);
+            assert!(
+                (advance - 0.25).abs() < 1e-3,
+                "the band advances a quarter pass, not {advance}: {pass:?}"
+            );
+        }
+
+        theme.set_reduce_motion(true);
+        let (start, later) = motion_samples(&theme, 450);
+        assert_eq!(start, later, "the spinner stands still");
+        let (start, later) = motion_samples(&theme, 400);
+        assert_eq!(start, later, "the band rests");
+        assert_eq!(later.1, 0.0, "at the left of its field");
+        // The sheet's looped count adds and drops row spinners as time passes.
+        assert!(spinners() > 0, "the spinner stays drawn");
+    }
 }

@@ -17,10 +17,11 @@ use focusforge_core::algorithm::AlignStatus;
 use focusforge_core::align::{
     FailurePolicy, FrameAlignment, ReferencePolicy, StackAlignment, Transform,
 };
+use focusforge_core::equalize::{EqualizationReport, EqualizeSettings, FrameEstimate};
 use focusforge_core::io::{FrameDesc, RawIdentity, TiffHeader};
 use focusforge_core::job::{
-    ALIGN_SOLVER_VERSION, AlignIdentity, DRIVER_POLICY_FIELDS, FrameFingerprint, StackFingerprint,
-    StageCache, StageKey,
+    ALIGN_SOLVER_VERSION, AlignIdentity, DRIVER_POLICY_FIELDS, EqualizeKey, FrameFingerprint,
+    StackFingerprint, StageCache, StageKey,
 };
 use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
 use focusforge_core::project::source_hash_change_checked;
@@ -245,7 +246,13 @@ fn every_parameter_the_align_stage_reads_is_in_its_key() {
 fn the_align_key_is_params_plus_the_named_driver_fields() {
     assert_eq!(
         DRIVER_POLICY_FIELDS,
-        ["failure_policy", "solver_version", "gains"]
+        [
+            "failure_policy",
+            "solver_version",
+            "gains",
+            "defects",
+            "raw_precision"
+        ]
     );
 
     let src = include_str!("../src/job/record.rs");
@@ -263,10 +270,11 @@ fn the_align_key_is_params_plus_the_named_driver_fields() {
         .filter(|line| line.trim_start().starts_with("pub "))
         .count();
     assert_eq!(
-        pub_fields, 5,
-        "AlignIdentity must carry exactly 5 `pub` fields (algorithm, params, \
-         failure_policy, solver_version, gains) -- a field added without updating this \
-         test or DRIVER_POLICY_FIELDS silently widens the cache key:\n{block}"
+        pub_fields, 7,
+        "AlignIdentity must carry exactly 7 `pub` fields (algorithm, params, \
+         failure_policy, solver_version, gains, defects, raw_precision) -- a field added \
+         without updating this test or DRIVER_POLICY_FIELDS silently widens the cache \
+         key:\n{block}"
     );
 }
 
@@ -757,9 +765,311 @@ fn the_cache_key_projects_the_resume_fingerprint() {
     let key = StageKey::align(&fingerprint, &identity);
 
     assert_eq!(record_fingerprint, fingerprint);
-    assert_eq!(key.frames.len(), fingerprint.frames.len());
-    for (k, f) in key.frames.iter().zip(fingerprint.frames.iter()) {
+    assert_eq!(key.frames().len(), fingerprint.frames.len());
+    for (k, f) in key.frames().iter().zip(fingerprint.frames.iter()) {
         assert_eq!(k.file_size, f.file_size);
         assert_eq!(k.strip_offsets, f.strip_offsets);
     }
+}
+
+/// The digest of a fixed align key. Changing the equalization stage's key
+/// must leave every existing align entry findable under this value.
+#[test]
+fn equalization_stage_leaves_the_align_digest_unchanged() {
+    let key = StageKey::align(
+        &sample_fingerprint(2),
+        &sample_identity("ecc", FailurePolicy::Strict),
+    );
+    assert_eq!(
+        key.digest(),
+        "965031ea1e456299362cb5196694a6850e06fb70f9447bdbe4e1c652052e7eb6"
+    );
+}
+
+/// 61 frames of 5464 one-row strips each, the strip-table size of a full-height
+/// `RowsPerStrip = 1` stack. A change to these digests orphans every
+/// stage-cache entry on disk.
+#[test]
+fn large_strip_table_digest_is_pinned() {
+    const ROWS: u64 = 5464;
+    const ROW_BYTES: u64 = 49152;
+    let fingerprint = StackFingerprint {
+        frames: (0..61)
+            .map(|i| FrameFingerprint {
+                width: 8192,
+                height: ROWS as u32,
+                strip_offsets: (0..ROWS).map(|r| 8 + r * ROW_BYTES).collect(),
+                strip_byte_counts: vec![ROW_BYTES; ROWS as usize],
+                ..sample_frame(i)
+            })
+            .collect(),
+    };
+    let align = StageKey::align(&fingerprint, &sample_identity("ecc", FailurePolicy::Strict));
+    let equalize = EqualizeKey::new(&fingerprint, EQ_SETTINGS, None);
+    assert_eq!(
+        align.digest(),
+        "369579cd5e2c2287583445343a5b9be3cd22ee6c242af33ca7897fb625fcf8a5"
+    );
+    assert_eq!(
+        equalize.digest(),
+        "d87acd2df025a63d22570f701f7491ac567c581d134a3f459a308c899dd6b3e6"
+    );
+}
+
+/// A key's digest is what hashing its canonical bytes gives, before and after
+/// the cache reads and writes through it.
+#[test]
+fn held_digest_matches_the_canonical_bytes_after_get_put_get() {
+    let scratch = tmp_dir("held-digest");
+    let cache = StageCache::open(scratch.path()).unwrap();
+    let fingerprint = sample_fingerprint(4);
+    let content = sample_content(4);
+    let hashed = |bytes: Vec<u8>| blake3::hash(&bytes).to_hex().to_string();
+
+    let align = StageKey::align(&fingerprint, &sample_identity("ecc", FailurePolicy::Strict));
+    assert!(cache.get_alignment(&align, sample_hash).is_none());
+    cache
+        .put_alignment(&align, &[], &content, &sample_alignment(4))
+        .unwrap();
+    assert!(cache.get_alignment(&align, sample_hash).is_some());
+    assert_eq!(align.digest(), hashed(align.canonical_bytes()));
+
+    let equalize = EqualizeKey::new(&fingerprint, EQ_SETTINGS, None);
+    let mut report = eq_report();
+    report.frames.push(report.frames[0].clone());
+    assert!(cache.get_equalization(&equalize, sample_hash).is_none());
+    cache
+        .put_equalization(&equalize, &[], &content, &report)
+        .unwrap();
+    assert!(cache.get_equalization(&equalize, sample_hash).is_some());
+    assert_eq!(equalize.digest(), hashed(equalize.canonical_bytes()));
+}
+
+const EQ_SETTINGS: EqualizeSettings = EqualizeSettings {
+    max_gain: 4.0,
+    target_stops: 0.0,
+};
+
+fn eq_key(fingerprint: &StackFingerprint) -> EqualizeKey {
+    EqualizeKey::new(fingerprint, EQ_SETTINGS, None)
+}
+
+/// Three frames: one ordinary with a thirds-valued mean and a `-0.0`
+/// residual, one clamped with clipped samples, one black.
+fn eq_report() -> EqualizationReport {
+    EqualizationReport {
+        max_gain: EQ_SETTINGS.max_gain,
+        target_stops: EQ_SETTINGS.target_stops,
+        neutral: 1.0 / 3.0,
+        target: 2.0 / 3.0,
+        frames: vec![
+            FrameEstimate {
+                mean: 1.0 / 3.0,
+                estimated: 1.0 / 7.0,
+                applied: 1.0 / 7.0,
+                gain: 9362,
+                clamped: false,
+                black: false,
+                clipped_samples: 0,
+                output_mean: 2.0 / 3.0,
+                residual: -0.0,
+            },
+            FrameEstimate {
+                mean: 0.1,
+                estimated: 6.5,
+                applied: 4.0,
+                gain: 4 << 16,
+                clamped: true,
+                black: false,
+                clipped_samples: u64::MAX - 1,
+                output_mean: f64::MIN_POSITIVE,
+                residual: -123.456_789_012_345_67,
+            },
+            FrameEstimate {
+                mean: 0.0,
+                estimated: f64::INFINITY,
+                applied: 1.0,
+                gain: 1 << 16,
+                clamped: false,
+                black: true,
+                clipped_samples: 0,
+                output_mean: 0.0,
+                residual: -2.0 / 3.0,
+            },
+        ],
+    }
+}
+
+#[test]
+fn equalization_report_round_trips_every_bit() {
+    let scratch = tmp_dir("eq-round-trip");
+    let cache = StageCache::open(scratch.path()).unwrap();
+    let key = eq_key(&sample_fingerprint(3));
+    let report = eq_report();
+    cache
+        .put_equalization(&key, &[], &sample_content(3), &report)
+        .unwrap();
+
+    let back = cache
+        .get_equalization(&key, sample_hash)
+        .expect("a freshly written entry hits");
+    assert_eq!(
+        common::equalization_bits(&back),
+        common::equalization_bits(&report)
+    );
+    assert!(back.frames[0].residual.is_sign_negative());
+    assert_eq!(back.frames[2].estimated, f64::INFINITY);
+}
+
+#[test]
+fn equalization_entry_that_cannot_be_trusted_is_a_miss() {
+    let fingerprint = sample_fingerprint(3);
+    let key = eq_key(&fingerprint);
+    let scratch = tmp_dir("eq-misses");
+    let cache = StageCache::open(scratch.path()).unwrap();
+    let path = cache.equalization_entry_path(&key);
+
+    assert!(
+        cache
+            .get_equalization(&key, |_| panic!("a hash was asked for without an entry"))
+            .is_none(),
+        "absent entry"
+    );
+
+    cache
+        .put_equalization(&key, &[], &sample_content(3), &eq_report())
+        .unwrap();
+    assert!(cache.get_equalization(&key, sample_hash).is_some());
+    let intact = fs::read_to_string(&path).unwrap();
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value: serde_json::Value = serde_json::from_str(&intact).unwrap();
+        edit(&mut value);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    fs::write(&path, &intact[..intact.len() / 2]).unwrap();
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_none(),
+        "truncated entry"
+    );
+
+    let align_key = StageKey::align(&fingerprint, &sample_identity("ecc", FailurePolicy::Strict));
+    cache
+        .put_alignment(&align_key, &[], &sample_content(3), &sample_alignment(3))
+        .unwrap();
+    fs::copy(cache.entry_path(&align_key), &path).unwrap();
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_none(),
+        "an align entry's JSON"
+    );
+
+    edited(&|v| v["key_digest"] = serde_json::json!("0".repeat(64)));
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_none(),
+        "a stored digest that is another key's"
+    );
+
+    edited(&|v| v["frame_count"] = serde_json::json!(2));
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_none(),
+        "a stored frame count that disagrees"
+    );
+
+    edited(&|v| {
+        v["frames"].as_array_mut().unwrap().pop();
+    });
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_none(),
+        "fewer stored frames than the key's"
+    );
+
+    fs::write(&path, &intact).unwrap();
+    assert!(
+        cache
+            .get_equalization(&key, |i| {
+                if i == 2 {
+                    Some("f".repeat(64))
+                } else {
+                    sample_hash(i)
+                }
+            })
+            .is_none(),
+        "one frame with other content"
+    );
+    assert!(
+        cache
+            .get_equalization(&key, |i| if i == 1 { None } else { sample_hash(i) })
+            .is_none(),
+        "one frame that cannot be hashed"
+    );
+    assert!(
+        cache.get_equalization(&key, sample_hash).is_some(),
+        "the intact entry still hits"
+    );
+}
+
+#[test]
+fn equalization_cache_distinguishes_defect_repair() {
+    let fingerprint = sample_fingerprint(3);
+    let keyed = |defects: Option<&str>| {
+        EqualizeKey::new(&fingerprint, EQ_SETTINGS, defects.map(str::to_string))
+    };
+    assert_eq!(
+        keyed(None).digest(),
+        "ba8f3ba11bec1b1b6c27764883d84a1b2ee2c24604cf9d277f3373b956eecf3b",
+        "a key without a defect digest keeps the bytes it had before repair existed"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&keyed(None).canonical_bytes()).unwrap();
+    assert!(json.get("defects").is_none(), "{json}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&keyed(Some("aa")).canonical_bytes()).unwrap();
+    assert_eq!(json["defects"], "aa");
+
+    let digests = [keyed(None), keyed(Some("aa")), keyed(Some("bb"))].map(|key| key.digest());
+    assert!(digests[0] != digests[1] && digests[1] != digests[2] && digests[0] != digests[2]);
+
+    for stored in [None, Some("aa")] {
+        let scratch = tmp_dir("eq-defects");
+        let cache = StageCache::open(scratch.path()).unwrap();
+        let hit = |key: &EqualizeKey| cache.get_equalization(key, sample_hash).is_some();
+        let stored = keyed(stored);
+        cache
+            .put_equalization(&stored, &[], &sample_content(3), &eq_report())
+            .unwrap();
+        assert!(hit(&stored), "{stored:?} hits itself");
+        for other in [None, Some("aa"), Some("bb")] {
+            let other = keyed(other);
+            assert_eq!(hit(&other), other == stored, "{stored:?} read as {other:?}");
+        }
+    }
+}
+
+#[test]
+fn changed_defects_change_the_align_digest() {
+    let fingerprint = sample_fingerprint(2);
+    let key = |defects: Option<&str>| {
+        let mut identity = sample_identity("ecc", FailurePolicy::Strict);
+        identity.defects = defects.map(str::to_string);
+        StageKey::align(&fingerprint, &identity)
+    };
+    let json = |defects: Option<&str>| {
+        serde_json::from_slice::<serde_json::Value>(&key(defects).canonical_bytes()).unwrap()
+    };
+    assert!(json(None).get("defects").is_none(), "off adds no key field");
+    assert_eq!(json(Some("aa"))["defects"], "aa");
+    assert_ne!(
+        key(None).digest(),
+        key(Some("aa")).digest(),
+        "repair on or off"
+    );
+    assert_ne!(
+        key(Some("aa")).digest(),
+        key(Some("bb")).digest(),
+        "another mask"
+    );
+    assert_eq!(
+        key(Some("aa")).digest(),
+        key(Some("aa")).digest(),
+        "the same mask hits"
+    );
 }

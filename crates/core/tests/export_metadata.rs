@@ -138,6 +138,7 @@ fn rewrites_dimensions_software_and_drops_layout_tags() {
         &out_path,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .expect("export must succeed");
     let after = jiff::ZonedDateTime::now();
@@ -240,6 +241,7 @@ fn exported_orientation(name: &str, extra_ifd0: &[(u16, u16, Vec<u8>)]) -> Optio
         &out_path,
         &ExportOptions::default(),
         &MetadataOptions::default(),
+        None,
     )
     .expect("export must succeed");
     read_source_metadata(&out_path)

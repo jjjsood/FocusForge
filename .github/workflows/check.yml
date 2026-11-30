@@ -68,7 +68,7 @@ jobs:
           python3 --version
       - name: Install Linux GUI prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install --yes pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev lua5.1 lua5.4
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy

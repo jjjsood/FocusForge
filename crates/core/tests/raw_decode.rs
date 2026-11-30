@@ -9,15 +9,19 @@ use focusforge_core::equalize::{EqualizeSettings, UNIT_GAIN};
 use focusforge_core::host::HostFacts;
 use focusforge_core::io::Rect;
 use focusforge_core::io::{
-    DevelopStore, FrameError, FrameReader, RawError, RawStack, open_frame_set,
+    DevelopStore, FrameError, FrameReader, FrameSet, RawError, RawPrecision, RawStack,
+    open_frame_set, open_frame_set_at,
 };
 use focusforge_core::job::{JobControl, JobStage};
-use focusforge_core::params::{ParamValue, ParamValues};
+use focusforge_core::params::ParamValues;
 use focusforge_core::pipeline::{
     FreeSpaceProbe, FuseOutcome, FuseOutput, FuseProduct, FuseRequest, PipelineError, RunStage,
     StageObserver, VolumeShortfall, VolumeSpace,
 };
-use focusforge_core::tile::{HOST_FIXED_BYTES, HostBudget, MemoryBound};
+use focusforge_core::sharp_areas::{
+    SharpAreas, SharpAreasError, count_sharp_areas, develop_for_count,
+};
+use focusforge_core::tile::{HOST_FIXED_BYTES, HostBudget, MemoryBound, NoControl, TileControl};
 use rawler::decoders::{RawDecodeParams, WellKnownIFD};
 use rawler::rawsource::RawSource;
 use sha2::{Digest, Sha256};
@@ -25,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::common::target_tmp;
+use crate::common::{assert_scratch_empty, fuse_request, target_tmp};
 use crate::raw_dng::{DngSpec, copy_padded, write_dng};
 
 #[test]
@@ -1258,9 +1262,9 @@ fn matrix_delta(left: &[f32], right: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// A frame decode runs the decoder's own parallel loops while it holds the
-/// decode lock. A second read reaching the pool at any point of that decode
-/// must not end up running on a worker the decode waits for.
+/// A frame decode runs the decoder's own parallel loops. A second read
+/// reaching the pool at any point of that decode must not end up running on a
+/// worker the decode waits for.
 #[test]
 fn a_pool_read_arriving_during_a_decode_finishes() {
     use std::sync::{Arc, mpsc};
@@ -1316,6 +1320,76 @@ fn a_pool_read_arriving_during_a_decode_finishes() {
                     panic!("a read arriving {arrival_ms} ms into a decode never finishes")
                 });
         }
+    }
+}
+
+/// Two reads of the same frame, one on a custom pool and one on the global
+/// pool, share one develop whatever the arrival offset, and both finish.
+#[test]
+fn a_pool_read_of_the_same_frame_during_its_decode_finishes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const SIDE: u32 = 512;
+    let mut spec = DngSpec::new(
+        12,
+        64,
+        4095,
+        [0, 1, 1, 2],
+        vec![512; (SIDE * SIDE) as usize],
+    );
+    spec.width = SIDE;
+    spec.height = SIDE;
+    let dng = write_dng(&spec, false);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: SIDE,
+        height: 1,
+    };
+    for arrival_ms in (0..120).step_by(2) {
+        let reader = Arc::new(
+            RawStack::open_files(&[PathBuf::from(dng.path()), PathBuf::from(dng.path())])
+                .expect("DNG pair opens"),
+        );
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("test pool"),
+        );
+        let (done, finished) = mpsc::channel();
+        let read = move |reader: Arc<RawStack>, done: mpsc::Sender<()>| {
+            reader
+                .read_tile_into(0, rect, &mut vec![0; SIDE as usize * 3])
+                .expect("frame develops");
+            let _ = done.send(());
+        };
+        {
+            let (reader, pool, done) = (Arc::clone(&reader), Arc::clone(&pool), done.clone());
+            std::thread::spawn(move || pool.install(|| read(reader, done)));
+        }
+        {
+            let reader = Arc::clone(&reader);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(arrival_ms));
+                rayon::spawn(move || read(reader, done));
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "a read of the same frame {arrival_ms} ms into its decode never finishes"
+                    )
+                });
+        }
+        assert_eq!(
+            reader.develop_counts(),
+            Some(vec![1, 0]),
+            "two reads of one frame develop it once (arrival {arrival_ms} ms)"
+        );
     }
 }
 
@@ -1986,36 +2060,6 @@ fn copies_of(dng: &tempfile::NamedTempFile, count: usize, dir: &Path) -> Vec<Pat
 struct NoopObserver;
 impl StageObserver for NoopObserver {}
 
-fn raw_request(
-    frames: Vec<PathBuf>,
-    root: &Path,
-    equalize: Option<EqualizeSettings>,
-    max_host_memory: Option<u64>,
-) -> FuseRequest {
-    let mut explicit = ParamValues::new();
-    explicit.insert("levels".to_string(), ParamValue::Int(3));
-    FuseRequest {
-        frames,
-        output: FuseOutput::Seal(root.join("project.ffp")),
-        scratch_root: root.join("scratch"),
-        staging_key: "raw-develop".to_string(),
-        algorithm: focusforge_core::registry::find_stack("laplacian")
-            .expect("laplacian is registered"),
-        explicit,
-        align: None,
-        crop: false,
-        equalize,
-        tile_size: Some(160),
-        max_host_memory,
-        backend: None,
-        align_backend: None,
-        resume: false,
-        cache: false,
-        poll: std::time::Duration::from_millis(5),
-        free_space: None,
-    }
-}
-
 #[test]
 fn raw_stack_develops_each_frame_once() {
     let dng = gradient_dng(256, 256, 0);
@@ -2029,7 +2073,7 @@ fn raw_stack_develops_each_frame_once() {
         let root = target_tmp();
         let frames = copies_of(&dng, 8, root.path());
         // Room for two developed frames and a decode, far below the stack.
-        let request = raw_request(frames, root.path(), equalize, Some(12 * 1024 * 1024));
+        let request = fuse_request(frames, root.path(), equalize, Some(12 * 1024 * 1024));
         let outcome =
             focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
                 .expect("the RAW run completes");
@@ -2042,6 +2086,274 @@ fn raw_stack_develops_each_frame_once() {
             "equalize: {equalize:?}"
         );
     }
+}
+
+const COUNT_SIDE: u32 = 256;
+const COUNT_TILE: u32 = 128;
+const COUNT_FRAMES: usize = 6;
+
+/// Six frames whose gradients wrap at different places, the last with a
+/// checker over its left half, so the count finds a sharpest frame.
+fn count_dngs() -> Vec<tempfile::NamedTempFile> {
+    let mut files: Vec<_> = (0..COUNT_FRAMES as u32 - 1)
+        .map(|index| gradient_dng(COUNT_SIDE, COUNT_SIDE, index * 650))
+        .collect();
+    let detailed = (0..COUNT_SIDE * COUNT_SIDE)
+        .map(|i| {
+            let (x, y) = (i % COUNT_SIDE, i / COUNT_SIDE);
+            if x < COUNT_SIDE / 2 && (x / 2 + y / 2) % 2 == 0 {
+                0
+            } else {
+                (((x + y) * 8 + 3250) % 4000) as u16
+            }
+        })
+        .collect();
+    files.push(write_dng(
+        &tinted_spec(detailed, COUNT_SIDE, COUNT_SIDE, [0, 1, 1, 2]),
+        false,
+    ));
+    files
+}
+
+fn paths_of(files: &[tempfile::NamedTempFile]) -> Vec<PathBuf> {
+    files.iter().map(|f| PathBuf::from(f.path())).collect()
+}
+
+/// A budget whose decoded-frame cache holds about two of `paths`' frames.
+fn two_frame_budget(paths: &[PathBuf]) -> HostBudget {
+    HostBudget::explicit(4 * decode_reservation(&RawStack::open_files(paths).expect("DNGs open")))
+}
+
+fn count_of(reader: &dyn FrameReader) -> SharpAreas {
+    count_sharp_areas(
+        reader,
+        reader.len(),
+        reader.dimensions(),
+        reader.frame(0).samples_per_pixel,
+        &ParamValues::new(),
+        COUNT_TILE,
+        &NoControl,
+    )
+    .expect("the count completes")
+}
+
+/// The count of `paths` with no develop pass, through a cache that holds
+/// every frame.
+fn cached_count(paths: &[PathBuf]) -> SharpAreas {
+    let set = open_frame_set(paths, HostBudget::explicit(1 << 30)).expect("DNG set opens");
+    count_of(set.reader.as_ref())
+}
+
+fn count_reader(paths: &[PathBuf]) -> FrameSet {
+    open_frame_set_at(paths, two_frame_budget(paths), RawPrecision::F32).expect("DNG set opens")
+}
+
+#[test]
+fn a_count_develops_each_raw_frame_once_when_the_cache_does_not_fit() {
+    let files = count_dngs();
+    let paths = paths_of(&files);
+    let want = cached_count(&paths);
+    assert!(want.counts.iter().any(|&count| count > 0), "{want:?}");
+
+    let swept = count_reader(&paths);
+    assert_eq!(count_of(swept.reader.as_ref()), want);
+    let develops = swept.reader.develop_counts().expect("RAW counts develops");
+    assert!(develops.iter().any(|&n| n > 1), "{develops:?}");
+
+    let small = two_frame_budget(&paths);
+    for (budget, store) in [
+        (HostBudget::explicit(1 << 30), DevelopStore::Memory),
+        (small, DevelopStore::ScratchFile),
+    ] {
+        let root = target_tmp();
+        let scratch = root.path().join("scratch");
+        let set = count_reader(&paths);
+        let reader = set.reader.as_ref();
+        let threads = develop_for_count(reader, &scratch, budget, None, &NoControl)
+            .expect("the pass develops every frame");
+        assert!(threads > 0, "{store:?}");
+        let on_disk = std::fs::read_dir(&scratch).map_or(0, |entries| entries.count());
+        assert_eq!(on_disk > 0, store == DevelopStore::ScratchFile, "{store:?}");
+        assert_eq!(count_of(reader), want, "{store:?}");
+        assert_eq!(
+            reader.develop_counts(),
+            Some(vec![1; COUNT_FRAMES]),
+            "{store:?}"
+        );
+    }
+}
+
+/// A probe that reports `free` bytes on one volume for every path.
+fn free_bytes(free: u64) -> FreeSpaceProbe {
+    Arc::new(move |_: &Path| volume("only", free))
+}
+
+#[test]
+fn a_count_short_of_disk_writes_no_store() {
+    let files = count_dngs();
+    let paths = paths_of(&files);
+    let budget = two_frame_budget(&paths);
+    let root = target_tmp();
+    let scratch = root.path().join("scratch");
+
+    let short = count_reader(&paths);
+    let reader = short.reader.as_ref();
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    assert_eq!(
+        reader.develop_store(budget, workers, 0).expect("store"),
+        Some(DevelopStore::ScratchFile)
+    );
+    let needed = reader.develop_scratch_bytes().expect("store size");
+    let threads = develop_for_count(
+        reader,
+        &scratch,
+        budget,
+        Some(&free_bytes(needed - 1)),
+        &NoControl,
+    )
+    .expect("a short disk skips the pass");
+    assert_eq!(threads, 0);
+    assert_scratch_empty(&scratch);
+    assert!(reader.developed_store().is_none());
+    assert_eq!(count_of(reader), cached_count(&paths));
+
+    let exact = count_reader(&paths);
+    let threads = develop_for_count(
+        exact.reader.as_ref(),
+        &scratch,
+        budget,
+        Some(&free_bytes(needed)),
+        &NoControl,
+    )
+    .expect("the pass develops every frame");
+    assert!(threads > 0);
+    assert_eq!(exact.reader.develop_counts(), Some(vec![1; COUNT_FRAMES]));
+}
+
+#[test]
+fn a_count_on_a_tight_budget_skips_the_develop_pass() {
+    let files = count_dngs();
+    let paths = paths_of(&files);
+    let required = decode_reservation(&RawStack::open_files(&paths).expect("DNGs open"));
+    let set = open_frame_set_at(
+        &paths,
+        HostBudget::explicit(required + required / 2),
+        RawPrecision::F32,
+    )
+    .expect("DNG set opens");
+    let reader = set.reader.as_ref();
+    let root = target_tmp();
+    let scratch = root.path().join("scratch");
+
+    let threads = develop_for_count(reader, &scratch, set.scheduler_budget, None, &NoControl)
+        .expect("a tight budget skips the pass");
+    assert_eq!(threads, 0);
+    assert!(reader.developed_store().is_none());
+    assert_scratch_empty(&scratch);
+    assert_eq!(count_of(reader), cached_count(&paths));
+}
+
+#[test]
+fn a_count_develop_failure_leaves_no_scratch() {
+    let truncated = write_dng(
+        &tinted_spec(vec![900; 256 * 256], COUNT_SIDE, COUNT_SIDE, [0, 1, 1, 2]),
+        true,
+    );
+    let files = [
+        gradient_dng(COUNT_SIDE, COUNT_SIDE, 0),
+        truncated,
+        gradient_dng(COUNT_SIDE, COUNT_SIDE, 650),
+    ];
+    let paths = paths_of(&files);
+    let root = target_tmp();
+    let scratch = root.path().join("scratch");
+    let set = count_reader(&paths);
+    let error = develop_for_count(
+        set.reader.as_ref(),
+        &scratch,
+        two_frame_budget(&paths),
+        None,
+        &NoControl,
+    )
+    .expect_err("frame 1 cannot be developed");
+    let name = paths[1].file_name().expect("file name").to_string_lossy();
+    assert!(error.to_string().contains(name.as_ref()), "{error}");
+    assert_scratch_empty(&scratch);
+}
+
+#[test]
+fn a_count_leaves_no_store_on_success() {
+    let files = count_dngs();
+    let paths = paths_of(&files);
+    for budget in [HostBudget::explicit(1 << 30), two_frame_budget(&paths)] {
+        let root = target_tmp();
+        let scratch = root.path().join("scratch");
+        let set = count_reader(&paths);
+        let threads = develop_for_count(set.reader.as_ref(), &scratch, budget, None, &NoControl)
+            .expect("the pass develops every frame");
+        assert!(threads > 0);
+        assert!(set.reader.developed_store().is_some());
+        count_of(set.reader.as_ref());
+        drop(set);
+        assert_scratch_empty(&scratch);
+    }
+}
+
+/// Stops at its `at`-th poll and every later one.
+struct StopAtPoll {
+    at: usize,
+    polls: AtomicUsize,
+}
+
+impl TileControl for StopAtPoll {
+    fn should_stop(&self) -> bool {
+        self.polls.fetch_add(1, Ordering::SeqCst) + 1 >= self.at
+    }
+}
+
+#[test]
+fn a_stopped_or_held_count_develops_no_further_frame() {
+    let files = count_dngs();
+    let paths = paths_of(&files);
+    let budget = two_frame_budget(&paths);
+    let root = target_tmp();
+    let scratch = root.path().join("scratch");
+
+    let cancelled = JobControl::new();
+    cancelled.cancel();
+    let third = StopAtPoll {
+        at: 3,
+        polls: AtomicUsize::new(0),
+    };
+    for (control, what) in [
+        (&*cancelled as &dyn TileControl, "stopped before"),
+        (&third, "stopped at the third poll"),
+    ] {
+        let set = count_reader(&paths);
+        let result = develop_for_count(set.reader.as_ref(), &scratch, budget, None, control);
+        assert!(
+            matches!(result, Err(SharpAreasError::Stopped)),
+            "{what}: {result:?}"
+        );
+        assert_scratch_empty(&scratch);
+        assert!(set.reader.developed_store().is_none(), "{what}");
+    }
+
+    let held = JobControl::new();
+    held.set_admission_cap(Some(1));
+    held.set_held(true);
+    let set = count_reader(&paths);
+    let reader = set.reader.as_ref();
+    let threads = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| develop_for_count(reader, &scratch, budget, None, &*held));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(reader.develop_counts(), Some(vec![0; COUNT_FRAMES]));
+        held.set_held(false);
+        pass.join().expect("the pass thread finishes")
+    })
+    .expect("the released pass develops every frame");
+    assert_eq!(threads, 1);
+    assert_eq!(reader.develop_counts(), Some(vec![1; COUNT_FRAMES]));
 }
 
 /// Largest read difference, in 16-bit output LSB, a frame read through the
@@ -2478,13 +2790,241 @@ fn raw_develops_overlap() {
     assert_eq!(developed.load(Ordering::SeqCst), 0);
 }
 
-/// `root` holds no file or directory.
-fn assert_scratch_empty(root: &Path) {
-    let left: Vec<_> = match std::fs::read_dir(root) {
-        Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
-        Err(_) => Vec::new(),
+/// Frame `frame` of `reader`, whole, at 16 bits.
+fn read_frame(reader: &dyn FrameReader, frame: usize) -> Vec<u16> {
+    let (width, height) = reader.dimensions();
+    let mut out = vec![0; width as usize * height as usize * 3];
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
     };
-    assert!(left.is_empty(), "scratch left behind: {left:?}");
+    reader
+        .read_tile_into(frame, rect, &mut out)
+        .expect("frame reads");
+    out
+}
+
+#[test]
+fn raw_store_serves_every_frame_without_a_second_develop() {
+    let files: Vec<_> = (0..3)
+        .map(|shift| gradient_dng(150, 70, shift * 700))
+        .collect();
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .map(|file| PathBuf::from(file.path()))
+        .collect();
+    let budget = HostBudget::explicit(1 << 30);
+    let open = |paths: &[PathBuf], precision| {
+        open_frame_set_at(paths, budget, precision)
+            .expect("DNG stack opens")
+            .reader
+    };
+    let cold = open(&paths, RawPrecision::F16);
+    let expected: Vec<_> = (0..3).map(|frame| read_frame(&*cold, frame)).collect();
+    assert_ne!(expected[0], expected[1], "the frames differ");
+
+    let first = open(&paths, RawPrecision::F16);
+    let root = target_tmp();
+    assert_eq!(first.developed_store().map(|store| store.stored()), None);
+    // Frame 1 is developed for a read before the fill reaches it.
+    assert_eq!(read_frame(&*first, 1), expected[1]);
+    assert_eq!(first.develop_counts(), Some(vec![0, 1, 0]));
+
+    for index in [2, 0, 1] {
+        assert!(first.store_developed_frame(root.path(), index).unwrap());
+    }
+    assert_eq!(first.develop_counts(), Some(vec![1; 3]), "one develop each");
+    assert!(!first.store_developed_frame(root.path(), 1).unwrap());
+    let store = first.developed_store().expect("the fill made a store");
+    assert_eq!(store.stored(), 3);
+    let dirs: Vec<_> = std::fs::read_dir(root.path()).unwrap().flatten().collect();
+    assert_eq!(dirs.len(), 1, "one directory holds the store");
+    assert_eq!(std::fs::read_dir(dirs[0].path()).unwrap().count(), 3);
+
+    for _ in 0..2 {
+        for frame in [2, 0, 1, 1, 0, 2] {
+            assert_eq!(read_frame(&*first, frame), expected[frame]);
+        }
+    }
+    assert_eq!(
+        first.develop_counts(),
+        Some(vec![1; 3]),
+        "no further develop"
+    );
+
+    let second = open(&paths, RawPrecision::F16);
+    assert!(second.adopt_developed_store(&store));
+    for (frame, samples) in expected.iter().enumerate() {
+        assert_eq!(&read_frame(&*second, frame), samples);
+    }
+    assert_eq!(
+        second.develop_counts(),
+        Some(vec![0; 3]),
+        "adoption develops nothing"
+    );
+
+    let mut reversed = paths.clone();
+    reversed.reverse();
+    assert!(!open(&reversed, RawPrecision::F16).adopt_developed_store(&store));
+    assert!(!open(&paths, RawPrecision::F32).adopt_developed_store(&store));
+    assert!(!open(&paths[..2], RawPrecision::F16).adopt_developed_store(&store));
+
+    drop((first, second));
+    assert_eq!(store.stored(), 3, "the store outlives its readers");
+    drop(store);
+    assert_scratch_empty(root.path());
+}
+
+/// Every `step`-th pixel of every `step`-th row of a `width` x `height` read of
+/// three samples per pixel.
+fn decimated<T: Copy>(full: &[T], width: usize, height: usize, step: usize) -> Vec<T> {
+    let mut out = Vec::new();
+    for y in (0..height).step_by(step) {
+        for x in (0..width).step_by(step) {
+            out.extend_from_slice(&full[(y * width + x) * 3..][..3]);
+        }
+    }
+    out
+}
+
+/// Asserts that `reader`'s stepped reads of `rect` equal the decimation of its
+/// whole reads, as `u16` and as `f32` samples.
+fn assert_stepped_reads_decimate(reader: &dyn TileReader, frame: usize, rect: Rect, label: &str) {
+    let (width, height) = (rect.width as usize, rect.height as usize);
+    let mut whole = vec![0u16; width * height * 3];
+    reader.read_tile_into(frame, rect, &mut whole).unwrap();
+    let mut whole_f32 = vec![0f32; width * height * 3];
+    reader
+        .read_tile_f32_into(frame, rect, &mut whole_f32)
+        .unwrap();
+    for step in [2u32, 3, 7, 64, 100] {
+        let step_size = std::num::NonZeroU32::new(step).unwrap();
+        let lattice = (rect.width.div_ceil(step) * rect.height.div_ceil(step) * 3) as usize;
+        let at = step as usize;
+        let mut stepped = vec![0u16; lattice];
+        reader
+            .read_tile_step_into(frame, rect, step_size, 3, &mut stepped)
+            .unwrap();
+        assert!(
+            stepped == decimated(&whole, width, height, at),
+            "{label}: u16 step {step} of {rect:?}"
+        );
+        let mut stepped_f32 = vec![0f32; lattice];
+        reader
+            .read_tile_step_f32_into(frame, rect, step_size, 3, &mut stepped_f32)
+            .unwrap();
+        assert!(
+            stepped_f32 == decimated(&whole_f32, width, height, at),
+            "{label}: f32 step {step} of {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn raw_stepped_read_equals_the_decimated_full_read() {
+    use focusforge_core::align::{Transform, WarpingReader};
+    use focusforge_core::equalize::GainReader;
+
+    let files: Vec<_> = (0..2)
+        .map(|shift| gradient_dng(150, 70, shift * 700))
+        .collect();
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .map(|file| PathBuf::from(file.path()))
+        .collect();
+    let rects = [
+        Rect {
+            x: 0,
+            y: 0,
+            width: 150,
+            height: 70,
+        },
+        Rect {
+            x: 7,
+            y: 3,
+            width: 130,
+            height: 61,
+        },
+        Rect {
+            x: 63,
+            y: 62,
+            width: 3,
+            height: 3,
+        },
+    ];
+    let gains = [UNIT_GAIN + UNIT_GAIN / 2, UNIT_GAIN / 2];
+    let root = target_tmp();
+    for precision in [RawPrecision::F16, RawPrecision::F32] {
+        for stored in [false, true] {
+            let reader = open_frame_set_at(&paths, HostBudget::explicit(1 << 30), precision)
+                .expect("DNG stack opens")
+                .reader;
+            if stored {
+                for frame in 0..2 {
+                    reader.store_developed_frame(root.path(), frame).unwrap();
+                }
+            }
+            let gained = GainReader::new(&*reader, &gains);
+            let warped = WarpingReader::new(&gained, (150, 70), 3, vec![Transform::identity(); 2]);
+            for frame in 0..2 {
+                for rect in rects {
+                    let label = format!("{precision:?} stored {stored} frame {frame}");
+                    assert_stepped_reads_decimate(&*reader, frame, rect, &label);
+                    assert_stepped_reads_decimate(&gained, frame, rect, &format!("{label} gained"));
+                    assert_stepped_reads_decimate(&warped, frame, rect, &format!("{label} warped"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_stepped_read_touches_only_the_blocks_it_samples() {
+    let file = gradient_dng(150, 70, 0);
+    let paths = [PathBuf::from(file.path())];
+    let budget = HostBudget::explicit(1 << 30);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 150,
+        height: 70,
+    };
+    for precision in [RawPrecision::F16, RawPrecision::F32] {
+        let root = target_tmp();
+        let reader = open_frame_set_at(&paths, budget, precision).unwrap().reader;
+        reader.store_developed_frame(root.path(), 0).unwrap();
+        let mut whole = vec![0u16; 150 * 70 * 3];
+        reader.read_tile_into(0, rect, &mut whole).unwrap();
+
+        // Blocks are 64 x 64: a step of 100 samples rows {0}, columns {0, 100}, so
+        // the third block column and the second block row are never read.
+        let dir = std::fs::read_dir(root.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let two_blocks = (2 * 64 * 64 * precision.pixel_bytes()) as u64;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .unwrap()
+            .set_len(two_blocks)
+            .unwrap();
+
+        let step = std::num::NonZeroU32::new(100).unwrap();
+        let mut stepped = vec![0u16; 2 * 3];
+        reader
+            .read_tile_step_into(0, rect, step, 3, &mut stepped)
+            .unwrap_or_else(|error| panic!("{precision:?}: {error}"));
+        assert_eq!(stepped, decimated(&whole, 150, 70, 100));
+    }
 }
 
 #[test]
@@ -2500,7 +3040,7 @@ fn raw_develop_failure_leaves_no_scratch() {
         PathBuf::from(withheld.path()),
         PathBuf::from(good.path()),
     ];
-    let request = raw_request(frames, root.path(), None, None);
+    let request = fuse_request(frames, root.path(), None, None);
     let Err(error) =
         focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
     else {
@@ -2514,7 +3054,7 @@ fn raw_develop_failure_leaves_no_scratch() {
     );
     assert_scratch_empty(&request.scratch_root);
 
-    let request = raw_request(copies_of(&good, 3, root.path()), root.path(), None, None);
+    let request = fuse_request(copies_of(&good, 3, root.path()), root.path(), None, None);
     let control = JobControl::new();
     control.cancel();
     let outcome = focusforge_core::pipeline::run(&request, &NoopObserver, control, None)
@@ -2569,7 +3109,7 @@ fn raw_run_reports_the_develop_stage() {
     let dng = gradient_dng(64, 64, 0);
     for count in [3, 5] {
         let root = target_tmp();
-        let request = raw_request(
+        let request = fuse_request(
             copies_of(&dng, count, root.path()),
             root.path(),
             Some(EqualizeSettings {
@@ -2605,7 +3145,7 @@ fn raw_run_reports_the_develop_stage() {
     }
 
     let root = target_tmp();
-    let request = raw_request(copies_of(&dng, 4, root.path()), root.path(), None, None);
+    let request = fuse_request(copies_of(&dng, 4, root.path()), root.path(), None, None);
     let control = JobControl::new();
     let watch = DevelopWatch::new(&control, true);
     let outcome = focusforge_core::pipeline::run(&request, &watch, Arc::clone(&control), None)
@@ -2647,7 +3187,7 @@ impl StageObserver for CancelWhenDeveloped {
 fn a_cancel_landing_as_the_develop_pass_ends_stops_the_run_in_that_stage() {
     let dng = gradient_dng(64, 64, 0);
     let root = target_tmp();
-    let request = raw_request(
+    let request = fuse_request(
         copies_of(&dng, 4, root.path()),
         root.path(),
         Some(EqualizeSettings {
@@ -2737,7 +3277,7 @@ fn single_shortfall(request: &mut FuseRequest, free: u64) -> VolumeShortfall {
 
 /// Holds the result beside the scratch root.
 fn hold_request(frames: Vec<PathBuf>, root: &Path) -> FuseRequest {
-    let mut request = raw_request(frames, root, None, None);
+    let mut request = fuse_request(frames, root, None, None);
     request.output = FuseOutput::Hold(root.join("held"));
     request
 }
@@ -2825,7 +3365,7 @@ fn raw_run_space_includes_developed_scratch() {
     for free in [develop - 1, 0] {
         let root = target_tmp();
         let frames = copies_of(&dng, 4, root.path());
-        let mut request = raw_request(frames, root.path(), None, Some(on_disk_budget(&dng)));
+        let mut request = fuse_request(frames, root.path(), None, Some(on_disk_budget(&dng)));
         let shortfall = single_shortfall(&mut request, free);
         assert_eq!(shortfall.free, free);
         assert!(
@@ -2876,7 +3416,7 @@ fn scratch_space_query_uses_nearest_existing_ancestor() {
     let dng = gradient_dng(64, 48, 0);
     let root = target_tmp();
     let frames = copies_of(&dng, 2, root.path());
-    let mut request = raw_request(frames, root.path(), None, None);
+    let mut request = fuse_request(frames, root.path(), None, None);
     request.scratch_root = PathBuf::from("scratch-space-ancestor-test/deeper");
     let (probe, asked) = recording_probe(|_| volume("only", 0));
     request.free_space = Some(probe);
@@ -2895,7 +3435,7 @@ fn scratch_space_query_failure_refuses_the_run() {
     let dng = gradient_dng(64, 48, 0);
     let root = target_tmp();
     let frames = copies_of(&dng, 2, root.path());
-    let mut request = raw_request(frames, root.path(), None, None);
+    let mut request = fuse_request(frames, root.path(), None, None);
     request.free_space = Some(Arc::new(|_: &Path| {
         Err(std::io::Error::other("volume query refused"))
     }));
@@ -3260,7 +3800,7 @@ fn raw_in_ram_run_needs_no_scratch_space() {
     let request = |max_host_memory, free: u64| {
         let root = target_tmp();
         let frames = copies_of(&dng, 4, root.path());
-        let mut request = raw_request(frames, root.path(), None, max_host_memory);
+        let mut request = fuse_request(frames, root.path(), None, max_host_memory);
         request.free_space = Some(recording_probe(move |_| volume("only", free)).0);
         (request, root)
     };
@@ -3291,12 +3831,22 @@ fn developed_stack(
     height: u32,
     store: DevelopStore,
 ) -> (RawStack, tempfile::TempDir, tempfile::NamedTempFile) {
+    developed_frames(width, height, store, 1)
+}
+
+/// `developed_stack` with `count` frames of the same DNG.
+fn developed_frames(
+    width: u32,
+    height: u32,
+    store: DevelopStore,
+    count: usize,
+) -> (RawStack, tempfile::TempDir, tempfile::NamedTempFile) {
     let mut spec = DngSpec::new(12, 64, 4095, [0, 1, 1, 2], Vec::new());
     spec.width = width;
     spec.height = height;
     spec.samples = vec![512; (width * height) as usize];
     let dng = write_dng(&spec, false);
-    let stack = RawStack::open_files(&[PathBuf::from(dng.path())]).expect("DNG opens");
+    let stack = RawStack::open_files(&vec![PathBuf::from(dng.path()); count]).expect("DNGs open");
     let root = target_tmp();
     stack
         .develop_once(
@@ -3327,43 +3877,108 @@ fn raw_scratch_short_read_is_a_scratch_error() {
     for (damage, kind) in [
         ("truncated", ErrorKind::UnexpectedEof),
         ("emptied", ErrorKind::UnexpectedEof),
-        ("removed", ErrorKind::NotFound),
     ] {
         let (stack, root, _dng) = developed_stack(100, 70, DevelopStore::ScratchFile);
         let path = scratch_file(root.path());
         let length = std::fs::metadata(&path).expect("scratch metadata").len();
-        match damage {
-            "truncated" | "emptied" => std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .expect("scratch opens for writing")
-                .set_len(if damage == "emptied" { 0 } else { length / 2 })
-                .expect("scratch shrinks"),
-            _ => std::fs::remove_file(&path).expect("scratch is removed"),
-        }
-        let (width, height) = stack.dimensions();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let count = width as usize * height as usize * 3;
-        let results = [
-            stack.read_tile_into(0, rect, &mut vec![0u16; count]),
-            stack.read_tile_f32_into(0, rect, &mut vec![0f32; count]),
-        ];
-        for result in results {
-            let error = result.expect_err("a damaged scratch file fails the read");
-            let AlgorithmError::Frame(FrameError::Raw(RawError::Scratch { path: got, source })) =
-                &error
-            else {
-                panic!("{damage}: expected RawError::Scratch, got {error:?}");
-            };
-            assert_eq!(got, &path, "{damage}: the error names the scratch file");
-            assert_eq!(source.kind(), kind, "{damage}");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("scratch opens for writing")
+            .set_len(if damage == "emptied" { 0 } else { length / 2 })
+            .expect("scratch shrinks");
+        for result in full_frame_reads(&stack, 0) {
+            assert_scratch_error(
+                result.expect_err("a damaged scratch file fails the read"),
+                &path,
+                kind,
+                damage,
+            );
         }
     }
+}
+
+/// With every scratch file unlinked, a frame holding its handle still reads
+/// its samples, and a frame stored past the held-handle cap fails by path.
+#[cfg(unix)]
+#[test]
+fn raw_removed_scratch_fails_only_path_only_frames() {
+    // More frames than the process holds scratch handles for.
+    let count = 72;
+    let (stack, root, _dng) = developed_frames(100, 70, DevelopStore::ScratchFile, count);
+    let (reference, _reference_root, _reference_dng) =
+        developed_stack(100, 70, DevelopStore::Memory);
+    let expected =
+        full_frame_reads(&reference, 0).map(|result| result.expect("in-RAM frame reads"));
+    let dir = scratch_file(root.path())
+        .parent()
+        .expect("scratch file has a directory")
+        .to_path_buf();
+    for index in 0..count {
+        std::fs::remove_file(dir.join(format!("{index}.f16"))).expect("scratch is removed");
+    }
+    let (mut held, mut path_only) = (0, 0);
+    for index in 0..count {
+        let path = dir.join(format!("{index}.f16"));
+        let results = full_frame_reads(&stack, index);
+        match &results[0] {
+            Ok(_) => {
+                held += 1;
+                for (result, expected) in results.into_iter().zip(&expected) {
+                    assert_eq!(
+                        &result.expect("a held frame reads after the unlink"),
+                        expected,
+                        "frame {index}"
+                    );
+                }
+            }
+            Err(_) => {
+                path_only += 1;
+                for result in results {
+                    let error = result.expect_err("a path-only frame fails both reads");
+                    assert_scratch_error(error, &path, std::io::ErrorKind::NotFound, "removed");
+                }
+            }
+        }
+    }
+    assert!(held > 0, "some frames hold their scratch handle");
+    assert!(path_only > 0, "frames past the cap open by path");
+}
+
+/// The u16 and f32 reads of all of frame `index`, as f32 samples.
+fn full_frame_reads(stack: &RawStack, index: usize) -> [Result<Vec<f32>, AlgorithmError>; 2] {
+    let (width, height) = stack.dimensions();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let count = width as usize * height as usize * 3;
+    let mut wide = vec![0u16; count];
+    let mut float = vec![0f32; count];
+    [
+        stack
+            .read_tile_into(index, rect, &mut wide)
+            .map(|()| wide.iter().map(|&value| f32::from(value)).collect()),
+        stack
+            .read_tile_f32_into(index, rect, &mut float)
+            .map(|()| float),
+    ]
+}
+
+fn assert_scratch_error(
+    error: AlgorithmError,
+    path: &Path,
+    kind: std::io::ErrorKind,
+    damage: &str,
+) {
+    let AlgorithmError::Frame(FrameError::Raw(RawError::Scratch { path: got, source })) = &error
+    else {
+        panic!("{damage}: expected RawError::Scratch, got {error:?}");
+    };
+    assert_eq!(got, path, "{damage}: the error names the scratch file");
+    assert_eq!(source.kind(), kind, "{damage}");
 }
 
 #[test]

@@ -17,11 +17,12 @@ use focusforge_gui::images::{DefaultButton, FrameSort, ImageRow, ImagesModel, RO
 use focusforge_gui::input_map::PointerKind;
 use focusforge_gui::job;
 use focusforge_gui::source_previews::{self, PreviewError};
-use focusforge_gui::{AppController, OpenAs, OpenOutcome, ShellMode};
+use focusforge_gui::{AppController, FramePane, LabelMark, OpenAs, OpenOutcome, ShellMode};
 
 use common::{
-    controller_with_frames, controller_with_frames_from, copy_frame, element_center,
-    save_to_proposed, tree,
+    controller_with_frames, controller_with_frames_from, copy_frame, element_center, fuse,
+    open_session, panel_ids, panel_selected, retouch, save_to_proposed, select_panel_row,
+    stop_editing, tree,
 };
 
 fn write_timed(dir: &Path, name: &str, when: Option<&str>) -> PathBuf {
@@ -46,6 +47,15 @@ fn controller_with_timed_frames(name: &str, count: usize) -> AppController {
         OpenOutcome::Opened(_)
     ));
     controller
+}
+
+/// Whether the row of frame `frame` meets the list viewport.
+fn frame_row_visible(controller: &AppController, frame: usize) -> bool {
+    let panel = controller.images_panel();
+    let row = panel
+        .row_of_frame(frame)
+        .expect("the frame has a row in the list");
+    controller.visible_image_rows(&panel).contains(&row)
 }
 
 fn controller_with_list_frames(name: &str, count: usize) -> AppController {
@@ -93,12 +103,12 @@ fn image_list_queues_only_the_visible_window_plus_two_rows() {
     controller.set_images_viewport_height(120.0);
     let snapshot = controller.source_preview_snapshot();
     assert_eq!(snapshot.scheduled, 3);
-    assert!(controller.source_preview_row_visible(0));
-    assert!(!controller.source_preview_row_visible(1));
+    assert!(frame_row_visible(&controller, 0));
+    assert!(!frame_row_visible(&controller, 1));
     controller.images_viewport_scrolled(360.0);
     assert_eq!(controller.source_preview_snapshot().scheduled, 5);
-    assert!(controller.source_preview_row_visible(3));
-    assert!(!controller.source_preview_row_visible(4));
+    assert!(frame_row_visible(&controller, 3));
+    assert!(!frame_row_visible(&controller, 4));
 }
 
 #[test]
@@ -115,9 +125,9 @@ fn image_list_keeps_a_fractional_thousand_row_viewport_to_the_two_row_margin() {
         4,
         "the two visible top rows retain two prefetched rows below"
     );
-    assert!(controller.source_preview_row_visible(0));
-    assert!(controller.source_preview_row_visible(1));
-    assert!(!controller.source_preview_row_visible(2));
+    assert!(frame_row_visible(&controller, 0));
+    assert!(frame_row_visible(&controller, 1));
+    assert!(!frame_row_visible(&controller, 2));
 
     controller.images_viewport_scrolled(500.0 * 120.0 + 0.25);
     assert_eq!(
@@ -125,10 +135,10 @@ fn image_list_keeps_a_fractional_thousand_row_viewport_to_the_two_row_margin() {
         6,
         "an interior fractional viewport schedules its two visible rows plus two on each side"
     );
-    assert!(controller.source_preview_row_visible(500));
-    assert!(controller.source_preview_row_visible(501));
-    assert!(!controller.source_preview_row_visible(499));
-    assert!(!controller.source_preview_row_visible(502));
+    assert!(frame_row_visible(&controller, 500));
+    assert!(frame_row_visible(&controller, 501));
+    assert!(!frame_row_visible(&controller, 499));
+    assert!(!frame_row_visible(&controller, 502));
 }
 
 #[test]
@@ -175,7 +185,7 @@ fn every_directed_source_presentation_transition_preserves_identity_and_tab_stat
             .position(|row| row.path == selected)
             .expect("selected identity remains listed");
         assert!(
-            controller.source_preview_row_visible(selected_index),
+            frame_row_visible(&controller, selected_index),
             "{from:?} -> {to:?} keeps the selected source visible"
         );
         // Scrolling past the end lands on the last offset the row height allows:
@@ -536,14 +546,23 @@ fn rows_retain_the_recorded_capture_stamp_for_image_metadata() {
 
 #[test]
 fn rows_carry_no_index() {
-    // `ImageRow` names every field it has -- there is no index field to
-    // destructure past.
+    // `ImageRow` names every field it has; a frame row's position is the
+    // explicit `frame`, never the row's place in the list.
     let controller = controller_with_timed_frames("rows_carry_no_index", 3);
     let panel = controller.images_panel();
     for row in &panel.rows {
-        // Exhaustive: if `ImageRow` ever grows an index field, this
+        // Exhaustive: if `ImageRow` ever grows another field, this
         // destructure stops compiling.
         let ImageRow {
+            kind: _,
+            frame: _,
+            key: _,
+            method: _,
+            strokes: _,
+            badges: _,
+            collapsed: _,
+            top: _,
+            height: _,
             path: _,
             chip: _,
             name: _,
@@ -639,7 +658,7 @@ fn selection_is_always_exactly_one() {
     settle_to_stacking(&mut controller, Duration::from_secs(120));
     assert_eq!(selected_count(&controller), 1, "after the post-run re-seed");
     assert!(
-        controller.images_panel().rows[0].selected,
+        common::frame_rows(&controller)[0].selected,
         "the re-seed lands on the first included frame"
     );
 }
@@ -698,7 +717,7 @@ fn confirming_a_reorder_keeps_the_selected_source_visible() {
     );
     assert_eq!(controller.frame_pane_label(), "00.tif");
     assert!(
-        controller.source_preview_row_visible(2),
+        frame_row_visible(&controller, 2),
         "confirmation keeps the moved selected source visible"
     );
     settle_to_stacking(&mut controller, Duration::from_secs(120));
@@ -788,7 +807,7 @@ fn frame_set_change_warns_with_a_count() {
         "the warning must state the count"
     );
     // Nothing applied yet.
-    assert_eq!(controller.images_panel().rows.len(), 2);
+    assert_eq!(common::frame_rows(&controller).len(), 2);
 }
 
 #[test]
@@ -868,7 +887,7 @@ fn confirming_a_pending_change_applies_it_and_re_fuses() {
     assert!(controller.pending_frame_change().is_some());
     assert!(controller.confirm_frame_change());
     assert!(controller.pending_frame_change().is_none());
-    assert_eq!(controller.images_panel().rows.len(), 1);
+    assert_eq!(common::frame_rows(&controller).len(), 1);
     settle_to_stacking(&mut controller, Duration::from_secs(120));
     assert_eq!(
         controller.checkpoint_count(),
@@ -1105,7 +1124,7 @@ fn import_of_the_same_paths_accepted_resolves_to_nothing_and_never_re_fuses() {
     );
     assert!(controller.pending_frame_change().is_none());
     assert_eq!(controller.checkpoint_count(), Some(1), "no run started");
-    assert_eq!(controller.images_panel().rows.len(), 2, "nothing changed");
+    assert_eq!(common::frame_rows(&controller).len(), 2, "nothing changed");
 }
 
 #[test]
@@ -1455,9 +1474,9 @@ fn a_reopened_project_lists_its_sources() {
         common::open_and_settle(&mut controller, &[project_path]),
         OpenOutcome::Opened(_)
     ));
-    let panel = controller.images_panel();
-    assert_eq!(panel.rows.len(), 3);
-    for row in &panel.rows {
+    let rows = common::frame_rows(&controller);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
         assert!(!row.unresolved);
     }
 }
@@ -1483,9 +1502,9 @@ fn an_unreachable_source_renders_greyed() {
         common::open_and_settle(&mut controller, &[project_path]),
         OpenOutcome::Opened(_)
     ));
-    let panel = controller.images_panel();
-    assert!(panel.rows[0].unresolved);
-    assert!(!panel.rows[1].unresolved);
+    let rows = common::frame_rows(&controller);
+    assert!(rows[0].unresolved);
+    assert!(!rows[1].unresolved);
 }
 
 #[test]
@@ -1647,7 +1666,7 @@ fn relinking_refreshes_the_rows_metadata() {
         common::open_and_settle(&mut controller, &[project_path]),
         OpenOutcome::Opened(_)
     ));
-    assert!(controller.images_panel().rows.iter().all(|r| r.unresolved));
+    assert!(common::frame_rows(&controller).iter().all(|r| r.unresolved));
 
     // The open tab itself carries the `Sources missing` failure.
     let tab_id = controller.tab_id_at(0).expect("the opened tab");
@@ -1656,7 +1675,7 @@ fn relinking_refreshes_the_rows_metadata() {
         focusforge_gui::entry::LocateTarget::Tab(tab_id),
         new_dir,
     );
-    let rows = controller.images_panel().rows;
+    let rows = common::frame_rows(&controller);
     assert!(rows.iter().all(|r| !r.unresolved), "{rows:?}");
     assert_eq!(
         rows.iter()
@@ -1909,6 +1928,14 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
     app.set_list_preview_drag_offset(0.0);
 
     let row = focusforge_gui::ImageRowView {
+        kind: "frame".into(),
+        method: "".into(),
+        strokes: "".into(),
+        badges: Default::default(),
+        collapsed: false,
+        top: 0.0,
+        height: 0.0,
+        index: 0,
         chip: slint::Color::from_rgb_u8(220, 201, 55),
         name: "IMG_9819-long-filename.tif".into(),
         time_text: "16:42:09".into(),
@@ -1958,7 +1985,11 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
     ] {
         app.set_list_preview_presentation(presentation.into());
         app.set_list_preview_rows(
-            std::rc::Rc::new(slint::VecModel::from(vec![row.clone()])).into(),
+            std::rc::Rc::new(slint::VecModel::from(vec![focusforge_gui::ImageRowView {
+                height: list_preview_row_height(presentation),
+                ..row.clone()
+            }]))
+            .into(),
         );
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
 
@@ -2183,28 +2214,28 @@ fn keyboard_selection_skips_missing_reanchors_at_edges_and_stays_read_only_in_ed
 
     controller.select_frame(0);
     controller.images_viewport_scrolled(0.0);
-    controller.select_adjacent_resolved_frame(1);
+    controller.select_adjacent_image_row(1);
     assert_eq!(
         controller.frame_pane_label(),
         "02.tif",
         "keyboard selection skips an unresolved source"
     );
     assert!(
-        controller.source_preview_row_visible(2),
+        frame_row_visible(&controller, 2),
         "the resolved target is visible after the keyboard step"
     );
 
     controller.images_viewport_scrolled(0.0);
-    controller.select_adjacent_resolved_frame(1);
+    controller.select_adjacent_image_row(1);
     assert!(
-        controller.source_preview_row_visible(2),
+        frame_row_visible(&controller, 2),
         "a last-row key press reanchors a manually displaced viewport"
     );
     controller.select_frame(0);
     controller.images_viewport_scrolled(f32::MAX);
-    controller.select_adjacent_resolved_frame(-1);
+    controller.select_adjacent_image_row(-1);
     assert!(
-        controller.source_preview_row_visible(0),
+        frame_row_visible(&controller, 0),
         "a first-row key press reanchors a manually displaced viewport"
     );
 
@@ -2215,11 +2246,11 @@ fn keyboard_selection_skips_missing_reanchors_at_edges_and_stays_read_only_in_ed
     });
     editor.set_images_viewport_height(10.0);
     editor.select_frame(0);
-    editor.select_adjacent_resolved_frame(1);
+    editor.select_adjacent_image_row(1);
     assert_eq!(editor.mode(), ShellMode::Editor);
     assert_eq!(editor.source_presentation(), SourcePresentation::ImageList);
     assert!(
-        editor.source_preview_row_visible(1),
+        frame_row_visible(&editor, 1),
         "the read-only editor list follows keyboard selection in the Appearance presentation"
     );
 }
@@ -2242,14 +2273,14 @@ fn editor_source_list_follows_appearance_presentation() {
 
         editor.select_frame(0);
         editor.images_viewport_scrolled(0.0);
-        editor.select_adjacent_resolved_frame(1);
-        editor.select_adjacent_resolved_frame(1);
+        editor.select_adjacent_image_row(1);
+        editor.select_adjacent_image_row(1);
         assert!(
-            editor.source_preview_row_visible(2),
+            frame_row_visible(&editor, 2),
             "{presentation:?}: keyboard selection keeps the third row visible"
         );
         assert!(
-            !editor.source_preview_row_visible(0),
+            !frame_row_visible(&editor, 0),
             "{presentation:?}: the first row has scrolled out of the viewport"
         );
         assert!(
@@ -2261,7 +2292,9 @@ fn editor_source_list_follows_appearance_presentation() {
             queues_previews,
             "{presentation:?}: preview requests"
         );
-        for (index, row) in editor.images_panel().rows.iter().enumerate() {
+        let panel = editor.images_panel();
+        let frame_rows = panel.rows.iter().filter(|row| row.kind == RowKind::Frame);
+        for (index, row) in frame_rows.enumerate() {
             assert_eq!(
                 row.trailing_text,
                 (index + 1).to_string(),
@@ -2342,7 +2375,15 @@ fn editor_legend_rows_stay_read_only_in_every_presentation() {
         let rows = ElementQuery::from_root(&app)
             .match_id("FFImageRow::area")
             .find_all();
-        let position = element_center(&rows[1]);
+        let results = controller
+            .lock()
+            .unwrap()
+            .images_panel()
+            .rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Checkpoint)
+            .count();
+        let position = element_center(&rows[results + 1]);
         app.window()
             .dispatch_event(WindowEvent::PointerMoved { position });
         i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
@@ -2400,7 +2441,7 @@ fn editor_legend_rows_stay_read_only_in_every_presentation() {
         settle();
         assert_eq!(
             selected_row(),
-            Some(1),
+            controller.lock().unwrap().images_panel().row_of_frame(1),
             "{presentation:?}: a click selects the frame"
         );
     }
@@ -2533,6 +2574,14 @@ fn elided_filename_tooltip_uses_available_window_width_before_wrapping() {
     app.set_list_preview_header_text("1 image".into());
     app.set_list_preview_rows(
         std::rc::Rc::new(slint::VecModel::from(vec![focusforge_gui::ImageRowView {
+            kind: "frame".into(),
+            method: "".into(),
+            strokes: "".into(),
+            badges: Default::default(),
+            collapsed: false,
+            top: 0.0,
+            height: ROW_HEIGHT,
+            index: 0,
             chip: slint::Color::from_rgb_u8(220, 201, 55),
             name: "IMG_9819_composite-exposure-calibrated-master-source-frame.tif".into(),
             time_text: "16:42:09".into(),
@@ -2597,6 +2646,14 @@ fn constrained_filename_tooltip_balances_wrapped_lines_within_the_viewport() {
     app.set_list_preview_header_text("1 image".into());
     app.set_list_preview_rows(
         std::rc::Rc::new(slint::VecModel::from(vec![focusforge_gui::ImageRowView {
+            kind: "frame".into(),
+            method: "".into(),
+            strokes: "".into(),
+            badges: Default::default(),
+            collapsed: false,
+            top: 0.0,
+            height: ROW_HEIGHT,
+            index: 0,
             chip: slint::Color::from_rgb_u8(220, 201, 55),
             name: "IMG_9819_calibrated-composite-exposure-source-frame-with-reference-metadata.tif"
                 .into(),
@@ -2667,6 +2724,7 @@ fn dragging_a_row_by_its_source_reorders_it_through_the_real_window() {
     );
     app.set_project_loaded(true);
     focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    common::republish_after_layout(&app, &controller);
 
     // The headless backend neither re-renders nor pumps the event loop on
     // its own: `mock_elapsed_time` instantiates any conditional element the
@@ -2801,6 +2859,7 @@ fn dragging_a_row_by_its_source_floats_a_copy_that_follows_the_cursor() {
     );
     app.set_project_loaded(true);
     focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    common::republish_after_layout(&app, &controller);
 
     let dispatch = |event: WindowEvent| {
         app.window().dispatch_event(event);
@@ -3360,32 +3419,43 @@ fn images_panel_disable_is_whole_panel() {
     app.set_project_loaded(true);
     app.set_dock_tab("images".into());
 
-    let panel_opacity = || {
-        ElementQuery::from_root(&app)
-            .match_id("FFDock::images-panel")
-            .find_first()
+    let find = |id: &str| ElementQuery::from_root(&app).match_id(id).find_first();
+    let panel = || {
+        find("FFDock::images-panel")
             .expect("a loaded project on the images tab always shows the panel")
-            .computed_opacity()
     };
-    let row_opacities = || {
+    let rows = || {
         ElementQuery::from_root(&app)
             .match_id("FFImageRow::area")
             .find_all()
-            .into_iter()
-            .map(|row| row.computed_opacity())
-            .collect::<Vec<_>>()
     };
 
     app.set_images_enabled(true);
-    assert_eq!(panel_opacity(), 1.0, "enabled draws at full opacity");
+    assert_eq!(
+        panel().computed_opacity(),
+        1.0,
+        "enabled draws at full opacity"
+    );
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_none(),
+        "enabled shows no scrim"
+    );
     app.set_images_enabled(false);
     assert_eq!(
-        panel_opacity(),
-        0.5,
-        "disabling reads as one whole-panel opacity drop, not a per-row one"
+        panel().computed_opacity(),
+        1.0,
+        "disabling dims through a scrim, not a group opacity on the panel"
+    );
+    let empty_scrim = find("FFImagesPanel::disabled-scrim").expect("disabling shows the scrim");
+    assert!(
+        common::covers(&empty_scrim, &panel()),
+        "the scrim covers the whole panel with no rows"
     );
     app.set_images_enabled(true);
-    assert_eq!(panel_opacity(), 1.0, "re-enabling restores full opacity");
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_none(),
+        "re-enabling removes the scrim"
+    );
 
     let mut controller = controller_with_frames("images_panel_disable_is_whole_panel", 3);
     controller.install_appearance(AppearanceSettings {
@@ -3393,30 +3463,33 @@ fn images_panel_disable_is_whole_panel() {
         ..AppearanceSettings::default()
     });
     focusforge_gui::bridge::push_images_panel(&app, &controller);
+    assert!(!rows().is_empty(), "the pushed frames must show as rows");
     assert!(
-        !row_opacities().is_empty(),
-        "the pushed frames must show as rows"
-    );
-    assert_eq!(
-        panel_opacity(),
-        1.0,
-        "a loaded, unlocked list draws at full opacity"
+        find("FFImagesPanel::disabled-scrim").is_none(),
+        "a loaded, unlocked list shows no scrim"
     );
 
     app.set_images_enabled(false);
     assert_eq!(
-        panel_opacity(),
-        0.5,
-        "disabling dims the panel with rows present"
+        panel().computed_opacity(),
+        1.0,
+        "disabling keeps the panel at full opacity with rows present"
+    );
+    let scrim =
+        find("FFImagesPanel::disabled-scrim").expect("disabling shows the scrim with rows present");
+    assert!(
+        rows().iter().all(|row| common::covers(&scrim, row)),
+        "the scrim covers every row"
     );
     assert!(
-        row_opacities().iter().all(|&o| o == 0.5),
-        "every row inherits the panel's dim: {:?}",
-        row_opacities()
+        rows().iter().all(|row| row.computed_opacity() == 1.0),
+        "no row carries a dim of its own"
     );
     app.set_images_enabled(true);
-    assert_eq!(panel_opacity(), 1.0);
-    assert!(row_opacities().iter().all(|&o| o == 1.0));
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_none(),
+        "re-enabling removes the scrim"
+    );
 }
 
 #[test]
@@ -3431,10 +3504,9 @@ fn images_panel_editor_mode_is_read_only_not_dimmed() {
     app.set_dock_tab("images".into());
     app.set_mode("editor".into());
 
+    let find = |id: &str| ElementQuery::from_root(&app).match_id(id).find_first();
     let panel_opacity = || {
-        ElementQuery::from_root(&app)
-            .match_id("FFDock::images-panel")
-            .find_first()
+        find("FFDock::images-panel")
             .expect("a loaded project on the images tab always shows the panel")
             .computed_opacity()
     };
@@ -3443,6 +3515,10 @@ fn images_panel_editor_mode_is_read_only_not_dimmed() {
     assert_eq!(
         panel_opacity(),
         1.0,
+        "editor mode's read-only list is at full opacity"
+    );
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_none(),
         "editor mode's read-only list is not shown as locked"
     );
     assert!(
@@ -3456,7 +3532,11 @@ fn images_panel_editor_mode_is_read_only_not_dimmed() {
     app.set_images_enabled(false);
     assert_eq!(
         panel_opacity(),
-        0.5,
+        1.0,
+        "a job running in editor mode dims through the scrim, not a group opacity"
+    );
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_some(),
         "a job running in editor mode still dims the panel"
     );
 }
@@ -3544,24 +3624,31 @@ fn a_running_job_makes_its_own_tabs_images_and_settings_non_interactive() {
             .is_none(),
         "the add button must not show while this tab's own job is running"
     );
-    let images_opacity = ElementQuery::from_root(&app)
-        .match_id("FFDock::images-panel")
-        .find_first()
-        .expect("the images panel is always in the tree")
-        .computed_opacity();
+    let find = |id: &str| ElementQuery::from_root(&app).match_id(id).find_first();
+    let images_panel =
+        find("FFDock::images-panel").expect("the images panel is always in the tree");
     assert_eq!(
-        images_opacity, 0.5,
-        "the images panel reads as one whole-panel disable while this tab's own job runs"
+        images_panel.computed_opacity(),
+        1.0,
+        "the images panel dims through its scrim, not an opacity of its own"
+    );
+    let images_scrim = find("FFImagesPanel::disabled-scrim")
+        .expect("the images panel shows its scrim while this tab's own job runs");
+    assert!(
+        common::covers(&images_scrim, &images_panel),
+        "the images scrim covers the whole panel"
     );
     app.set_dock_tab("settings".into());
-    let settings_opacity = ElementQuery::from_root(&app)
-        .match_id("FFDock::settings-panel")
-        .find_first()
-        .expect("the settings panel is always in the tree")
-        .computed_opacity();
+    let settings_panel =
+        find("FFDock::settings-panel").expect("the settings panel is always in the tree");
     assert_eq!(
-        settings_opacity, 0.5,
-        "the settings panel reads as one whole-panel disable while this tab's own job runs"
+        settings_panel.computed_opacity(),
+        1.0,
+        "the settings panel dims through its scrim, not an opacity of its own"
+    );
+    assert!(
+        find("FFSettingsPanel::disabled-scrim").is_some(),
+        "the settings panel shows its scrim while this tab's own job runs"
     );
 
     controller.lock().unwrap().cancel_fuse();
@@ -3585,14 +3672,14 @@ fn a_running_job_makes_its_own_tabs_images_and_settings_non_interactive() {
     );
     push(&controller.lock().unwrap());
     app.set_dock_tab("images".into());
-    let images_opacity = ElementQuery::from_root(&app)
-        .match_id("FFDock::images-panel")
-        .find_first()
-        .expect("the images panel is always in the tree")
-        .computed_opacity();
-    assert_eq!(
-        images_opacity, 1.0,
+    assert!(
+        find("FFImagesPanel::disabled-scrim").is_none(),
         "the look follows the job's end, not a ui event"
+    );
+    app.set_dock_tab("settings".into());
+    assert!(
+        find("FFSettingsPanel::disabled-scrim").is_none(),
+        "the job's end removes the settings scrim too"
     );
 }
 
@@ -3607,6 +3694,15 @@ fn mounted(app: &focusforge_gui::AppWindow, id: &str) -> i_slint_backend_testing
         .match_id(id)
         .find_first()
         .unwrap_or_else(|| panic!("{id} is mounted"))
+}
+
+/// The row height the dock gives a row in `presentation`.
+fn list_preview_row_height(presentation: &str) -> f32 {
+    match presentation {
+        "image-list" => 120.0,
+        "large" => 200.0,
+        _ => ROW_HEIGHT,
+    }
 }
 
 /// How many visible elements carry `label`; element queries skip items
@@ -3823,13 +3919,21 @@ fn scrolling_reads_nothing_and_selection_notifies_only_changed_rows() {
         push();
         counters().1 - before
     };
-    row_updates(&|c| c.select_frame(3));
+    // The model holds only the rows near the viewport, so edits are made
+    // where the list is looking.
+    {
+        let mut controller = controller.lock().unwrap();
+        let top = controller.images_panel().rows[38].top;
+        controller.images_viewport_scrolled(top);
+    }
+    settle();
+    row_updates(&|c| c.select_frame(39));
     assert_eq!(row_updates(&|c| c.select_frame(40)), 2);
     assert_eq!(row_updates(&|c| c.toggle_frame_excluded(40)), 1);
 
     // A chip's hue is its index over the frame count, so a removal repaints
-    // most chips: it notifies the dropped tail slot plus every row whose
-    // shown data differs, and nothing else.
+    // most chips: it notifies every published row whose shown data differs,
+    // and nothing else.
     let shown = || {
         use slint::Model;
         app.get_images_rows().iter().collect::<Vec<_>>()
@@ -3839,19 +3943,173 @@ fn scrolling_reads_nothing_and_selection_notifies_only_changed_rows() {
     let removed = row_updates(&|c| c.remove_frame(98));
     let new = shown();
     let new_panel = controller.lock().unwrap().images_panel();
-    assert_eq!(new.len(), old.len() - 1);
-    let changed = new_panel
-        .rows
+    assert_eq!(new.len(), old.len(), "the window keeps its rows");
+    let changed = old
         .iter()
-        .zip(&old_panel.rows)
-        .filter(|(new, old)| new != old)
+        .map(|row| row.index as usize)
+        .filter(|&index| new_panel.rows[index] != old_panel.rows[index])
         .count();
     assert_eq!(
-        removed,
-        (changed + 1) as u64,
-        "the bridge updates each changed source row and trims the removed tail"
+        removed, changed as u64,
+        "the bridge updates each changed published row and nothing else"
     );
     assert_eq!(counters().0, before.0, "no edit re-read the disk");
+}
+
+/// A one-row scroll of the list notifies at most the published window, and
+/// the same number of rows at 61 and at 300 frames.
+#[test]
+fn image_scroll_step_notifies_at_most_the_published_window() {
+    // Timing accounting is process-global, so this runs alone in a child.
+    if common::ran_in_child("image_scroll_step_notifies_at_most_the_published_window") {
+        return;
+    }
+    use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
+    use slint::ComponentHandle;
+    use std::sync::{Arc, Mutex};
+
+    enable_trace_accounting();
+    common::init_window_backend();
+    let row_updates = || timing_snapshot().expect("accounting is on").row_updates;
+    let mut notified = Vec::new();
+    for frames in [61, 300] {
+        let app = focusforge_gui::AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1440, 900));
+        let controller = Arc::new(Mutex::new(controller_with_list_frames(
+            &format!("images_scroll_step_{frames}"),
+            frames,
+        )));
+        let _installed = focusforge_gui::bridge::install(
+            &app,
+            controller.clone(),
+            common::empty_canvas(),
+            std::rc::Rc::new(std::cell::RefCell::new(None)),
+        );
+        app.set_project_loaded(true);
+        app.set_dock_tab("images".into());
+        common::republish_after_layout(&app, &controller);
+        controller
+            .lock()
+            .unwrap()
+            .images_viewport_scrolled(20.0 * ROW_HEIGHT);
+        common::republish_after_layout(&app, &controller);
+        let window = {
+            let c = controller.lock().unwrap();
+            c.published_image_rows(&c.images_panel()).len()
+        };
+        assert!(
+            window > 2 && window < frames,
+            "{frames}: the list publishes a window, {window} rows"
+        );
+
+        let before = row_updates();
+        controller
+            .lock()
+            .unwrap()
+            .images_viewport_scrolled(21.0 * ROW_HEIGHT);
+        common::republish_after_layout(&app, &controller);
+        let step = row_updates() - before;
+        println!("{frames} frames: one row of scroll notifies {step} of {window} published rows");
+        assert!(
+            step <= window as u64,
+            "{frames}: {step} rows notified, window {window}"
+        );
+        notified.push(step);
+    }
+    assert_eq!(
+        notified[0], notified[1],
+        "the rows a scroll step notifies do not grow with the frame count"
+    );
+}
+
+/// Kind, name, full name, index, top, selected, excluded and badges.
+type ShownImageRow = (String, String, String, i32, f32, bool, bool, Vec<String>);
+
+/// What an images row shows, without its preview image; `badges` by content,
+/// since its model compares by identity.
+fn shown_image_rows(app: &focusforge_gui::AppWindow) -> Vec<ShownImageRow> {
+    use slint::Model;
+    app.get_images_rows()
+        .iter()
+        .map(|row| {
+            (
+                row.kind.to_string(),
+                row.name.to_string(),
+                row.full_name.to_string(),
+                row.index,
+                row.top,
+                row.selected,
+                row.excluded,
+                row.badges.iter().map(|badge| badge.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// A switch between tabs of different frame counts, "+", closing every tab
+/// and a reopen push the active tab's rows only, as a fresh window shows
+/// them, and an empty state empties the list.
+#[test]
+fn panel_models_follow_tab_switch_and_empty_state() {
+    use slint::ComponentHandle;
+    use std::sync::{Arc, Mutex};
+
+    common::init_window_backend();
+    let name = "images_panel_models_tab_switch";
+    let mut controller = common::controller_with_frames(name, 3);
+    let second = common::tree(&format!("{name}_second"));
+    for i in 0..2 {
+        common::copy_frame(&second, &format!("s{i}.tif"), i + 1);
+    }
+    common::open_and_settle(&mut controller, std::slice::from_ref(&second));
+    let controller = Arc::new(Mutex::new(controller));
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_project_loaded(true);
+    app.set_dock_tab("images".into());
+    let show = |step: &str| {
+        common::republish_after_layout(&app, &controller);
+        let fresh = focusforge_gui::AppWindow::new().unwrap();
+        focusforge_gui::bridge::push_images_panel(&fresh, &controller.lock().unwrap());
+        let shown = shown_image_rows(&app);
+        assert_eq!(
+            shown,
+            shown_image_rows(&fresh),
+            "{step}: the active tab's rows"
+        );
+        shown.len()
+    };
+
+    let second_rows = show("the last opened tab");
+    controller.lock().unwrap().select_project(0);
+    let first_rows = show("the first tab");
+    assert_ne!(
+        first_rows, second_rows,
+        "the tabs hold different row counts"
+    );
+    controller.lock().unwrap().select_plus();
+    assert_eq!(show("+"), 0, "+ empties the list");
+    controller.lock().unwrap().select_project(1);
+    assert_eq!(show("back to the second tab"), second_rows);
+    let now = Instant::now();
+    controller.lock().unwrap().close_project_at(1, now);
+    assert_eq!(show("the second tab closed"), first_rows);
+    controller
+        .lock()
+        .unwrap()
+        .close_project_at(0, now + AppController::CLOSE_DEBOUNCE * 2);
+    assert_eq!(show("every tab closed"), 0, "no tab empties the list");
+    common::open_and_settle(
+        &mut controller.lock().unwrap(),
+        std::slice::from_ref(&second),
+    );
+    assert_eq!(show("reopened"), second_rows);
 }
 
 /// The panel's row model with every index the list reads recorded. The
@@ -3896,7 +4154,7 @@ impl slint::Model for ReadCountingRows {
 #[test]
 fn a_thousand_rows_instantiate_only_the_visible_window() {
     use i_slint_backend_testing::ElementQuery;
-    use slint::ComponentHandle;
+    use slint::{ComponentHandle, Model};
     use std::sync::{Arc, Mutex};
 
     let root = tree("images_thousand_rows_frames");
@@ -3932,7 +4190,7 @@ fn a_thousand_rows_instantiate_only_the_visible_window() {
     let read = rows.read.clone();
     app.set_images_rows(slint::ModelRc::new(rows));
     focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+    common::republish_after_layout(&app, &controller);
 
     let list = mounted(&app, "FFImagesPanel::list");
     let height = list.size().height;
@@ -3956,7 +4214,7 @@ fn a_thousand_rows_instantiate_only_the_visible_window() {
     );
 
     app.set_images_list_viewport_y(-1.0e7);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+    common::republish_after_layout(&app, &controller);
     let shown = instantiated();
     let at_end = read.take();
     assert!(
@@ -3964,7 +4222,15 @@ fn a_thousand_rows_instantiate_only_the_visible_window() {
         "{} rows read at the end, bound {bound}",
         at_end.len()
     );
-    assert!(at_end.contains(&999), "the end was read: {at_end:?}");
+    let published = app.get_images_rows();
+    assert!(
+        published.row_count() <= bound
+            && published
+                .row_data(published.row_count() - 1)
+                .is_some_and(|row| row.index == 999),
+        "the published window reaches the end: {} rows",
+        published.row_count()
+    );
     assert!(
         labelled(&app, &last) > 0,
         "the last row, {last}, is reachable"
@@ -4107,13 +4373,9 @@ fn exclude_instead_excludes_the_frame_and_clears_the_warning() {
     assert!(controller.exclude_instead());
     assert!(controller.pending_frame_change().is_none());
 
-    let panel = controller.images_panel();
-    assert_eq!(
-        panel.rows.len(),
-        2,
-        "excluding keeps both rows, unlike removing"
-    );
-    assert!(panel.rows[0].excluded);
+    let rows = common::frame_rows(&controller);
+    assert_eq!(rows.len(), 2, "excluding keeps both rows, unlike removing");
+    assert!(rows[0].excluded);
     assert_eq!(
         controller.checkpoint_count(),
         Some(1),
@@ -4156,7 +4418,7 @@ fn new_project_instead_opens_a_second_tab_and_leaves_the_first_alone() {
 
     // The first tab is untouched: still 2 frames, still one checkpoint.
     controller.select_project(0);
-    assert_eq!(controller.images_panel().rows.len(), 2);
+    assert_eq!(common::frame_rows(&controller).len(), 2);
     assert_eq!(controller.checkpoint_count(), Some(1));
 
     controller.select_project(1);
@@ -4324,7 +4586,7 @@ fn remove_question_new_project_button_opens_a_second_tab() {
     assert!(controller.pending_frame_change().is_none());
     assert_eq!(controller.project_tabs().len(), 2, "a second tab opened");
     controller.select_project(0);
-    assert_eq!(controller.images_panel().rows.len(), 2);
+    assert_eq!(common::frame_rows(&controller).len(), 2);
     assert_eq!(controller.checkpoint_count(), Some(1));
     controller.select_project(1);
     assert_eq!(controller.checkpoint_count(), Some(0));
@@ -4483,6 +4745,14 @@ fn source_row_actions_and_panel_header_buttons_carry_their_names() {
         app.set_list_preview_presentation(presentation.into());
         for (excluded, exclude_label) in [(false, "Exclude"), (true, "Include")] {
             let row = focusforge_gui::ImageRowView {
+                kind: "frame".into(),
+                method: "".into(),
+                strokes: "".into(),
+                badges: Default::default(),
+                collapsed: false,
+                top: 0.0,
+                height: list_preview_row_height(presentation),
+                index: 0,
                 chip: slint::Color::from_rgb_u8(220, 201, 55),
                 name: "IMG_9819.tif".into(),
                 time_text: "16:42:09".into(),
@@ -4512,4 +4782,2505 @@ fn source_row_actions_and_panel_header_buttons_carry_their_names() {
     }
     assert_eq!(named("FFImagesPanel::add-button"), "Add images");
     assert_eq!(named("FFImagesPanel::sort-button"), "Sort");
+}
+
+// ---------------------------------------------------------------------
+// The editor list's Results and Frames groups.
+// ---------------------------------------------------------------------
+
+use focusforge_core::project::Project;
+use focusforge_core::project::container::{ContainerWriter, Index};
+use focusforge_core::zmap::checkpoint_color;
+use focusforge_gui::images::RowKind;
+
+fn method_label(id: &str) -> String {
+    focusforge_core::registry::find_stack(id)
+        .map(|algorithm| algorithm.display_name().to_string())
+        .unwrap_or_else(|_| id.to_string())
+}
+
+fn results_of(controller: &AppController) -> Vec<ImageRow> {
+    controller
+        .images_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.kind == RowKind::Checkpoint)
+        .collect()
+}
+
+fn result<'a>(rows: &'a [ImageRow], key: &str) -> &'a ImageRow {
+    rows.iter()
+        .find(|row| row.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no Results row for {key}"))
+}
+
+fn badges_of(rows: &[ImageRow], key: &str) -> Vec<String> {
+    result(rows, key).badges.clone()
+}
+
+/// Three `mantis-64` frames fused twice by different methods and saved, then
+/// two retouches saved on top (one stroke, then three), the second row
+/// labelled and the first fuse's neighbour stripped of its colour number.
+/// Returns the edited project and its ids in creation order.
+fn saved_chain(name: &str) -> (PathBuf, Vec<String>) {
+    let mut controller = common::controller_with_frames(name, 3);
+    fuse(&mut controller);
+    let (path, a, b) = common::save_two_fuses(&mut controller);
+    open_session(&mut controller);
+    retouch(&mut controller, &[14]);
+    retouch(&mut controller, &[24, 34, 44]);
+    assert!(controller.save_active_project(|_| panic!("a saved tab never asks where")));
+
+    let ids: Vec<String> = Project::open(&path)
+        .expect("the saved project opens")
+        .history()
+        .all()
+        .into_iter()
+        .rev()
+        .map(|checkpoint| checkpoint.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 4, "two fuses and two retouches");
+    assert_eq!((&ids[0], &ids[1]), (&a, &b));
+
+    let edited = path.with_file_name("edited.ffp");
+    let index = Index::read(&path).unwrap();
+    let mut writer = ContainerWriter::create(&edited).unwrap();
+    for entry in index.names() {
+        let mut bytes = index.read_entry(&path, entry).unwrap();
+        if entry.starts_with("checkpoints/") {
+            let mut record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let id = record["id"].as_str().unwrap().to_string();
+            if id == ids[1] {
+                record.as_object_mut().unwrap().remove("colour_index");
+            }
+            if id == ids[2] {
+                record["label"] = "Halo fix".into();
+            }
+            bytes = serde_json::to_vec(&record).unwrap();
+        }
+        writer.put_bytes(entry, &bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    (edited, ids)
+}
+
+/// [`saved_chain`] reopened in a fresh controller, in the editor on its head.
+fn reopened_chain(name: &str) -> (AppController, PathBuf, Vec<String>) {
+    let (path, ids) = saved_chain(name);
+    let mut controller = common::scratch_controller(&format!("{name}_reopened"));
+    assert!(matches!(
+        common::open_and_settle(&mut controller, std::slice::from_ref(&path)),
+        OpenOutcome::Opened(_)
+    ));
+    open_session(&mut controller);
+    (controller, path, ids)
+}
+
+/// Three frames fused in memory with the last one excluded the second time
+/// (`held:0` over three frames, `held:1` over two) and, with `aligned`, a
+/// third time by another aligner (`held:2`). The editor is on `held:1`.
+fn grids_apart(name: &str, aligned: bool) -> AppController {
+    let mut controller = common::controller_with_frames(name, 3);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    controller.toggle_frame_excluded(2);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    if aligned {
+        controller.set_align_algorithm("pyramidal-ecc");
+        assert!(controller.start_fuse());
+        common::settle_all(&mut controller);
+        if controller.pending_divergence().is_some() {
+            controller.keep_fused().expect("the parked result is kept");
+        }
+        stop_editing(&mut controller);
+    }
+    assert_eq!(panel_ids(&controller).len(), 2 + usize::from(aligned));
+    select_panel_row(&mut controller, "held:1");
+    assert!(controller.set_mode(ShellMode::Editor));
+    controller
+}
+
+/// Stages a black `side`-square composite and Z-map under `dir` for a
+/// sourceless seal or append.
+fn stage_square(dir: &Path, side: u32) -> (PathBuf, PathBuf) {
+    use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
+    use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
+
+    let composite = dir.join(format!("composite-{side}.tif"));
+    let zmap = dir.join(format!("zmap-{side}.tif"));
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: side,
+        height: side,
+    };
+    let pixels = (side * side) as usize;
+    let mut writer = TiffWriter::create(
+        &composite,
+        TiffSpec {
+            width: side,
+            height: side,
+            samples_per_pixel: 3,
+            description: Some("staged".to_string()),
+        },
+    )
+    .unwrap();
+    writer.write_tile(full, &vec![0u16; pixels * 3]).unwrap();
+    writer.finish().unwrap();
+    let mut map = ZMapWriter::create(&zmap, ZMapInfo::new(side, side, 1).unwrap()).unwrap();
+    map.write_tile(full, &vec![0u16; pixels]).unwrap();
+    map.finish().unwrap();
+    (composite, zmap)
+}
+
+/// A sourceless project in `dir`: an 8x8 fuse with three retouches, then a
+/// 4x4 fuse appended on top with a linear chain of `retouches` more. The
+/// head is the chain's last retouch, so the 8x8 rows never share its grid.
+fn long_op_chain(dir: &Path, retouches: usize) -> PathBuf {
+    use focusforge_core::params::ParamValues;
+    use focusforge_core::project::{
+        AppendRequest, Metrics, Op, Point, SealRequest, append_at, append_op_chain, seal_at,
+    };
+
+    let path = dir.join("chain.ffp");
+    let t0 = 1_756_468_800;
+    let strokes = |n: usize| -> Vec<Op> {
+        (0..n)
+            .map(|_| Op::frame_stroke(0, vec![Point { x: 1, y: 1 }], 0.5, 0.0))
+            .collect()
+    };
+    let params = ParamValues::new();
+    let (composite, zmap) = stage_square(dir, 8);
+    seal_at(
+        SealRequest {
+            project_path: &path,
+            staged_composite: &composite,
+            staged_zmap: &zmap,
+            sources: &[],
+            algorithm: "laplacian-pyramid",
+            params: &params,
+            align: None,
+            registration: focusforge_core::align::Registration::default(),
+            composite_description: "staged".to_string(),
+            label: None,
+            metrics: Metrics::default(),
+        },
+        t0,
+    )
+    .expect("the 8x8 fuse seals");
+    append_op_chain(&path, None, strokes(3), None, t0 + 60).expect("the 8x8 retouches append");
+    let (composite, zmap) = stage_square(dir, 4);
+    append_at(
+        AppendRequest {
+            project_path: &path,
+            staged_composite: &composite,
+            staged_zmap: &zmap,
+            sources: &[],
+            algorithm: "laplacian-pyramid",
+            params: &params,
+            align: None,
+            registration: focusforge_core::align::Registration::default(),
+            composite_description: "staged".to_string(),
+            label: None,
+            metrics: Metrics::default(),
+        },
+        t0 + 120,
+    )
+    .expect("the 4x4 fuse appends");
+    append_op_chain(&path, None, strokes(retouches), None, t0 + 180)
+        .expect("the 4x4 retouches append");
+    path
+}
+
+/// FNV-1a over `rows`' debug text, with the time texts blanked because the
+/// local time zone writes them.
+fn rows_digest(rows: &[ImageRow]) -> u64 {
+    let rows: Vec<ImageRow> = rows
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            row.trailing_text.clear();
+            row.capture_stamp.clear();
+            row
+        })
+        .collect();
+    format!("{rows:?}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+/// [`long_op_chain`] opened in the editor on its head, with the middle
+/// retouch chosen as the brush source.
+fn editor_on_long_chain(name: &str, retouches: usize) -> AppController {
+    let path = long_op_chain(&common::tree(name), retouches);
+    let mut controller = common::scratch_controller(&format!("{name}_open"));
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[path]),
+        OpenOutcome::Opened(_)
+    ));
+    assert!(controller.set_mode(ShellMode::Editor), "the editor opens");
+    let first = controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Checkpoint)
+        .expect("a Results row");
+    controller.select_image_row(first + retouches / 2);
+    controller
+}
+
+#[test]
+fn editor_rows_on_a_long_op_chain_match_the_pin() {
+    let mut digests = Vec::new();
+    for retouches in [50, 500] {
+        let controller =
+            editor_on_long_chain(&format!("editor_rows_long_chain_{retouches}"), retouches);
+        let rows = controller.images_panel().rows;
+        let listed = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Checkpoint)
+            .count();
+        assert_eq!(
+            listed,
+            retouches + 1,
+            "{retouches}: the 4x4 fuse and its retouches are listed"
+        );
+        let hidden = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Hidden)
+            .expect("the 8x8 rows are hidden");
+        assert_eq!(hidden.name, "4 hidden: different dimensions");
+        assert_eq!(
+            rows.iter().filter(|row| row.selected).count(),
+            1,
+            "{retouches}: the chosen source alone is selected"
+        );
+        digests.push(rows_digest(&rows));
+    }
+    assert_eq!(
+        digests,
+        [10_805_298_889_855_248_593, 18_202_350_346_985_657_001],
+        "rows, hidden counts and selection match the pin at 50 and 500 retouches"
+    );
+}
+
+#[test]
+#[ignore = "measurement: prints the editor list's build time over 50- and 500-retouch chains"]
+fn editor_rows_build_time_on_a_long_op_chain() {
+    for retouches in [50, 500] {
+        let controller =
+            editor_on_long_chain(&format!("editor_rows_build_time_{retouches}"), retouches);
+        let start = Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(controller.images_panel());
+        }
+        println!(
+            "{retouches} retouches: {:.2} ms per images_panel build",
+            start.elapsed().as_secs_f64() * 1000.0 / 5.0
+        );
+    }
+}
+
+fn frame_count(controller: &AppController) -> usize {
+    controller
+        .images_panel()
+        .rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Frame)
+        .count()
+}
+
+#[test]
+fn results_group() {
+    let mut controller = common::controller_with_frames("results_group", 3);
+    fuse(&mut controller);
+    common::save_two_fuses(&mut controller);
+    open_session(&mut controller);
+    retouch(&mut controller, &[20]);
+    fuse(&mut controller);
+
+    let ids = panel_ids(&controller);
+    assert_eq!(ids.len(), 4, "two saved fuses, a held retouch, a held fuse");
+    assert!(ids.iter().any(|id| id == "held:0") && ids.iter().any(|id| id == "held:1"));
+
+    let panel = controller.images_panel();
+    let kinds: Vec<_> = panel.rows.iter().map(|row| row.kind).collect();
+    let mut expected = vec![RowKind::ResultsHeading];
+    expected.extend([RowKind::Checkpoint; 4]);
+    expected.push(RowKind::FramesHeading);
+    expected.extend([RowKind::Frame; 3]);
+    assert_eq!(kinds, expected, "no hidden line while every grid matches");
+    assert_eq!(panel.rows[0].name, "Results");
+    assert_eq!(
+        panel.rows[0].trailing_text, "4",
+        "the heading counts the rows"
+    );
+    let keys: Vec<_> = panel.rows[1..5]
+        .iter()
+        .map(|row| row.key.clone().unwrap())
+        .collect();
+    assert_eq!(keys, ids, "checkpoint-panel order");
+    assert_eq!(panel.rows[5].name, "3 frames");
+    for (i, row) in panel.rows[6..].iter().enumerate() {
+        assert_eq!(row.frame, Some(i), "a frame row names its frame");
+        assert!(row.key.is_none());
+    }
+
+    // A row waiting to be deleted is left out and uncounted.
+    assert!(controller.queue_checkpoint_delete("held:0"));
+    let panel = controller.images_panel();
+    assert_eq!(panel.rows[0].trailing_text, "3");
+    let keys: Vec<_> = results_of(&controller)
+        .into_iter()
+        .map(|row| row.key.unwrap())
+        .collect();
+    assert_eq!(keys, panel_ids(&controller));
+    assert!(!keys.iter().any(|key| key == "held:0"));
+}
+
+#[test]
+fn checkpoint_row_text() {
+    let (mut controller, path, ids) = reopened_chain("checkpoint_row_text");
+    retouch(&mut controller, &[20]);
+
+    let project = Project::open(&path).unwrap();
+    let history = project.history();
+    let [a, b, r1, r3] = [0, 1, 2, 3].map(|i| history.get(&ids[i]).unwrap());
+    assert_eq!(b.colour_index, None, "the stripped record stores no number");
+    assert!(a.colour_index.is_some() && r1.colour_index.is_some());
+    assert_eq!(r1.ops.len(), 1);
+    assert_eq!(r3.ops.len(), 3);
+    assert_ne!(method_label(&a.algorithm), method_label(&b.algorithm));
+
+    let rows = results_of(&controller);
+    assert_eq!(rows.len(), 5, "four saved rows and the held retouch");
+    let held_colour = history.next_colour_index();
+    for (key, colour, method, strokes, name, time) in [
+        (
+            "held:0".to_string(),
+            held_colour,
+            &b.algorithm,
+            "\u{b7} 1 stroke",
+            "",
+            None,
+        ),
+        (
+            ids[3].clone(),
+            history.colour_index(&ids[3]).unwrap(),
+            &r3.algorithm,
+            "\u{b7} 3 strokes",
+            "",
+            Some(r3.created_at),
+        ),
+        (
+            ids[2].clone(),
+            history.colour_index(&ids[2]).unwrap(),
+            &r1.algorithm,
+            "\u{b7} 1 stroke",
+            "Halo fix",
+            Some(r1.created_at),
+        ),
+        // The derived number follows creation order.
+        (ids[1].clone(), 1, &b.algorithm, "", "", Some(b.created_at)),
+        (
+            ids[0].clone(),
+            history.colour_index(&ids[0]).unwrap(),
+            &a.algorithm,
+            "",
+            "",
+            Some(a.created_at),
+        ),
+    ] {
+        let row = result(&rows, &key);
+        assert_eq!(row.chip, checkpoint_color(colour, 3), "{key}: colour");
+        assert_eq!(row.method, method_label(method), "{key}: method");
+        assert_eq!(row.strokes, strokes, "{key}: strokes");
+        assert_eq!(row.name, name, "{key}: name");
+        assert_eq!(row.frame, None, "{key}: no position");
+        if let Some(created) = time {
+            assert_eq!(
+                row.trailing_text,
+                focusforge_gui::checkpoints::local_hhmmss(created),
+                "{key}: time"
+            );
+        }
+        assert_eq!(row.trailing_text.len(), 8, "{key}: HH:MM:SS");
+        for text in [&row.method, &row.name, &row.strokes] {
+            assert!(!text.contains("Retouch"), "{key}: {text}");
+        }
+    }
+    assert_eq!(result(&rows, &ids[2]).method, result(&rows, &ids[1]).method);
+}
+
+#[test]
+fn checkpoint_badges() {
+    let (mut controller, _, ids) = reopened_chain("checkpoint_badges");
+    let none: [&str; 0] = [];
+
+    // A saved retouched base marks the fuse it grew from.
+    let rows = results_of(&controller);
+    assert_eq!(badges_of(&rows, &ids[3]), ["BASE"]);
+    assert_eq!(badges_of(&rows, &ids[1]), ["FUSION"]);
+    assert_eq!(badges_of(&rows, &ids[2]), none);
+    assert_eq!(badges_of(&rows, &ids[0]), none);
+
+    // A fused, unretouched base carries BASE alone.
+    for fuse_id in [&ids[1], &ids[0]] {
+        stop_editing(&mut controller);
+        select_panel_row(&mut controller, fuse_id);
+        open_session(&mut controller);
+        let rows = results_of(&controller);
+        for id in &ids {
+            let expected: &[&str] = if id == fuse_id { &["BASE"] } else { &[] };
+            assert_eq!(badges_of(&rows, id), expected, "base {fuse_id}, row {id}");
+        }
+    }
+
+    // A held retouch on an older saved fuse starts a branch.
+    open_session(&mut controller);
+    retouch(&mut controller, &[30]);
+    let rows = results_of(&controller);
+    assert_eq!(badges_of(&rows, "held:0"), ["BASE", "UNSAVED"]);
+    assert_eq!(badges_of(&rows, &ids[0]), ["FUSION"]);
+    for id in &ids[1..] {
+        assert_eq!(badges_of(&rows, id), none, "row {id}");
+    }
+
+    // A held retouch on a held fuse.
+    let mut unsaved = common::controller_with_frames("checkpoint_badges_held", 3);
+    fuse(&mut unsaved);
+    open_session(&mut unsaved);
+    retouch(&mut unsaved, &[20]);
+    let rows = results_of(&unsaved);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(badges_of(&rows, "held:1"), ["BASE", "UNSAVED"]);
+    assert_eq!(badges_of(&rows, "held:0"), ["FUSION", "UNSAVED"]);
+}
+
+#[test]
+fn hidden_checkpoints_line() {
+    // Two reasons at once, in `GridMismatch` order; the base alone is listed.
+    let controller = grids_apart("hidden_checkpoints_line", true);
+    let panel = controller.images_panel();
+    assert_eq!(
+        results_of(&controller)
+            .iter()
+            .map(|row| row.key.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("held:1")]
+    );
+    let hidden: Vec<_> = panel
+        .rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Hidden)
+        .collect();
+    assert_eq!(hidden.len(), 1, "one combined line");
+    assert_eq!(
+        hidden[0].name,
+        "2 hidden: 1 different source frames, 1 different alignment"
+    );
+    assert_eq!(
+        hidden[0].height, 44.0,
+        "several reasons wrap onto two lines"
+    );
+    assert_eq!(panel.rows[0].trailing_text, "1");
+
+    // One reason names itself without a count.
+    let controller = grids_apart("hidden_checkpoints_line_one", false);
+    let panel = controller.images_panel();
+    let hidden = panel
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Hidden)
+        .expect("the three-frame fuse is hidden");
+    assert_eq!(hidden.name, "1 hidden: different source frames");
+    assert_eq!(hidden.height, 26.0);
+    let keys: Vec<_> = results_of(&controller)
+        .into_iter()
+        .map(|row| row.key.unwrap())
+        .collect();
+    assert_eq!(keys, ["held:1"]);
+}
+
+#[test]
+fn results_group_collapse() {
+    let mut controller = grids_apart("results_group_collapse", true);
+    let present = |controller: &mut AppController, presentation| {
+        controller.install_appearance(AppearanceSettings {
+            presentation,
+            ..AppearanceSettings::default()
+        });
+    };
+    present(&mut controller, SourcePresentation::ImageList);
+    let open = controller.images_panel();
+    let checkpoint_at = open
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Checkpoint)
+        .unwrap();
+    controller.select_image_row(checkpoint_at);
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+    let edited = panel_selected(&controller);
+    let before = controller.images_panel();
+    assert!(before.rows[checkpoint_at].selected);
+    assert!(
+        before
+            .rows
+            .iter()
+            .all(|row| row.kind != RowKind::Frame || !row.selected)
+    );
+    assert!(before.rows.iter().any(|row| row.kind == RowKind::Hidden));
+
+    controller.select_image_row(0);
+    let kinds = |controller: &AppController| {
+        controller
+            .images_panel()
+            .rows
+            .iter()
+            .map(|row| row.kind)
+            .collect::<Vec<_>>()
+    };
+    let mut collapsed = vec![RowKind::ResultsHeading, RowKind::FramesHeading];
+    collapsed.extend(vec![RowKind::Frame; frame_count(&controller)]);
+    assert_eq!(kinds(&controller), collapsed, "no rows, no hidden line");
+    let panel = controller.images_panel();
+    assert!(panel.rows[0].collapsed);
+    assert_eq!(panel.rows[0].name, "Results");
+    assert_eq!(
+        panel.rows[0].trailing_text, "1",
+        "the heading keeps its count"
+    );
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+    assert!(
+        panel.rows.iter().all(|row| !row.selected),
+        "no frame takes over"
+    );
+    assert_eq!(panel_selected(&controller), edited);
+    assert_eq!(controller.images_panel(), panel, "a rebuild keeps the fold");
+
+    for presentation in [
+        SourcePresentation::List,
+        SourcePresentation::Large,
+        SourcePresentation::ImageList,
+    ] {
+        present(&mut controller, presentation);
+        assert_eq!(kinds(&controller), collapsed, "{presentation:?}");
+        assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+    }
+
+    // Unfolding brings the selected row back.
+    controller.select_image_row(0);
+    assert_eq!(controller.images_panel(), before);
+
+    // Folding Frames hides only the frame rows.
+    let frames_at = before
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::FramesHeading)
+        .unwrap();
+    controller.select_image_row(frames_at);
+    let panel = controller.images_panel();
+    assert_eq!(panel.rows.len(), frames_at + 1);
+    assert!(panel.rows[frames_at].collapsed);
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+}
+
+#[test]
+fn results_group_geometry() {
+    const VIEWPORT: f32 = 150.0;
+    let mut controller = grids_apart("results_group_geometry", true);
+    controller.set_images_viewport_height(VIEWPORT);
+
+    // The model rows the window reaches: those meeting the viewport and two
+    // more on each side.
+    let requests = |heights: &[(f32, bool)], scroll: f32| {
+        let mut top = 0.0;
+        let tops: Vec<f32> = heights
+            .iter()
+            .map(|(height, _)| {
+                top += height;
+                top - height
+            })
+            .collect();
+        let count = heights.len();
+        let first = (0..count)
+            .find(|&i| tops[i] + heights[i].0 > scroll)
+            .unwrap_or(count);
+        let end = (0..count)
+            .find(|&i| tops[i] >= scroll + VIEWPORT)
+            .unwrap_or(count)
+            .max(first);
+        (first.saturating_sub(2)..(end + 2).min(count))
+            .filter(|&i| heights[i].1)
+            .count()
+    };
+
+    for (presentation, row) in [
+        (SourcePresentation::ImageList, 120.0),
+        (SourcePresentation::Large, 200.0),
+    ] {
+        for collapsed in [false, true] {
+            controller.install_appearance(AppearanceSettings {
+                presentation,
+                ..AppearanceSettings::default()
+            });
+            let folded = controller
+                .images_panel()
+                .rows
+                .first()
+                .is_some_and(|row| row.collapsed);
+            if folded != collapsed {
+                controller.select_image_row(0);
+            }
+            let label = format!("{presentation:?}, collapsed {collapsed}");
+
+            // 26 px heading, 44 px hidden line for two reasons, a 12 px gap
+            // above the 26 px Frames heading.
+            let mut heights = vec![(26.0, false)];
+            if collapsed {
+                heights.push((38.0, false));
+            } else {
+                heights.extend([(row, true), (44.0, false), (38.0, false)]);
+            }
+            heights.extend(vec![(row, true); frame_count(&controller)]);
+            let panel = controller.images_panel();
+            assert_eq!(panel.rows.len(), heights.len(), "{label}");
+            let mut top = 0.0;
+            for (model, (height, _)) in panel.rows.iter().zip(&heights) {
+                assert_eq!((model.top, model.height), (top, *height), "{label}");
+                top += height;
+            }
+            assert_eq!(panel.content_height(), top, "{label}");
+
+            // The scrollable extent is that content height.
+            controller.images_viewport_scrolled(1.0e6);
+            assert_eq!(controller.images_scroll_y(), top - VIEWPORT, "{label}");
+
+            // Stepping to the second frame scrolls its row, below the group,
+            // into view.
+            controller.images_viewport_scrolled(0.0);
+            controller.select_frame(0);
+            controller.select_adjacent_image_row(1);
+            let second = controller.images_panel().rows[panel.row_of_frame(1).unwrap()].clone();
+            assert_eq!(
+                controller.images_scroll_y(),
+                second.top + second.height - VIEWPORT,
+                "{label}: keep visible"
+            );
+
+            let results_end = if collapsed { 64.0 } else { 26.0 + row + 44.0 };
+            for scroll in [40.0, results_end, top - VIEWPORT] {
+                controller.images_viewport_scrolled(scroll);
+                assert_eq!(
+                    controller.source_preview_snapshot().scheduled,
+                    requests(&heights, scroll),
+                    "{label}: requests at {scroll}"
+                );
+                if !collapsed && scroll == 40.0 {
+                    // Still inside the Results group: its checkpoint row is
+                    // requested; no frame row is near in Large, one is in
+                    // Image list.
+                    let near = controller.source_preview_snapshot().scheduled;
+                    assert_eq!(near, if row == 120.0 { 2 } else { 1 }, "{label}");
+                }
+                let visible = controller.visible_image_rows(&panel);
+                for (index, model) in panel.rows.iter().enumerate() {
+                    assert_eq!(
+                        visible.contains(&index),
+                        model.top < scroll + VIEWPORT && model.top + model.height > scroll,
+                        "{label}: row at {} when scrolled to {scroll}",
+                        model.top
+                    );
+                }
+            }
+        }
+    }
+
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::List,
+        ..AppearanceSettings::default()
+    });
+    controller.images_viewport_scrolled(0.0);
+    assert_eq!(controller.source_preview_snapshot().scheduled, 0, "List");
+}
+
+#[test]
+fn checkpoint_thumbnail_requests() {
+    let (mut controller, _, ids) = reopened_chain("checkpoint_thumbnail_requests");
+    retouch(&mut controller, &[20]);
+    fuse(&mut controller);
+    open_session(&mut controller);
+    let rows = results_of(&controller);
+    let keys: Vec<_> = rows.iter().map(|row| row.key.clone().unwrap()).collect();
+    for expected in &ids {
+        assert!(
+            keys.contains(expected),
+            "saved fused and saved retouch rows"
+        );
+    }
+    assert!(
+        keys.iter().any(|key| key == "held:0") && keys.iter().any(|key| key == "held:1"),
+        "a held retouch and a held fuse"
+    );
+    controller.set_images_viewport_height(4000.0);
+
+    let in_view = |controller: &AppController| {
+        controller
+            .images_panel()
+            .rows
+            .iter()
+            .filter(|row| controller.row_preview_source(row).is_some())
+            .count()
+    };
+    let present = |controller: &mut AppController, presentation| {
+        controller.install_appearance(AppearanceSettings {
+            presentation,
+            ..AppearanceSettings::default()
+        });
+        controller.refresh_source_previews();
+    };
+    present(&mut controller, SourcePresentation::List);
+    assert_eq!(controller.source_preview_snapshot().scheduled, 0, "List");
+    for presentation in [SourcePresentation::ImageList, SourcePresentation::Large] {
+        present(&mut controller, presentation);
+        for row in results_of(&controller) {
+            assert!(
+                controller.row_preview_source(&row).is_some(),
+                "{presentation:?}: {:?} has a thumbnail source",
+                row.key
+            );
+        }
+        assert_eq!(
+            controller.source_preview_snapshot().scheduled,
+            in_view(&controller),
+            "{presentation:?}: one request per visible checkpoint and frame row"
+        );
+        assert!(controller.source_preview_snapshot().scheduled >= keys.len());
+    }
+
+    // Every checkpoint kind renders at the fused image's own size: under the
+    // 256 px edge nothing is rescaled, so a non-square crop stays non-square.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let held = controller.held_checkpoints();
+    let (width, height) = (held[0].width, held[0].height);
+    assert_ne!(width, height, "the fixture crop is not square");
+    loop {
+        controller.poll_source_previews();
+        let states: Vec<_> = results_of(&controller)
+            .iter()
+            .map(|row| {
+                let source = controller.row_preview_source(row).unwrap();
+                controller.source_preview_state(&source, false)
+            })
+            .collect();
+        assert!(!states.contains(&"unavailable"), "{states:?}");
+        if states.iter().all(|state| *state == "ready") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "thumbnails never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for row in results_of(&controller) {
+        let source = controller.row_preview_source(&row).unwrap();
+        let pixels = controller.source_preview(&source).unwrap();
+        assert!(pixels.width.max(pixels.height) <= 256, "{:?}", row.key);
+        assert_eq!(
+            (pixels.width, pixels.height),
+            (width, height),
+            "{:?}: thumbnail keeps the checkpoint's size and aspect",
+            row.key
+        );
+    }
+
+    // A set cancel flag stops the render before it reads anything.
+    let saved = results_of(&controller)
+        .into_iter()
+        .find(|row| row.key.as_deref() == Some(ids[0].as_str()))
+        .unwrap();
+    let source = controller.row_preview_source(&saved).unwrap();
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        source_previews::render_source(&source, job::host_budget(), &cancelled),
+        Err(PreviewError::Cancelled)
+    ));
+}
+
+#[test]
+fn stepping_skips_the_hidden_line() {
+    let mut controller = grids_apart("stepping_hidden_line", false);
+    let panel = controller.images_panel();
+    let hidden = panel
+        .rows
+        .iter()
+        .position(|row| row.kind == RowKind::Hidden)
+        .expect("the hidden line");
+    assert!(
+        !controller.images_list_wheel(hidden, 60.0),
+        "the list scrolls under the hidden line"
+    );
+    controller.select_frame(0);
+    controller.select_adjacent_image_row(-1);
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+    controller.select_adjacent_image_row(1);
+    assert_eq!(controller.source_checkpoint(), None);
+    assert!(
+        controller.images_panel().rows[panel.row_of_frame(0).unwrap()].selected,
+        "down from the last checkpoint passes the hidden line and the Frames heading"
+    );
+}
+
+#[test]
+fn stepping_to_a_checkpoint_row_scrolls_it_into_view() {
+    const VIEWPORT: f32 = 100.0;
+    let mut controller = grids_apart("stepping_scrolls_results", false);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(VIEWPORT);
+    let panel = controller.images_panel();
+    let content = panel.content_height();
+
+    controller.images_viewport_scrolled(-50.0);
+    assert_eq!(controller.images_scroll_y(), 0.0, "0 is the top");
+    controller.images_viewport_scrolled(1.0e6);
+    assert_eq!(controller.images_scroll_y(), content - VIEWPORT);
+
+    // Up from the first frame, at the bottom: the checkpoint row's top.
+    controller.select_frame(0);
+    controller.select_adjacent_image_row(-1);
+    let checkpoint = panel
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Checkpoint)
+        .unwrap();
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:1"));
+    assert_eq!(controller.images_scroll_y(), checkpoint.top);
+
+    // Down again: the first frame's bottom edge.
+    controller.select_adjacent_image_row(1);
+    let first = &panel.rows[panel.row_of_frame(0).unwrap()];
+    assert_eq!(
+        controller.images_scroll_y(),
+        first.top + first.height - VIEWPORT
+    );
+}
+
+#[test]
+fn source_preview_arrives_without_a_standing_timer() {
+    use slint::{ComponentHandle, Model as _};
+    use std::sync::{Arc, Mutex};
+
+    let mut controller = controller_with_timed_frames("preview_wake", 3);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    let events = common::record_events(&mut controller);
+    controller.set_images_viewport_height(120.0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !events
+        .lock()
+        .unwrap()
+        .contains(&focusforge_gui::ShellEvent::SourcePreviewsReady)
+    {
+        assert!(Instant::now() < deadline, "the worker sent no wake");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = Arc::new(Mutex::new(controller));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_project_loaded(true);
+    app.set_dock_tab("images".into());
+    assert!(
+        !installed.preview_timer.running(),
+        "no timer polls previews"
+    );
+    focusforge_gui::bridge::settle_source_previews(&app, &controller);
+    let rows: Vec<_> = app.get_images_rows().iter().collect();
+    assert!(
+        rows.iter().any(|row| row.preview_state == "ready"),
+        "the parked preview reached the panel without a tick: {:?}",
+        rows.iter()
+            .map(|row| row.preview_state.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn drag_autoscroll_runs_only_while_captured() {
+    use slint::ComponentHandle;
+    use std::sync::{Arc, Mutex};
+
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let loaded = controller_with_list_frames("images_autoscroll_timer", 40);
+    let controller = Arc::new(Mutex::new(loaded));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_project_loaded(true);
+    app.set_dock_tab("images".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    let edge = mounted(&app, "FFImagesPanel::list").size().height - 1.0;
+    let timer = &installed.preview_timer;
+    let scroll = || controller.lock().unwrap().images_scroll_y();
+    assert!(!timer.running(), "no drag, no timer");
+
+    app.invoke_images_frame_drag_pointer(0, 0, 1.0);
+    assert!(!timer.running(), "a press without a move does not capture");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(90));
+    assert_eq!(scroll(), 0.0);
+
+    app.invoke_images_frame_drag_pointer(0, 2, edge);
+    assert!(timer.running(), "the captured drag starts the timer");
+    let mut last = scroll();
+    for tick in 0..3 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(30));
+        let now = scroll();
+        assert!(now > last, "tick {tick} scrolls");
+        last = now;
+    }
+
+    app.invoke_images_frame_drag_pointer(0, 1, edge);
+    assert!(!timer.running(), "the release stops the timer");
+    let released = scroll();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(90));
+    assert_eq!(scroll(), released, "no tick after the release");
+}
+
+#[test]
+fn visible_image_rows_follow_the_clamped_offset_in_both_layouts() {
+    let mut controller = controller_with_timed_frames("visible_rows_layouts", 18);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    let end = 1.0e7;
+    let check = |controller: &AppController, viewport: f32, label: &str| {
+        let panel = controller.images_panel();
+        let scroll = controller.images_scroll_y();
+        let drawn: Vec<usize> = (0..panel.rows.len())
+            .filter(|&i| {
+                let row = &panel.rows[i];
+                row.top < scroll + viewport && row.top + row.height > scroll
+            })
+            .collect();
+        let range = controller.visible_image_rows(&panel);
+        assert_eq!(
+            range.clone().collect::<Vec<_>>(),
+            drawn,
+            "{label}: rows meeting [{scroll}, {})",
+            scroll + viewport
+        );
+        let first = range.start.saturating_sub(2);
+        let last = (range.end + 2).min(panel.rows.len());
+        let wanted = (first..last)
+            .filter(|&i| controller.row_preview_source(&panel.rows[i]).is_some())
+            .count();
+        assert_eq!(
+            controller.source_preview_snapshot().scheduled,
+            wanted,
+            "{label}: requests are the visible rows plus two on each side"
+        );
+    };
+
+    for viewport in [300.0, 487.5] {
+        controller.set_images_viewport_height(viewport);
+        for mode in [ShellMode::Stacking, ShellMode::Editor] {
+            controller.set_mode_for_test(mode);
+            controller.refresh_source_previews();
+            for offset in [0.0, 120.0 + 37.5, end] {
+                controller.images_viewport_scrolled(offset);
+                let label = format!("{mode:?}, {viewport} px, offset {offset}");
+                check(&controller, viewport, &label);
+            }
+        }
+
+        // The Editor list is longer than Stacking's, so its end leaves an
+        // offset past Stacking's clamp.
+        controller.set_mode_for_test(ShellMode::Editor);
+        controller.images_viewport_scrolled(end);
+        controller.set_mode_for_test(ShellMode::Stacking);
+        controller.refresh_source_previews();
+        check(
+            &controller,
+            viewport,
+            &format!("Editor end then Stacking, {viewport} px"),
+        );
+    }
+}
+
+#[test]
+fn a_list_scroll_republishes_the_panel_only_when_the_visible_rows_change() {
+    let mut controller = controller_with_timed_frames("scroll_republish", 18);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(300.0);
+    let events = common::record_events(&mut controller);
+    let scrolls = || {
+        let mut events = events.lock().unwrap();
+        let scrolls = events
+            .iter()
+            .filter(|event| **event == focusforge_gui::ShellEvent::ImagesScrolled)
+            .count();
+        events.clear();
+        scrolls
+    };
+
+    assert!(controller.images_viewport_scrolled(20.0));
+    assert_eq!(scrolls(), 0, "20 px of the first row changes no drawn row");
+    assert!(controller.images_viewport_scrolled(130.0));
+    assert_eq!(scrolls(), 1, "the first row leaves, a fourth enters");
+    assert!(controller.images_viewport_scrolled(1.0e7));
+    assert_eq!(scrolls(), 1, "the list's end brings its last rows in");
+    assert!(!controller.images_viewport_scrolled(1.0e7));
+    assert_eq!(scrolls(), 0, "no move, no republish");
+}
+
+#[test]
+fn switching_mode_with_the_list_at_its_end_publishes_every_drawn_card() {
+    use slint::{ComponentHandle, Model as _};
+    use std::sync::{Arc, Mutex};
+
+    let mut controller = controller_with_timed_frames("mode_switch_end", 18);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = Arc::new(Mutex::new(controller));
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_project_loaded(true);
+    app.set_dock_tab("images".into());
+
+    let push = || focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    let flush = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(0));
+    let settle = || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            focusforge_gui::bridge::settle_source_previews(&app, &controller);
+            if controller
+                .lock()
+                .unwrap()
+                .source_preview_snapshot()
+                .scheduled
+                == 0
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the previews did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        flush();
+    };
+    // `ShellEvent::ModeChanged`'s own arm: the controller's refresh, the
+    // window's mode and one panel push. The list then measures its height in
+    // the new mode, and the push its `ImagesScrolled` makes is repeated here.
+    let switch = |mode: ShellMode| {
+        {
+            let mut controller = controller.lock().unwrap();
+            controller.set_mode_for_test(mode);
+            controller.refresh_source_previews();
+        }
+        app.set_mode(
+            match mode {
+                ShellMode::Stacking => "stacking",
+                ShellMode::Editor => "editor",
+            }
+            .into(),
+        );
+        push();
+        common::republish_after_layout(&app, &controller);
+        settle();
+    };
+    // A name drawn inside the list; the stage and the header repeat names too.
+    let in_list = |name: &str| {
+        let list = mounted(&app, "FFImagesPanel::list");
+        let (origin, size) = (list.absolute_position(), list.size());
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&app, name).any(|el| {
+            let (at, extent) = (el.absolute_position(), el.size());
+            at.x >= origin.x
+                && at.x < origin.x + size.width
+                && at.y < origin.y + size.height
+                && at.y + extent.height > origin.y
+        })
+    };
+    let check = |label: &str| {
+        let panel = controller.lock().unwrap().images_panel();
+        let rows: Vec<_> = app.get_images_rows().iter().collect();
+        let drawn: Vec<(String, String)> = rows
+            .iter()
+            .map(|row| (&panel.rows[row.index as usize], row))
+            .filter(|(model, _)| {
+                model.kind == focusforge_gui::images::RowKind::Frame && in_list(&model.name)
+            })
+            .map(|(model, row)| (model.name.clone(), row.preview_state.to_string()))
+            .collect();
+        let controller = controller.lock().unwrap();
+        let offset = controller.images_scroll_y();
+        let drawn_rows: Vec<_> = controller
+            .visible_image_rows(&panel)
+            .map(|i| panel.rows[i].name.clone())
+            .collect();
+        assert!(!drawn.is_empty(), "{label}: the list draws frame cards");
+        assert!(
+            drawn.iter().all(|(_, state)| state == "ready"),
+            "{label}: drawn cards and their states {drawn:?}; controller offset {offset}, list \
+             offset {}, controller treats {drawn_rows:?} as visible",
+            app.get_images_list_viewport_y()
+        );
+        assert_eq!(
+            offset,
+            -app.get_images_list_viewport_y(),
+            "{label}: offsets"
+        );
+    };
+
+    push();
+    flush();
+    settle();
+    check("Stacking at the top");
+
+    app.set_images_list_viewport_y(-1.0e7);
+    flush();
+    push();
+    flush();
+    settle();
+    check("Stacking at the end");
+
+    switch(ShellMode::Editor);
+    check("Stacking end then Editor");
+    switch(ShellMode::Stacking);
+    check("Editor then Stacking");
+
+    switch(ShellMode::Editor);
+    app.set_images_list_viewport_y(-1.0e7);
+    flush();
+    push();
+    flush();
+    settle();
+    check("Editor at the end");
+    switch(ShellMode::Stacking);
+    check("Editor end then Stacking");
+
+    app.set_images_list_viewport_y(-157.5);
+    flush();
+    push();
+    flush();
+    settle();
+    check("Stacking, fractional scroll");
+    switch(ShellMode::Editor);
+    check("fractional scroll then Editor");
+}
+
+// ---------------------------------------------------------------------
+// Stacking's Results group and the result it shows in the left pane.
+// ---------------------------------------------------------------------
+
+/// The list row showing checkpoint `key`.
+fn result_row(controller: &AppController, key: &str) -> usize {
+    controller
+        .images_panel()
+        .rows
+        .iter()
+        .position(|row| row.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no Results row for {key}"))
+}
+
+/// The list row showing frame `frame`.
+fn frame_row(controller: &AppController, frame: usize) -> usize {
+    controller
+        .images_panel()
+        .row_of_frame(frame)
+        .unwrap_or_else(|| panic!("no row for frame {frame}"))
+}
+
+/// The composite the Composite pane loads next, settling background renders
+/// until it does.
+fn composite_shown(controller: &mut AppController) -> PathBuf {
+    let start = Instant::now();
+    loop {
+        if let focusforge_gui::canvas::CanvasFeed::Load { composite, .. } =
+            controller.canvas_feed(None)
+        {
+            return composite;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the Composite never loaded"
+        );
+        controller.settle_checkpoint_render();
+        controller.settle_edit_session();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The selected rows of the list, by kind.
+fn selected_kinds(controller: &AppController) -> Vec<RowKind> {
+    controller
+        .images_panel()
+        .rows
+        .iter()
+        .filter(|row| row.selected)
+        .map(|row| row.kind)
+        .collect()
+}
+
+/// Three frames fused twice in memory, both results listed, in stacking on
+/// the second.
+fn stacking_on_two_results(name: &str) -> AppController {
+    let mut controller = controller_with_frames(name, 3);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    assert_eq!(results_of(&controller).len(), 2);
+    assert_eq!(panel_selected(&controller).as_deref(), Some("held:1"));
+    controller
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn images_panel_stacking_lists_results() {
+    let mut controller = grids_apart("stacking_lists_results", true);
+    let editor = controller.images_panel();
+    stop_editing(&mut controller);
+    let stacking = controller.images_panel();
+
+    let heading = |panel: &ImagesModel| {
+        panel
+            .rows
+            .iter()
+            .position(|row| row.kind == RowKind::FramesHeading)
+            .expect("a Frames heading")
+    };
+    let (split, editor_split) = (heading(&stacking), heading(&editor));
+    assert_eq!(
+        stacking.rows[..split],
+        editor.rows[..editor_split],
+        "Results heading, rows and hidden line as the editor lists them"
+    );
+    assert_eq!(stacking.rows[0].kind, RowKind::ResultsHeading);
+    assert!(
+        stacking.rows[..split]
+            .iter()
+            .any(|row| row.kind == RowKind::Hidden),
+        "the hidden line is shown"
+    );
+    assert_eq!(stacking.rows[split].name, "2 frames \u{b7} 0 excluded");
+    assert_eq!(stacking.rows[split].name, stacking.header_text);
+    let frames: Vec<_> = stacking.rows[split + 1..]
+        .iter()
+        .map(|row| (row.kind, row.frame))
+        .collect();
+    assert_eq!(
+        frames,
+        (0..2)
+            .map(|i| (RowKind::Frame, Some(i)))
+            .collect::<Vec<_>>()
+    );
+
+    // Folding in stacking folds in the editor, and back.
+    controller.select_image_row(0);
+    assert!(controller.images_panel().rows[0].collapsed);
+    assert!(controller.set_mode(ShellMode::Editor));
+    let panel = controller.images_panel();
+    assert!(panel.rows[0].collapsed, "the editor shares the fold");
+    assert!(results_of(&controller).is_empty());
+    let frames_heading = heading(&panel);
+    controller.select_image_row(frames_heading);
+    stop_editing(&mut controller);
+    let panel = controller.images_panel();
+    assert!(panel.rows[heading(&panel)].collapsed);
+    assert_eq!(frame_count(&controller), 0, "stacking shares the fold");
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn images_panel_stacking_without_checkpoint_has_no_groups() {
+    let frames_alone = |controller: &AppController, what: &str| {
+        let panel = controller.images_panel();
+        assert_eq!(panel.rows.len(), 3, "{what}");
+        for (i, row) in panel.rows.iter().enumerate() {
+            assert_eq!(
+                (row.kind, row.frame, row.key.as_ref()),
+                (RowKind::Frame, Some(i), None),
+                "{what}"
+            );
+            assert_eq!(row.top, i as f32 * row.height, "{what}");
+        }
+        assert_eq!(panel.header_text, "3 frames \u{b7} 0 excluded", "{what}");
+    };
+    let mut controller = controller_with_frames_from("mantis-64", "stacking_no_checkpoint", 3);
+    frames_alone(&controller, "a fresh open");
+
+    assert!(controller.start_fuse());
+    common::settle_all(&mut controller);
+    assert!(
+        controller.pending_divergence().is_some(),
+        "a first fuse asks whether to keep it"
+    );
+    controller.discard_fused();
+    stop_editing(&mut controller);
+    frames_alone(&controller, "after Discard on the first fuse");
+}
+
+/// The left pane once its render has left `Rendering`, settling background
+/// renders until it does.
+fn pane_settled(controller: &mut AppController) -> FramePane {
+    let start = Instant::now();
+    loop {
+        match controller.frame_pane().expect("a left pane") {
+            FramePane::Rendering | FramePane::Preview { .. } => {}
+            pane => return pane,
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the left pane never left Rendering"
+        );
+        let _ = controller.canvas_feed(None);
+        controller.settle_checkpoint_render();
+        controller.settle_edit_session();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The scratch render the left pane shows for the chosen result.
+fn shown_render(controller: &mut AppController) -> PathBuf {
+    match pane_settled(controller) {
+        FramePane::Checkpoint(path) => {
+            assert!(path.is_file(), "the scratch render exists");
+            path
+        }
+        other => panic!("the left pane shows a result render, got {other:?}"),
+    }
+}
+
+/// The export dialog's context and subject lines, closed again.
+fn export_copy_of(controller: &mut AppController) -> (String, String) {
+    controller.checkpoint_export_requested();
+    let copy = controller
+        .export_copy()
+        .map(|(context, what)| (context.to_string(), what.to_string()))
+        .expect("the export dialog is open");
+    controller.cancel_export();
+    copy
+}
+
+/// The generation of the edit tiles offered to the renderer, if any.
+fn edit_generation(controller: &AppController) -> Option<u64> {
+    controller.edited_view().map(|view| view.tiles.generation())
+}
+
+/// Clicks Results row `key` in stacking and checks the click's whole effect
+/// on a tab whose current row stays as it was: the left pane waits, then
+/// shows the result's render under its label, the list marks that row alone
+/// and nothing is restored or opened for editing. Returns the render.
+fn click_result_and_check(
+    controller: &mut AppController,
+    key: &str,
+    current: &Path,
+    current_row: &str,
+    fused: bool,
+) -> PathBuf {
+    let before = export_copy_of(controller);
+    controller.take_session_started();
+    controller.take_origin_started();
+    let session = controller.edit_session().is_some();
+
+    controller.select_image_row(result_row(controller, key));
+    if fused {
+        assert!(
+            matches!(controller.frame_pane(), Some(FramePane::Checkpoint(_))),
+            "{key}: a fused result shows at the click"
+        );
+    } else {
+        assert_eq!(
+            controller.frame_pane(),
+            Some(FramePane::Rendering),
+            "{key}: the pane waits for the render"
+        );
+    }
+    let render = shown_render(controller);
+
+    let row = results_of(controller)
+        .into_iter()
+        .find(|row| row.key.as_deref() == Some(key))
+        .expect("the row is listed");
+    let label = controller.frame_pane_label();
+    assert!(label.starts_with("Checkpoint \u{b7} "), "{key}: {label}");
+    assert!(label.contains(&row.method), "{key}: {label}");
+    assert!(matches!(
+        controller.frame_pane_label_mark(),
+        Some(LabelMark::Icon(_))
+    ));
+    assert_eq!(selected_kinds(controller), vec![RowKind::Checkpoint]);
+    assert!(controller.images_panel().rows[result_row(controller, key)].selected);
+
+    assert_eq!(composite_shown(controller), current, "{key}: the Composite");
+    assert_eq!(panel_selected(controller).as_deref(), Some(current_row));
+    assert_eq!(export_copy_of(controller), before, "{key}: export target");
+    assert!(controller.pending_restore_copy().is_none());
+    assert_eq!(controller.mode(), ShellMode::Stacking);
+    assert_eq!(controller.source_checkpoint(), None);
+    assert!(controller.brush_cursor_view().is_none());
+    if !session {
+        assert!(!controller.take_session_started(), "{key}: no session");
+        assert!(
+            !controller.take_origin_started(),
+            "{key}: no origin readers"
+        );
+        assert!(controller.edit_session().is_none(), "{key}: no session");
+    }
+    render
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_result_click_shows_left_pane() {
+    // Fused in-memory rows, no session on the current row.
+    let mut controller = stacking_on_two_results("stacking_result_click");
+    select_panel_row(&mut controller, "held:0");
+    assert!(
+        controller.edit_session().is_none(),
+        "a fused row, no session"
+    );
+    let current = composite_shown(&mut controller);
+    for key in ["held:0", "held:1"] {
+        click_result_and_check(&mut controller, key, &current, "held:0", true);
+    }
+
+    // The label is the editor's for the same row.
+    let label = controller.frame_pane_label();
+    assert!(controller.set_mode(ShellMode::Editor));
+    assert_eq!(controller.frame_pane_label(), label);
+    stop_editing(&mut controller);
+
+    // A restore of another row keeps the result on the left.
+    controller.select_image_row(result_row(&controller, "held:0"));
+    let label = controller.frame_pane_label();
+    shown_render(&mut controller);
+    select_panel_row(&mut controller, "held:1");
+    assert_eq!(controller.frame_pane_label(), label);
+    shown_render(&mut controller);
+
+    // An in-memory result with strokes.
+    let mut controller = controller_with_frames("stacking_result_click_held_ops", 3);
+    fuse(&mut controller);
+    open_session(&mut controller);
+    retouch(&mut controller, &[20]);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    let current = composite_shown(&mut controller);
+    let current_row = panel_selected(&controller).expect("a current row");
+    click_result_and_check(&mut controller, "held:1", &current, &current_row, false);
+
+    // Saved fused and saved retouched rows, the current row retouched with
+    // its session open.
+    let (mut controller, _, ids) = reopened_chain("stacking_result_click_saved");
+    stop_editing(&mut controller);
+    let current = composite_shown(&mut controller);
+    let strokes = edit_generation(&controller);
+    assert!(strokes.is_some(), "the retouched row has its session open");
+    for id in &ids {
+        click_result_and_check(&mut controller, id, &current, &ids[3], false);
+        assert_eq!(edit_generation(&controller), strokes, "{id}: its strokes");
+    }
+    controller.select_image_row(result_row(&controller, &ids[2]));
+    let label = controller.frame_pane_label();
+    shown_render(&mut controller);
+    select_panel_row(&mut controller, &ids[0]);
+    assert_eq!(controller.frame_pane_label(), label);
+    shown_render(&mut controller);
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_result_step_shows_left_pane() {
+    let mut controller = stacking_on_two_results("stacking_result_step");
+    let current = composite_shown(&mut controller);
+    controller.select_image_row(frame_row(&controller, 0));
+    let frame_label = controller.frame_pane_label();
+    controller.select_image_row(frame_row(&controller, 1));
+
+    controller.select_adjacent_image_row(-1);
+    assert!(matches!(
+        controller.frame_pane(),
+        Some(FramePane::Frame(..))
+    ));
+    controller.select_adjacent_image_row(-1);
+    assert_eq!(selected_kinds(&controller), vec![RowKind::Checkpoint]);
+    assert_eq!(
+        results_of(&controller)
+            .last()
+            .and_then(|row| row.key.clone()),
+        Some("held:0".to_string())
+    );
+    assert!(
+        matches!(controller.frame_pane(), Some(FramePane::Checkpoint(_))),
+        "a fused result shows at the step"
+    );
+    let last = shown_render(&mut controller);
+    let last_label = controller.frame_pane_label();
+    assert!(last_label.starts_with("Checkpoint \u{b7} "), "{last_label}");
+
+    controller.select_adjacent_image_row(-1);
+    let previous = shown_render(&mut controller);
+    assert_ne!(previous, last, "the result above is another render");
+    assert_eq!(composite_shown(&mut controller), current);
+    assert_eq!(panel_selected(&controller).as_deref(), Some("held:1"));
+    assert_eq!(controller.source_checkpoint(), None);
+
+    controller.select_adjacent_image_row(1);
+    shown_render(&mut controller);
+    assert!(controller.images_panel().rows[result_row(&controller, "held:0")].selected);
+    controller.select_adjacent_image_row(1);
+    let FramePane::Frame(path, _) = pane_settled(&mut controller) else {
+        panic!("Down onto a frame shows the frame");
+    };
+    assert_eq!(controller.frame_pane_label(), frame_label);
+    assert_eq!(
+        Some(path),
+        controller
+            .frame_paths()
+            .map(|mut paths| paths.swap_remove(0))
+    );
+    assert_eq!(composite_shown(&mut controller), current);
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_frame_click_after_result() {
+    let mut controller = stacking_on_two_results("stacking_frame_click_after_result");
+    let current = composite_shown(&mut controller);
+    controller.select_image_row(frame_row(&controller, 1));
+    let frame_label = controller.frame_pane_label();
+    let frame_path = controller.frame_paths().expect("the tab's frames")[1].clone();
+    assert_eq!(
+        frame_label,
+        frame_path.file_name().unwrap().to_string_lossy()
+    );
+
+    controller.select_image_row(frame_row(&controller, 0));
+    controller.select_image_row(result_row(&controller, "held:0"));
+    shown_render(&mut controller);
+    controller.select_image_row(frame_row(&controller, 1));
+    let Some(FramePane::Frame(path, _)) = controller.frame_pane() else {
+        panic!("a frame click shows the frame");
+    };
+    assert_eq!(path, frame_path, "the clicked frame, not the earlier one");
+    assert_eq!(controller.frame_pane_label(), frame_label);
+    assert_eq!(selected_kinds(&controller), vec![RowKind::Frame]);
+    assert!(controller.images_panel().rows[frame_row(&controller, 1)].selected);
+    assert_eq!(composite_shown(&mut controller), current);
+    assert_eq!(panel_selected(&controller).as_deref(), Some("held:1"));
+
+    // Deleting the shown result gives the left pane back to the frame.
+    controller.select_image_row(result_row(&controller, "held:0"));
+    shown_render(&mut controller);
+    let index = controller
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some("held:0"))
+        .unwrap();
+    controller.request_checkpoint_delete(index);
+    controller.confirm_checkpoint_delete();
+    assert!(!panel_ids(&controller).iter().any(|id| id == "held:0"));
+    let Some(FramePane::Frame(path, _)) = controller.frame_pane() else {
+        panic!("the deleted result's pane shows the frame");
+    };
+    assert_eq!(path, frame_path);
+    assert_eq!(controller.frame_pane_label(), frame_label);
+    assert_eq!(composite_shown(&mut controller), current);
+    assert_eq!(selected_kinds(&controller), vec![RowKind::Frame]);
+}
+
+/// Clicks result `key` and checks the pane refuses it, naming the result.
+fn assert_result_refused(controller: &mut AppController, key: &str) {
+    controller.select_image_row(result_row(controller, key));
+    let FramePane::Refused(lines) = pane_settled(controller) else {
+        panic!("{key}: the left pane refuses the result");
+    };
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("Cannot show this checkpoint:")
+    );
+    assert_eq!(lines.last(), Some(&controller.frame_pane_label()));
+    assert!(controller.composite_message_lines().is_empty());
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_result_left_pane_refused() {
+    // The render fails: the frames are gone.
+    let (mut controller, _, ids) = reopened_chain("stacking_left_pane_refused");
+    stop_editing(&mut controller);
+    let current = composite_shown(&mut controller);
+    let frames = controller.frame_paths().expect("the tab's frames");
+    let bytes: Vec<Vec<u8>> = frames.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    for frame in &frames {
+        std::fs::remove_file(frame).unwrap();
+    }
+    assert_result_refused(&mut controller, &ids[2]);
+    assert_eq!(composite_shown(&mut controller), current);
+    assert_eq!(
+        panel_selected(&controller).as_deref(),
+        Some(ids[3].as_str())
+    );
+
+    controller.select_image_row(result_row(&controller, &ids[0]));
+    shown_render(&mut controller);
+    for (frame, bytes) in frames.iter().zip(&bytes) {
+        std::fs::write(frame, bytes).unwrap();
+    }
+    controller.select_image_row(result_row(&controller, &ids[2]));
+    shown_render(&mut controller);
+
+    // The scratch write fails: a file stands where the renders go.
+    let (mut controller, _, ids) = reopened_chain("stacking_left_pane_scratch");
+    stop_editing(&mut controller);
+    let current = composite_shown(&mut controller);
+    let root = common::tree("stacking_left_pane_scratch_root");
+    controller.set_scratch_root_for_test(root.clone());
+    std::fs::write(root.join("sources"), b"a file, not a directory").unwrap();
+    assert_result_refused(&mut controller, &ids[0]);
+    assert_eq!(composite_shown(&mut controller), current);
+
+    std::fs::remove_file(root.join("sources")).unwrap();
+    controller.select_image_row(result_row(&controller, &ids[1]));
+    shown_render(&mut controller);
+    controller.select_image_row(result_row(&controller, &ids[0]));
+    shown_render(&mut controller);
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_result_choice_carries_into_editor() {
+    // A fused result.
+    let mut controller = stacking_on_two_results("stacking_choice_carries");
+    controller.select_image_row(result_row(&controller, "held:0"));
+    let label = controller.frame_pane_label();
+    shown_render(&mut controller);
+    assert_eq!(
+        controller.source_checkpoint(),
+        None,
+        "stacking has no brush"
+    );
+
+    assert!(controller.set_mode(ShellMode::Editor));
+    assert_eq!(controller.source_checkpoint().as_deref(), Some("held:0"));
+    shown_render(&mut controller);
+    assert_eq!(controller.frame_pane_label(), label);
+
+    // The editor's choice shows on the left after the switch back.
+    controller.select_image_row(result_row(&controller, "held:1"));
+    let editor_label = controller.frame_pane_label();
+    let editor_render = shown_render(&mut controller);
+    stop_editing(&mut controller);
+    assert_eq!(controller.frame_pane_label(), editor_label);
+    assert_eq!(shown_render(&mut controller), editor_render);
+    assert!(controller.images_panel().rows[result_row(&controller, "held:1")].selected);
+
+    // A frame shown in stacking leaves the frame as the source.
+    controller.select_image_row(result_row(&controller, "held:0"));
+    controller.select_image_row(frame_row(&controller, 1));
+    assert!(controller.set_mode(ShellMode::Editor));
+    assert_eq!(controller.source_checkpoint(), None);
+    assert!(matches!(
+        controller.frame_pane(),
+        Some(FramePane::Frame(..))
+    ));
+    assert!(controller.images_panel().rows[frame_row(&controller, 1)].selected);
+    stop_editing(&mut controller);
+
+    // Each tab keeps its own choice.
+    controller.select_image_row(result_row(&controller, "held:0"));
+    shown_render(&mut controller);
+    let label = controller.frame_pane_label();
+    common::open_mantis64_tab(&mut controller, "stacking_choice_carries_other", 2);
+    assert!(matches!(
+        controller.frame_pane(),
+        Some(FramePane::Frame(..))
+    ));
+    controller.select_project(0);
+    assert_eq!(controller.frame_pane_label(), label);
+    shown_render(&mut controller);
+
+    // A retouched result.
+    let (mut controller, _, ids) = reopened_chain("stacking_choice_carries_saved");
+    stop_editing(&mut controller);
+    controller.select_image_row(result_row(&controller, &ids[2]));
+    let label = controller.frame_pane_label();
+    shown_render(&mut controller);
+    common::enter_editor(&mut controller);
+    assert_eq!(
+        controller.source_checkpoint().as_deref(),
+        Some(ids[2].as_str())
+    );
+    shown_render(&mut controller);
+    assert_eq!(controller.frame_pane_label(), label);
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn stacking_frame_actions_map_rows_under_results() {
+    let mut controller = grids_apart("stacking_frame_actions", false);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    stop_editing(&mut controller);
+    let panel = controller.images_panel();
+    assert!(panel.rows.iter().any(|row| row.kind == RowKind::Hidden));
+    for (i, row) in panel.rows.iter().enumerate() {
+        let expected = row.frame.filter(|_| row.kind == RowKind::Frame);
+        assert_eq!(controller.image_row_frame(i), expected, "row {i}");
+    }
+    assert_eq!(controller.image_row_frame(panel.rows.len()), None);
+    let excluded = |controller: &AppController| -> Vec<bool> {
+        common::frame_rows(controller)
+            .iter()
+            .map(|row| row.excluded)
+            .collect()
+    };
+    assert_eq!(excluded(&controller), vec![false, false]);
+
+    let frame = controller.image_row_frame(frame_row(&controller, 1));
+    assert_eq!(frame, Some(1));
+    controller.toggle_frame_excluded(1);
+    assert_eq!(excluded(&controller), vec![false, true]);
+    controller.toggle_frame_excluded(1);
+
+    let frame = controller.image_row_frame(frame_row(&controller, 0));
+    assert_eq!(frame, Some(0));
+    controller.remove_frame(0);
+    assert!(controller.pending_frame_change().is_some());
+    assert!(controller.exclude_instead());
+    assert_eq!(excluded(&controller), vec![true, false]);
+
+    let row = frame_row(&controller, 1);
+    let height = controller.images_panel().rows[row].height;
+    assert_eq!(controller.image_row_frame(row), Some(1));
+    controller.frame_drag_pointer(1, PointerKind::Down, 10.0);
+    controller.frame_drag_pointer(1, PointerKind::Move, 10.0 - height);
+    assert_eq!(controller.dragging_row(), Some(row), "a list row");
+    assert_eq!(
+        controller.drag_target_row(),
+        Some(frame_row(&controller, 0)),
+        "a list row"
+    );
+    controller.frame_drag_pointer(1, PointerKind::Up, 10.0 - height);
+    assert!(
+        controller.pending_frame_change().is_some(),
+        "the move asks before fusing again"
+    );
+}
+
+/// Polls until no visible row's thumbnail is still loading.
+fn settle_visible_thumbnails(controller: &mut AppController, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        controller.poll_source_previews();
+        let panel = controller.images_panel();
+        let settled = panel.rows[controller.visible_image_rows(&panel)]
+            .iter()
+            .all(|row| {
+                controller.row_preview_source(row).is_none_or(|source| {
+                    controller.source_preview_state(&source, false) != "loading"
+                })
+            });
+        if settled {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "visible thumbnails never settled"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "measurement: prints thumbnail renders and wall times while scrolling the reference stack"]
+fn thumbnail_scroll_round_trip_render_count() {
+    const SETTLE: Duration = Duration::from_secs(900);
+    const ROW: f32 = 120.0;
+    const STEP_PAUSE: Duration = Duration::from_millis(100);
+    let Some(stack) = std::env::var_os("FOCUSFORGE_REFERENCE_STACK").map(PathBuf::from) else {
+        println!("SKIP: FOCUSFORGE_REFERENCE_STACK is not set");
+        return;
+    };
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(&stack)
+        .expect("the stack folder lists")
+        .map(|entry| entry.expect("a folder entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    frames.sort();
+    let added = frames.pop().expect("the stack holds frames");
+    let mut controller = common::scratch_controller("thumbnail_round_trip");
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &frames),
+        OpenOutcome::Opened(_)
+    ));
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(3.0 * ROW);
+
+    // Cancel to idle: the render in flight is dropped with nothing queued.
+    let deadline = Instant::now() + SETTLE;
+    while controller.source_preview_snapshot().renders_started == 0 {
+        assert!(Instant::now() < deadline, "no render started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    controller.set_source_presentation(SourcePresentation::List);
+    let cancelled = Instant::now();
+    while controller.source_preview_snapshot().active_workers != 0 {
+        assert!(Instant::now() < deadline, "the worker never went idle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("cancel to idle: {:.3} s", cancelled.elapsed().as_secs_f64());
+
+    let mut last = controller.source_preview_snapshot();
+    let mut report = |controller: &mut AppController, label: &str, began: Instant| {
+        settle_visible_thumbnails(controller, SETTLE);
+        let now = controller.source_preview_snapshot();
+        println!(
+            "{label}: renders started {} finished {} outcomes dropped {}; visible ready after {:.3} s",
+            now.renders_started - last.renders_started,
+            now.renders_finished - last.renders_finished,
+            now.outcomes_dropped - last.outcomes_dropped,
+            began.elapsed().as_secs_f64()
+        );
+        last = now;
+    };
+    let began = Instant::now();
+    controller.set_source_presentation(SourcePresentation::ImageList);
+    report(&mut controller, "first window", began);
+
+    let began = Instant::now();
+    for step in 1..=20 {
+        controller.images_viewport_scrolled(step as f32 * ROW);
+        controller.poll_source_previews();
+        std::thread::sleep(STEP_PAUSE);
+    }
+    report(&mut controller, "20 rows down", began);
+    let began = Instant::now();
+    for step in (0..20).rev() {
+        controller.images_viewport_scrolled(step as f32 * ROW);
+        controller.poll_source_previews();
+        std::thread::sleep(STEP_PAUSE);
+    }
+    report(&mut controller, "20 rows back", began);
+
+    let other = tree("thumbnail_round_trip_second_tab");
+    write_timed(&other, "other.tif", Some("2026:08:29 10:00:00"));
+    let began = Instant::now();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[other]),
+        OpenOutcome::Opened(_)
+    ));
+    controller.select_project(0);
+    report(&mut controller, "tab round trip", began);
+
+    let began = Instant::now();
+    common::add_and_settle(&mut controller, &[added]).expect("the add is accepted");
+    report(&mut controller, "one frame added", began);
+}
+
+/// Polls until every requested thumbnail is cached or refused.
+fn settle_thumbnails(controller: &mut AppController) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        controller.poll_source_previews();
+        if controller.source_preview_snapshot().scheduled == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "thumbnails never settled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Scrolls row by row to the end of the list and back, settling at every
+/// step; returns the renders started at the end and after the return.
+fn scroll_to_end_and_back(controller: &mut AppController) -> (u64, u64) {
+    let tops: Vec<f32> = controller
+        .images_panel()
+        .rows
+        .iter()
+        .map(|row| row.top)
+        .collect();
+    for &top in &tops {
+        controller.images_viewport_scrolled(top);
+        settle_thumbnails(controller);
+    }
+    let there = controller.source_preview_snapshot().renders_started;
+    for &top in tops.iter().rev() {
+        controller.images_viewport_scrolled(top);
+        settle_thumbnails(controller);
+    }
+    (there, controller.source_preview_snapshot().renders_started)
+}
+
+fn image_list(controller: &mut AppController) {
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(120.0);
+}
+
+#[test]
+fn thumbnails_survive_scrolling_away_and_back() {
+    let mut frames = controller_with_timed_frames("thumbnails_scroll_back", 40);
+    image_list(&mut frames);
+    let (there, back) = scroll_to_end_and_back(&mut frames);
+    assert!(
+        there >= 40,
+        "every frame row rendered on the way down: {there}"
+    );
+    assert_eq!(back, there, "no frame row renders a second time");
+
+    let (mut chain, _, ids) = reopened_chain("thumbnails_scroll_back_chain");
+    image_list(&mut chain);
+    let (there, back) = scroll_to_end_and_back(&mut chain);
+    assert!(
+        there as usize >= ids.len(),
+        "every checkpoint row rendered: {there}"
+    );
+    assert_eq!(back, there, "no checkpoint row renders a second time");
+}
+
+#[test]
+fn thumbnail_eviction_spares_visible_rows() {
+    // A square thumbnail's cache cost; the odd frames cost half of it.
+    const ENTRY: u64 = 256 * 256 * 4 * 2;
+    let root = tree("thumbnail_eviction_frames");
+    for i in 0..12u32 {
+        let height = if i % 2 == 0 { 256 } else { 128 };
+        write_frame_with_capture_time(
+            &root.join(format!("{i:02}.tif")),
+            256,
+            height,
+            Some("2026:08:29 10:00:00"),
+        )
+        .expect("a synthetic frame must write");
+    }
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[root]),
+        OpenOutcome::Opened(_)
+    ));
+    controller
+        .set_published_preview_bytes(source_previews::MAX_CACHE_BYTES - 6 * ENTRY - 100 * 1024);
+    image_list(&mut controller);
+    let rows = controller.images_panel().rows;
+    for row in &rows {
+        controller.images_viewport_scrolled(row.top);
+        settle_thumbnails(&mut controller);
+        let panel = controller.images_panel();
+        for visible in &panel.rows[controller.visible_image_rows(&panel)] {
+            if let Some(source) = controller.row_preview_source(visible) {
+                assert_eq!(
+                    controller.source_preview_state(&source, false),
+                    "ready",
+                    "{source} is visible and stays ready"
+                );
+            }
+        }
+    }
+    let kept: Vec<bool> = rows
+        .iter()
+        .filter_map(|row| controller.row_preview_source(row))
+        .map(|source| controller.source_preview(&source).is_some())
+        .collect();
+    let first = kept
+        .iter()
+        .position(|kept| *kept)
+        .expect("thumbnails are kept");
+    assert!(first > 0, "the bound was crossed: {kept:?}");
+    assert!(
+        kept[first..].iter().all(|kept| *kept),
+        "only the least recently shown were evicted: {kept:?}"
+    );
+    assert!(
+        kept.len() - first >= 6,
+        "the bound, not the five-row window, decides what stays: {kept:?}"
+    );
+
+    // With no room beside the published bytes, a new outcome is refused.
+    controller.set_published_preview_bytes(source_previews::MAX_CACHE_BYTES);
+    controller.images_viewport_scrolled(0.0);
+    settle_thumbnails(&mut controller);
+    let first_row = controller
+        .row_preview_source(&rows[0])
+        .expect("a frame row has a thumbnail");
+    assert_eq!(
+        controller.source_preview_state(&first_row, false),
+        "unavailable"
+    );
+}
+
+#[test]
+fn scroll_step_keeps_the_running_thumbnail_batch() {
+    let mut controller = controller_with_timed_frames("thumbnail_scroll_step", 8);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    controller.set_images_viewport_height(120.5);
+    assert_eq!(controller.source_preview_snapshot().scheduled, 4);
+    // Nothing is drained, so all four outcomes stay parked in the worker.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snapshot = controller.source_preview_snapshot();
+        if snapshot.renders_finished == 4 && snapshot.active_workers == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the first window never rendered");
+        std::thread::yield_now();
+    }
+
+    controller.images_viewport_scrolled(120.25);
+    assert_eq!(
+        controller.source_preview_snapshot().scheduled,
+        5,
+        "rows 0 to 4: one row entered the window"
+    );
+    settle_thumbnails(&mut controller);
+    let snapshot = controller.source_preview_snapshot();
+    assert_eq!(
+        snapshot.renders_started, 5,
+        "the step renders only the row never requested before"
+    );
+    assert_eq!(snapshot.outcomes_dropped, 0);
+}
+
+/// Settles the thumbnails after `edit` and returns how many renders it
+/// started.
+fn renders_after(controller: &mut AppController, edit: impl FnOnce(&mut AppController)) -> u64 {
+    let before = controller.source_preview_snapshot().renders_started;
+    edit(controller);
+    settle_thumbnails(controller);
+    controller.source_preview_snapshot().renders_started - before
+}
+
+#[test]
+fn frame_list_edits_keep_unchanged_thumbnails() {
+    let mut controller = controller_with_timed_frames("thumbnail_frame_edits", 4);
+    image_list(&mut controller);
+    controller.set_images_viewport_height(2000.0);
+    settle_thumbnails(&mut controller);
+    let other = tree("thumbnail_frame_edits_second_tab");
+    write_timed(&other, "other.tif", Some("2026:08:29 10:00:00"));
+    assert_eq!(
+        renders_after(&mut controller, |controller| {
+            assert!(matches!(
+                common::open_and_settle(controller, &[other]),
+                OpenOutcome::Opened(_)
+            ));
+            settle_thumbnails(controller);
+            controller.select_project(0);
+        }),
+        1,
+        "a tab round trip renders only the other tab's frame"
+    );
+    let extra = tree("thumbnail_frame_edits_extra");
+    // A later capture time, so the file is not a copy of a listed one.
+    let added = write_timed(&extra, "new.tif", Some("2026:08:29 10:00:05"));
+    assert_eq!(
+        renders_after(&mut controller, |controller| {
+            common::add_and_settle(controller, &[added]).expect("the add is accepted");
+        }),
+        1,
+        "an add renders only the new frame"
+    );
+    assert_eq!(
+        renders_after(&mut controller, |controller| controller.remove_frame(0)),
+        0,
+        "remove"
+    );
+    assert_eq!(
+        renders_after(&mut controller, |controller| controller.move_frame(0, 2)),
+        0,
+        "move"
+    );
+    assert_eq!(
+        renders_after(&mut controller, |controller| {
+            controller.set_frame_sort(FrameSort::Name);
+        }),
+        0,
+        "sort"
+    );
+
+    let dir = tree("thumbnail_relocate_project");
+    let old_dir = tree("thumbnail_relocate_old");
+    let sources: Vec<PathBuf> = (0..2)
+        .map(|i| {
+            write_timed(
+                &old_dir,
+                &format!("{i:02}.tif"),
+                Some(&format!("2026:08:29 10:00:0{i}")),
+            )
+        })
+        .collect();
+    let project_path = seal_project_with_sources(&dir, &sources);
+    let new_dir = tree("thumbnail_relocate_new");
+    for source in &sources {
+        std::fs::copy(source, new_dir.join(source.file_name().unwrap())).unwrap();
+    }
+    let mut relocated = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut relocated, &[project_path]),
+        OpenOutcome::Opened(_)
+    ));
+    image_list(&mut relocated);
+    relocated.set_images_viewport_height(2000.0);
+    settle_thumbnails(&mut relocated);
+    let shown = relocated.source_preview_snapshot().cache_entries;
+    let tab_id = relocated.tab_id_at(0).expect("the opened tab");
+    assert_eq!(
+        renders_after(&mut relocated, |controller| {
+            common::locate_and_settle(
+                controller,
+                focusforge_gui::entry::LocateTarget::Tab(tab_id),
+                new_dir,
+            );
+        }),
+        2,
+        "a relocate renders the frames at their new paths"
+    );
+    assert_eq!(
+        relocated.source_preview_snapshot().cache_entries,
+        shown,
+        "the thumbnails of the old paths are dropped"
+    );
+}
+
+#[test]
+fn late_thumbnail_for_a_removed_frame_is_dropped() {
+    let mut controller = controller_with_timed_frames("thumbnail_late_removed", 3);
+    image_list(&mut controller);
+    controller.set_images_viewport_height(2000.0);
+    let removed = controller
+        .row_preview_source(&controller.images_panel().rows[0])
+        .expect("the first row is a frame");
+    // Nothing is drained, so the outcomes are still parked when the frame goes.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while controller.source_preview_snapshot().renders_finished < 3 {
+        assert!(Instant::now() < deadline, "the frames never rendered");
+        std::thread::yield_now();
+    }
+    controller.remove_frame(0);
+    settle_thumbnails(&mut controller);
+    assert!(controller.source_preview(&removed).is_none());
+    assert_eq!(controller.source_preview_snapshot().cache_entries, 2);
+
+    let other = tree("thumbnail_late_closed_tab");
+    write_timed(&other, "other.tif", Some("2026:08:29 10:00:00"));
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[other]),
+        OpenOutcome::Opened(_)
+    ));
+    while controller.source_preview_snapshot().renders_finished < 4 {
+        assert!(Instant::now() < deadline, "the second tab never rendered");
+        std::thread::yield_now();
+    }
+    controller.close_project(1);
+    settle_thumbnails(&mut controller);
+    assert_eq!(
+        controller.source_preview_snapshot().cache_entries,
+        2,
+        "the closed tab's late thumbnail is never cached"
+    );
+}
+
+/// The cache cost of a 256 × 256 frame's thumbnail.
+const SQUARE_ENTRY: u64 = 256 * 256 * 4 * 2;
+
+/// An image list of `count` 256 × 256 frames in a one-row viewport.
+fn square_frames(name: &str, count: u32) -> AppController {
+    let root = tree(name);
+    for i in 0..count {
+        write_frame_with_capture_time(
+            &root.join(format!("{i:02}.tif")),
+            256,
+            256,
+            Some("2026:08:29 10:00:00"),
+        )
+        .expect("a synthetic frame must write");
+    }
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[root]),
+        OpenOutcome::Opened(_)
+    ));
+    image_list(&mut controller);
+    controller
+}
+
+#[test]
+fn retained_thumbnails_yield_to_a_job_budget() {
+    let mut controller = square_frames("thumbnail_job_budget", 12);
+    scroll_to_end_and_back(&mut controller);
+    assert_eq!(controller.source_preview_snapshot().cache_entries, 12);
+    // The whole retention fills this cap; the window at the top (row 0 and
+    // the two prefetched below it) leaves nine entries free.
+    let cap = 12 * SQUARE_ENTRY;
+    controller.set_host_memory_cap(&cap.to_string());
+
+    assert!(
+        controller.start_fuse(),
+        "refused: {:?}",
+        controller.last_refusal()
+    );
+    let snapshot = controller.source_preview_snapshot();
+    assert_eq!(
+        snapshot.cache_bytes,
+        3 * SQUARE_ENTRY,
+        "only the window's thumbnails are retained beside the run"
+    );
+    assert_eq!(
+        snapshot.host_remaining,
+        cap - 3 * SQUARE_ENTRY,
+        "the run gets the budget a window-only cache leaves"
+    );
+}
+
+#[test]
+fn retained_thumbnails_yield_to_a_visible_request() {
+    for (label, room) in [("no room left", 0), ("too little room", 1)] {
+        let mut controller = square_frames(&format!("thumbnail_admission_{room}"), 20);
+        let rows = controller.images_panel().rows;
+        for row in &rows[..=16] {
+            controller.images_viewport_scrolled(row.top);
+            settle_thumbnails(&mut controller);
+        }
+        assert_eq!(
+            controller.source_preview_snapshot().cache_entries,
+            19,
+            "{label}: rows 0 to 18 are retained"
+        );
+        controller.set_host_memory_cap(&(19 * SQUARE_ENTRY + room).to_string());
+
+        controller.images_viewport_scrolled(rows[17].top);
+        settle_thumbnails(&mut controller);
+        for row in &rows[15..] {
+            let source = controller
+                .row_preview_source(row)
+                .expect("a frame row has a thumbnail");
+            assert_eq!(
+                controller.source_preview_state(&source, false),
+                "ready",
+                "{label}: {source} is in the window"
+            );
+        }
+        let snapshot = controller.source_preview_snapshot();
+        assert_eq!(
+            snapshot.cache_entries, 5,
+            "{label}: the off-screen thumbnails made room"
+        );
+    }
+}
+
+#[test]
+fn unreadable_frame_marks_only_its_thumbnail_unavailable() {
+    let mut controller = controller_with_timed_frames("thumbnail_unreadable_frame", 12);
+    image_list(&mut controller);
+    settle_thumbnails(&mut controller);
+    let rows = controller.images_panel().rows;
+    let sources: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            controller
+                .row_preview_source(row)
+                .expect("a frame row has a thumbnail")
+        })
+        .collect();
+    // Row 0 and the two prefetched below it.
+    let shown = 3;
+    for source in &sources[..shown] {
+        assert_eq!(controller.source_preview_state(source, false), "ready");
+    }
+    let source_previews::PreviewSource::Frame(path) = &sources[10] else {
+        panic!("a frame row's thumbnail reads its frame");
+    };
+    std::fs::remove_file(path).expect("the frame is deleted");
+    let before = controller.source_preview_snapshot().renders_started;
+
+    controller.images_viewport_scrolled(rows[10].top);
+    settle_thumbnails(&mut controller);
+    assert_eq!(
+        controller.source_preview_state(&sources[10], false),
+        "unavailable"
+    );
+    for source in &sources[..shown] {
+        assert_eq!(
+            controller.source_preview_state(source, false),
+            "ready",
+            "{source} stays retained"
+        );
+    }
+    controller.images_viewport_scrolled(0.0);
+    settle_thumbnails(&mut controller);
+    assert_eq!(
+        controller.source_preview_snapshot().renders_started - before,
+        4,
+        "rows 8 to 11 rendered once; the retained rows did not render again"
+    );
+}
+
+#[test]
+fn checkpoint_thumbnail_reads_cached_planes() {
+    let name = "thumbnail_cached_planes";
+    let (controller, path, ids) = reopened_chain(name);
+    let scratch =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_reopened_scratch"));
+    let snapshot = focusforge_core::project::Project::open(&path)
+        .expect("the saved chain opens")
+        .snapshot();
+    let thumbnail = |id: &str| {
+        let row = results_of(&controller)
+            .into_iter()
+            .find(|row| row.key.as_deref() == Some(id))
+            .expect("the saved checkpoint has a row");
+        let source = controller
+            .row_preview_source(&row)
+            .expect("a checkpoint row has a thumbnail");
+        let (pixels, _) =
+            source_previews::render_source(&source, job::host_budget(), &AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("{source} renders: {error}"));
+        thumbnail_digest(&pixels)
+    };
+    for (label, id, pin) in [
+        ("fused", &ids[0], 13_753_385_742_467_065_710),
+        ("op", &ids[3], 16_019_436_606_248_119_836),
+    ] {
+        let (composite, _) = job::render_checkpoint_planes(&snapshot, &scratch, id, None)
+            .expect("the checkpoint's planes are cached");
+        assert_eq!(
+            thumbnail(id),
+            pin,
+            "{label}: the cached planes give the pinned pixels"
+        );
+
+        // The strips end the file: flip the high byte of the last sample in
+        // place, so the cache's marker still matches.
+        let mut bytes = std::fs::read(&composite).expect("the cached composite reads");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x80;
+        std::fs::write(&composite, &bytes).expect("the cached composite writes");
+        assert_ne!(thumbnail(id), pin, "{label}: the thumbnail reads the cache");
+
+        // A composite of another length does not match the marker.
+        bytes.push(0);
+        std::fs::write(&composite, &bytes).expect("the cached composite writes");
+        assert_eq!(
+            thumbnail(id),
+            pin,
+            "{label}: without a usable cache it renders"
+        );
+    }
+}
+
+/// FNV-1a over a thumbnail's size and RGBA bytes.
+fn thumbnail_digest(pixels: &source_previews::PreviewPixels) -> u64 {
+    pixels
+        .width
+        .to_le_bytes()
+        .into_iter()
+        .chain(pixels.height.to_le_bytes())
+        .chain(pixels.rgba.iter().copied())
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+#[test]
+fn thumbnail_pixels_match_the_pin() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let jpeg = tree("thumbnail_pin_jpeg").join("gradient.jpg");
+    let (width, height) = (64u16, 48u16);
+    let data: Vec<u8> = (0..usize::from(width) * usize::from(height) * 3)
+        .map(|i| {
+            let pixel = (i / 3) as u32;
+            let (x, y) = (pixel % u32::from(width), pixel / u32::from(width));
+            ((x * 3 + y * 5 + (i % 3) as u32 * 40) % 251) as u8
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    jpeg_encoder::Encoder::new(&mut bytes, 90)
+        .encode(&data, width, height, jpeg_encoder::ColorType::Rgb)
+        .expect("the gradient encodes");
+    std::fs::write(&jpeg, bytes).expect("the JPEG writes");
+
+    let render = |source: &source_previews::PreviewSource| {
+        let (pixels, _) =
+            source_previews::render_source(source, job::host_budget(), &AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("{source} renders: {error}"));
+        thumbnail_digest(&pixels)
+    };
+    let mut digests = Vec::new();
+    for (label, path) in [
+        ("tiff", fixtures.join("mantis-64/frames/00.tif")),
+        (
+            "deflate tiff",
+            fixtures.join("mantis-64-deflate-p2-tile-mm/frames/00.tif"),
+        ),
+        ("jpeg", jpeg),
+        ("raw", fixtures.join("panasonic-lx7-rw2/frame.rw2")),
+    ] {
+        digests.push((label, render(&source_previews::PreviewSource::Frame(path))));
+    }
+    let (controller, _, ids) = reopened_chain("thumbnail_pin_checkpoints");
+    for (label, id) in [("fused checkpoint", &ids[0]), ("op checkpoint", &ids[3])] {
+        let row = results_of(&controller)
+            .into_iter()
+            .find(|row| row.key.as_deref() == Some(id.as_str()))
+            .expect("the saved checkpoint has a row");
+        let source = controller
+            .row_preview_source(&row)
+            .expect("a checkpoint row has a thumbnail");
+        digests.push((label, render(&source)));
+    }
+    assert_eq!(
+        digests,
+        [
+            ("tiff", 15_231_459_413_078_010_267),
+            ("deflate tiff", 15_231_459_413_078_010_267),
+            ("jpeg", 6_365_216_148_615_300_306),
+            ("raw", 6_216_680_640_223_013_766),
+            ("fused checkpoint", 13_753_385_742_467_065_710),
+            ("op checkpoint", 16_019_436_606_248_119_836),
+        ]
+    );
 }

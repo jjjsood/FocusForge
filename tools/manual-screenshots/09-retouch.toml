@@ -10,7 +10,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["pause", "1500"],
 ]
 out   = "assets/manual/retouch/retouch-editor.png"
@@ -21,9 +21,9 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFImageRow::area", "2"],
-  ["wait-text", "02.tif"],
+  ["wait-text", "01.tif"],
   ["pause", "1500"],
 ]
 out   = "assets/manual/retouch/retouch-source-list.png"
@@ -36,7 +36,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFCanvas::pane-right"],
   ["pause", "1000"],
 ]
@@ -45,14 +45,27 @@ crop  = "AppWindow::editor-toolbar"
 pad   = 0
 
 [[shot]]
+name  = "retouch-brush-flyout"
+args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
+steps = [
+  ["wait-text", "Details", "60"],
+  ["click-id", "FFModeSwitch::editor-half"],
+  ["wait-text", "Pipette", "30"],
+  ["click-label", "Brush settings", "AppWindow::editor-toolbar"],
+  ["wait-text", "Opacity"],
+  ["pause", "1000"],
+]
+out   = "assets/manual/retouch/retouch-brush-flyout.png"
+
+[[shot]]
 name  = "retouch-stroke"
 args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFToggle::area", "0"],
-  ["click-id", "FFImageRow::area", "1"],
+  ["click-id", "FFImageRow::area", "2"],
   ["pause", "500"],
   ["drag-id", "FFCanvas::pane-right", "830", "470"],
   ["pause", "1500"],
@@ -69,8 +82,8 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
-  ["click-id", "FFImageRow::area", "2"],
+  ["wait-text", "Pipette", "30"],
+  ["click-id", "FFImageRow::area", "3"],
   ["click-id", "FFCanvas::pane-right"],
   ["pause", "800"],
   ["click-label", "Save checkpoint", "AppWindow::editor-toolbar"],
@@ -90,7 +103,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFCanvas::pane-right"],
   ["wait-text", "UNSAVED", "10"],
   ["pause", "500"],
@@ -105,7 +118,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFCanvas::pane-right"],
   ["pause", "800"],
   ["click-id", "FFModeSwitch::stacking-half"],
@@ -124,7 +137,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFCanvas::pane-right"],
   ["pause", "800"],
   ["click-label", "Save checkpoint", "AppWindow::editor-toolbar"],
@@ -145,7 +158,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
+  ["wait-text", "Pipette", "30"],
   ["click-id", "FFCanvas::pane-right"],
   ["pause", "800"],
   ["click-label", "Save checkpoint", "AppWindow::editor-toolbar"],

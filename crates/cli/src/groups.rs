@@ -242,6 +242,7 @@ pub fn load(path: &Path, root: &Path, walked: &Proposal) -> Result<Proposal, Str
         gap: walked.gap,
         time_signal_available: walked.time_signal_available,
         skipped: walked.skipped.clone(),
+        capture_times: walked.capture_times.clone(),
     })
 }
 
@@ -406,6 +407,7 @@ mod tests {
             gap: Duration::from_secs(60),
             time_signal_available: true,
             skipped: Vec::new(),
+            capture_times: Default::default(),
         }
     }
 

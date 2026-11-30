@@ -77,7 +77,7 @@ fn scratch_base(label: &str) -> PathBuf {
 /// levels = 5`, 160 px margin -- the same geometry `parity_pipeline.rs`'s `run_gpu`
 /// establishes) through `backend`, returning every tile's composite samples
 /// and Z-Map keyed by its read rect.
-fn run_plan(backend: &dyn TileBackend, label: &str) -> BTreeMap<TileKey, TileOutputSamples> {
+fn fuse_every_tile(backend: &dyn TileBackend, label: &str) -> BTreeMap<TileKey, TileOutputSamples> {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
@@ -109,7 +109,7 @@ fn tiny_budget_serializes_tiles_and_keeps_the_result() {
         return;
     }
     let default_backend = gpu_backend().expect("gpu backend");
-    let default_result = run_plan(default_backend, "default");
+    let default_result = fuse_every_tile(default_backend, "default");
     // Diagnostic only: the test binary runs its tests in parallel over one
     // device, so the default backend's own peak/limit are printed, never
     // asserted.
@@ -119,7 +119,7 @@ fn tiny_budget_serializes_tiles_and_keeps_the_result() {
     );
 
     let tiny_backend = GpuBackend::with_max_device_bytes(1).expect("tiny gpu backend");
-    let tiny_result = run_plan(&tiny_backend, "tiny");
+    let tiny_result = fuse_every_tile(&tiny_backend, "tiny");
 
     // The fixture-scale per-tile byte cost (512x512x3, warped).
     let bytes = device_bytes_per_tile(512, 512, 3, LEVELS, true, SampleFormat::U16);
@@ -226,10 +226,16 @@ fn allocator_report_matches_the_prediction() {
         Some(sample) => {
             println!(
                 "allocator report (device-wide, concurrent tests share this device -- a \
-                 measurement, not a bound): baseline={} peak={} delta={} predicted={}",
+                 measurement, not a bound): baseline={} peak={} delta={} reserved_baseline={} \
+                 reserved_peak={} reserved_delta={} predicted={}",
                 sample.baseline,
                 sample.peak,
                 sample.peak.saturating_sub(sample.baseline),
+                sample.reserved_baseline,
+                sample.reserved_peak,
+                sample
+                    .reserved_peak
+                    .saturating_sub(sample.reserved_baseline),
                 predicted
             );
         }
@@ -243,10 +249,142 @@ fn allocator_report_matches_the_prediction() {
     }
 }
 
-/// Serves frame `i` as frame `i % stack.len()`, so a stack of any length is
-/// backed by the same few frames on disk.
+/// One warped tile at the size a run derives over a 1500 x 1600 canvas stays
+/// within the device model's bytes for that size.
+#[test]
+fn allocator_report_matches_the_prediction_at_the_derived_size() {
+    assert_derived_tile_within_model(true);
+}
+
+/// The same tile with identity transforms, which the model prices without the
+/// coordinate array, the re-upload and the masks.
+#[test]
+fn allocator_report_matches_the_prediction_unwarped_at_the_derived_size() {
+    assert_derived_tile_within_model(false);
+}
+
+fn assert_derived_tile_within_model(warped: bool) {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let backend = gpu_backend().expect("gpu backend");
+    let frames = common::InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = frames.dimensions();
+    let spp = frames.spp;
+    let options = crate::parity_pipeline::laplacian_options(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("derived_budget"),
+    );
+    let derived = common::derived_tile_size(&options, &frames, (width, height), spp, backend);
+    assert!(derived > 704, "derived {derived} px does not exceed 704");
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: derived,
+        height: derived,
+    };
+    let transforms = if warped {
+        non_identity_transforms(frames.len())
+    } else {
+        vec![Transform::identity(); frames.len()]
+    };
+    let predicted = device_bytes_per_tile(derived, derived, spp, LEVELS, warped, SampleFormat::U16);
+
+    let (sample, output) = sample_allocator(shared, || {
+        backend
+            .warp_fuse_tile(&frames, (width, height), &transforms, rect, spp, LEVELS)
+            .expect("warp_fuse_tile must succeed")
+    });
+    assert_eq!(output.zmap.len(), (derived * derived) as usize);
+
+    match sample {
+        Some(sample) => {
+            let delta = sample.peak.saturating_sub(sample.baseline);
+            let reserved = sample
+                .reserved_peak
+                .saturating_sub(sample.reserved_baseline);
+            println!(
+                "derived {derived} px, warped={warped}: allocator delta={delta} \
+                 reserved delta={reserved} predicted={predicted}"
+            );
+            assert!(
+                delta <= predicted,
+                "{delta} B used against {predicted} B predicted at {derived} px, warped={warped}"
+            );
+        }
+        None => println!(
+            "allocator report unavailable: Device::generate_allocator_report() returned \
+             None on this backend (skip reason: the adapter uses the portability path, \
+             not native Vulkan)"
+        ),
+    }
+}
+
+/// One 1152 px tile, warped and unwarped, fused from 4, 16 and 64 frames; the
+/// allocator's allocated and reserved growth against the model's bytes.
+#[test]
+#[ignore = "measurement: allocated and reserved bytes of a 1152 px tile at 4, 16 and 64 frames"]
+fn allocator_report_over_frames_at_1152_px() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let backend = gpu_backend().expect("gpu backend");
+    let frames = common::InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = frames.dimensions();
+    let spp = frames.spp;
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1152,
+        height: 1152,
+    };
+    for warped in [true, false] {
+        let model = device_bytes_per_tile(1152, 1152, spp, LEVELS, warped, SampleFormat::U16);
+        for frame_count in [4, 16, 64] {
+            let reader = CyclingReader::new(&frames, frames.len());
+            let transforms = if warped {
+                non_identity_transforms(frame_count)
+            } else {
+                vec![Transform::identity(); frame_count]
+            };
+            let (sample, output) = sample_allocator(shared, || {
+                backend
+                    .warp_fuse_tile(&reader, (width, height), &transforms, rect, spp, LEVELS)
+                    .expect("warp_fuse_tile must succeed")
+            });
+            assert_eq!(output.zmap.len(), 1152 * 1152);
+            let Some(sample) = sample else {
+                println!("allocator report unavailable on this backend");
+                return;
+            };
+            println!(
+                "warped={warped} frames={frame_count} allocated_baseline={} allocated_peak={} \
+                 allocated_delta={} reserved_baseline={} reserved_peak={} reserved_delta={} \
+                 model={model} tile_wall_s={:.3}",
+                sample.baseline,
+                sample.peak,
+                sample.peak.saturating_sub(sample.baseline),
+                sample.reserved_baseline,
+                sample.reserved_peak,
+                sample
+                    .reserved_peak
+                    .saturating_sub(sample.reserved_baseline),
+                sample.wall.as_secs_f64()
+            );
+        }
+    }
+}
+
+/// Serves frame `i` as frame `i % frames` of `inner`, so a stack of any length
+/// is backed by the same few frames.
 struct CyclingReader<'a> {
-    stack: &'a TiffStack,
+    inner: &'a dyn TileReader,
+    frames: usize,
+}
+
+impl<'a> CyclingReader<'a> {
+    fn new(inner: &'a dyn TileReader, frames: usize) -> Self {
+        Self { inner, frames }
+    }
 }
 
 impl TileReader for CyclingReader<'_> {
@@ -256,15 +394,18 @@ impl TileReader for CyclingReader<'_> {
         rect: Rect,
         out: &mut [u16],
     ) -> Result<(), AlgorithmError> {
-        TileReader::read_tile_into(self.stack, frame % self.stack.len(), rect, out)
+        self.inner.read_tile_into(frame % self.frames, rect, out)
     }
 }
 
-/// The device allocator's total before a run, its highest value seen while the
-/// run executed, and the run's wall time.
+/// The device allocator's allocated bytes before a run and the highest value
+/// seen while it executed (`baseline`, `peak`), the same pair for the reserved
+/// bytes (the blocks an OS counter charges), and the run's wall time.
 pub(crate) struct AllocatorSample {
     pub(crate) baseline: u64,
     pub(crate) peak: u64,
+    pub(crate) reserved_baseline: u64,
+    pub(crate) reserved_peak: u64,
     pub(crate) wall: Duration,
 }
 
@@ -278,13 +419,16 @@ pub(crate) fn sample_allocator<T>(
     let baseline = shared.device().generate_allocator_report();
     let running = Arc::new(AtomicBool::new(true));
     let peak_seen = Arc::new(AtomicU64::new(0));
+    let reserved_seen = Arc::new(AtomicU64::new(0));
     let sampler = {
         let running = running.clone();
         let peak_seen = peak_seen.clone();
+        let reserved_seen = reserved_seen.clone();
         std::thread::spawn(move || {
             while running.load(Ordering::SeqCst) {
                 if let Some(report) = shared.device().generate_allocator_report() {
                     peak_seen.fetch_max(report.total_allocated_bytes, Ordering::SeqCst);
+                    reserved_seen.fetch_max(report.total_reserved_bytes, Ordering::SeqCst);
                 }
                 std::thread::yield_now();
             }
@@ -306,6 +450,10 @@ pub(crate) fn sample_allocator<T>(
             peak: peak_seen
                 .load(Ordering::SeqCst)
                 .max(after.total_allocated_bytes),
+            reserved_baseline: baseline.total_reserved_bytes,
+            reserved_peak: reserved_seen
+                .load(Ordering::SeqCst)
+                .max(after.total_reserved_bytes),
             wall,
         });
     (sample, result)
@@ -326,7 +474,7 @@ fn device_peak_is_flat_in_frame_count() {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
-    let reader = CyclingReader { stack: &stack };
+    let reader = CyclingReader::new(&stack, stack.len());
     let rect = Rect {
         x: 0,
         y: 0,
@@ -353,10 +501,12 @@ fn device_peak_is_flat_in_frame_count() {
         };
         let delta = sample.peak.saturating_sub(sample.baseline);
         println!(
-            "frames={frame_count} baseline={} peak={} delta={delta} predicted={predicted} \
-             tile_wall_s={:.3}",
+            "frames={frame_count} baseline={} peak={} delta={delta} reserved_baseline={} \
+             reserved_peak={} predicted={predicted} tile_wall_s={:.3}",
             sample.baseline,
             sample.peak,
+            sample.reserved_baseline,
+            sample.reserved_peak,
             sample.wall.as_secs_f64()
         );
         deltas.push(delta);
@@ -517,7 +667,7 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
         .filter(|t| **t != Transform::identity())
         .count() as u64;
     assert!(
-        uploads >= 24 * pixels * warped_frames,
+        uploads >= 12 * pixels * warped_frames,
         "{uploads} uploaded bytes do not cover the warp coordinates of {warped_frames} frames"
     );
     let composite = focusforge_gpu::pack::packed_len(pixels as usize * spp as usize) as u64;
@@ -528,11 +678,54 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
     );
 }
 
-/// The submits and buffer creations one more frame adds to a warped 256x256
-/// tile do not depend on the pyramid depth: a frame costs its warp, its
-/// base-plane convert and one batch for the pyramid and select passes, however
-/// many levels the batch records. Counts are taken at 4 and 8 frames so the
-/// per-tile fixed cost cancels.
+/// A warp uploads its source footprint, 12 bytes of coordinates per
+/// destination pixel and its 32-byte uniform, and nothing else.
+#[test]
+fn a_warp_uploads_its_source_and_12_coordinate_bytes_per_pixel() {
+    let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    focusforge_core::timing::enable_trace_accounting();
+    let backend = gpu_backend().expect("gpu backend");
+    let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
+    let dst = Rect {
+        x: 128,
+        y: 128,
+        width: 200,
+        height: 200,
+    };
+    let read = match t
+        .source_footprint(dst, (width, height))
+        .expect("the footprint of an in-frame warp")
+    {
+        focusforge_core::align::SourceFootprint::Covers { read, .. } => read,
+        other => panic!("expected a covering footprint, got {other:?}"),
+    };
+
+    let before = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
+    backend
+        .warp_tile(&stack, 0, (width, height), spp, dst, &t)
+        .expect("warp_tile must succeed");
+    let after = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
+
+    let source =
+        focusforge_gpu::pack::packed_len(read.width as usize * read.height as usize * spp as usize)
+            as u64;
+    let coordinates = 12 * u64::from(dst.width) * u64::from(dst.height);
+    assert_eq!(
+        after.upload_bytes - before.upload_bytes,
+        source + coordinates + 32,
+        "a warp uploads the packed source ({source} B), coordinates ({coordinates} B) and a 32 B uniform"
+    );
+}
+
+/// One more frame in a warped 256x256 tile adds exactly one submit however
+/// many pyramid levels it records, and creates only its source upload and its
+/// coverage masks. Counts are taken at 4 and 8 frames so the per-tile fixed
+/// cost cancels.
 #[test]
 fn submits_per_frame_do_not_grow_with_pyramid_depth() {
     let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
@@ -543,7 +736,7 @@ fn submits_per_frame_do_not_grow_with_pyramid_depth() {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
-    let reader = CyclingReader { stack: &stack };
+    let reader = CyclingReader::new(&stack, stack.len());
     let rect = Rect {
         x: 0,
         y: 0,
@@ -563,10 +756,15 @@ fn submits_per_frame_do_not_grow_with_pyramid_depth() {
             (
                 after.cpu_submissions - before.cpu_submissions,
                 after.buffer_creations - before.buffer_creations,
+                after.bind_group_creations - before.bind_group_creations,
             )
         };
-        let (submits_4, creations_4) = cost(4);
-        let (submits_8, creations_8) = cost(8);
+        let (submits_4, creations_4, groups_4) = cost(4);
+        let (submits_8, creations_8, groups_8) = cost(8);
+        assert!(
+            groups_8 > groups_4,
+            "levels {levels}: {groups_4} bind groups at 4 frames, {groups_8} at 8"
+        );
         let (extra_submits, extra_creations) = (submits_8 - submits_4, creations_8 - creations_4);
         assert_eq!(
             extra_submits % 4,
@@ -580,13 +778,13 @@ fn submits_per_frame_do_not_grow_with_pyramid_depth() {
         );
         let (per_frame_submits, per_frame_creations) = (extra_submits / 4, extra_creations / 4);
         assert!(
-            per_frame_submits <= 3,
-            "levels {levels}: {per_frame_submits} submits per frame; warp, convert and one batch allow 3"
+            per_frame_submits == 1,
+            "levels {levels}: {per_frame_submits} submits per frame; warp, convert, pyramid and select share one"
         );
-        // Warp 4, convert 2, one select uniform per level, one coverage mask per
-        // level plus one for the residual.
+        // The source upload, one coverage mask per level and one for the residual;
+        // every other buffer comes from the tile's pools.
         assert!(
-            per_frame_creations <= 7 + 2 * u64::from(levels),
+            per_frame_creations <= 1 + (u64::from(levels) + 1),
             "levels {levels}: {per_frame_creations} buffer creations per frame"
         );
         increments.push(per_frame_submits);
@@ -647,4 +845,49 @@ fn an_all_true_mask_costs_no_upload() {
         masked_cost, unmasked_cost,
         "(upload_bytes, buffer_creations) of an all-true mask must equal the unmasked tile's"
     );
+}
+
+/// Waiting on the previous frame's submission only bounds how many frames' host
+/// allocations are outstanding: a warped and an identity tile fuse to the same
+/// composite and Z-Map with or without the wait.
+#[test]
+fn frame_wait_keeps_the_tile_samples() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
+    let frame = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let rect = Rect {
+        x: 64,
+        y: 32,
+        width: 384,
+        height: 384,
+    };
+    let warp_pipelines = focusforge_gpu::warp::WarpPipelines::new();
+    let fuse_pipelines = focusforge_gpu::fuse::FusionPipelines::new();
+
+    for (case, transforms) in [
+        ("warped", non_identity_transforms(stack.len())),
+        ("identity", vec![Transform::identity(); stack.len()]),
+    ] {
+        let run = |wait_previous_frame: bool| {
+            focusforge_gpu::stack_tile::warp_fuse_tile_gpu::<u16>(
+                shared,
+                &warp_pipelines,
+                &fuse_pipelines,
+                &stack,
+                frame,
+                &transforms,
+                rect,
+                spp,
+                LEVELS,
+                wait_previous_frame,
+            )
+            .expect("warp_fuse_tile_gpu must succeed")
+        };
+        let (free, waited) = (run(false), run(true));
+        assert_eq!(waited.tile.samples, free.tile.samples, "{case} composite");
+        assert_eq!(waited.zmap, free.zmap, "{case} Z-Map");
+    }
 }

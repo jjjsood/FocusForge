@@ -15,6 +15,7 @@
 //! zero -- degrades to [`HostFacts::fallback`] rather than failing a run.
 //! Nothing here returns `Result`, and nothing panics.
 
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
@@ -145,10 +146,12 @@ impl HostFacts {
     }
 
     /// The memory currently available to this process: the host's own
-    /// `available_memory`, clamped to the cgroup's own free-memory
-    /// accounting when a cgroup limit applies. The two are different
-    /// quantities -- the host's `MemAvailable` versus a cgroup's
-    /// `limit - current` -- so the minimum is the conservative answer, and
+    /// `available_memory`, clamped to the cgroup's available figure when a
+    /// cgroup limit applies. Like `MemAvailable`, the cgroup figure counts
+    /// the cgroup's reclaimable page cache as available
+    /// (`limit - current + inactive_file + active_file` per limited
+    /// ancestor); where those counters cannot be read it is the cgroup's
+    /// `limit - current`. The minimum is the conservative answer, and
     /// neither is a guarantee.
     pub fn usable_available(&self) -> u64 {
         match self.cgroup_available {
@@ -221,7 +224,8 @@ impl HostProbe for SysinfoProbe {
             return HostFacts::fallback();
         }
         let available_memory = sys.available_memory();
-        let (cgroup_limit, cgroup_available, process_rss) = read_process_facts(&mut sys);
+        let (cgroup_limit, cgroup_available, process_rss) =
+            read_process_facts(&mut sys, total_memory);
 
         // Not sysinfo's CPU list: `available_parallelism` already honours a
         // cgroup CPU quota, so re-deriving the same number from sysinfo
@@ -250,6 +254,47 @@ fn anonymous_rss(status: &str) -> Option<u64> {
     kilobytes.checked_mul(1024)
 }
 
+/// The page cache a cgroup v2 `memory.stat` text reports, in bytes:
+/// `inactive_file + active_file`. `None` when either line is absent or
+/// malformed.
+fn memory_stat_file_pages(stat: &str) -> Option<u64> {
+    let value = |key: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    value("inactive_file")?.checked_add(value("active_file")?)
+}
+
+/// The minimum of `max - current + inactive_file + active_file`, capped at
+/// `max`, over the cgroup v2 ancestors up to `root` whose `memory.max` is at
+/// or below `total_memory`; `proc_cgroup` is `/proc/self/cgroup`'s text.
+/// `None` without a v2 path or a limited ancestor, or when a limited
+/// ancestor's counters cannot be read.
+pub(crate) fn cgroup_available(root: &Path, proc_cgroup: &str, total_memory: u64) -> Option<u64> {
+    let path = proc_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .strip_prefix('/')?;
+    let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let mut available: Option<u64> = None;
+    for dir in root.join(path).ancestors() {
+        let max = read(dir, "memory.max").and_then(|max| max.trim().parse::<u64>().ok());
+        if let Some(max) = max.filter(|&max| max <= total_memory) {
+            let current: u64 = read(dir, "memory.current")?.trim().parse().ok()?;
+            let file_pages = memory_stat_file_pages(&read(dir, "memory.stat")?)?;
+            let figure = max.min(max.saturating_sub(current).saturating_add(file_pages));
+            available = Some(available.map_or(figure, |least| least.min(figure)));
+        }
+        if dir == root {
+            break;
+        }
+    }
+    available
+}
+
 /// Reads the applicable cgroup memory limit, preferring the **process's
 /// own** cgroup scope over the root cgroup: `System::cgroup_limits` sees
 /// only the root cgroup and therefore misses a `systemd-run`/container
@@ -262,7 +307,10 @@ fn anonymous_rss(status: &str) -> Option<u64> {
 /// On a hybrid cgroup v1+v2 host, 0.39.6 can still miss the limit
 /// (GuillaumeGomez/sysinfo#1723, open), which yields the *host* total
 /// instead of the container's -- an over-estimate, never an under-estimate.
-fn read_process_facts(sys: &mut System) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn read_process_facts(
+    sys: &mut System,
+    total_memory: u64,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
     let mut rss = None;
     let mut process_cgroup_limits = None;
     if let Ok(pid) = sysinfo::get_current_pid() {
@@ -289,7 +337,18 @@ fn read_process_facts(sys: &mut System) -> (Option<u64>, Option<u64>, Option<u64
     // (`System::cgroup_limits`) is the fallback used both when the process
     // form returned `None` and when the pid lookup itself failed.
     match process_cgroup_limits.or_else(|| sys.cgroup_limits()) {
-        Some(limits) => (Some(limits.total_memory), Some(limits.free_memory), rss),
+        Some(limits) => {
+            // sysinfo's free figure counts the cgroup's page cache as used;
+            // the reclaim-aware figure replaces it wherever the cgroup v2
+            // files are readable.
+            let available = std::fs::read_to_string("/proc/self/cgroup")
+                .ok()
+                .and_then(|proc_cgroup| {
+                    cgroup_available(Path::new("/sys/fs/cgroup"), &proc_cgroup, total_memory)
+                })
+                .unwrap_or(limits.free_memory);
+            (Some(limits.total_memory), Some(available), rss)
+        }
         None => (None, None, rss),
     }
 }
@@ -301,6 +360,18 @@ fn read_process_facts(sys: &mut System) -> (Option<u64>, Option<u64>, Option<u64
 pub fn snapshot() -> HostFacts {
     static SNAPSHOT: OnceLock<HostFacts> = OnceLock::new();
     *SNAPSHOT.get_or_init(|| SysinfoProbe::new().facts())
+}
+
+/// Whether a process with id `pid` is running.
+pub fn process_alive(pid: u32) -> bool {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(std::slice::from_ref(&pid)),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(pid).is_some()
 }
 
 /// What operating system this is, as far as the platform will say. Each
@@ -328,9 +399,34 @@ pub fn os_description() -> OsDescription {
     }
 }
 
+/// Caps glibc's malloc arenas at one, so every thread allocates from the main
+/// heap and memory a pool thread frees is reusable by the others instead of
+/// staying free in a per-thread arena. Call once at program start, before any
+/// other thread exists: arenas created earlier stay. Returns whether glibc
+/// accepted the setting; on a refusal the allocator keeps its defaults.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn limit_allocator_retention() -> bool {
+    // SAFETY: `mallopt` only stores an allocator tunable; `M_ARENA_MAX` is a
+    // valid glibc constant and the value fits a `c_int`.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) == 1 }
+}
+
+/// Leaves the allocator untouched and returns `false` off Linux with glibc.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn limit_allocator_retention() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_alive_tells_this_process_from_an_absent_pid() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(u32::MAX));
+    }
 
     #[test]
     fn anonymous_rss_reads_the_anonymous_line_in_kilobytes() {
@@ -344,6 +440,179 @@ mod tests {
         assert_eq!(anonymous_rss("Name:\tfocusforge\nVmRSS:\t9000 kB\n"), None);
         assert_eq!(anonymous_rss("RssAnon:\tlots kB\n"), None);
         assert_eq!(anonymous_rss(""), None);
+    }
+
+    #[test]
+    fn memory_stat_adds_the_two_file_lines_in_any_order() {
+        let stat = "anon 4000\nactive_file 300\nworkingset_refault_file 7\n\
+                    inactive_anon 9\nfile 1000\ninactive_file 200\nactive_anon 5\n";
+        assert_eq!(memory_stat_file_pages(stat), Some(500));
+        let reordered = "inactive_file 200\nworkingset_activate_file 8\nactive_file 300\n";
+        assert_eq!(memory_stat_file_pages(reordered), Some(500));
+    }
+
+    #[test]
+    fn memory_stat_is_none_without_either_line_or_a_number() {
+        assert_eq!(memory_stat_file_pages("anon 1\ninactive_file 200\n"), None);
+        assert_eq!(
+            memory_stat_file_pages("active_file 300\ninactive_anon 200\n"),
+            None
+        );
+        assert_eq!(
+            memory_stat_file_pages("inactive_file lots\nactive_file 300\n"),
+            None
+        );
+        assert_eq!(
+            memory_stat_file_pages("workingset_refault_inactive_file 1\nactive_file 3\n"),
+            None
+        );
+        assert_eq!(memory_stat_file_pages(""), None);
+    }
+
+    /// A host total of 63,856,516 kB.
+    const TOTAL: u64 = 65_389_072_384;
+    const DEV_SLICE_STAT: &str = "anon 4780000000\ninactive_anon 1\nactive_anon 2\n\
+                                  inactive_file 19370004480\nactive_file 12121280512\n\
+                                  workingset_refault_file 3\n";
+
+    /// Writes the given cgroup files into `root/rel`, creating it.
+    fn cgroup_dir(root: &Path, rel: &str, files: &[(&str, &str)]) {
+        let dir = root.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+    }
+
+    /// A root without `memory.max` over a limited `dev.slice` holding mostly
+    /// file pages, with an unlimited leaf two levels below it.
+    fn dev_slice_tree() -> tempfile::TempDir {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        cgroup_dir(
+            root,
+            "",
+            &[("memory.stat", "inactive_file 1\nactive_file 1\n")],
+        );
+        cgroup_dir(
+            root,
+            "dev.slice",
+            &[
+                ("memory.max", "49392123904\n"),
+                ("memory.current", "48000000000\n"),
+                ("memory.stat", DEV_SLICE_STAT),
+            ],
+        );
+        for rel in ["dev.slice/run.scope", "dev.slice/run.scope/leaf"] {
+            cgroup_dir(
+                root,
+                rel,
+                &[
+                    ("memory.max", "max\n"),
+                    ("memory.current", "800000000\n"),
+                    ("memory.stat", "inactive_file 1\nactive_file 1\n"),
+                ],
+            );
+        }
+        tree
+    }
+
+    const LEAF: &str = "0::/dev.slice/run.scope/leaf\n";
+
+    #[test]
+    fn cgroup_available_counts_a_limited_ancestors_file_pages() {
+        let tree = dev_slice_tree();
+        assert_eq!(
+            cgroup_available(tree.path(), LEAF, TOTAL),
+            Some(32_883_408_896)
+        );
+    }
+
+    #[test]
+    fn cgroup_available_takes_the_minimum_of_two_limited_ancestors() {
+        let tree = dev_slice_tree();
+        cgroup_dir(
+            tree.path(),
+            "dev.slice/run.scope",
+            &[
+                ("memory.max", "10000000000\n"),
+                ("memory.current", "9000000000\n"),
+                (
+                    "memory.stat",
+                    "inactive_file 300000000\nactive_file 200000000\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            cgroup_available(tree.path(), LEAF, TOTAL),
+            Some(1_500_000_000)
+        );
+    }
+
+    #[test]
+    fn cgroup_available_ignores_a_limit_above_the_host_total() {
+        let tree = dev_slice_tree();
+        cgroup_dir(tree.path(), "", &[("memory.max", "100000000000000\n")]);
+        assert_eq!(
+            cgroup_available(tree.path(), LEAF, TOTAL),
+            Some(32_883_408_896)
+        );
+    }
+
+    #[test]
+    fn cgroup_available_caps_the_figure_at_the_limit() {
+        let tree = dev_slice_tree();
+        cgroup_dir(
+            tree.path(),
+            "dev.slice/run.scope",
+            &[
+                ("memory.max", "10000000000\n"),
+                ("memory.current", "4000000000\n"),
+                (
+                    "memory.stat",
+                    "inactive_file 5000000000\nactive_file 3000000000\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            cgroup_available(tree.path(), LEAF, TOTAL),
+            Some(10_000_000_000)
+        );
+    }
+
+    #[test]
+    fn cgroup_available_is_none_when_a_limited_ancestor_cannot_be_read() {
+        let tree = dev_slice_tree();
+        std::fs::remove_file(tree.path().join("dev.slice/memory.stat")).unwrap();
+        assert_eq!(cgroup_available(tree.path(), LEAF, TOTAL), None);
+
+        let tree = dev_slice_tree();
+        cgroup_dir(tree.path(), "dev.slice", &[("memory.current", "lots\n")]);
+        assert_eq!(cgroup_available(tree.path(), LEAF, TOTAL), None);
+    }
+
+    #[test]
+    fn cgroup_available_is_none_without_a_v2_path() {
+        let tree = dev_slice_tree();
+        for proc_cgroup in [
+            "12:memory:/dev.slice/run.scope/leaf\n",
+            "0::dev.slice/run.scope/leaf\n",
+            "garbage",
+            "",
+        ] {
+            assert_eq!(
+                cgroup_available(tree.path(), proc_cgroup, TOTAL),
+                None,
+                "{proc_cgroup:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cgroup_available_is_none_without_a_limited_ancestor() {
+        let tree = dev_slice_tree();
+        cgroup_dir(tree.path(), "dev.slice", &[("memory.max", "max\n")]);
+        assert_eq!(cgroup_available(tree.path(), LEAF, TOTAL), None);
     }
 
     #[cfg(target_os = "linux")]

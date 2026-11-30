@@ -103,15 +103,6 @@ impl ByteOrder {
         }
     }
 
-    /// Decode one `f32` stored in this byte order.
-    #[inline(always)]
-    pub(crate) fn f32_from(self, bytes: [u8; 4]) -> f32 {
-        match self {
-            ByteOrder::Little => f32::from_le_bytes(bytes),
-            ByteOrder::Big => f32::from_be_bytes(bytes),
-        }
-    }
-
     fn u16_at(self, bytes: &[u8]) -> Option<u16> {
         let arr: [u8; 2] = bytes.get(0..2)?.try_into().ok()?;
         Some(self.u16_from(arr))

@@ -1,4 +1,5 @@
 # The window (tour, navigation) and the Images panel.
+# In a fused project, FFImageRow::area counts the result row above the frames.
 # Presentation seeds live next to this file in seeds/appearance/ (list.toml, large.toml).
 # A fresh settings folder shows Image list, so that presentation needs no seed.
 
@@ -8,12 +9,13 @@
 [[shot]]
 name  = "window-tour"
 args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp", "--open", "fixtures/mantis-512/frames"]
+size  = "1280x1000"
 steps = [
   ["wait-text", "mantis-512-fused", "120"],
   ["wait-text", "UNSAVED", "120"],
   ["click-id", "FFTab::area", "0"],
   ["wait-text", "Details", "60"],
-  ["click-id", "FFImageRow::area", "2"],
+  ["click-id", "FFImageRow::area", "3"],
   ["wait-text", "02.tif"],
   ["pause", "2000"],
 ]
@@ -48,7 +50,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 config = "seeds/appearance/list.toml"
 steps = [
   ["wait-text", "Details", "60"],
-  ["click-id", "FFImageRow::area", "3"],
+  ["click-id", "FFImageRow::area", "4"],
   ["wait-text", "03.tif"],
   ["click-id", "FFZoomCluster::zoom-fit"],
   ["click-id", "FFZoomCluster::zoom-in"],
@@ -109,13 +111,15 @@ steps = [
 out   = "assets/manual/window/step-calculator.png"
 crop  = "AppWindow::calculator-overlay"
 
-# Analytics opened at launch, with the counted rows of mantis-512.
+# Analytics opened at launch, with the counted rows of mantis-512 and a frame picked in the dock.
 [[shot]]
 name  = "window-analytics"
 args  = ["--open", "fixtures/mantis-512/frames", "--analytics"]
 steps = [
   ["wait-text", "8 frames · 0 excluded", "120"],
   ["wait-text", "11", "120"],
+  ["click-id", "FFImageRow::area", "3"],
+  ["wait-text", "03.tif"],
   ["pause", "1000"],
 ]
 out   = "assets/manual/window/analytics.png"
@@ -210,13 +214,39 @@ config = "seeds/appearance/list.toml"
 steps = [
   ["wait-text", "Details", "60"],
   ["click-id", "FFModeSwitch::editor-half"],
-  ["wait-text", "Soft", "30"],
-  ["click-id", "FFImageRow::area", "4"],
+  ["wait-text", "Pipette", "30"],
+  ["click-id", "FFImageRow::area", "5"],
   ["wait-text", "04.tif"],
   ["pause", "1500"],
 ]
 out   = "assets/manual/images-panel/images-editor-legend.png"
 crop  = "AppWindow::dock"
+
+# Stacking with an earlier result on the left: a stroke from 07.tif saved as a
+# checkpoint makes the selected result differ from the Details row clicked after it.
+[[shot]]
+name  = "images-stacking-result"
+args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
+config = "seeds/appearance/list.toml"
+steps = [
+  ["wait-text", "Details", "60"],
+  ["click-id", "FFModeSwitch::editor-half"],
+  ["wait-text", "Pipette", "30"],
+  ["click-id", "FFImageRow::area", "8"],
+  ["wait-text", "07.tif"],
+  ["pause", "1000"],
+  ["drag-id", "FFCanvas::pane-right", "830", "470"],
+  ["pause", "1500"],
+  ["click-label", "Save checkpoint", "AppWindow::editor-toolbar"],
+  ["wait-id", "FFCheckpointRow::area", "10"],
+  ["pause", "1500"],
+  ["click-id", "FFModeSwitch::stacking-half"],
+  ["wait-id", "FFToolbar::fuse-button", "10"],
+  ["click-id", "FFImageRow::area", "1"],
+  ["wait-text", "Checkpoint · Details", "60"],
+  ["pause", "2500"],
+]
+out   = "assets/manual/images-panel/images-stacking-result.png"
 
 # The dock while the tab's own run is live: dimmed, no add or sort icon.
 [[shot]]

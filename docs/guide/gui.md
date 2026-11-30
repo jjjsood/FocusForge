@@ -11,7 +11,7 @@ The frame list on the right has a chapter of its own,
 
 ## The window at a glance
 
-![The FocusForge window with two tabs open. The active tab, mantis-512-fused, shows the source frame 02.tif on the left and the fused composite on the right; the dock on the right lists the checkpoint Details and the eight frames.](../assets/manual/window/window-tour.png)
+![The FocusForge window with two tabs open. The active tab, mantis-512-fused, shows the source frame 02.tif on the left and the fused composite on the right; the dock on the right lists the checkpoint Details, a Results group and, below it, frames 00.tif to 02.tif with 02.tif selected.](../assets/manual/window/window-tour.png)
 
 *Two projects open as tabs; the active one has already been fused.*
 
@@ -22,7 +22,7 @@ Going round the window clockwise from the top left:
 | 1 | Top left corner | **Projects** button (four small squares): opens the projects overview, where every open project is a card. |
 | 2 | Top edge | The **tab strip**: one tab per open project, then a **+** tab for opening another. |
 | 3 | Top right corner | **Minimize**, **Maximize** and **Close** for the whole window. |
-| 4 | Below the tabs | The **toolbar**. In stacking it holds **Fuse stack** and, during a run, **Pause** and **Cancel**; in the editor it holds the brush controls. |
+| 4 | Below the tabs | The **toolbar**. In stacking it holds **Fuse stack** and, during a run, **Pause** and **Cancel**; in the editor it holds the function bar: the **Brush** and **Pipette** chips, undo, redo and **Save checkpoint**. |
 | 5 | Middle left | The **Frame** pane. Its label shows the file name of the frame you selected, here `02.tif`. |
 | 6 | Middle right | The **Composite** pane: the fused result, once there is one. |
 | 7 | Right edge, top | The **STACKING** / **EDITOR** switch. |
@@ -48,7 +48,7 @@ you may see:
 The last box in the strip, **+**, is a tab of its own, as the screenshot at the
 top of this chapter shows: click it to get the empty start page with
 **Open…**, pictured in
-[Your first stack](first-stack.md#from-the-start-page), from which you open
+[Opening and fusing in detail](open-and-fuse.md#from-the-start-page), from which you open
 another stack. When there are more tabs than fit, arrows appear at the ends
 of the strip to scroll through them.
 
@@ -86,9 +86,11 @@ The toolbar changes with what you are doing:
 
 - **In stacking**, it holds **Fuse stack**. While a run is going, the button
   becomes **Pause** and **Cancel**, and **Resume** once paused; a failed run
-  offers **Retry**. [Your first stack](first-stack.md) walks through a run.
-- **In the editor**, it holds the brush: **Size**, **Soft**, the pipette,
-  undo and redo, and **Save checkpoint**. See [Retouching](retouch.md).
+  offers **Retry**. [Opening and fusing in detail](open-and-fuse.md) walks
+  through a run.
+- **In the editor**, it holds the function bar: the **Brush** and **Pipette**
+  chips, which open the brush settings and the pipette, then undo and redo
+  and **Save checkpoint**. See [Retouching](retouch.md).
 
 ## The two panes
 
@@ -97,6 +99,8 @@ The canvas in the middle of the window shows two images side by side:
 - **The Frame pane** (left) shows one [source frame](../glossary.md#source-frame): the one selected in the
   [Images panel](images-panel.md). Its label is the frame's file name, for
   example `00.tif`. Click another row in the list to look at another frame.
+  A click on a result in the Images panel's Results group puts that
+  [earlier result](images-panel.md#look-at-an-earlier-result) here instead.
 - **The Composite pane** (right) shows the [composite](../glossary.md#composite),
   the fused result. Before the first fuse it shows "Not fused yet" and
   "Fuse stack builds the composite here." After a fuse it shows the checkpoint
@@ -131,7 +135,7 @@ the whole image and sharpens it a moment later, so you never see empty edges.
 
 ## The dock
 
-![The dock on the right side of the window: the STACKING and EDITOR switch at the top, the CHECKPOINTS list with one checkpoint named Details and the Export image button, then the Images and Settings tabs above the frame list.](../assets/manual/window/window-dock.png)
+![The dock on the right side of the window: the STACKING and EDITOR switch at the top, the CHECKPOINTS list with one checkpoint named Details and the Export image button, then the Images and Settings tabs above a Results group with one row, Details, marked BASE, and the frame list below it.](../assets/manual/window/window-dock.png)
 
 *The dock of a fused project, in stacking.*
 
@@ -146,18 +150,19 @@ The [dock](../glossary.md#dock) runs down the right side of the window. From top
    named after the [fusion method](../glossary.md#fusion-method) and the time.
    Before the first fuse it reads "None yet — fuse a stack". Click a row to
    show that result in the **Composite** pane. **Export image** saves the
-   result you are looking at as a TIFF, PNG or JPEG file, or as a DNG file for a
-   project stacked from camera RAW files. See
+   checkpoint selected in **CHECKPOINTS** as a TIFF, PNG or JPEG file, or as a
+   DNG file for a project stacked from camera RAW files. See
    [Checkpoints and saving](history.md) and [Exporting an image](export.md).
 3. **Images** and **Settings.** Two tabs that share the lower part of the
    dock:
-   - **Images** lists the frames of the stack. See
-     [The Images panel](images-panel.md).
+   - **Images** lists the frames of the stack, below your
+     [earlier results](images-panel.md#look-at-an-earlier-result) once there
+     is a checkpoint. See [The Images panel](images-panel.md).
    - **Settings** holds everything the next fuse on this tab will use. See
      [Stacking settings](stacking.md).
 
-   In the editor, these two tabs give way to a read-only list of the frames
-   (see [In the editor](images-panel.md#in-the-editor)).
+   In the editor, these two tabs give way to a list of results and frames for choosing what the brush
+   paints from (see [In the editor](images-panel.md#in-the-editor)).
 
 While a tab's stack is being fused, its **Images** and **Settings** tabs are
 dimmed: you can look, but changes wait until the run is over. With no
@@ -175,7 +180,7 @@ From left to right:
   nothing is happening, the current stage while a stack is fused (for example
   "Aligning"), and "fused" with the time once a run you kept has finished.
 - **Progress.** During a run: frames done (such as "3 of 8") and a progress
-  bar. [Your first stack](first-stack.md) explains the stages.
+  bar. [Opening and fusing in detail](open-and-fuse.md#what-the-bottom-bar-shows-during-a-fuse) explains the stages.
 - **Overlay.** A switch and a strength slider for the Z-Map overlay; see
   [See where each pixel came from](#see-where-each-pixel-came-from).
 - **Zoom.** **Zoom out**, the zoom readout, **Zoom in**, and **Fit**; see the
@@ -217,9 +222,10 @@ Click **Fit** at any time to get the whole picture back.
 
 ### Step through the frames from the canvas
 
-- **Ctrl + scroll wheel** over the canvas steps to the previous or next
-  frame in the **Frame** pane, without reaching for the list. A plain scroll
-  over a row of the Images list does the same.
+- **Ctrl + scroll wheel** over the canvas steps to the previous or next row
+  of the Images list and shows it in the **Frame** pane, without reaching for
+  the list. [Earlier results](images-panel.md#look-at-an-earlier-result) are
+  rows too. A plain scroll over a row of the list does the same.
 - **Alt + click** on the composite selects the frame that pixel came from,
   so the **Frame** pane shows the source of that spot. This needs a fused
   result.
@@ -296,7 +302,7 @@ The canvas responds to these inputs by default:
 | Input | In stacking | In the editor |
 |---|---|---|
 | Scroll wheel | Zoom at the pointer | Zoom at the pointer |
-| Ctrl + scroll wheel | Previous / next frame | Previous / next frame |
+| Ctrl + scroll wheel | Previous / next result or frame | Previous / next result or frame |
 | Shift + scroll wheel | Pan sideways | Brush size |
 | Middle-button drag, or Space + left drag | Pan | Pan |
 | Alt + left click | Select the frame under the pointer | Select the frame under the pointer |
@@ -317,7 +323,7 @@ A few keys are fixed and work anywhere in the window:
 | Ctrl + S | Save the project |
 | Ctrl + W | Close the project in the active tab |
 | Escape | Closes the dialog in front, otherwise the projects overview, the step calculator or Analytics, and closes the settings window |
-| Up / Down | Select the previous / next frame, when the frame list has the keyboard focus (click a row first) |
+| Up / Down | Select the previous / next row (results and frames), when the frame list has the keyboard focus (click a row first) |
 
 While the settings window is open, the main window behind it does not react
 to clicks or zoom; close the settings window first.
@@ -372,11 +378,14 @@ icon bar. It opens Analytics over the canvas for the frames of the selected
 tab. With no project open, Analytics says "No stack loaded" and asks you to
 load a stack to count its sharp areas; opening a stack starts the count.
 
-![The Analytics overlay: eight rows from 00.tif to 07.tif, each with a coloured chip, a bar and a count.](../assets/manual/window/analytics.png)
+![The Analytics overlay: the SHARPNESS OVERLAP bar with seven segments between the numbers 1 to 8 and a legend 0 %, 5 %, 20 %+, then eight rows from 00.tif to 07.tif, each with a coloured chip, a bar and a count.](../assets/manual/window/analytics.png)
 
-*Analytics for the eight frames of the mantis stack.*
+*Analytics for the eight frames of the mantis stack, with 03.tif selected. This small sample has few sharp areas, so most segments are pale and read 0 %.*
 
-The heading **SHARP AREAS PER IMAGE** is followed by the line "Image areas
+At the top, the **SHARPNESS OVERLAP** bar shows how much neighbouring frames
+agree on where the sharp areas are; see
+[Check the overlap between neighbouring frames](#check-the-overlap-between-neighbouring-frames).
+Below it, the heading **SHARP AREAS PER IMAGE** is followed by the line "Image areas
 that are sharpest in this image". Each frame has one row, in the order of
 the frame list (excluded frames are listed too):
 
@@ -392,12 +401,70 @@ is not final shows a bar and a turning marker in place of its count: the bar
 sweeps until the first results arrive, then fills as the counts grow, and the
 marker stays until the count is complete. If the count fails, the rows give
 way to the red heading "Counting failed" and the error message. The count
-starts as soon as a stack is loaded, quietly in the background, and speeds up
-when Analytics opens; a finished count is kept for the stack and shown at once
-when the overlay opens, until the stack's frame list changes or the stack is
-closed. Selecting another tab starts a count for it when it has none yet, and
-closing the overlay does not stop the count. While a stacking or export job
-runs, the background count waits for it.
+starts in the background as soon as a stack is loaded, and closing Analytics
+does not stop it. It waits while a stacking or export job runs, pauses while
+you scroll through camera RAW frames in the editor, and starts over when the
+stack's frame list changes.
+
+### Pick a frame in Analytics
+
+Click a frame's row, or its number under the **SHARPNESS OVERLAP** bar (the
+tick above the number and the gap between two segments work too). The frame is
+selected as if you had clicked it in the frame list, so in the editor it also
+becomes the brush source. Analytics stays open; close it to look at the frame.
+A white line with a small triangle on the bar, and a tinted row, mark the
+selected frame. A click inside a segment selects nothing, and the bar takes no
+clicks until the count is complete.
+
+### Check the overlap between neighbouring frames
+
+The **SHARPNESS OVERLAP** bar sits above the rows, with the caption "Share of
+sharp areas that neighbouring images have in common". It has one segment for
+each pair of neighbouring frames in the list, so eight frames give seven
+segments, with the image numbers 1 to 8 under the bar. A segment's colour goes from red through amber to green, and a legend at the right of the caption reads **0 %**,
+**5 %** and **20 %+**. The whole-percent figure on a segment is the share of sharp areas that
+the two frames have in common.
+
+A low share between two neighbours can mean the focus step between them was
+too large and nothing is sharp in both: a [focus gap](../glossary.md#focus-gap)
+that the fused result cannot fill. Shoot the stack again with a smaller
+step, or add a frame there (see [Shooting practice](../stacking/shooting-practice.md)).
+
+- A segment shows "–" and is hollow when neither of the two frames has a sharp
+  area.
+- A pale segment means fewer than 10 sharp areas in the two frames together,
+  so the share is not reliable.
+
+Rest the pointer on a segment to read it. The first line names the pair, for
+example "Images 3 and 4 · 02.tif, 03.tif", and the second line reads one of:
+
+| Second line | Meaning |
+|---|---|
+| "N % of their sharp areas overlap" | Normal. |
+| "N % – likely a gap in focus here" | The share is under 5 %. |
+| "N % – too few sharp areas to be sure" | The pale case above. |
+| "No sharp areas in either image" | The hollow case above. |
+
+With a single frame there is no neighbour, and no bar is shown.
+
+The same numbers are available from a terminal. `sharp-areas` prints the
+counts and the overlap of each pair of neighbours:
+
+```bash
+focusforge-cli sharp-areas path/to/frames/
+```
+
+`sharpness-map` writes one map per frame, all on one scale, so that the same
+value means the same sharpness in every map:
+
+```bash
+focusforge-cli sharpness-map path/to/frames/ --out maps/
+```
+
+Add `--composite <image>` to map a fused image on the same scale. See
+[`sharp-areas`](../reference/cli.md#sharp-areas) and
+[`sharpness-map`](../reference/cli.md#sharpness-map) in the command-line
+reference.
 
 To close Analytics, click the **Analytics** button again, click **Close**
 at the top right of the overlay, or press Escape. As with the step
@@ -418,16 +485,16 @@ the settings window. Those topics now have chapters of their own:
 ### Launch options
 
 Opening folders and projects, the empty start page, dropping files and the
-`focusforge-gui` start-up flags: [Your first stack](first-stack.md).
+`focusforge-gui` start-up flags: [Opening and fusing in detail](open-and-fuse.md).
 
 ### Fusing a stack
 
 **Fuse stack**, the run's stages, **Pause**, **Cancel**, **Retry** and the
-**Keep** or **Discard** question: [Your first stack](first-stack.md).
+**Keep** or **Discard** question: [Opening and fusing in detail](open-and-fuse.md).
 
 ### Settings
 
-The dock's **Settings** tab (PREPARE, FUSE, ALIGN, FINISH):
+The dock's **Settings** tab (PREPARE, ALIGN, FUSE, FINISH):
 [Stacking settings](stacking.md) and [Alignment](alignment.md).
 
 ### Retouching a result

@@ -5,14 +5,15 @@
 // tap order and edge clamp, but samples are `f32` on the 16-bit scale and the
 // result is written without clamping or rounding. One invocation per sample.
 
+// `offset` is the floored source pixel as a linear index into the source rect
+// (`UNCOVERED` for an uncovered pixel); `tx`/`ty` its fractions. 12 bytes.
 struct Coord {
-    ix: i32,
-    iy: i32,
+    offset: u32,
     tx: f32,
     ty: f32,
-    covered: u32,
-    _pad: u32,
 }
+
+const UNCOVERED: u32 = 0xffffffffu;
 
 struct Params {
     sample_count: u32,
@@ -68,24 +69,26 @@ fn warp_sample(s: u32) -> f32 {
     let pixel = s / params.spp;
     let c = s % params.spp;
     let coord = coords[pixel];
-    if (coord.covered == 0u) {
+    if (coord.offset == UNCOVERED) {
         return 0.0;
     }
+    let ix = i32(params.src_x + coord.offset % params.src_w);
+    let iy = i32(params.src_y + coord.offset / params.src_w);
 
     let wx = catmull_rom_weights(coord.tx);
     let wy = catmull_rom_weights(coord.ty);
 
     let cols = array<i32, 4>(
-        clamp_tap(coord.ix - 1, params.frame_w),
-        clamp_tap(coord.ix, params.frame_w),
-        clamp_tap(coord.ix + 1, params.frame_w),
-        clamp_tap(coord.ix + 2, params.frame_w),
+        clamp_tap(ix - 1, params.frame_w),
+        clamp_tap(ix, params.frame_w),
+        clamp_tap(ix + 1, params.frame_w),
+        clamp_tap(ix + 2, params.frame_w),
     );
     let rows = array<i32, 4>(
-        clamp_tap(coord.iy - 1, params.frame_h),
-        clamp_tap(coord.iy, params.frame_h),
-        clamp_tap(coord.iy + 1, params.frame_h),
-        clamp_tap(coord.iy + 2, params.frame_h),
+        clamp_tap(iy - 1, params.frame_h),
+        clamp_tap(iy, params.frame_h),
+        clamp_tap(iy + 1, params.frame_h),
+        clamp_tap(iy + 2, params.frame_h),
     );
 
     let row0 = wx[0] * sample(cols[0], rows[0], c) + wx[1] * sample(cols[1], rows[0], c)

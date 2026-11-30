@@ -14,8 +14,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use focusforge_core::io::{
-    Group, GroupSignal, JPEG_EXTENSIONS, TiffError, TiffHeader, all_frame_paths, classify_header,
-    has_extension, is_frame_path, one_group, open_frame_set, propose_with_progress,
+    CaptureTime, Group, GroupSignal, JPEG_EXTENSIONS, TiffError, TiffHeader, all_frame_paths,
+    classify_header, has_extension, is_frame_path, one_group, open_frame_set,
+    propose_with_progress,
 };
 use focusforge_core::params::StackContext;
 use focusforge_core::project::{
@@ -75,6 +76,9 @@ pub enum GuiProject {
 pub struct Opened {
     pub projects: Vec<GuiProject>,
     pub skipped: Vec<PathBuf>,
+    /// The capture time of every frame a folder walk already read, `None`
+    /// for an untimed one; empty for an open that walks no folder.
+    pub capture_times: HashMap<PathBuf, Option<CaptureTime>>,
 }
 
 /// A saved project blocked by a fingerprint mismatch: the [`PendingProject`]
@@ -102,11 +106,7 @@ pub(crate) fn project_file_name(path: &Path) -> String {
 impl PendingOpen {
     fn new(path: PathBuf, pending: PendingProject) -> Self {
         let file_name = project_file_name(&path);
-        // A second, cheap reopen just for the manifest's own sources --
-        // `PendingProject` exposes no manifest access, only its mismatch.
-        let sources = Project::open(&path)
-            .map(|p| p.manifest().sources.clone())
-            .unwrap_or_default();
+        let sources = pending.sources().to_vec();
         PendingOpen {
             pending: Some(pending),
             path,
@@ -495,6 +495,7 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
                             .map(GuiProject::Unsaved)
                             .collect(),
                         skipped: proposal.skipped,
+                        capture_times: proposal.capture_times,
                     })
                 } else {
                     let question = GroupingQuestion {
@@ -521,6 +522,7 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
             OpenOutcome::Opened(Opened {
                 projects: vec![GuiProject::Unsaved(one_group(&dir, frames))],
                 skipped: Vec::new(),
+                capture_times: HashMap::new(),
             })
         }
         OpenTarget::Project(path) => {
@@ -529,6 +531,7 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
                 Ok(CoreOpened::Ready(project)) => OpenOutcome::Opened(Opened {
                     projects: vec![GuiProject::Opened(Box::new(project))],
                     skipped: Vec::new(),
+                    capture_times: HashMap::new(),
                 }),
                 Ok(CoreOpened::NeedsChoice(pending)) => {
                     OpenOutcome::Mismatch(Box::new(PendingOpen::new(path, pending)))
@@ -564,6 +567,7 @@ pub fn answer_question(proposal: &Proposal, answer: OpenAs) -> Opened {
     Opened {
         projects,
         skipped: proposal.skipped.clone(),
+        capture_times: proposal.capture_times.clone(),
     }
 }
 
@@ -577,8 +581,15 @@ fn first_frame_geometry(path: &Path) -> Option<(u32, u32, u32)> {
     Some((frame.width, frame.height, frame.samples_per_pixel))
 }
 
+/// The first frame's upright width, height and samples per pixel, from
+/// [`project_frames`]: the one read behind both [`tab_stack_context`] and
+/// [`tab_image_size`]. `None` for a frame-less project or an unreadable frame.
+pub(crate) fn tab_geometry(project: &GuiProject) -> Option<(u32, u32, u32)> {
+    first_frame_geometry(project_frames(project).first()?)
+}
+
 /// A tab's [`StackContext`], without a composite: an [`GuiProject::Unsaved`]
-/// tab reads its first frame's geometry (`first_frame_geometry`) plus the
+/// tab reads its first frame's geometry (`tab_geometry`) plus the
 /// group's own frame count; a reopened [`GuiProject::Opened`] reads its first
 /// recorded source's geometry, or the sealed composite plane's when that frame
 /// is unreadable. Cached once by
@@ -586,9 +597,17 @@ fn first_frame_geometry(path: &Path) -> Option<(u32, u32, u32)> {
 /// for an unreadable or frame-less group, which `propose`/`one_group` never
 /// actually produce but a future caller must not panic on.
 pub fn tab_stack_context(project: &GuiProject) -> Option<StackContext> {
+    stack_context_from(project, tab_geometry(project))
+}
+
+/// [`tab_stack_context`] over a `geometry` [`tab_geometry`] already read.
+pub(crate) fn stack_context_from(
+    project: &GuiProject,
+    geometry: Option<(u32, u32, u32)>,
+) -> Option<StackContext> {
     match project {
         GuiProject::Unsaved(group) => {
-            let (width, height, samples_per_pixel) = first_frame_geometry(group.frames.first()?)?;
+            let (width, height, samples_per_pixel) = geometry?;
             Some(StackContext::new(
                 group.frames.len(),
                 width,
@@ -600,16 +619,11 @@ pub fn tab_stack_context(project: &GuiProject) -> Option<StackContext> {
             let composite = &project.manifest().composite;
             // The crop shrinks the composite below the frames the run read,
             // and the run's stored values were planned for the frames.
-            let (width, height, samples_per_pixel) = project
-                .manifest()
-                .sources
-                .first()
-                .and_then(|source| first_frame_geometry(&project.source_path(source)))
-                .unwrap_or((
-                    composite.width,
-                    composite.height,
-                    composite.samples_per_pixel,
-                ));
+            let (width, height, samples_per_pixel) = geometry.unwrap_or((
+                composite.width,
+                composite.height,
+                composite.samples_per_pixel,
+            ));
             Some(StackContext::new(
                 composite.frame_count as usize,
                 width,
@@ -641,8 +655,7 @@ pub fn project_frames(project: &GuiProject) -> Vec<PathBuf> {
 /// extent, never the sealed composite's (possibly cropped) one, for a fresh
 /// group and for a reopened project alike.
 pub fn tab_image_size(project: &GuiProject) -> Option<(u32, u32)> {
-    let frames = project_frames(project);
-    let (width, height, _) = first_frame_geometry(frames.first()?)?;
+    let (width, height, _) = tab_geometry(project)?;
     Some((width, height))
 }
 
@@ -735,13 +748,13 @@ pub enum LocateTarget {
     Tab(u64),
 }
 
-/// Reopens `path` plain and relocates its sources to `folder` -- what a
-/// verified `Locate frames…` resolution applies to a pending mismatch: a
-/// folder [`verify_folder`] accepted matches the project's own recorded
-/// content, only at a different location, so nothing is recorded as a
-/// mismatch.
+/// Reopens `path` without hashing its head's Z-Map and relocates its
+/// sources to `folder` -- what a verified `Locate frames…` resolution
+/// applies to a pending mismatch: a folder [`verify_folder`] accepted
+/// matches the project's own recorded content, only at a different
+/// location, so nothing is recorded as a mismatch.
 pub fn reopen_relocated(path: &Path, folder: PathBuf) -> Option<GuiProject> {
-    let mut project = Project::open(path).ok()?;
+    let mut project = Project::open_unhashed(path).ok()?;
     project.relocate_sources(folder);
     Some(GuiProject::Opened(Box::new(project)))
 }
@@ -772,15 +785,10 @@ pub fn verify_folder(sources: &[SourceRef], folder: &Path) -> Result<Vec<PathBuf
 
 /// How many of `project`'s sources this open cannot resolve to a file on
 /// disk, out of how many it has in total -- the honest, counted fact behind
-/// the missing-sources card and dialog. Counts only what is actually
-/// unreachable, unlike [`Project::unresolved_sources`], which also counts
-/// every source recorded [`focusforge_core::project::SourceResolution::AsGiven`]
-/// whether or not it is still reachable from here.
+/// the missing-sources card and dialog.
 pub fn missing_sources(project: &Project) -> (usize, usize) {
-    let sources = &project.manifest().sources;
-    let missing = sources
-        .iter()
-        .filter(|s| !project.source_path(s).is_file())
-        .count();
-    (missing, sources.len())
+    (
+        project.unresolved_sources().count(),
+        project.manifest().sources.len(),
+    )
 }

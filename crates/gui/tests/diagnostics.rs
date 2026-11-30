@@ -278,7 +278,7 @@ fn settings_section_reports_the_selected_backend_without_adapter_identity() {
     };
     assert!(
         stdout.contains(&format!(
-            "selected backend: {selected_backend}, renderer: renderer-femtovg-wgpu (wgpu 29.0.4, Manual)"
+            "selected backend: {selected_backend}, renderer: renderer-femtovg-wgpu (wgpu 30.0.2, Manual)"
         )),
         "startup output must report the selected backend: {stdout}"
     );
@@ -290,7 +290,7 @@ fn settings_section_reports_the_selected_backend_without_adapter_identity() {
     #[cfg(not(target_os = "linux"))]
     assert_eq!(
         stdout.trim(),
-        "selected backend: winit, renderer: renderer-femtovg-wgpu (wgpu 29.0.4, Manual)"
+        "selected backend: winit, renderer: renderer-femtovg-wgpu (wgpu 30.0.2, Manual)"
     );
     assert!(
         !stdout.contains("adapter"),
@@ -533,5 +533,22 @@ fn windows_build_has_no_console_window() {
     assert!(
         !cli.contains("windows_subsystem"),
         "the CLI must stay a console program"
+    );
+}
+
+#[cfg(not(feature = "theme-sheet"))]
+#[test]
+fn theme_sheet_flag_is_refused_when_the_feature_is_compiled_out() {
+    let output = common::gui_bin("diagnostics_theme_sheet_refusal")
+        .arg("--theme-sheet")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .output()
+        .expect("failed to run focusforge-gui");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("theme-sheet feature"),
+        "the refusal must name the theme-sheet feature, got: {stderr}"
     );
 }

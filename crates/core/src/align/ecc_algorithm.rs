@@ -463,7 +463,7 @@ pub(crate) fn level0_cache_bytes(width: u32, height: u32) -> u64 {
     level0_window_pixels(width, height) * 4
 }
 
-/// Bytes one solve allocates besides the templates: three 8-byte-per-pixel
+/// Bytes one solve allocates besides the templates: two 8-byte-per-pixel
 /// vectors over the level-0 solve region, plus the largest level-0 frame
 /// read (the largest level-0 window: the larger of `4 + 2 * spp` bytes per
 /// pixel for the `f32` luma and the `u16` samples it was read from and 8 for
@@ -475,7 +475,7 @@ pub(crate) fn solve_scratch_bytes(width: u32, height: u32, spp: u32) -> u64 {
     let patch_extent = patch_window_extent(patch_side(width, height));
     let patch_w = patch_extent.min(width) as u64;
     let patch_h = patch_extent.min(height) as u64;
-    region.width as u64 * region.height as u64 * 24
+    region.width as u64 * region.height as u64 * 16
         + level0_window_pixels(width, height) * per_px.max(8)
         + patch_w * patch_h * per_px
 }
@@ -1962,15 +1962,15 @@ mod tests {
         // `4 + 2 * spp`.
         assert_eq!(
             solve_scratch_bytes(512, 512, 3),
-            24 * 384 * 384 + 512 * 512 * 10 + 260 * 260 * 10
+            16 * 384 * 384 + 512 * 512 * 10 + 260 * 260 * 10
         );
         assert_eq!(
             solve_scratch_bytes(8192, 5464, 3),
-            24 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10
+            16 * 2507 * 1672 + 3031 * 2196 * 10 + 772 * 772 * 10
         );
         assert_eq!(
             solve_scratch_bytes(8192, 5464, 1),
-            24 * 2507 * 1672 + 3031 * 2196 * 8 + 772 * 772 * 6
+            16 * 2507 * 1672 + 3031 * 2196 * 8 + 772 * 772 * 6
         );
     }
 

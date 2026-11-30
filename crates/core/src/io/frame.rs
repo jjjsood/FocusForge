@@ -8,8 +8,9 @@ use std::sync::atomic::AtomicUsize;
 use serde::{Deserialize, Serialize};
 
 use crate::algorithm::{AlgorithmError, TileReader};
+use crate::io::DevelopedStore;
 use crate::params::StackContext;
-use crate::tile::HostBudget;
+use crate::tile::{HostBudget, Rect};
 
 /// One frame's identity for resume comparison, geometry, and layout facts.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,11 +100,24 @@ pub trait FrameReader: TileReader + Send + Sync {
     /// Frame `index`'s description.
     fn frame(&self, index: usize) -> &FrameDesc;
 
+    /// `true` when development interpolates a colour filter array, so one
+    /// photosite reaches the pixels around it.
+    fn demosaics(&self) -> bool {
+        false
+    }
+
     /// Full-frame develops per frame since this reader opened, in frame
     /// order; `None` for readers that keep no count.
     fn develop_counts(&self) -> Option<Vec<u64>> {
         None
     }
+
+    /// Hints that `rect` of each of `frames`, nearest first, is read soon
+    /// after the next step, so a reader that keeps its frames on disk can
+    /// bring the bytes in without making the caller wait. The frames of one
+    /// call are one advice, which a later call supersedes. Returns at once and
+    /// changes no sample; a no-op for a reader with nothing to bring in.
+    fn advise_read(&self, _frames: &[usize], _rect: Rect) {}
 
     /// Develops every frame once into `store`, which later reads are served
     /// from: up to `workers` at a time, within `budget` bytes of decode
@@ -121,6 +135,26 @@ pub trait FrameReader: TileReader + Send + Sync {
         _developed: &AtomicUsize,
     ) -> Result<usize, AlgorithmError> {
         Ok(0)
+    }
+
+    /// Develops frame `index` and writes it to this reader's scratch store,
+    /// a directory created under `root` on first use, so later reads of it
+    /// need no develop; a develop of it already in flight is shared.
+    /// `Ok(false)` when it is stored already or this reader stores nothing.
+    fn store_developed_frame(&self, _root: &Path, _index: usize) -> Result<bool, AlgorithmError> {
+        Ok(false)
+    }
+
+    /// The store this reader reads developed frames from, if it has one.
+    fn developed_store(&self) -> Option<DevelopedStore> {
+        None
+    }
+
+    /// Reads developed frames from `store`. `false`, and nothing changes,
+    /// when the store holds another frame list or precision, or this reader
+    /// already has a different one.
+    fn adopt_developed_store(&self, _store: &DevelopedStore) -> bool {
+        false
     }
 
     /// Bytes the developed frames occupy, in either store; `0` for a reader

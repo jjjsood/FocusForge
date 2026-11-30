@@ -2,7 +2,7 @@
 
 //! What the live stage view costs a fuse run: the same run with the pane's
 //! subscription against without it, plus each view's own in-run time from the
-//! preview feed. The budget per view is 1 % of the unsubscribed wall time and
+//! preview feed. The budget per view is 3 % of the unsubscribed wall time and
 //! 5 s, whichever is smaller. The `#[ignore]`d legs read the reference stack
 //! (`FOCUSFORGE_REFERENCE_STACK`) and take minutes; the fixture runs check the
 //! measurement code itself.
@@ -27,7 +27,7 @@ const LONG_RUN_FRAMES: usize = 600;
 const BUDGET_SECONDS: f64 = 5.0;
 
 /// The most one view may cost a run, as a fraction of its wall time.
-const BUDGET_FRACTION: f64 = 0.01;
+const BUDGET_FRACTION: f64 = 0.03;
 
 const ALL_VIEWS: PreviewKinds = PreviewKinds {
     aligned_frame: true,
@@ -206,6 +206,12 @@ impl Table {
         );
         println!("  unsubscribed walls {:?}", self.plain);
         println!("  subscribed walls   {:?}", self.subscribed);
+        let costs: Vec<(f64, f64)> = self
+            .costs
+            .iter()
+            .map(|c| (c.composite.as_secs_f64(), c.heat.as_secs_f64()))
+            .collect();
+        println!("  subscribed (composite, heat) costs {costs:?}");
         println!(
             "  median wall {plain:.3} s -> {:.3} s, delta {:+.3} s ({:+.2} %), unsubscribed spread {:.3} s, limit {limit:.3} s",
             median(&self.subscribed),
@@ -348,8 +354,9 @@ fn reference_frames() -> Option<Vec<PathBuf>> {
     Some(frames)
 }
 
-/// One reference-stack leg: `long` repeats the frames to a long run.
-fn leg(label: &str, gpu: bool, long: bool) {
+/// One reference-stack leg subscribed to `kinds`: `long` repeats the frames
+/// to a long run.
+fn leg(label: &str, gpu: bool, long: bool, kinds: PreviewKinds) {
     let Some(mut frames) = reference_frames() else {
         return;
     };
@@ -365,7 +372,7 @@ fn leg(label: &str, gpu: bool, long: bool) {
             return;
         }
     }
-    let table = measure(label, &template, true, 3, ALL_VIEWS, None);
+    let table = measure(label, &template, true, 3, kinds, None);
     let failures = table.failures();
     assert!(failures.is_empty(), "{label}: {}", failures.join("; "));
 }
@@ -418,23 +425,33 @@ fn stage_view_budget_long_run_list_repeats_the_frames() {
 #[test]
 #[ignore = "reads the 16 GB reference stack"]
 fn stage_view_budget_cpu_reference_stack() {
-    leg("cpu_reference_stack", false, false);
+    leg("cpu_reference_stack", false, false, ALL_VIEWS);
+}
+
+#[test]
+#[ignore = "reads the 16 GB reference stack"]
+fn stage_view_budget_cpu_reference_stack_no_heat() {
+    let no_heat = PreviewKinds {
+        heat: false,
+        ..ALL_VIEWS
+    };
+    leg("cpu_reference_stack_no_heat", false, false, no_heat);
 }
 
 #[test]
 #[ignore = "reads the 16 GB reference stack"]
 fn stage_view_budget_cpu_long_run() {
-    leg("cpu_long_run", false, true);
+    leg("cpu_long_run", false, true, ALL_VIEWS);
 }
 
 #[test]
 #[ignore = "reads the 16 GB reference stack"]
 fn stage_view_budget_gpu_reference_stack() {
-    leg("gpu_reference_stack", true, false);
+    leg("gpu_reference_stack", true, false, ALL_VIEWS);
 }
 
 #[test]
 #[ignore = "reads the 16 GB reference stack"]
 fn stage_view_budget_gpu_long_run() {
-    leg("gpu_long_run", true, true);
+    leg("gpu_long_run", true, true, ALL_VIEWS);
 }

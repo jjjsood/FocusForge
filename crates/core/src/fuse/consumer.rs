@@ -14,16 +14,19 @@ use std::time::Instant;
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileOutput};
 use crate::display::preview::{PreviewMosaic, heat16};
 use crate::fuse::error::algorithm_error;
+use crate::io::raw::HighlightClip;
+use crate::io::tiff::writer::encode_window;
 use crate::io::{TiffError, TiffSpec, TiffWriter};
 use crate::params::ParamValues;
 use crate::tile::{Rect, Sample, SampleFormat, TileConsumer, TileJob, TilePlan};
-use crate::zmap::{ZMapInfo, ZMapWriter};
+use crate::zmap::{ZMapInfo, ZMapWriter, validate_tile};
 
 /// Drives one [`StackAlgorithm`] over every tile a scheduler hands it, and
 /// writes the composite and, optionally, the Z-Map. Both writers are
 /// `Mutex`-guarded, the `&self` + interior-mutability shape [`TileConsumer`]
-/// requires, since `TiffWriter::write_tile` takes `&mut self` and parallel
-/// tiles cannot write concurrently.
+/// requires, since `TiffWriter::write_encoded` takes `&mut self`. A tile is
+/// encoded and its Z-Map indices validated before a lock is taken, so a lock
+/// covers only the positioned write and the coverage update.
 ///
 /// The algorithm itself still computes both outputs for *every* tile: the
 /// algorithm never writes only one -- only the Z-Map *file* is skipped when
@@ -45,6 +48,12 @@ pub struct FusionConsumer {
     values: ParamValues,
     composite: Mutex<Option<TiffWriter<File>>>,
     zmap: Mutex<Option<ZMapWriter<File>>>,
+    /// The Z-Map's frame count when a Z-Map is written: the bound its indices
+    /// are validated against before the Z-Map lock is taken.
+    zmap_frames: Option<u32>,
+    /// Encode buffers, one per `write_output` call in flight, reused across
+    /// calls.
+    buffers: Mutex<Vec<Vec<u8>>>,
     /// The composite's sample format: `consume` fuses with `fuse` for `U16`
     /// and `fuse_f32` for `F32`, and the composite file is a 16-bit or a
     /// 32-bit float TIFF to match.
@@ -57,6 +66,9 @@ pub struct FusionConsumer {
     /// Folded each written tile when a front end subscribed to the
     /// composite preview.
     preview: Option<Arc<PreviewMosaic>>,
+    /// How the composite preview narrows an `f32` RAW composite to 16 bits;
+    /// `None` clamps each sample.
+    clip: Option<HighlightClip>,
     /// Folded each written tile when a front end subscribed to the heat
     /// preview, with the score that maps to the hottest value.
     heat: Option<(Arc<PreviewMosaic>, f64)>,
@@ -160,10 +172,13 @@ impl FusionConsumer {
             algorithm,
             values,
             composite: Mutex::new(Some(composite)),
+            zmap_frames: zmap.is_some().then_some(frame_count),
             zmap: Mutex::new(zmap),
+            buffers: Mutex::new(Vec::new()),
             format,
             crop,
             preview: None,
+            clip: None,
             heat: None,
         })
     }
@@ -244,10 +259,13 @@ impl FusionConsumer {
             algorithm,
             values,
             composite: Mutex::new(Some(composite)),
+            zmap_frames: zmap.is_some().then_some(frame_count),
             zmap: Mutex::new(zmap),
+            buffers: Mutex::new(Vec::new()),
             format,
             crop,
             preview: None,
+            clip: None,
             heat: None,
         })
     }
@@ -355,13 +373,16 @@ impl FusionConsumer {
 
     /// Folds every tile this consumer writes into `composite`, and its
     /// sharpness into `heat` (with the score that maps to the hottest value);
-    /// `None` keeps the consumer free of that preview work.
+    /// `None` keeps the consumer free of that preview work. `clip` narrows an
+    /// `f32` RAW composite for the preview as the export does.
     pub fn with_preview(
         mut self,
         composite: Option<Arc<PreviewMosaic>>,
+        clip: Option<HighlightClip>,
         heat: Option<(Arc<PreviewMosaic>, f64)>,
     ) -> Self {
         self.preview = composite;
+        self.clip = clip;
         self.heat = heat;
         self
     }
@@ -377,7 +398,7 @@ impl FusionConsumer {
         job: &TileJob<'_>,
         output: &TileOutput,
     ) -> Result<(), AlgorithmError> {
-        self.write_output_as(job, output, TiffWriter::write_tile)
+        self.write_output_as(job, output)
     }
 
     /// [`Self::write_output`] for an `f32` output, into a float composite.
@@ -386,7 +407,7 @@ impl FusionConsumer {
         job: &TileJob<'_>,
         output: &TileOutput<f32>,
     ) -> Result<(), AlgorithmError> {
-        self.write_output_as(job, output, TiffWriter::write_tile_f32)
+        self.write_output_as(job, output)
     }
 
     /// The composite's sample format.
@@ -398,10 +419,8 @@ impl FusionConsumer {
         &self,
         job: &TileJob<'_>,
         output: &TileOutput<S>,
-        write: impl FnOnce(&mut TiffWriter<File>, Rect, &[S]) -> Result<(), TiffError>,
     ) -> Result<(), AlgorithmError> {
         let interior = job.interior();
-        let spp = output.tile.samples_per_pixel;
 
         // Clip this job's interior against the crop, in absolute frame
         // coordinates: a tile wholly outside the crop writes nothing (both
@@ -416,36 +435,66 @@ impl FusionConsumer {
             None => interior,
         };
 
-        let mut cropped_composite =
-            vec![S::default(); target.width as usize * target.height as usize * spp as usize];
-        output
-            .tile
-            .crop_into(target, &mut cropped_composite)
-            .map_err(algorithm_error(self.algorithm.id()))?;
+        let mut buffer = self.buffers.lock().unwrap().pop().unwrap_or_default();
+        let written = self.write_planes(job, output, target, &mut buffer);
+        self.buffers.lock().unwrap().push(buffer);
+        written
+    }
+
+    /// Encodes `target`'s window of the composite and the Z-Map into `buffer`
+    /// and writes each plane under its own lock.
+    fn write_planes<S: Sample>(
+        &self,
+        job: &TileJob<'_>,
+        output: &TileOutput<S>,
+        target: Rect,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), AlgorithmError> {
+        let id = self.algorithm.id();
+        let spp = output.tile.samples_per_pixel;
 
         // The same arithmetic `reopen`'s coverage-seeding uses, via the one
         // shared `written_rect` function -- never a second, independently
         // written `translate_for_crop` call here.
-        let target_written = written_rect(interior, self.crop)
+        let target_written = written_rect(job.interior(), self.crop)
             .expect("interior already clipped to the crop above, target is non-empty");
 
-        write(
-            self.composite
-                .lock()
-                .unwrap()
-                .as_mut()
-                .expect("composite writer present"),
-            target_written,
-            &cropped_composite,
-        )?;
+        encode_window(
+            &output.tile.samples,
+            output.tile.rect,
+            spp as usize,
+            target,
+            buffer,
+        )
+        .map_err(algorithm_error(id))?;
+        self.composite
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("composite writer present")
+            .write_encoded(target_written, S::FORMAT, buffer)?;
+
         if let Some(mosaic) = &self.preview {
-            // The preview shows what the display shows: an `f32` composite
-            // clamped onto the 16-bit scale.
+            // The preview narrows as the export does.
             let start = Instant::now();
-            let shown: Vec<u16> = cropped_composite
-                .iter()
-                .map(|sample| u16::narrow(sample.widen()))
-                .collect();
+            let mut cropped =
+                vec![S::default(); target.width as usize * target.height as usize * spp as usize];
+            output
+                .tile
+                .crop_into(target, &mut cropped)
+                .map_err(algorithm_error(id))?;
+            let shown: Vec<u16> = match &self.clip {
+                Some(clip) => {
+                    let wide: Vec<f32> = cropped.iter().map(|s| s.widen()).collect();
+                    let mut shown = vec![0u16; wide.len()];
+                    clip.narrow_band(&wide, &mut shown);
+                    shown
+                }
+                None => cropped
+                    .iter()
+                    .map(|sample| u16::narrow(sample.widen()))
+                    .collect(),
+            };
             mosaic.charge(start.elapsed());
             mosaic.fold(target_written, &shown);
         }
@@ -458,19 +507,29 @@ impl FusionConsumer {
             mosaic.fold(target_written, &heat);
         }
 
-        if let Some(zmap_writer) = self.zmap.lock().unwrap().as_mut() {
-            let mut cropped_zmap = vec![0u16; target.width as usize * target.height as usize];
-            crop_zmap_into(&output.zmap, job.read_rect(), target, &mut cropped_zmap);
-            zmap_writer
-                .write_tile(target_written, &cropped_zmap)
-                .map_err(algorithm_error(self.algorithm.id()))?;
+        if let Some(frame_count) = self.zmap_frames {
+            let read = job.read_rect();
+            encode_window(&output.zmap, read, 1, target, buffer).map_err(algorithm_error(id))?;
+            for y in target.y..target.y + target.height {
+                let row = ((y - read.y) * read.width + (target.x - read.x)) as usize;
+                validate_tile(&output.zmap[row..row + target.width as usize], frame_count)
+                    .map_err(algorithm_error(id))?;
+            }
+            if let Some(zmap_writer) = self.zmap.lock().unwrap().as_mut() {
+                zmap_writer
+                    .write_encoded(target_written, buffer)
+                    .map_err(algorithm_error(id))?;
+            }
         }
 
         Ok(())
     }
 
     /// Finishes the composite writer, and the Z-Map writer when one was
-    /// created -- both already refuse an incompletely covered frame.
+    /// created -- both already refuse an incompletely covered frame. The
+    /// planes are staged intermediates that this process reads back from the
+    /// page cache and then deletes or holds for the session, so they are
+    /// flushed but not synced to disk.
     pub fn finish(self) -> Result<(), AlgorithmError> {
         let composite = self
             .composite
@@ -478,9 +537,9 @@ impl FusionConsumer {
             .unwrap()
             .take()
             .expect("composite writer present");
-        composite.finish()?;
+        composite.finish_unsynced()?;
         if let Some(zmap) = self.zmap.lock().unwrap().take() {
-            zmap.finish()
+            zmap.finish_unsynced()
                 .map_err(algorithm_error(self.algorithm.id()))?;
         }
         Ok(())
@@ -495,23 +554,6 @@ fn reopen_writer(
     match format {
         SampleFormat::U16 => TiffWriter::reopen(path, spec),
         SampleFormat::F32 => TiffWriter::reopen_f32(path, spec),
-    }
-}
-
-/// Copies the per-pixel window `interior` (in absolute frame coordinates)
-/// out of a read-rect-sized Z-Map buffer into `out`. [`crate::tile::Tile::crop_into`]
-/// cannot do this: it is `samples_per_pixel`-aware and a Z-Map has one
-/// index per *pixel*, never per sample -- hence this hand-rolled row copy.
-fn crop_zmap_into(zmap: &[u16], read_rect: Rect, interior: Rect, out: &mut [u16]) {
-    debug_assert_eq!(out.len(), (interior.width * interior.height) as usize);
-    let x_off = (interior.x - read_rect.x) as usize;
-    let y_off = (interior.y - read_rect.y) as usize;
-    let src_stride = read_rect.width as usize;
-    let row_len = interior.width as usize;
-    for row in 0..interior.height as usize {
-        let src_start = (y_off + row) * src_stride + x_off;
-        let dst_start = row * row_len;
-        out[dst_start..dst_start + row_len].copy_from_slice(&zmap[src_start..src_start + row_len]);
     }
 }
 
@@ -591,33 +633,6 @@ impl TileConsumer for FusionConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crop_zmap_into_extracts_the_interior_window() {
-        // A 6x6 read rect (read origin (2,3) in absolute frame coordinates)
-        // with a 2x2 interior starting at (5,6) -- exercising a nonzero
-        // offset on both axes, the case a copy-paste from `crop_into`'s
-        // spp-aware stride would get wrong.
-        let read_rect = Rect {
-            x: 2,
-            y: 3,
-            width: 6,
-            height: 6,
-        };
-        let interior = Rect {
-            x: 5,
-            y: 6,
-            width: 2,
-            height: 2,
-        };
-        let zmap: Vec<u16> = (0..36).collect();
-        let mut out = vec![0u16; 4];
-        crop_zmap_into(&zmap, read_rect, interior, &mut out);
-        // x_off = 5-2 = 3, y_off = 6-3 = 3, stride = 6.
-        // row 0: idx (3*6+3)=21, 22 -> [21, 22]
-        // row 1: idx (4*6+3)=27, 28 -> [27, 28]
-        assert_eq!(out, vec![21, 22, 27, 28]);
-    }
 
     #[test]
     fn written_rect_matches_intersect_then_translate_with_no_crop() {

@@ -24,6 +24,7 @@
 //! type in its signature: a GUI "add project" flow consumes this same
 //! rule on the same directories rather than inventing a second one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -163,6 +164,10 @@ pub struct Proposal {
     /// Reported rather than swallowed, so the CLI and a GUI entry path never
     /// disagree about the same run.
     pub skipped: Vec<PathBuf>,
+    /// Every frame the walk read a capture time from, `None` for an untimed
+    /// one, so a caller can show per-frame times without reading a header
+    /// again.
+    pub capture_times: HashMap<PathBuf, Option<CaptureTime>>,
 }
 
 /// Propose a grouping of every frame under `root`.
@@ -210,6 +215,7 @@ pub fn propose_with_progress(
 
     let mut groups = Vec::new();
     let mut time_signal_available = false;
+    let mut capture_times = HashMap::new();
     for (dir, frames) in dirs {
         let has_raw = frames
             .iter()
@@ -252,6 +258,7 @@ pub fn propose_with_progress(
             if timed.iter().any(Option::is_some) {
                 time_signal_available = true;
             }
+            capture_times.extend(frames.iter().cloned().zip(timed.iter().cloned()));
             let mut partition_groups = group_one_directory(&dir, &frames, &timed);
             if has_raw && has_tiff {
                 for group in &mut partition_groups {
@@ -276,6 +283,7 @@ pub fn propose_with_progress(
         gap: GROUP_GAP,
         time_signal_available,
         skipped,
+        capture_times,
     })
 }
 

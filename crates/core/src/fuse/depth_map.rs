@@ -23,11 +23,8 @@
 //! ```
 //!
 //! `box_smooth` is `score_plane` applied to a one-channel [`Plane`]
-//! wrapping the raw score values -- `Plane` has no `f32` constructor, so it
-//! is built the same round-trip way `crate::fuse::sharpness::detail_plane`
-//! and `laplacian`'s own tests are: [`Plane::from_u16`] for the right
-//! dimensions, then [`Plane::data_mut`] overwritten with the real `f32`
-//! values.
+//! holding the raw score values: one plane per tile, overwritten with each
+//! frame's raw scores through [`Plane::data_mut`].
 //!
 //! # Coverage
 //!
@@ -62,9 +59,9 @@ use std::sync::LazyLock;
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
-use crate::fuse::laplacian::{score_plane, window_score_ceiling};
-use crate::fuse::pyramid::Plane;
-use crate::fuse::sharpness::{DETAIL_REACH, detail_plane, eligible as sharpness_eligible};
+use crate::fuse::laplacian::{ScoreScratch, score_plane_into, window_score_ceiling};
+use crate::fuse::pyramid::{Plane, Pyramid, build_reusing};
+use crate::fuse::sharpness::{DETAIL_REACH, eligible as sharpness_eligible};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
 use crate::registry::StackRegistration;
 use crate::tile::plan::TileSupport;
@@ -105,16 +102,19 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     ]
 });
 
-/// A second windowed-sum pass over a one-channel score plane -- exactly
-/// [`score_plane`], applied to a synthetic one-`samples_per_pixel` [`Plane`]
-/// built from the raw score values by the same round-trip
-/// [`crate::fuse::sharpness::detail_plane`]'s sibling module and
-/// `laplacian`'s own tests use, since `Plane` has no `f32` constructor.
-fn box_smooth(scores: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
-    let mut plane = Plane::from_u16(&vec![0u16; scores.len()], width, height, 1)
-        .expect("scores.len() == width * height by construction");
-    plane.data_mut().copy_from_slice(scores);
-    score_plane(&plane, radius)
+/// A second windowed-sum pass over a score plane -- exactly `score_plane`,
+/// applied to `input`, a one-`samples_per_pixel` [`Plane`] that takes the raw
+/// `scores` (one per pixel of `input`) and whose smoothed result replaces
+/// `out`.
+fn box_smooth(
+    scores: &[f32],
+    input: &mut Plane,
+    radius: u32,
+    scratch: &mut ScoreScratch,
+    out: &mut Vec<f32>,
+) {
+    input.data_mut().copy_from_slice(scores);
+    score_plane_into(input, radius, scratch, out);
 }
 
 /// The Depth Map fusion algorithm. See the module docs for the measure, the
@@ -173,10 +173,10 @@ impl StackAlgorithm for DepthMap {
     }
 
     /// The output (2 B per sample as `u16`, 4 B as `f32`), the detail
-    /// plane's one-level pyramid with its cloned level (9 B per sample at the
-    /// peak), and per pixel the `f32` best and `u16` winner (6 B) plus the
-    /// per-frame `f32` detail, raw score and smoothed planes with the
-    /// eligibility mask and its erosion scratch (14 B).
+    /// plane's one-level pyramid (9 B per sample at the peak), and per pixel
+    /// the `f32` best and `u16` winner (6 B) plus the per-frame `f32` detail,
+    /// raw score and smoothed planes with the eligibility mask and its
+    /// erosion scratch (14 B).
     fn working_bytes_per_pixel(
         &self,
         _cfg: &ParamValues,
@@ -235,11 +235,31 @@ impl DepthMap {
         let mut winner = vec![NO_SOURCE; pixel_count];
         let mut out = vec![O::default(); pixel_count * spp_usize];
 
+        // One set of buffers per tile.
+        let mut spare: Option<Pyramid> = None;
+        let mut scratch: Vec<f32> = Vec::new();
+        let mut score_scratch = ScoreScratch::default();
+        let mut raw_score: Vec<f32> = Vec::new();
+        let mut smoothed: Vec<f32> = Vec::new();
+        let mut smooth_input = Plane::from_f32_vec(vec![0.0; pixel_count], width, height, 1)
+            .map_err(algorithm_error("depth-map"))?;
+
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let detail =
-                detail_plane(samples, width, height, spp).map_err(algorithm_error("depth-map"))?;
-            let raw_score = score_plane(&detail, score_radius);
-            let smoothed = box_smooth(&raw_score, width, height, smoothing_radius);
+            let pyramid = build_reusing(samples, width, height, spp, 1, spare.take(), &mut scratch)
+                .map_err(algorithm_error("depth-map"))?;
+            score_plane_into(
+                &pyramid.levels()[0],
+                score_radius,
+                &mut score_scratch,
+                &mut raw_score,
+            );
+            box_smooth(
+                &raw_score,
+                &mut smooth_input,
+                smoothing_radius,
+                &mut score_scratch,
+                &mut smoothed,
+            );
             let eligible = covered.map(|covered| {
                 sharpness_eligible(
                     covered,
@@ -268,6 +288,7 @@ impl DepthMap {
                     }
                 }
             }
+            spare = Some(pyramid);
             Ok(())
         })?;
 
@@ -291,8 +312,24 @@ inventory::submit! { StackRegistration::new(&DepthMap) }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::laplacian::score_plane;
+    use crate::fuse::sharpness::detail_plane;
     use crate::tile::plan::{DEFAULT_TILE_SIZE, TilePlan, margin_for_levels};
     use crate::tile::{Rect, TileError};
+
+    /// `box_smooth` over fresh buffers.
+    fn smooth(scores: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
+        let mut input = Plane::from_f32(scores, width, height, 1).unwrap();
+        let mut out = Vec::new();
+        box_smooth(
+            scores,
+            &mut input,
+            radius,
+            &mut ScoreScratch::default(),
+            &mut out,
+        );
+        out
+    }
 
     fn rect(width: u32, height: u32) -> Rect {
         Rect {
@@ -311,6 +348,34 @@ mod tests {
             rect: rect(w, h),
             samples_per_pixel: 1,
             samples: samples.collect(),
+        }
+    }
+
+    #[test]
+    fn box_smooth_matches_the_u16_round_trip() {
+        let mut state = 0x2545_F491u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for (w, h) in (1..=23u32).flat_map(|w| [1u32, 2, 7, 17].map(move |h| (w, h))) {
+            let scores: Vec<f32> = (0..w * h)
+                .map(|i| match i % 5 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => next() as f32 / 1024.0,
+                })
+                .collect();
+            for radius in [0u32, 3, 30] {
+                let mut plane = Plane::from_u16(&vec![0u16; scores.len()], w, h, 1).unwrap();
+                plane.data_mut().copy_from_slice(&scores);
+                let expected = score_plane(&plane, radius);
+                let got = smooth(&scores, w, h, radius);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&expected), "{w}x{h} radius {radius}");
+            }
         }
     }
 
@@ -544,7 +609,7 @@ mod tests {
         let (w, h) = (12u32, 12u32);
         let raw: Vec<f32> = (0..(w * h)).map(|i| (i % 7) as f32).collect();
         for &radius in &[0u32, 3, 8] {
-            let smoothed = box_smooth(&raw, w, h, radius);
+            let smoothed = smooth(&raw, w, h, radius);
             for (i, (&s, &r)) in smoothed.iter().zip(raw.iter()).enumerate() {
                 assert!(
                     s >= r,
@@ -661,7 +726,7 @@ mod tests {
             .iter()
             .map(|t| {
                 let detail = detail_plane(&t.samples, w, h, 1).unwrap();
-                box_smooth(&score_plane(&detail, 2), w, h, 3)
+                smooth(&score_plane(&detail, 2), w, h, 3)
             })
             .collect();
         for p in 0..(w * h) as usize {

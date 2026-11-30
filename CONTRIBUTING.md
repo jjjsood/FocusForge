@@ -4,7 +4,8 @@
 
 ```
 crates/core/   TIFF and RAW I/O, tiles, stacking and alignment algorithms, the
-               Z-Map, the retouch op log and its brush-stroke blend, the
+               Z-Map, the retouch op log, its brush-stroke blend and the
+               brush-circle preview, the
                rainbow overlay palette, the job engine (pause/resume/cancel
                over tile-sized work units), the stage cache, grouping
                proposals, the `.ffp` project container and its
@@ -12,7 +13,8 @@ crates/core/   TIFF and RAW I/O, tiles, stacking and alignment algorithms, the
                composite, image export in TIFF, PNG and JPEG), the update check
                (`update`: version comparison and one HTTPS GET through `ureq`;
                tests and `FOCUSFORGE_RELEASE_URL` point it at a local server)
-crates/gpu/    the shared wgpu device, WGSL fusion/warp/blend kernels and the
+crates/gpu/    the shared wgpu device, WGSL fusion/warp/blend, brush-preview and sharpness (scale, map tiles, sharp-area and
+               overlap scoring) kernels, each with a CPU twin, and the
                tile-scheduler pipeline that runs them, behind the `gpu`
                feature (on by default). An allocate-and-back-off probe at
                startup discovers the device's usable VRAM budget, mirroring
@@ -26,17 +28,27 @@ crates/diagnostics/ the shared `tracing` subscriber (stderr sink, rotating
                recorder, the native-crash monitor process and the
                diagnostics bundle writer -- linked only by `crates/cli` and
                `crates/gui`, never by `crates/core` or `crates/gpu`
-crates/ui/     focusforge-ui: the `.slint` sources and their generated Rust
-               bindings, compiled once and depending on nothing but `slint`
-crates/gui/    focusforge-gui: a Slint window shell (toolbar, dock, tab
+crates/ui/     focusforge-ui: the main window's `.slint` sources and their
+               generated Rust bindings (and the test-theme probe), compiled
+               once and depending on nothing but `slint`
+crates/ui-comparison/   focusforge-ui-comparison: the detached comparison
+               window, generated in its own crate
+crates/ui-theme-sheet/  focusforge-ui-theme-sheet: the developer theme sheet,
+               compiled only behind `focusforge-gui`'s `theme-sheet` feature
+crates/gui/    focusforge-gui: a Slint window shell (function bar, dock, tab
                strip, projects overlay, settings modal), a wgpu-backed
                canvas that renders a composite/Z-Map pair and, in editor
                mode, a brush and pipette over live strokes blended
                on the GPU with a CPU fallback, a fuse
                worker that drives `crates/core`'s own job engine on a
-               background thread, a load worker that walks a folder and
-               decodes a thumbnail off the event-loop thread, and a
+               background thread, a load worker that walks a folder, reads
+               frame metadata and decodes thumbnails off the event-loop
+               thread, and a
                keyboard/mouse binding table read from `settings.toml`
+integrations/  optional host plug-ins: `shared/` holds the host-free Lua core,
+               `lightroom/focusforge.lrplugin/` the Lightroom Classic plug-in and
+               `darktable/focusforge/` the darktable script; each plug-in folder
+               carries a byte-identical copy of the core
 spikes/        standalone, workspace-excluded feasibility spikes
 fixtures/      small checked-in TIFF crops, a RAW DNG fixture, folders that open
                or are refused, and `.ffp` projects (valid, corrupt, mismatched,
@@ -59,18 +71,18 @@ docs/          the user manual, an mdBook (`book.toml` at the root); its
   identical container bytes), `sysinfo` (host memory for the adaptive
   tile-scheduler budget), and `rawler` for RAW metadata and development, and `png` and `jpeg-encoder`
   (image export).
-- `focusforge-gpu`: `wgpu = "29.0.4"`, gated behind its own `gpu` Cargo
+- `focusforge-gpu`: `wgpu = "30.0.2"`, gated behind its own `gpu` Cargo
   feature, on by default on both `focusforge-gpu` and `focusforge-cli`;
   `--no-default-features` excludes it, so `cargo build --workspace
   --no-default-features` never needs a GPU or a Vulkan/Metal/DX12-capable
-  driver.
+  driver. `vendor/wgpu-hal` is a patched `wgpu-hal` 30.0.2 that Cargo uses in place of the registry copy; it keeps Intel's Windows Vulkan driver from crashing at device creation.
 - `focusforge-cli`: `clap`, `serde`/`serde_json`, `toml`, `signal-hook`
-  (SIGINT/SIGUSR1 handling for `stack`'s pause/resume/cancel controls), `png`
+  (SIGINT/SIGUSR1 handling for `stack`'s pause/resume/cancel controls; `--cancel-file` is polled beside it), `png`
   (read back by the export tests), and the same `gpu` feature forwarded
   to enable `--cpu` and the automatic GPU path on `stack`/`align`.
-- `focusforge-gui`: `slint = "~1.17"` (`default-features = false`, features
+- `focusforge-gui`: `slint = "~1.19"` (`default-features = false`, features
   `std`, `compat-1-2`, `backend-winit`, `renderer-femtovg-wgpu`,
-  `unstable-wgpu-29` pinned to the same wgpu major `focusforge-gpu`
+  `unstable-wgpu-30` pinned to the same wgpu major `focusforge-gpu`
   declares, and `unstable-winit-030`; `focusforge-ui` declares the same
   line plus `slint-build` as its build dependency),
   `i-slint-backend-testing` (dev dependency), `clap`, `rfd` (native
@@ -109,7 +121,7 @@ the reader, the tile scheduler's memory budget, the Z-Map reader and
 writer, each stacking algorithm's fusion output, the pyramidal ECC solver
 and its warp and auto-crop stages, the job engine's pause/resume/cancel
 control loop, the stage cache, grouping proposals and the `.ffp` project
-container's read/write round trip, the retouch op log (brush strokes, the
+container's read/write round trip, the retouch op log (brush strokes with their blend mode and opacity, the
 rainbow overlay palette) and the render of a checkpoint's state, the
 checkpoint history (append-only saves,
 branching, delete and import validation, the export formats), and the
@@ -144,16 +156,32 @@ temporary directory rather than a shared one.
 Under `cargo nextest` (`.config/nextest.toml`) the default profile kills each
 test after 15 minutes (30 for `stack_cli`) and reports a named TIMEOUT. The
 `quick` profile, used by `tools/check-all.sh --quick`, skips four memory and
-reference-cache binaries and kills any test after 180 s. The
+reference-cache binaries and kills any test after 180 s. The align
+determinism test is six tests that nextest starts first (`.config/nextest.toml`);
+the `quick` profile leaves exactly those to the full gate. The
 `hit_cap_behaviour` tests are `measurement:` ignores, run by hand with
-`--ignored`.
+`--ignored`. The peak-memory binaries (`tile_scheduler_memory`,
+`checkpoint_render_memory`, `align_parallel_memory`) run each test with
+nothing beside it, because a loaded host lowers the peaks they read. The two
+sharpness `device_lost` tests re-run themselves in a child process of their
+test binary with `FF_FORCE_DEVICE_LOST=3`, since the GPU operation count it
+arms is process-wide.
 
-`tests/ui/` holds 22 journeys, each one whole path through the window as
+`tests/ui/` holds 27 journeys, each one whole path through the window as
 numbered clicks, keys and hovers with an `Expect:` line per step, plus
 `features/` files listing which journey covers which feature. They are run by
 hand or by a script against `focusforge-gui`; `tests/ui/README.md` gives the
 step format and how to launch one, including `--save-folder` so saves and
 exports skip the file chooser. They are not part of `cargo test`.
+
+`tools/check-host-lua.sh` runs the host-integration suites (`integrations/shared/test/`
+and `integrations/lightroom/test/`, the latter against stubs of the Lightroom API)
+on the built CLI, and checks that each plug-in's copy of the core matches
+`integrations/shared/`. It needs `lua5.1`, `lua5.4`, `luac5.1` and `luac5.4` (missing on Linux it
+fails, elsewhere it skips) and runs as the `host Lua core` stage of `tools/check-all.sh`. With
+`FOCUSFORGE_WITHOUT_LIGHTROOM=1`, or without `integrations/lightroom/`, it skips every Lightroom
+check under a `SKIP` line and `lua5.1` and `luac5.1` are not needed; the darktable checks and the
+shared suite still run. `tools/check-host-lua-selftest.sh` proves both paths against a synthetic tree.
 
 `crates/gpu`'s WGSL fusion and warp kernels, and the pipeline in
 `focusforge-cli` that dispatches them, sit behind the `gpu` Cargo feature —
@@ -199,7 +227,10 @@ not a failed run.
 The trace ends in a `timing_summary` span whose fields are run totals:
 bytes uploaded, read back and copied, buffer and pipeline creations, and
 nanosecond counters. `prepare_equalize_ns` is the time spent measuring the
-sources and fixing the per-frame brightness gains before alignment. On the GPU
+sources and fixing the per-frame brightness gains before alignment.
+`seal_read_hash_ns` is the time a project seal or append spends reading plane
+bands and hashing them, `seal_compress_write_ns` the time it spends compressing
+and writing them into the container. On the GPU
 tile path, nine `gpu_tile_*_ns` counters (`read`, `warp`, `upload`, `pyramid`, `select`,
 `reconstruct`, `readback`, `wait`, `other`) split each tile's time so the
 stages sum to the tile's time; they are thread-seconds summed over
@@ -259,8 +290,22 @@ Every image in `docs/assets/manual/` is generated, never hand-taken:
   library, through `focusforge-cli`, byte for byte; `--check` compares).
 - The fusion-method comparison: `python3 -I tools/manual-fusion-compare.py`.
 
-A change to the window that moves a documented control or changes its text
-should come with the matching page edit and regenerated screenshots.
+## Building the UI
+
+The Slint UI is generated in three crates so no single compiler process holds
+all of it: `focusforge-ui`, `focusforge-ui-comparison` and
+`focusforge-ui-theme-sheet`. Each is `[lib] test/doctest/bench = false`, and
+the workspace dev profile sets `debug = false` and `incremental = false` on
+all three. A cold `cargo build --workspace --tests` at 24 jobs peaks near 6 GB
+and takes about two minutes.
+
+Slint's per-element debug info is emitted only behind the UI crates'
+`element-debug-info` feature. `focusforge-gui`'s `mcp` feature and its
+dev-dependencies turn it on; a default build leaves it off.
+
+The theme sheet is built with `cargo build -p focusforge-gui --features
+theme-sheet`. A default build given `--theme-sheet` exits with code 2 and a
+message naming the feature.
 
 ## Before you send a change
 
@@ -274,10 +319,28 @@ including `tools/check-test-bodies.py`, which flags tests without an assertion
 workspace `.scratch` path. `--quick` swaps the full test run for the nextest
 `quick` profile and skips the trace and advisories stages, a working check
 while editing; `--log-dir DIR` writes the gate logs to `DIR` instead of
-`.logs/gate/`.
+`.logs/gate/`. A building run takes the build lock once, before its first
+stage, and holds it to the summary (exit 3: lock refused, 4: wait timed out);
+do not wrap the script in `tools/with-lock.sh`. With `--static`, the tooling
+selftests run only when a staged path is under `tools/`, `.githooks/`,
+`.github/` or `.config/`.
 Run this local gate before acceptance and merge. GitHub Actions calls the same
 gate on Linux, macOS and Windows as additional evidence; a green hosted run
 does not replace a required local run.
+Cargo's jobs are capped at min(24, cores) through `tools/lib/cargo-jobs.sh`
+unless `CARGO_BUILD_JOBS` is set. A full run also builds, lints and tests the theme sheet
+(`theme sheet feature` stage) and checks the size of each generated Slint
+source (`generated UI size` stage, `tools/check-ui-size.py`, which holds a
+byte budget per generated file: 17.4 MB main window, 1.1 MB comparison
+window, 24.4 MB theme sheet). The sheet is built, tested and checked only when
+a path under `crates/ui*/` or `crates/gui/`, or the root `Cargo.toml`,
+`Cargo.lock` or `rust-toolchain.toml`, changed since the merge base, and always
+in CI or when no base resolves; otherwise the stage prints `SKIP`, and the
+skipped full run is cached as `full-partial`, which answers later `--quick` and
+`--static` runs but not a later full run. The no-default-features stage
+(`check (no default features)`) is a `cargo check`.
+Raise a budget on purpose by editing its line in the `BUDGETS` table in that
+script.
 Read `tools/README.md` for what each script does before running cargo
 commands by hand.
 

@@ -24,7 +24,7 @@ cd "$REPO"
 # Keeps this gate's own runs out of the developer's real log file.
 export FOCUSFORGE_DATA_DIR="$REPO/.scratch/fixture-e2e-data"
 
-CLI=target/debug/focusforge-cli
+CLI="${CLI:-target/debug/focusforge-cli}"
 [ -f "$CLI.exe" ] && CLI="$CLI.exe"
 
 if [ ! -x "$CLI" ]; then
@@ -37,8 +37,8 @@ if [ ! -d fixtures/mantis-512 ]; then
   exit 0
 fi
 
-# `--algorithm pyramidal-ecc` is explicit because the all-targets debug build
-# also registers a test algorithm, which makes the bare default ambiguous.
+# `--algorithm pyramidal-ecc` is explicit because a build that also registers a
+# test algorithm makes the bare default ambiguous.
 # `reference-policy=anchor` keeps the run near 5 s in a debug build; the default
 # policy takes about 20 s on the same fixture. Never a `stack` invocation here:
 # that is minutes of debug-profile fusion this cheap gate must not pay for.

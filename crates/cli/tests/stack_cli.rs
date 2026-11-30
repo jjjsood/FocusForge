@@ -29,11 +29,13 @@ use std::path::{Path, PathBuf};
 use focusforge_core::fuse::{FusionConsumer, FusionGeometry};
 use focusforge_core::io::{Rect, TiffSpec, TiffStack, TiffWriter};
 use focusforge_core::params::{self, ParamValues, StackContext};
+use focusforge_core::project::container::Index;
 use focusforge_core::registry;
 use focusforge_core::tile::{NoopPreprocess, TileScheduler, TileSchedulerOptions};
 
 use common::{
-    CliOutput, TmpDir, bin, export_both, mantis_512_dir, partial_of, read_whole, tmp_dir,
+    CliOutput, TmpDir, bin, export_both, export_composite, mantis_512_dir, partial_of, read_whole,
+    tmp_dir,
 };
 
 fn run_cli_in(dir: &Path, args: &[&str]) -> CliOutput {
@@ -1799,9 +1801,9 @@ fn laplacian_constant_stack_round_trips() {
     }
 }
 
-/// One `stack --json` (or `--dry-run --json`) document over a fixture's
-/// frames, into a fresh working directory so the run is cold.
-fn run_plan_json(label: &str, frames: &Path, extra: &[&str]) -> serde_json::Value {
+/// One `stack --json` document over a fixture's frames, into a fresh
+/// working directory so the run is cold.
+fn cold_stack_json(label: &str, frames: &Path, extra: &[&str]) -> serde_json::Value {
     let cwd = tmp_dir(label);
     let out_dir = cwd.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -1856,10 +1858,18 @@ fn stack_json_reports_trace_accounting_when_asked() {
         .unwrap_or_else(|| panic!("trace_accounting must be an object: {report}"));
     assert_eq!(
         accounting.len(),
-        42,
+        47,
         "every counter plus saturated: {report}"
     );
-    assert!(accounting.contains_key("saturated"), "{report}");
+    for key in [
+        "saturated",
+        "bind_group_creations",
+        "bind_group_create_ns",
+        "seal_read_hash_ns",
+        "seal_compress_write_ns",
+    ] {
+        assert!(accounting.contains_key(key), "{key} missing: {report}");
+    }
     for key in ["decoded_bytes", "peak_workers"] {
         assert!(
             accounting[key].as_u64().is_some_and(|n| n > 0),
@@ -1878,7 +1888,7 @@ fn stack_json_reports_trace_accounting_when_asked() {
 #[test]
 fn stack_json_trace_accounting_is_null_by_default() {
     let frames = common::fixtures_dir().join("mantis-64").join("frames");
-    let report = run_plan_json("trace_accounting_null", &frames, &[]);
+    let report = cold_stack_json("trace_accounting_null", &frames, &[]);
     assert_eq!(report["trace_accounting"], serde_json::Value::Null);
     assert_eq!(report["fuse_tiles"], serde_json::Value::Null);
     let baseline = [
@@ -1920,6 +1930,8 @@ fn stack_json_trace_accounting_is_null_by_default() {
         "device_budget_provenance",
         "device_peak_in_flight",
         "gpu_fallback",
+        "equalization_cached",
+        "defects",
         "align_cached",
         "stages",
         "develop_counts",
@@ -1932,7 +1944,7 @@ fn stack_json_trace_accounting_is_null_by_default() {
     let mut expected: Vec<&str> = baseline
         .iter()
         .copied()
-        .chain(["run_plan", "trace_accounting", "fuse_tiles"])
+        .chain(["trace_accounting", "fuse_tiles"])
         .collect();
     expected.sort_unstable();
     let mut keys: Vec<&str> = report
@@ -1952,86 +1964,10 @@ fn stack_json_trace_accounting_is_null_by_default() {
     assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
 }
 
-#[test]
-fn run_plan_matches_between_dry_run_and_run() {
-    for (label, fixture, reader, bits) in [
-        ("run_plan_8bit", "mantis8-64", "decoded", 8),
-        ("run_plan_16bit", "mantis-64", "mmap", 16),
-    ] {
-        let frames = common::fixtures_dir().join(fixture).join("frames");
-        let run = run_plan_json(&format!("{label}_run"), &frames, &[]);
-        let dry = run_plan_json(&format!("{label}_dry"), &frames, &["--dry-run"]);
-        assert_eq!(run["run_plan"], dry["run_plan"], "{fixture}");
-        assert_eq!(run["run_plan"]["reader"], reader, "{fixture}");
-        assert_eq!(run["run_plan"]["source_bits_per_sample"], bits, "{fixture}");
-        assert_eq!(run["run_plan"]["frame_count"], 3, "{fixture}");
-        assert_eq!(run["run_plan"]["frame_pixels"], 64 * 64, "{fixture}");
-        assert_eq!(run["run_plan"]["gpu"], false, "{fixture}");
-        assert_eq!(run["run_plan"]["align_gpu"], false, "{fixture}");
-        assert_eq!(run["run_plan"]["algorithm"], "dummy-stack", "{fixture}");
-        let not_computed = dry["not_computed"].as_array().expect("not_computed");
-        assert!(
-            not_computed.iter().any(|v| v == "alignment cache"),
-            "the dry run names the alignment cache: {dry}"
-        );
-    }
-}
-
-/// `run_plan.align_gpu` of one aligned `stack --json` over the 16-bit
-/// fixture, as a dry run or a real run.
-fn align_gpu_of(
-    label: &str,
-    align_algorithm: &str,
-    dry: bool,
-    extra: &[&str],
-) -> serde_json::Value {
-    let frames = common::fixtures_dir().join("mantis-64").join("frames");
-    let cwd = tmp_dir(label);
-    let out_dir = cwd.join("out");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let mut args = vec![
-        "stack",
-        frames.to_str().unwrap(),
-        "-o",
-        out_dir.to_str().unwrap(),
-        "--algorithm",
-        "dummy-stack",
-        "--align-algorithm",
-        align_algorithm,
-        "--no-crop",
-        "--json",
-    ];
-    if dry {
-        args.push("--dry-run");
-    }
-    args.extend(extra);
-    let out = run_cli_in(&cwd, &args);
-    assert!(out.success, "stderr: {}", out.stderr);
-    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("valid JSON");
-    report["run_plan"].clone()
-}
-
-#[test]
-fn run_plan_reports_the_planned_align_backend() {
-    let offered = cfg!(feature = "gpu");
-    let plan = align_gpu_of("align_gpu_ecc", "pyramidal-ecc", true, &[]);
-    assert_eq!(plan["align_gpu"], offered, "pyramidal-ecc: {plan}");
-    if offered {
-        let plan = align_gpu_of("align_gpu_ecc_cpu", "pyramidal-ecc", true, &["--cpu"]);
-        assert_eq!(plan["align_gpu"], false, "--cpu: {plan}");
-    }
-    let plan = align_gpu_of("align_gpu_none", "pyramidal-ecc", true, &["--no-align"]);
-    assert_eq!(plan["align_gpu"], false, "--no-align: {plan}");
-    let dry = align_gpu_of("align_gpu_dummy_dry", "dummy-align", true, &[]);
-    assert_eq!(dry["align_gpu"], false, "an aligner without a GPU path");
-    let run = align_gpu_of("align_gpu_dummy_run", "dummy-align", false, &[]);
-    assert_eq!(run, dry, "the run plans what the dry run planned");
-}
-
 /// One `stack --dry-run` over `fixtures/<fixture>/frames` with a computed
 /// alignment half, in an empty working directory that must stay empty:
 /// the `--json` document and the human summary.
-fn dry_run_prediction(
+fn dry_run_outputs(
     label: &str,
     fixture: &str,
     algorithm: &str,
@@ -2071,16 +2007,50 @@ fn dry_run_prediction(
     (json, human)
 }
 
+/// A stated `--tile-size` is the planned size, whatever the budgets would
+/// derive; one below the method's minimum is refused with the usual advice.
 #[test]
-fn dry_run_reports_prediction() {
-    let (plan, human) = dry_run_prediction("prediction_calibrated", "mantis-64", "laplacian", &[]);
-    let mut keys: Vec<&str> = plan
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
+fn stated_tile_size_wins_over_the_derived_one() {
+    for size in ["768", "1024"] {
+        let (plan, _) = dry_run_outputs(
+            &format!("stated_tile_{size}"),
+            "mantis-64",
+            "laplacian",
+            &["--tile-size", size],
+        );
+        assert_eq!(
+            plan["tile_size"].as_u64().map(|s| s.to_string()).as_deref(),
+            Some(size)
+        );
+    }
+
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let cwd = tmp_dir("stated_tile_below_minimum");
+    let out_dir = tmp_dir("stated_tile_below_minimum_out");
+    let args = common::push_no_gpu(vec![
+        "stack",
+        frames.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--algorithm",
+        "laplacian",
+        "--no-align",
+        "--no-crop",
+        "--dry-run",
+        "--tile-size",
+        "64",
+    ]);
+    let out = run_cli_in(&cwd, &args);
+    assert!(!out.success, "stdout: {}", out.stdout);
+    assert!(
+        out.stderr.contains("tile_size >= "),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn dry_run_reports_its_plan_without_an_estimate() {
     let mut expected = vec![
         "dry_run",
         "input",
@@ -2101,104 +2071,44 @@ fn dry_run_reports_prediction() {
         "page_cache_bytes_per_tile",
         "max_bytes_in_flight",
         "developed_store",
-        "run_plan",
         "backend",
         "would_write",
         "not_computed",
-        "prediction",
     ];
     expected.sort_unstable();
-    assert_eq!(keys, expected, "the plan keys, `prediction` included");
-
-    let prediction = &plan["prediction"];
-    let mut prediction_keys: Vec<&str> = prediction
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    prediction_keys.sort_unstable();
-    assert_eq!(prediction_keys, ["calibrated", "stages", "total_seconds"]);
-    assert_eq!(prediction["calibrated"], true, "{prediction}");
-    let stages = &prediction["stages"];
-    assert_eq!(stages.as_object().unwrap().len(), 6, "{stages}");
-    for key in ["develop", "warp_write"] {
-        assert!(stages[key].is_null(), "{key} in {stages}");
-    }
-    let mut sum = 0.0;
-    for key in ["setup", "align", "fuse", "finalize"] {
-        sum += stages[key]
-            .as_f64()
-            .unwrap_or_else(|| panic!("{key} in {stages}"));
-    }
-    let total = prediction["total_seconds"].as_f64().unwrap();
-    assert!((total - sum).abs() <= 1e-9 * total, "{total} vs {sum}");
-    let lines: Vec<&str> = human
-        .lines()
-        .filter(|l| l.starts_with("predicted duration:"))
-        .collect();
-    assert_eq!(lines.len(), 1, "{human}");
-    assert!(
-        !lines[0].contains('~') && !lines[0].contains("not calibrated"),
-        "{human}"
-    );
-    let crop = human.find("crop: not computed").expect("crop line");
-    assert!(human.find("predicted duration:").unwrap() < crop, "{human}");
-
-    let (no_align, _) = dry_run_prediction(
-        "prediction_no_align",
-        "mantis-64",
-        "laplacian",
-        &["--no-align"],
-    );
-    let no_align = &no_align["prediction"];
-    assert!(no_align["stages"]["align"].is_null(), "{no_align}");
-    assert!(no_align["total_seconds"].as_f64().unwrap() < total);
-    assert_eq!(no_align["calibrated"], true);
-
-    for (label, fixture, algorithm, reader) in [
+    for (label, fixture, extra, align_line) in [
+        ("dry_aligned", "mantis-64", &[][..], "align: "),
         (
-            "prediction_deflate",
-            "mantis-64-deflate-p2-strip-ii",
-            "laplacian",
-            "decoded",
-        ),
-        ("prediction_decoded", "mantis8-64", "laplacian", "decoded"),
-        ("prediction_depth_map", "mantis-64", "depth-map", "mmap"),
-        (
-            "prediction_weighted_average",
-            "mantis-64",
-            "weighted-average",
-            "mmap",
+            "dry_no_align",
+            "mantis8-64",
+            &["--no-align"][..],
+            "align: skipped (--no-align)",
         ),
     ] {
-        let (plan, human) = dry_run_prediction(label, fixture, algorithm, &[]);
-        assert_eq!(plan["run_plan"]["reader"], reader, "{label}");
-        assert_eq!(plan["prediction"]["calibrated"], true, "{label}");
-        assert!(plan["prediction"]["total_seconds"].as_f64().unwrap() > 0.0);
-        let line = human
-            .lines()
-            .find(|l| l.starts_with("predicted duration:"))
-            .unwrap_or_else(|| panic!("{label}: {human}"));
+        let (plan, human) = dry_run_outputs(label, fixture, "laplacian", extra);
+        let mut keys: Vec<&str> = plan
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected, "{label}: the plan keys");
+        let not_computed = plan["not_computed"].as_array().expect("not_computed");
         assert!(
-            !line.contains('~') && !line.contains("not calibrated"),
-            "{label}: {line}"
+            not_computed.iter().any(|v| v == "alignment cache"),
+            "{label}: the dry run names the alignment cache: {plan}"
         );
+        assert!(!human.contains("predicted duration"), "{label}: {human}");
+        for needle in [
+            "dry run --",
+            "would write:",
+            "crop: not computed",
+            align_line,
+        ] {
+            assert!(human.contains(needle), "{label}: no `{needle}`: {human}");
+        }
     }
-
-    let (plan, human) =
-        dry_run_prediction("prediction_dummy_stack", "mantis-64", "dummy-stack", &[]);
-    assert_eq!(plan["prediction"]["calibrated"], false);
-    assert!(plan["prediction"]["total_seconds"].as_f64().unwrap() > 0.0);
-    let line = human
-        .lines()
-        .find(|l| l.starts_with("predicted duration:"))
-        .unwrap_or_else(|| panic!("{human}"));
-    assert!(
-        line.starts_with("predicted duration: ~")
-            && line.ends_with("(not calibrated for this input)"),
-        "{line}"
-    );
 }
 
 #[test]
@@ -2206,7 +2116,7 @@ fn fuse_tiles_cover_the_plan_when_accounting_is_on() {
     let frames = common::fixtures_dir().join("mantis-64").join("frames");
     // 16 px tiles give interior tiles; 48 px tiles leave a ragged edge.
     for (tile_size, expect_interior) in [("16", true), ("48", false)] {
-        let report = run_plan_json(
+        let report = cold_stack_json(
             &format!("fuse_tiles_{tile_size}"),
             &frames,
             &["--tile-size", tile_size, "--trace-accounting"],
@@ -2233,4 +2143,741 @@ fn fuse_tiles_cover_the_plan_when_accounting_is_on() {
         let has_interior = entries.iter().any(|e| e["touches_edge"] == false);
         assert_eq!(has_interior, expect_interior, "tile size {tile_size}");
     }
+}
+
+fn ndjson(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("{} must exist: {err}", path.display()))
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every line is one JSON object"))
+        .collect()
+}
+
+/// One run carrying all four streams: the progress file holds the stage
+/// records, and the report, the verdict and the quiet stderr are untouched.
+#[test]
+fn progress_file_records_a_run_beside_the_other_streams() {
+    let cwd = tmp_dir("progress_file_records_a_run");
+    let out_dir = cwd.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let status = cwd.join("status.ndjson");
+    let progress = cwd.join("progress.ndjson");
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let out = run_cli_in(
+        &cwd,
+        &[
+            "stack",
+            frames.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "dummy-stack",
+            "--no-align",
+            "--no-crop",
+            "--json",
+            "--status",
+            status.to_str().unwrap(),
+            "--progress-file",
+            progress.to_str().unwrap(),
+            "--no-progress",
+        ],
+    );
+    assert!(out.success, "stderr: {}", out.stderr);
+
+    let records = ndjson(&progress);
+    for record in &records {
+        let mut fields: Vec<&str> = record
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["done", "group", "groups", "identity", "stage", "total"],
+            "record fields: {record}"
+        );
+        assert_eq!(record["group"], 1, "record: {record}");
+        assert_eq!(record["groups"], 1, "record: {record}");
+    }
+    let stages: Vec<&str> = records
+        .iter()
+        .map(|r| r["stage"].as_str().unwrap())
+        .collect();
+    let last_fuse = stages
+        .iter()
+        .rposition(|s| *s == "fuse")
+        .unwrap_or_else(|| panic!("a fuse record must exist: {stages:?}"));
+    let seal = stages
+        .iter()
+        .position(|s| *s == "seal")
+        .unwrap_or_else(|| panic!("a seal record must exist: {stages:?}"));
+    assert!(seal > last_fuse, "seal after the last fuse: {stages:?}");
+    let fuse = &records[last_fuse];
+    assert!(
+        fuse["total"].as_u64().unwrap() > 0 && fuse["done"] == fuse["total"],
+        "the last fuse record is complete: {fuse}"
+    );
+    assert!(
+        records[seal]["done"].is_null() && records[seal]["total"].is_null(),
+        "seal counts nothing: {}",
+        records[seal]
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_str(&out.stdout).expect("stdout is still one --json document");
+    assert!(report.is_object(), "stdout: {}", out.stdout);
+    let verdicts = ndjson(&status);
+    assert_eq!(verdicts.len(), 1, "one status record: {verdicts:?}");
+    assert_eq!(verdicts[0]["outcome"], "completed");
+    assert_eq!(records[0]["identity"], verdicts[0]["identity"]);
+    assert!(
+        records.iter().all(|r| r.get("outcome").is_none()),
+        "the progress file never carries the verdict"
+    );
+    assert!(
+        !out.stderr.lines().any(|l| l.starts_with("fuse ")),
+        "--no-progress silences stderr only: {}",
+        out.stderr
+    );
+}
+
+/// An unusable `--progress-file` is refused before the grouping proposal
+/// prints and before any file is created.
+#[test]
+fn progress_file_refuses_unusable_path() {
+    let cwd = tmp_dir("progress_file_refuses");
+    let out_dir = cwd.join("out");
+    std::fs::create_dir_all(cwd.join("sub")).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let status = cwd.join("status.ndjson");
+    let stop = cwd.join("stop");
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let spelled_through_sub = |name: &str| cwd.join("sub").join("..").join(name);
+
+    let mut cases: Vec<(&str, PathBuf)> = vec![
+        ("missing parent", cwd.join("no-such-dir").join("p.ndjson")),
+        ("the --status path", spelled_through_sub("status.ndjson")),
+        ("the --cancel-file path", spelled_through_sub("stop")),
+    ];
+    let readonly = common::readonly_dir("progress_file_readonly", 0o555, |_| {});
+    if let Some(dir) = &readonly {
+        cases.push(("unwritable directory", dir.join("p.ndjson")));
+    }
+    for (label, progress) in &cases {
+        let _ = std::fs::remove_file(&status);
+        let out = run_cli_in(
+            &cwd,
+            &[
+                "stack",
+                frames.to_str().unwrap(),
+                "-o",
+                out_dir.to_str().unwrap(),
+                "--algorithm",
+                "dummy-stack",
+                "--no-align",
+                "--no-crop",
+                "--status",
+                status.to_str().unwrap(),
+                "--cancel-file",
+                stop.to_str().unwrap(),
+                "--progress-file",
+                progress.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.code, Some(1), "{label}: {}", out.stderr);
+        assert!(
+            out.stderr.contains(progress.to_str().unwrap()),
+            "{label}: stderr names the path: {}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.lines().any(|l| l.starts_with("grouping ")),
+            "{label}: refused before the proposal: {}",
+            out.stderr
+        );
+        let verdicts = ndjson(&status);
+        assert_eq!(verdicts.len(), 1, "{label}: {verdicts:?}");
+        assert_eq!(verdicts[0]["outcome"], "failed", "{label}");
+        assert_eq!(
+            std::fs::read_dir(&out_dir).unwrap().count(),
+            0,
+            "{label}: no output project"
+        );
+        assert!(!stop.exists(), "{label}: no cancel file");
+        assert!(!cwd.join("no-such-dir").exists(), "{label}: no directory");
+    }
+
+    let dry = cwd.join("dry.ndjson");
+    let out = run_cli_in(
+        &cwd,
+        &[
+            "stack",
+            frames.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "dummy-stack",
+            "--dry-run",
+            "--progress-file",
+            dry.to_str().unwrap(),
+        ],
+    );
+    assert!(out.success, "stderr: {}", out.stderr);
+    assert!(!dry.exists(), "--dry-run writes no progress file");
+}
+
+// ---------------------------------------------------------------------
+// Sensor defect repair (`--defect-mask`, `defect-removal`).
+// ---------------------------------------------------------------------
+
+/// A `weighted-average` stack of `frames`, unaligned and uncropped, into
+/// `<cwd>/out-<label>`; the run's output and its directory.
+fn defect_stack(
+    cwd: &Path,
+    label: &str,
+    frames: &Path,
+    json: bool,
+    extra: &[&str],
+) -> (CliOutput, PathBuf) {
+    let out_dir = cwd.join(format!("out-{label}"));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut args = vec![
+        "stack",
+        frames.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+        "--algorithm",
+        "weighted-average",
+        "--no-align",
+        "--no-crop",
+    ];
+    if json {
+        args.push("--json");
+    }
+    args.extend_from_slice(extra);
+    let out = run_cli_in(cwd, &common::push_no_gpu(args));
+    assert!(out.success, "{label} stderr: {}", out.stderr);
+    (out, out_dir)
+}
+
+/// The largest per-channel distance of any of `positions` from the median of
+/// its 17x17 neighbourhood outside `positions`.
+fn largest_deviation(
+    (samples, width, height, spp): &(Vec<u16>, u32, u32, u32),
+    positions: &std::collections::HashSet<(u32, u32)>,
+) -> i64 {
+    let at = |x: u32, y: u32, c: u32| i64::from(samples[((y * width + x) * spp + c) as usize]);
+    let mut worst = 0;
+    for &(x, y) in positions {
+        for c in 0..*spp {
+            let mut around = Vec::new();
+            for ny in y.saturating_sub(8)..=(y + 8).min(height - 1) {
+                for nx in x.saturating_sub(8)..=(x + 8).min(width - 1) {
+                    if !positions.contains(&(nx, ny)) {
+                        around.push(at(nx, ny, c));
+                    }
+                }
+            }
+            around.sort_unstable();
+            worst = worst.max((at(x, y, c) - around[(around.len() - 1) / 2]).abs());
+        }
+    }
+    worst
+}
+
+#[test]
+fn stack_repairs_defects_and_reports_count() {
+    let set_dir = common::fixtures_dir().join("mantis-512-hot-pixels");
+    let frames = set_dir.join("frames");
+    let mask_file = set_dir.join("defect-mask.tif");
+    let cwd = tmp_dir("stack_cli_defect_repair");
+    let on_args = [
+        "--set",
+        "defect-removal=true",
+        "--set",
+        "defect-grow-radius=2",
+        "--defect-mask",
+        mask_file.to_str().unwrap(),
+    ];
+
+    let detected = run_cli_in(&cwd, &["hot-pixels", frames.to_str().unwrap(), "--json"]);
+    assert!(detected.success, "stderr: {}", detected.stderr);
+    let detected: serde_json::Value = serde_json::from_str(&detected.stdout).unwrap();
+    let detected: std::collections::HashSet<(u32, u32)> = detected["pixels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["x"].as_u64().unwrap() as u32,
+                p["y"].as_u64().unwrap() as u32,
+            )
+        })
+        .collect();
+    let grown = focusforge_core::defect_mask::load(
+        &mask_file,
+        (512, 512),
+        2,
+        focusforge_core::tile::HostBudget::explicit(1 << 30),
+    )
+    .expect("the mask file loads")
+    .positions()
+    .into_iter()
+    .collect::<std::collections::HashSet<_>>();
+    assert_eq!(grown.len(), 200, "the grown file mask");
+    let union: std::collections::HashSet<_> = detected.union(&grown).copied().collect();
+
+    // JSON and text carry the count and both shares.
+    let (json_run, on_dir) = defect_stack(&cwd, "on-json", &frames, true, &on_args);
+    let report: serde_json::Value = serde_json::from_str(&json_run.stdout).expect("--json");
+    assert_eq!(report["defects"]["repaired"], union.len(), "{report}");
+    assert_eq!(report["defects"]["detected"], detected.len(), "{report}");
+    assert_eq!(report["defects"]["file"], 200, "{report}");
+    assert!(
+        json_run
+            .stderr
+            .lines()
+            .any(|l| l.starts_with("prepare 8 frames (hot pixels)")),
+        "stderr: {}",
+        json_run.stderr
+    );
+    let (text_run, _) = defect_stack(&cwd, "on-text", &frames, false, &on_args);
+    let line = format!(
+        "defects=on repaired={} detected={} file=200",
+        union.len(),
+        detected.len()
+    );
+    assert!(
+        text_run.stdout.lines().any(|l| l == line),
+        "{line} in: {}",
+        text_run.stdout
+    );
+
+    // The listed pixels in more than half the frames, and the mask, are
+    // outliers without repair and not with it.
+    let listed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(set_dir.join("hot-pixels.json")).unwrap()).unwrap();
+    let mut checked: std::collections::HashSet<(u32, u32)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["frames"].as_array().unwrap().len() > 4)
+        .map(|p| {
+            (
+                p["x"].as_u64().unwrap() as u32,
+                p["y"].as_u64().unwrap() as u32,
+            )
+        })
+        .collect();
+    checked.extend(grown.iter().copied());
+    let (_, off_dir) = defect_stack(&cwd, "off", &frames, true, &[]);
+    let composite_of = |dir: &Path| read_whole(&export_composite(&cwd, &common::only_project(dir)));
+    let (on, off) = (composite_of(&on_dir), composite_of(&off_dir));
+    let (on_worst, off_worst) = (
+        largest_deviation(&on, &checked),
+        largest_deviation(&off, &checked),
+    );
+    assert!(
+        off_worst > 20_000,
+        "the unrepaired output has outliers: {off_worst}"
+    );
+    assert!(on_worst <= 6_000, "repaired outlier of {on_worst}");
+}
+
+#[test]
+fn stack_defects_off_is_bit_identical() {
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let cwd = tmp_dir("stack_cli_defects_off");
+    let white = cwd.join("white.png");
+    common::write_defect_mask(&white, (64, 64), &[]);
+
+    let (default_json, default_dir) = defect_stack(&cwd, "default", &frames, true, &[]);
+    let report: serde_json::Value = serde_json::from_str(&default_json.stdout).unwrap();
+    assert!(report["defects"].is_null(), "{report}");
+    let (default_text, _) = defect_stack(&cwd, "default-text", &frames, false, &[]);
+    assert!(
+        default_text.stdout.lines().any(|l| l == "defects=off"),
+        "{}",
+        default_text.stdout
+    );
+    let (_, off_dir) = defect_stack(
+        &cwd,
+        "off",
+        &frames,
+        true,
+        &["--set", "defect-removal=false"],
+    );
+
+    // Step on, no pixel in either source: the output stays the same and the
+    // report counts nothing.
+    let empty = [
+        "--set",
+        "defect-removal=true",
+        "--set",
+        "hot-pixels=false",
+        "--defect-mask",
+        white.to_str().unwrap(),
+    ];
+    let (empty_json, empty_dir) = defect_stack(&cwd, "empty", &frames, true, &empty);
+    let report: serde_json::Value = serde_json::from_str(&empty_json.stdout).unwrap();
+    assert_eq!(report["defects"]["repaired"], 0, "{report}");
+    assert!(report["defects"]["detected"].is_null(), "{report}");
+    assert_eq!(report["defects"]["file"], 0, "{report}");
+    let (empty_text, _) = defect_stack(&cwd, "empty-text", &frames, false, &empty);
+    assert!(
+        empty_text
+            .stdout
+            .lines()
+            .any(|l| l == "defects=on repaired=0 detected=- file=0"),
+        "{}",
+        empty_text.stdout
+    );
+
+    let composite_of = |dir: &Path| read_whole(&export_composite(&cwd, &common::only_project(dir)));
+    let default = composite_of(&default_dir);
+    assert_eq!(default, composite_of(&off_dir), "off against the default");
+    assert_eq!(default, composite_of(&empty_dir), "empty union against off");
+}
+
+#[test]
+fn stack_rejects_bad_defect_mask() {
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let cwd = tmp_dir("stack_cli_bad_defect_mask");
+    let short = cwd.join("short.png");
+    common::write_defect_mask(&short, (64, 63), &[(3, 3)]);
+    let all_black = cwd.join("all-black.png");
+    let everything: Vec<(u32, u32)> = (0..64).flat_map(|y| (0..64).map(move |x| (x, y))).collect();
+    common::write_defect_mask(&all_black, (64, 64), &everything);
+    let missing = cwd.join("missing.png");
+    let fine = cwd.join("fine.png");
+    common::write_defect_mask(&fine, (64, 64), &[(3, 3)]);
+    let on = ["--set", "defect-removal=true"];
+    let no_dir = "/definitely/does/not/exist/xyz-stack-cli-defects";
+
+    for (label, input, mask, switch, fragments) in [
+        (
+            "wrong size",
+            frames.to_str().unwrap(),
+            &short,
+            &on[..],
+            vec!["short.png", "64×63", "64×64"],
+        ),
+        (
+            "missing",
+            frames.to_str().unwrap(),
+            &missing,
+            &on[..],
+            vec!["missing.png"],
+        ),
+        (
+            "all black",
+            frames.to_str().unwrap(),
+            &all_black,
+            &on[..],
+            vec!["all-black.png", "more than 64 pixels"],
+        ),
+        (
+            "switch off",
+            no_dir,
+            &fine,
+            &[][..],
+            vec!["--defect-mask needs --set defect-removal=true"],
+        ),
+    ] {
+        let out_dir = cwd.join(format!("out-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut args = vec![
+            "stack",
+            input,
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "weighted-average",
+            "--no-align",
+            "--defect-mask",
+            mask.to_str().unwrap(),
+        ];
+        args.extend_from_slice(switch);
+        let out = run_cli_in(&cwd, &common::push_no_gpu(args));
+        assert!(!out.success, "{label}: stdout {}", out.stdout);
+        for fragment in fragments {
+            assert!(
+                out.stderr.contains(fragment),
+                "{label}: {fragment} in {}",
+                out.stderr
+            );
+        }
+        assert!(
+            std::fs::read_dir(&out_dir)
+                .unwrap()
+                .flatten()
+                .all(|entry| entry.path().extension().is_none_or(|ext| ext != "ffp")),
+            "{label}: no project is written"
+        );
+        assert!(!out.stderr.contains(no_dir), "{label}: {}", out.stderr);
+    }
+}
+
+/// The hot-pixel scan is a counted prepare stage: the progress file opens it
+/// and closes it with the full count. Tier: mantis-512-hot-pixels; layer: CLI.
+#[test]
+fn progress_file_records_the_hot_pixel_prepare_stage() {
+    let frames = common::fixtures_dir()
+        .join("mantis-512-hot-pixels")
+        .join("frames");
+    let cwd = tmp_dir("progress_file_hot_pixel_prepare");
+    let progress = cwd.join("progress.ndjson");
+    defect_stack(
+        &cwd,
+        "on",
+        &frames,
+        false,
+        &[
+            "--set",
+            "defect-removal=true",
+            "--progress-file",
+            progress.to_str().unwrap(),
+            "--no-progress",
+        ],
+    );
+    let prepare: Vec<serde_json::Value> = ndjson(&progress)
+        .into_iter()
+        .filter(|r| r["stage"] == "prepare")
+        .collect();
+    assert!(!prepare.is_empty(), "a prepare record must exist");
+    let last = prepare.last().unwrap();
+    assert!(
+        last["total"].as_u64().unwrap() > 0 && last["done"] == last["total"],
+        "the last prepare record is complete: {last}"
+    );
+}
+
+/// Composite and Z-Map blob hashes of every method on `mantis-64`, at tile
+/// sizes that give one frame-wide tile and several narrow tiles. A blob hash
+/// is the blake3 of the plane's bytes, so it pins the file content.
+#[test]
+fn stack_outputs_byte_identical_across_tile_writes() {
+    // (method, tile sizes, composite blob, Z-Map blob). `laplacian`'s margin
+    // leaves a 64-px frame no narrow tile, so it runs at the one size.
+    const PINS: [(&str, &[&str], &str, &str); 3] = [
+        (
+            "laplacian",
+            &["256"],
+            "7e2e2760fbb27ac7289a2cc979ef3dbd2fc31ffac124f728761d69ed002bd2ec",
+            "c213c6ae8a6e291e753b787fd4b7074240d8721417b551da6b783aed47d05bdb",
+        ),
+        (
+            "weighted-average",
+            &["256", "80"],
+            "7256c0a66a135b62c2f66b88b6eccd1dc928cb5e3136ba1c416db2c02361168d",
+            "4e577c9380234c369ecfe54a60190464bf8a326faa81bd21fa36e9a3f90091ab",
+        ),
+        (
+            "depth-map",
+            &["256", "80"],
+            "739c1694634b232da56d5c1dc1a095e5fe38d0f824d90c060e4a57302976b24b",
+            "46f41549d5e7f5bb7c7931b245d9c27ae0ca3bfdc36c1aeae771963e4b8342ae",
+        ),
+    ];
+    let frames = common::fixtures_dir().join("mantis-64");
+    for (method, tile_sizes, composite, zmap) in PINS {
+        for tile_size in tile_sizes {
+            let cwd = tmp_dir(&format!("stack_cli_tile_writes_{method}_{tile_size}"));
+            let out_dir = cwd.join("out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let args = common::push_no_gpu(vec![
+                "stack",
+                frames.to_str().unwrap(),
+                "-o",
+                out_dir.to_str().unwrap(),
+                "--algorithm",
+                method,
+                "--tile-size",
+                tile_size,
+                "--no-align",
+                "--no-crop",
+                "--no-progress",
+            ]);
+            let result = run_cli_in(&cwd, &args);
+            assert!(
+                result.success,
+                "{method} at tile size {tile_size} must succeed -- stderr: {}",
+                result.stderr
+            );
+            let project = common::only_project(&out_dir);
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &Index::read(&project)
+                    .unwrap()
+                    .read_entry(&project, "manifest.json")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                manifest["composite"]["blob"], composite,
+                "{method} composite at tile size {tile_size}"
+            );
+            assert_eq!(
+                manifest["zmap"]["blob"], zmap,
+                "{method} Z-Map at tile size {tile_size}"
+            );
+        }
+    }
+}
+
+/// Composite and Z-Map blob hashes of every method on `mantis-64` with
+/// alignment on, crop on and off, and the samples of an aligned TIFF export of
+/// a non-reference frame. Every non-reference read goes through the warped
+/// tile read, so these pin its output sample for sample. Tier: mantis-64 with
+/// `dummy-align`; layer: CLI.
+#[test]
+fn aligned_stack_outputs_byte_identical_across_warped_read() {
+    use focusforge_core::align::Transform;
+    use focusforge_core::project::Project;
+
+    // (method, crop, tile sizes, composite blob, Z-Map blob, frame 2 export).
+    // `laplacian`'s margin leaves a 64-px frame no narrow tile.
+    type Pin = (
+        &'static str,
+        bool,
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    const PINS: [Pin; 6] = [
+        (
+            "laplacian",
+            true,
+            &["256"],
+            "cae63d6e636a501a809cf083f509fc5e54dc1a045af7b6a0d426f3c993f6b667",
+            "1af48024a71b9b0dca9464d58ea9e25d2edb02fb06f6a051e32caa85780a55d2",
+            "1bb2cd842a7be26e",
+        ),
+        (
+            "laplacian",
+            false,
+            &["256"],
+            "2e5e6e31073a4b716723e51236e2ad3c9eaf0a2fd470981115f027377cdebaef",
+            "e6d0d05afdb7f95cd1464d1a05a83039b0dbcf3539ea2e0f4529babfa97e174c",
+            "ef048f988caac641",
+        ),
+        (
+            "weighted-average",
+            true,
+            &["256", "80"],
+            "81bfb2210c4340cb7d6c4914319545f4c63577ec272e780562808c26f3119309",
+            "f8602918a37b893357ab75e00c362a1aa717543cb955d851da58ac71e8e02539",
+            "1bb2cd842a7be26e",
+        ),
+        (
+            "weighted-average",
+            false,
+            &["256", "80"],
+            "82a20679f053af68f05b2c225d952ad55cf4e63e8f0b1e88564d9ac161b8ced0",
+            "e4350862b61004eae4810bd8fa369edff5311396a228b0e382d5154b22623e6d",
+            "ef048f988caac641",
+        ),
+        (
+            "depth-map",
+            true,
+            &["256", "80"],
+            "9531ff623ade82cb75c62dc754cca9e18088c427546549e3fded20d5761b9bfb",
+            "c943df2428018d8dc5f611e25ee40c77fa5272b5d041012b7b460773852f56f5",
+            "1bb2cd842a7be26e",
+        ),
+        (
+            "depth-map",
+            false,
+            &["256", "80"],
+            "783a97b7289a8c6036b352c5ebd0a03086842d43c062719fa4067699b34bae76",
+            "891c2955dff14aa2317a781241b3bcfaa903ec76ad6ecb68e2e530fa201e9b81",
+            "ef048f988caac641",
+        ),
+    ];
+    let frames = common::fixtures_dir().join("mantis-64");
+    let mut mismatches = Vec::new();
+    for (method, crop, tile_sizes, composite, zmap, export) in PINS {
+        for tile_size in tile_sizes {
+            let label = format!("{method}, crop {crop}, tile size {tile_size}");
+            let cwd = tmp_dir(&format!(
+                "stack_cli_warped_read_{method}_{crop}_{tile_size}"
+            ));
+            let out_dir = cwd.join("out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let mut args = vec![
+                "stack",
+                frames.to_str().unwrap(),
+                "-o",
+                out_dir.to_str().unwrap(),
+                "--algorithm",
+                method,
+                "--align-algorithm",
+                "dummy-align",
+                "--tile-size",
+                tile_size,
+                "--no-progress",
+            ];
+            if !crop {
+                args.push("--no-crop");
+            }
+            let result = run_cli_in(&cwd, &common::push_no_gpu(args));
+            assert!(result.success, "{label}: stderr {}", result.stderr);
+            let project = common::only_project(&out_dir);
+            assert!(
+                Project::open(&project)
+                    .unwrap()
+                    .manifest()
+                    .registration
+                    .transforms
+                    .iter()
+                    .any(|t| *t != Transform::identity()),
+                "{label}: the registration must warp a frame"
+            );
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &Index::read(&project)
+                    .unwrap()
+                    .read_entry(&project, "manifest.json")
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let exported = cwd.join("frame-02.tif");
+            let result = run_cli_in(
+                &cwd,
+                &[
+                    "export",
+                    project.to_str().unwrap(),
+                    "--frame",
+                    "2",
+                    "--frame-output",
+                    exported.to_str().unwrap(),
+                ],
+            );
+            assert!(result.success, "{label}: export stderr {}", result.stderr);
+            // The file's own bytes vary between runs, so the pin is the
+            // FNV-1a hash of the decoded extent and samples.
+            let (samples, width, height, spp) = read_whole(&exported);
+            let export_hash = format!(
+                "{:016x}",
+                [width, height, spp]
+                    .into_iter()
+                    .chain(samples.into_iter().map(u32::from))
+                    .fold(0xcbf2_9ce4_8422_2325_u64, |h, v| {
+                        (h ^ u64::from(v)).wrapping_mul(0x0000_0100_0000_01b3)
+                    })
+            );
+
+            let got = [
+                manifest["composite"]["blob"].as_str().unwrap(),
+                manifest["zmap"]["blob"].as_str().unwrap(),
+                export_hash.as_str(),
+            ];
+            if got != [composite, zmap, export] {
+                mismatches.push(format!("{label}: {got:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A pin toggle: a pin glyph turned 45 degrees, solid on an accent-tinted
+// square while pinned, an outline otherwise, dimmed and inert while disabled.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+export component FFPinButton inherits Rectangle {
+    in property <bool> pinned: false;
+    // Dimmed and inert while false, as when the bar has no room for a pin.
+    in property <bool> enabled: true;
+    // Drawn focused without the keyboard being there.
+    in property <bool> focused: false;
+    out property <bool> has-focus: key.has-focus;
+    out property <bool> has-hover: area.has-hover;
+    callback toggled();
+
+    property <color> ink: !root.enabled ? Theme.text-disabled
+        : root.pinned ? Theme.accent-hover
+        : area.has-hover ? Theme.text-primary
+        : Theme.text-muted;
+
+    forward-focus: key;
+    width: ShellGeometry.search-pin-button;
+    height: ShellGeometry.search-pin-button;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled ? transparent
+        : root.pinned ? Theme.accent-subtle
+        : area.has-hover ? Theme.surface-hover
+        : transparent;
+    accessible-role: button;
+    accessible-label: !root.enabled ? "Bar is full" : root.pinned ? "Unpin from bar" : "Pin to bar";
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.pinned;
+
+    key := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        KeyBinding {
+            keys: @keys(Return);
+            activated => { root.toggled(); }
+        }
+        KeyBinding {
+            keys: @keys(Space);
+            activated => { root.toggled(); }
+        }
+    }
+
+    // Lucide `pin`: the needle, then the head.
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z";
+        stroke: root.ink;
+        stroke-width: ShellGeometry.search-pin-stroke;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: root.pinned ? root.ink : transparent;
+        transform-rotation: 45deg;
+    }
+
+    if root.focused || key.has-focus: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-width: 1px;
+        border-color: Theme.accent-default;
+        border-radius: Theme.radius-sm;
+    }
+
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}

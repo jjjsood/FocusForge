@@ -9,17 +9,20 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use focusforge_core::algorithm::{AlgorithmError, TileReader};
 use focusforge_core::align::Registration;
-use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
+use focusforge_core::io::{FrameDesc, FrameReader, Rect, TiffSpec, TiffWriter};
 use focusforge_core::params::{ParamValue, ParamValues, Provenance};
 use focusforge_core::pipeline::{self, FuseOutcome, FuseOutput, FuseRequest, StageObserver};
-use focusforge_core::project::{self, Op, Point, Project};
+use focusforge_core::project::{self, BrushMode, Op, Point, Project, StrokeSource};
 use focusforge_core::registry;
+use focusforge_core::tile::SampleFormat;
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 use focusforge_gui::canvas::CanvasFeed;
 use focusforge_gui::input_map::{Button, Modifiers, PointerKind};
@@ -30,8 +33,8 @@ use focusforge_gui::{
 };
 
 use common::{
-    controller_with_frames, copy_frame, open_mantis64_tab, record_events, save_to_proposed,
-    settle_all,
+    RAW_H, RAW_W, RawFiles, controller_with_frames, copy_frame, open_mantis64_tab, raw_dng,
+    raw_files, raw_pending, raw_whole, record_events, save_to_proposed, settle_all,
 };
 
 // ---------------------------------------------------------------------
@@ -122,36 +125,6 @@ fn fuse_runs_to_completion_off_the_ui_thread() {
 }
 
 // ---------------------------------------------------------------------
-// `eta` renders `estimating`/`ETA —`, never a rendered zero, while
-// there is no number to show.
-// ---------------------------------------------------------------------
-
-#[test]
-fn eta_none_never_renders_as_zero() {
-    use focusforge_gui::job::{RunState, eta_text};
-    assert_eq!(eta_text(&RunState::Idle, None, true), "");
-    assert_eq!(eta_text(&RunState::Running, None, true), "estimating");
-    assert_eq!(eta_text(&RunState::Paused, None, true), "ETA —");
-    assert_eq!(eta_text(&RunState::Cancelling, None, true), "ETA —");
-    assert_eq!(
-        eta_text(&RunState::Failed("x".to_string()), None, true),
-        "ETA —"
-    );
-    for state in [
-        RunState::Idle,
-        RunState::Running,
-        RunState::Paused,
-        RunState::Cancelling,
-        RunState::Failed("x".to_string()),
-    ] {
-        assert!(
-            !eta_text(&state, None, true).contains("0:00"),
-            "{state:?} must never render a rendered zero with no number to show"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------
 // Pause holds the run and releases its workers; resume continues rather
 // than restarting, with the unit total unchanged. `control.pause()` is
 // requested before the call starts, so the first segment observes it
@@ -190,6 +163,7 @@ fn no_align_request(label: &str, frame_count: usize) -> FuseRequest {
         align: None,
         crop: false,
         equalize: None,
+        defects: None,
         tile_size: None,
         max_host_memory: None,
         backend: None,
@@ -198,6 +172,7 @@ fn no_align_request(label: &str, frame_count: usize) -> FuseRequest {
         cache: true,
         poll: Duration::from_millis(5),
         free_space: None,
+        raw_precision: Default::default(),
     }
 }
 
@@ -1161,17 +1136,12 @@ fn phases_map_onto_engine_stages() {
         stage: JobStage::Align,
         units_done: 0,
         unit_total: 0,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done: 0,
         align_total: 0,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     };
     assert_eq!(
         current_phase(&RunState::Running, Some(&aligning)),
@@ -1183,17 +1153,12 @@ fn phases_map_onto_engine_stages() {
         stage: JobStage::Fuse,
         units_done: 2,
         unit_total: 10,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done: 0,
         align_total: 0,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     };
     assert_eq!(
         current_phase(&RunState::Running, Some(&fusing)),
@@ -1204,17 +1169,12 @@ fn phases_map_onto_engine_stages() {
         stage: JobStage::Fuse,
         units_done: 10,
         unit_total: 10,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done: 0,
         align_total: 0,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     };
     assert_eq!(
         current_phase(&RunState::Running, Some(&sealing)),
@@ -1239,17 +1199,12 @@ fn align_progress(align_done: usize, align_total: usize) -> focusforge_core::job
         stage: JobStage::Align,
         units_done: 0,
         unit_total: 0,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done,
         align_total,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     }
 }
 
@@ -1259,17 +1214,12 @@ fn fuse_progress(units_done: usize, unit_total: usize) -> focusforge_core::job::
         stage: JobStage::Fuse,
         units_done,
         unit_total,
-        pixels_done: 0,
-        pixel_total: 0,
-        running: Duration::ZERO,
-        eta: None,
         align_done: 0,
         align_total: 0,
         prepare_done: 0,
         prepare_total: 0,
         develop_done: 0,
         develop_total: 0,
-        total_eta: None,
     }
 }
 
@@ -1291,14 +1241,41 @@ fn align_progress_text_counts_frames() {
 }
 
 #[test]
-fn fuse_progress_text_is_the_name_only() {
+fn fuse_progress_text_counts_tiles() {
     use focusforge_gui::job::{RunState, progress_text};
 
-    for (done, total) in [(0, 0), (4, 10), (10, 10)] {
+    for (done, total, expected) in [
+        (0, 10, "0 of 10 tiles"),
+        (4, 10, "4 of 10 tiles"),
+        (9, 10, "9 of 10 tiles"),
+        (175, 176, "175 of 176 tiles"),
+        (0, 1, "0 of 1 tile"),
+        (0, 0, ""),
+        (10, 10, ""),
+        (11, 10, ""),
+    ] {
         assert_eq!(
             progress_text(&RunState::Running, Some(&fuse_progress(done, total))),
+            expected,
+            "a running fuse snapshot at {done}/{total}"
+        );
+    }
+
+    for state in [
+        RunState::Idle,
+        RunState::Queued { position: 1 },
+        RunState::Paused,
+        RunState::Cancelling,
+        RunState::Failed("stopped".into()),
+        RunState::Fused {
+            at: "now".into(),
+            unaligned: 0,
+        },
+    ] {
+        assert_eq!(
+            progress_text(&state, Some(&fuse_progress(4, 10))),
             "",
-            "a fuse snapshot at {done}/{total} must render no count"
+            "a mid-fuse snapshot must render no count in {state:?}"
         );
     }
 }
@@ -1372,7 +1349,6 @@ fn develop_progress(
         stage: focusforge_core::job::JobStage::Develop,
         develop_done,
         develop_total,
-        total_eta: None,
         ..fuse_progress(0, 0)
     }
 }
@@ -1380,8 +1356,7 @@ fn develop_progress(
 #[test]
 fn develop_progress_names_the_frame_count_and_fills_the_bar() {
     use focusforge_gui::job::{
-        Phase, RunState, bar_fraction, eta_text, phase_line, progress_phase, progress_text,
-        stage_word,
+        Phase, RunState, bar_fraction, phase_line, progress_phase, progress_text, stage_word,
     };
 
     for (done, total) in [(3, 8), (20, 20), (0, 5)] {
@@ -1402,18 +1377,6 @@ fn develop_progress_names_the_frame_count_and_fills_the_bar() {
         assert_eq!(bar_fraction(Some(&snapshot)), done as f32 / total as f32);
         assert_eq!(Phase::Developing.frames(&snapshot), Some((done, total)));
     }
-
-    let mut snapshot = develop_progress(0, 8);
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "estimating"
-    );
-    snapshot.develop_done = 2;
-    snapshot.total_eta = Some(Duration::from_secs(95));
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "ETA 1:35"
-    );
 }
 
 #[test]
@@ -1426,7 +1389,6 @@ fn developing_hands_over_to_the_next_phase_from_zero() {
     let preparing = focusforge_core::job::JobProgress {
         develop_done: 8,
         develop_total: 8,
-        total_eta: None,
         ..prepare_progress(0, 8)
     };
     assert_eq!(progress_phase(Some(&preparing)), Phase::Preparing);
@@ -1434,7 +1396,6 @@ fn developing_hands_over_to_the_next_phase_from_zero() {
     let fusing = focusforge_core::job::JobProgress {
         develop_done: 8,
         develop_total: 8,
-        total_eta: None,
         ..fuse_progress(0, 10)
     };
     assert_eq!(progress_phase(Some(&fusing)), Phase::Fusing);
@@ -1456,240 +1417,30 @@ fn develop_stage_announcement_records_the_frame_total() {
 }
 
 #[test]
-fn prepare_eta_text_follows_the_engine_estimate() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    let mut snapshot = prepare_progress(0, 8);
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "estimating"
-    );
-    snapshot.prepare_done = 2;
-    snapshot.total_eta = Some(Duration::from_secs(95));
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "ETA 1:35"
-    );
-}
-
-#[test]
-fn align_eta_text_follows_the_engine_estimate() {
-    use focusforge_gui::job::{RunState, bar_fraction, eta_text, progress_text};
-
-    let mut snapshot = align_progress(3, 61);
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "estimating"
-    );
-    snapshot.total_eta = Some(Duration::from_secs(125));
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&snapshot), true),
-        "ETA 2:05"
-    );
-    assert_eq!(
-        progress_text(&RunState::Running, Some(&snapshot)),
-        "3 of 61"
-    );
-    assert_eq!(bar_fraction(Some(&snapshot)), 3.0 / 61.0);
-    assert_eq!(eta_text(&RunState::Paused, Some(&snapshot), true), "ETA —");
-
-    // Every frame done with fuse still ahead: the total-run estimate keeps
-    // counting down.
-    let mut finished = align_progress(61, 61);
-    finished.total_eta = Some(Duration::from_secs(40));
-    assert_eq!(
-        eta_text(&RunState::Running, Some(&finished), true),
-        "ETA 0:40"
-    );
-}
-
-/// `snapshot` with its per-stage `eta` and `total_eta` replaced, in seconds.
-fn two_etas(
-    snapshot: focusforge_core::job::JobProgress,
-    eta: Option<u64>,
-    total_eta: Option<u64>,
-) -> focusforge_core::job::JobProgress {
-    focusforge_core::job::JobProgress {
-        eta: eta.map(Duration::from_secs),
-        total_eta: total_eta.map(Duration::from_secs),
-        ..snapshot
-    }
-}
-
-#[test]
-fn eta_text_renders_the_total_run_for_every_stage() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    for (stage, snapshot) in [
-        ("develop", develop_progress(2, 9)),
-        ("prepare", prepare_progress(2, 9)),
-        ("align", align_progress(3, 8)),
-        ("fuse", fuse_progress(4, 30)),
-    ] {
-        // The per-stage value would read `ETA 0:07`, the total reads `ETA 2:05`.
-        let snapshot = two_etas(snapshot, Some(7), Some(125));
-        assert_eq!(
-            eta_text(&RunState::Running, Some(&snapshot), true),
-            "ETA 2:05",
-            "{stage}"
-        );
-    }
-}
-
-#[test]
-fn eta_text_without_a_total_estimates_even_when_the_stage_has_one() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    for snapshot in [
-        develop_progress(2, 9),
-        prepare_progress(2, 9),
-        align_progress(3, 8),
-        fuse_progress(4, 30),
-    ] {
-        let unseeded = two_etas(snapshot, Some(42), None);
-        let text = eta_text(&RunState::Running, Some(&unseeded), true);
-        assert_eq!(text, "estimating", "{:?}", unseeded.stage);
-        assert!(!text.contains("0:00"), "{text}");
-    }
-}
-
-#[test]
-fn eta_text_switches_to_hours_at_3600_seconds() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    for (secs, expected) in [
-        (59, "ETA 0:59"),
-        (60, "ETA 1:00"),
-        (3599, "ETA 59:59"),
-        (3600, "ETA 1:00:00"),
-        (3725, "ETA 1:02:05"),
-        (45296, "ETA 12:34:56"),
-    ] {
-        let snapshot = two_etas(fuse_progress(4, 30), Some(9), Some(secs));
-        assert_eq!(
-            eta_text(&RunState::Running, Some(&snapshot), true),
-            expected,
-            "{secs} s"
-        );
-    }
-}
-
-#[test]
-fn eta_text_is_empty_in_every_state_with_the_eta_display_off() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    let totals = [None, Some(95), Some(3_725)];
-    for total in totals {
-        let snapshot = two_etas(align_progress(3, 8), Some(7), total);
-        for state in [
-            RunState::Idle,
-            RunState::Queued { position: 2 },
-            RunState::Running,
-            RunState::Paused,
-            RunState::Cancelling,
-            RunState::Failed("x".to_string()),
-            RunState::Fused {
-                at: "12:00".to_string(),
-                unaligned: 0,
-            },
-        ] {
-            assert_eq!(
-                eta_text(&state, Some(&snapshot), false),
-                "",
-                "{state:?} {total:?}"
-            );
-            assert_eq!(
-                eta_text(&state, None, false),
-                "",
-                "{state:?} without progress"
-            );
-        }
-    }
-}
-
-#[test]
-fn eta_text_holds_a_dash_outside_a_running_state_whatever_the_total() {
-    use focusforge_gui::job::{RunState, eta_text};
-
-    let snapshot = two_etas(align_progress(3, 8), Some(7), Some(125));
-    for held in [
-        RunState::Paused,
-        RunState::Cancelling,
-        RunState::Failed("x".to_string()),
-    ] {
-        assert_eq!(eta_text(&held, Some(&snapshot), true), "ETA —", "{held:?}");
-    }
-    for quiet in [
-        RunState::Idle,
-        RunState::Queued { position: 2 },
-        RunState::Fused {
-            at: "12:00".to_string(),
-            unaligned: 0,
-        },
-    ] {
-        assert_eq!(eta_text(&quiet, Some(&snapshot), true), "", "{quiet:?}");
-    }
-}
-
-#[test]
-fn prepare_stage_announcement_records_the_frame_total() {
+fn prepare_stage_announcement_records_the_unit_total() {
     use focusforge_core::job::JobStage;
     use focusforge_core::pipeline::{RunStage, StageObserver};
 
     let observer = job::GuiObserver::new();
-    observer.stage(RunStage::Prepare { frames: 7 });
+    observer.stage(RunStage::Prepare {
+        frames: 7,
+        units: 21,
+        source: focusforge_core::pipeline::PrepareSource::Computed,
+    });
     let recorded = observer.last_progress().expect("a Prepare snapshot");
     assert_eq!(recorded.stage, JobStage::Prepare);
-    assert_eq!((recorded.prepare_done, recorded.prepare_total), (0, 7));
-}
-
-#[test]
-fn stage_announcement_carries_the_last_total_run_estimate_forward() {
-    use focusforge_core::job::JobStage;
-    use focusforge_core::pipeline::{AlignSource, RunStage, StageObserver};
-
-    let announcements = || {
-        [
-            (RunStage::Fuse, JobStage::Fuse),
-            (RunStage::Prepare { frames: 7 }, JobStage::Prepare),
-            (
-                RunStage::Align {
-                    frames: 9,
-                    source: AlignSource::Cached,
-                },
-                JobStage::Align,
-            ),
-        ]
-    };
-    for (announced, stage) in announcements() {
-        let observer = job::GuiObserver::new();
-        observer.stage(announced);
-        let fresh = observer.last_progress().expect("an entry snapshot");
-        assert_eq!(fresh.stage, stage);
-        assert_eq!(fresh.total_eta, None, "{stage:?} with no prior tick");
-    }
-    for (announced, stage) in announcements() {
-        let observer = job::GuiObserver::new();
-        observer.tick(&two_etas(align_progress(3, 8), Some(7), Some(75)));
-        observer.stage(announced);
-        let carried = observer.last_progress().expect("an entry snapshot");
-        assert_eq!(carried.stage, stage);
-        assert_eq!(
-            carried.total_eta,
-            Some(Duration::from_secs(75)),
-            "{stage:?} after a tick"
-        );
-        assert_eq!(carried.eta, None, "the per-stage value is not carried");
-    }
+    assert_eq!((recorded.prepare_done, recorded.prepare_total), (0, 21));
+    assert_eq!(
+        job::phase_line(&job::RunState::Running, Some(&recorded)).as_deref(),
+        Some("preparing, 0 of 21")
+    );
 }
 
 #[test]
 fn a_cached_alignment_reads_as_reused() {
     use focusforge_core::job::JobStage;
     use focusforge_core::pipeline::{AlignSource, RunStage, StageObserver};
-    use focusforge_gui::job::{
-        RunState, bar_fraction, eta_text, phase_line, progress_text, stage_word,
-    };
+    use focusforge_gui::job::{RunState, bar_fraction, phase_line, progress_text, stage_word};
 
     let cached = || RunStage::Align {
         frames: 9,
@@ -1698,7 +1449,11 @@ fn a_cached_alignment_reads_as_reused() {
     let alone = job::GuiObserver::new();
     alone.stage(cached());
     let after_prepare = job::GuiObserver::new();
-    after_prepare.stage(RunStage::Prepare { frames: 5 });
+    after_prepare.stage(RunStage::Prepare {
+        frames: 5,
+        units: 5,
+        source: focusforge_core::pipeline::PrepareSource::Computed,
+    });
     after_prepare.stage(cached());
 
     for observer in [&alone, &after_prepare] {
@@ -1709,7 +1464,6 @@ fn a_cached_alignment_reads_as_reused() {
         assert_eq!(stage_word(&running, Some(&snapshot)), "Aligning");
         assert_eq!(progress_text(&running, Some(&snapshot)), "from cache");
         assert_eq!(bar_fraction(Some(&snapshot)), 0.0);
-        assert_eq!(eta_text(&running, Some(&snapshot), true), "estimating");
         assert_eq!(
             phase_line(&running, Some(&snapshot)).as_deref(),
             Some("aligning, from cache")
@@ -1727,7 +1481,11 @@ fn a_computed_alignment_shows_no_reuse_text() {
     use focusforge_gui::job::{RunState, progress_text};
 
     let observer = job::GuiObserver::new();
-    observer.stage(RunStage::Prepare { frames: 8 });
+    observer.stage(RunStage::Prepare {
+        frames: 8,
+        units: 8,
+        source: focusforge_core::pipeline::PrepareSource::Computed,
+    });
     observer.stage(RunStage::Align {
         frames: 8,
         source: AlignSource::Computed,
@@ -1743,7 +1501,7 @@ fn a_computed_alignment_shows_no_reuse_text() {
     );
     assert_eq!(
         progress_text(&RunState::Running, Some(&fuse_progress(2, 10))),
-        ""
+        "2 of 10 tiles"
     );
     assert_eq!(progress_text(&RunState::Running, None), "");
 }
@@ -1781,13 +1539,14 @@ fn progress_text_without_a_total_is_the_name_only() {
     assert_eq!(progress_text(&RunState::Running, Some(&no_total)), "");
 
     // A fuse snapshot that still carries a finished align stage's `8/8`
-    // shows no count -- only Aligning counts frames.
+    // counts tiles, never the align stage's frames -- only Aligning counts
+    // frames.
     let mut finished_align_then_fusing = fuse_progress(0, 10);
     finished_align_then_fusing.align_done = 8;
     finished_align_then_fusing.align_total = 8;
     assert_eq!(
         progress_text(&RunState::Running, Some(&finished_align_then_fusing)),
-        ""
+        "0 of 10 tiles"
     );
 }
 
@@ -2058,7 +1817,7 @@ fn fuse_is_enabled_from_two_frames_and_disabled_below() {
 }
 
 #[test]
-fn toolbar_preview_shows_no_eta_with_the_eta_display_off() {
+fn toolbar_preview_holds_until_a_run_starts() {
     for (state, stage_word) in [
         ("idle", ""),
         ("running", "Aligning"),
@@ -2066,30 +1825,11 @@ fn toolbar_preview_shows_no_eta_with_the_eta_display_off() {
         ("cancelling", "Cancelling"),
         ("failed", "Failed"),
     ] {
-        let mut controller = controller_with_frames(&format!("preview_no_eta_{state}"), 3);
-        controller.set_toolbar_preview(state);
-        let preview = controller.job_view();
-        assert_eq!(preview.stage_word, stage_word, "{state}");
-        assert_eq!(preview.eta_text, "", "{state}");
-    }
-}
-
-#[test]
-fn toolbar_preview_holds_until_a_run_starts() {
-    for (state, stage_word, eta) in [
-        ("idle", "", ""),
-        ("running", "Aligning", "ETA 1:12"),
-        ("paused", "Paused", "ETA —"),
-        ("cancelling", "Cancelling", "ETA —"),
-        ("failed", "Failed", "ETA —"),
-    ] {
         let mut controller = controller_with_frames(&format!("preview_{state}"), 3);
-        controller.set_eta_display(true);
         controller.set_toolbar_preview(state);
         let preview = controller.job_view();
         assert_eq!(preview.toolbar_run_state, state);
         assert_eq!(preview.stage_word, stage_word, "{state}");
-        assert_eq!(preview.eta_text, eta, "{state}");
         assert!(preview.fuse_enabled, "{state}: a 3-frame tab can fuse");
 
         // A completed open adds a 1-frame tab: the preview stays, only
@@ -2146,7 +1886,6 @@ impl PartialEq for JobViewHeld<'_> {
             && a.toolbar_run_state == b.toolbar_run_state
             && a.stage_word == b.stage_word
             && a.step_text == b.step_text
-            && a.eta_text == b.eta_text
             && a.bar_tone == b.bar_tone
             && a.fraction == b.fraction
     }
@@ -2316,7 +2055,6 @@ fn switching_to_an_idle_tab_clears_the_running_tabs_words() {
     let view = controller.job_view();
     assert_eq!(view.stage_word, "");
     assert_eq!(view.step_text, "");
-    assert_eq!(view.eta_text, "");
     assert_eq!(view.fraction, 0.0);
 
     controller.select_project(0);
@@ -2327,7 +2065,6 @@ fn switching_to_an_idle_tab_clears_the_running_tabs_words() {
 #[test]
 fn returning_to_the_running_tab_restores_its_live_progress() {
     let mut controller = controller_with_two_tabs("returns_restores");
-    controller.set_eta_display(true);
     start_and_hold_at_pause(&mut controller, Duration::from_secs(120));
     let held_fraction = controller.job_view().fraction;
     assert!(held_fraction > 0.0);
@@ -2342,7 +2079,6 @@ fn returning_to_the_running_tab_restores_its_live_progress() {
         view.fraction, held_fraction,
         "the same non-zero fraction the bar read before the switch"
     );
-    assert_eq!(view.eta_text, "ETA —");
 
     controller.cancel_fuse();
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
@@ -2586,7 +2322,6 @@ fn a_tab_switch_updates_the_bar_without_a_job_event() {
 
     assert_eq!(app.get_stage_word(), "");
     assert_eq!(app.get_step_text(), "");
-    assert_eq!(app.get_eta_text(), "");
 
     let mut guard = controller.lock().unwrap();
     guard.select_project(0);
@@ -3440,7 +3175,7 @@ fn held_result_is_compressed_before_save() {
     std::fs::remove_file(&held.composite).unwrap();
     let project = save_to_proposed(&mut controller);
     assert_eq!(
-        blob_record(&project, &blob.hash),
+        blob_record(&project, &blob.blob.hash),
         Some(compressed),
         "the saved record is the background blob"
     );
@@ -3462,7 +3197,7 @@ fn held_result_is_compressed_before_save() {
     )
     .unwrap();
     assert!(controller.save_active_project(|_| panic!("an opened tab never asks where")));
-    assert!(blob_record(&project, &expected.hash).is_some());
+    assert!(blob_record(&project, &expected.blob.hash).is_some());
 }
 
 /// Appends `len` dead bytes to the project through the container.
@@ -4491,12 +4226,7 @@ fn quit_and_close_questions_cannot_overlap() {
 
 /// A one-dab brush stroke of source 1 at `(x, 10)`.
 fn dab(x: i32) -> job::Op {
-    job::Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x, y: 10 }],
-        radius: 0.5,
-        softness: 0.0,
-    }
+    job::Op::frame_stroke(1, vec![Point { x, y: 10 }], 0.5, 0.0)
 }
 
 /// Enters the editor on the active tab and paints `strokes` dabs.
@@ -4698,7 +4428,7 @@ fn a_fuse_asks_before_dropping_unsaved_ops() {
     c.close_guard_cancelled();
     assert!(!c.any_job_running());
     assert_eq!(live_ops(&c), 1);
-    assert_eq!(c.images_panel().rows.len(), 2);
+    assert_eq!(common::frame_rows(&c).len(), 2);
 
     // `Run again` after a cancelled run asks.
     let mut c = painted_tab("fuse_asks_run_again", 2, 1);
@@ -5502,7 +5232,7 @@ mod gpu_fusion {
     use focusforge_core::align::{
         AlignDriverOptions, FailurePolicy, WarpingReader, align_stack_with, auto_crop,
     };
-    use focusforge_core::fuse::laplacian::{score_plane, score_radius};
+    use focusforge_core::fuse::laplacian::{EligibleMasks, score_plane, score_radius};
     use focusforge_core::fuse::pyramid;
     use focusforge_core::io::{FrameReader, TiffStack};
     use std::collections::HashMap;
@@ -5590,7 +5320,8 @@ mod gpu_fusion {
     /// pixel onto it.
     struct NearTieProof {
         samples: Vec<Vec<u16>>,
-        /// `scores[level][frame]`, one value per pixel of that level.
+        /// `scores[level][frame]`, one value per pixel of that level, `-inf`
+        /// where the frame is ineligible.
         scores: Vec<Vec<Vec<f32>>>,
         width: u32,
         height: u32,
@@ -5640,13 +5371,23 @@ mod gpu_fusion {
             };
             for frame in 0..held.sources.len() {
                 let mut samples = vec![0u16; (width * height * spp) as usize];
-                reader
-                    .read_tile_into(frame, full_rect(width, height), &mut samples)
+                let covered = reader
+                    .read_tile_coverage_into(frame, full_rect(width, height), &mut samples)
                     .unwrap();
+                let masks =
+                    covered.map(|covered| EligibleMasks::new(&covered, width, height, levels));
                 let pyramid = pyramid::build(&samples, width, height, spp, levels).unwrap();
                 for level in 0..levels {
-                    let scores =
+                    let mut scores =
                         score_plane(&pyramid.levels()[level as usize], proof.radius(level));
+                    // A frame never wins where it is ineligible, as in the fusion.
+                    if let Some(masks) = &masks {
+                        for (score, &ok) in scores.iter_mut().zip(&masks.levels[level as usize]) {
+                            if !ok {
+                                *score = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
                     proof.scores[level as usize].push(scores);
                 }
                 proof.samples.push(samples);
@@ -5736,11 +5477,12 @@ mod gpu_fusion {
 
         /// The winner at level pixel `m` of level `level`, lowest frame
         /// winning a tie as the Laplacian selection does, with frame
-        /// `replaced`'s score there read as `replaced_score`.
+        /// `replaced`'s score there read as `replaced_score` unless it is
+        /// ineligible there.
         fn winner_with(&self, level: u32, m: usize, replaced: usize, replaced_score: f32) -> usize {
             let scores = &self.scores[level as usize];
             let score = |f: usize| {
-                if f == replaced {
+                if f == replaced && scores[f][m] != f32::NEG_INFINITY {
                     replaced_score
                 } else {
                     scores[f][m]
@@ -5838,6 +5580,10 @@ mod gpu_fusion {
             let base = &self.samples[frame];
             let m = self.level_pixel(q, level);
             let baseline = self.scores[level as usize][frame][m];
+            if baseline == f32::NEG_INFINITY {
+                // No perturbation makes an ineligible frame take part.
+                return baseline;
+            }
             let r = i64::from(self.radius(0));
             let (qx, qy) = (
                 (q % self.width as usize) as i64,
@@ -6700,14 +6446,18 @@ fn checkpoint_planes_survive_an_unreadable_zmap() {
     common::corrupt_blob(&project_path, &blob);
     let scratch = common::tree("zmapless_planes_cache");
 
-    let (composite, zmap) = job::render_checkpoint_planes(&project_path, &scratch, &id)
-        .expect("the composite renders without its Z-Map");
+    let (composite, zmap) =
+        job::render_checkpoint_planes(&snapshot_of(&project_path), &scratch, &id, None)
+            .expect("the composite renders without its Z-Map");
     assert!(composite.is_file());
     assert_eq!(zmap, None, "no Z-Map is offered");
     let cached = std::fs::read_dir(composite.parent().unwrap())
         .unwrap()
         .count();
-    assert_eq!(cached, 1, "no Z-Map file, whole or partial, is left");
+    assert_eq!(
+        cached, 2,
+        "the composite and its marker; no Z-Map file, whole or partial, is left"
+    );
     let project = Project::open(&project_path).unwrap();
     assert!(matches!(
         job::cached_checkpoint_planes(&project, &scratch, &id).unwrap(),
@@ -6715,55 +6465,384 @@ fn checkpoint_planes_survive_an_unreadable_zmap() {
     ));
 
     let (_, head_zmap) =
-        job::render_checkpoint_planes(&project_path, &scratch, &head).expect("the head renders");
+        job::render_checkpoint_planes(&snapshot_of(&project_path), &scratch, &head, None)
+            .expect("the head renders");
     assert!(
         head_zmap.is_some_and(|zmap| zmap.is_file()),
         "the head keeps its Z-Map"
     );
 }
 
-#[test]
-fn a_save_makes_the_previous_plane_files_stale() {
-    let mut controller = controller_with_frames("stale_planes", 2);
-    assert!(controller.start_fuse());
-    common::wait_for_settle(&mut controller, Duration::from_secs(120));
-    let project_path = save_to_proposed(&mut controller);
-    let scratch = common::tree("stale_planes_cache");
-    let first = Project::open(&project_path).unwrap();
-    let first_id = first.checkpoint_chain().unwrap()[0].id.clone();
-    assert!(matches!(
-        job::cached_checkpoint_planes(&first, &scratch, &first_id).unwrap(),
-        job::CheckpointPlanes::NeedsRender
-    ));
-    job::render_checkpoint_planes(&project_path, &scratch, &first_id).unwrap();
-    assert!(matches!(
-        job::cached_checkpoint_planes(&first, &scratch, &first_id).unwrap(),
-        job::CheckpointPlanes::Ready(..)
-    ));
+/// The saved parent of checkpoint `id` in the project at `path`.
+fn parent_of(path: &Path, id: &str) -> String {
+    saved_rows(path)
+        .into_iter()
+        .find(|row| row.0 == id)
+        .and_then(|row| row.1)
+        .expect("the checkpoint has a saved parent")
+}
 
-    assert!(controller.start_fuse());
-    common::wait_for_settle(&mut controller, Duration::from_secs(120));
-    assert!(controller.save_active_project(|_| panic!("a saved tab never asks where")));
-    let saved = Project::open(&project_path).unwrap();
-    let chain = saved.checkpoint_chain().unwrap();
-    assert_eq!(chain.len(), 2);
-    let second_id = chain
-        .iter()
-        .map(|c| c.id.clone())
-        .find(|id| *id != first_id)
-        .expect("the second save adds a checkpoint");
-    assert_ne!(
-        job::checkpoint_plane_dir(&scratch, &project_path, &first_id),
-        job::checkpoint_plane_dir(&scratch, &project_path, &second_id),
-        "every checkpoint has its own plane directory"
+/// The file in a checkpoint's plane directory that is neither its
+/// composite nor its Z-Map: the record that the entry is complete.
+fn plane_marker(composite: &Path) -> PathBuf {
+    std::fs::read_dir(composite.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap();
+            name != composite.file_name().unwrap() && name != focusforge_core::io::ZMAP_FILENAME
+        })
+        .expect("a complete entry holds a third file")
+}
+
+/// A file's length and modification time.
+fn file_stamp(path: &Path) -> (u64, std::time::SystemTime) {
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.len(), meta.modified().unwrap())
+}
+
+fn is_ready(project: &Project, scratch: &Path, id: &str) -> bool {
+    matches!(
+        job::cached_checkpoint_planes(project, scratch, id).unwrap(),
+        job::CheckpointPlanes::Ready(..)
+    )
+}
+
+/// Polls the controller until none of its background work is left, so no
+/// worker is writing into its scratch folder.
+fn settle_background(c: &mut AppController) {
+    let start = Instant::now();
+    loop {
+        let render = c.settle_checkpoint_render();
+        let origin = c.settle_origin_readers();
+        let session = c.settle_edit_session();
+        let thumbnails = c.settle_thumbnails();
+        if c.background_idle() {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "background work did not settle; settled: checkpoint render {render}, \
+             origin readers {origin}, edit session {session}, thumbnails {thumbnails}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ops_checkpoint_planes_are_reused() {
+    let name = "ops_planes_reused";
+    let (mut c, path, ops_id, _) = session_with_a_stroked_source(name);
+    let fused_id = parent_of(&path, &ops_id);
+    settle_background(&mut c);
+    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_scratch"));
+    let rendered =
+        job::render_checkpoint_planes(&snapshot_of(&path), &scratch, &ops_id, None).unwrap();
+    let project = Project::open(&path).unwrap();
+    let job::CheckpointPlanes::Ready(composite, zmap) =
+        job::cached_checkpoint_planes(&project, &scratch, &ops_id).unwrap()
+    else {
+        panic!("a rendered checkpoint with ops is shown from the plane cache");
+    };
+    assert_eq!((composite.clone(), zmap), rendered);
+    let before = file_stamp(&composite);
+
+    common::stop_editing(&mut c);
+    common::select_panel_row(&mut c, &fused_id);
+    c.materialize_active_tab_planes();
+    common::settle_render(&mut c);
+    common::select_panel_row(&mut c, &ops_id);
+    assert!(
+        c.settle_checkpoint_render(),
+        "showing the row again starts no checkpoint render"
+    );
+    common::settle_render(&mut c);
+    common::settle_session(&mut c);
+    assert_eq!(
+        file_stamp(&composite),
+        before,
+        "the cached composite is not rewritten"
+    );
+}
+
+#[test]
+fn a_save_keeps_cached_checkpoint_planes_fresh() {
+    let name = "fresh_planes";
+    let (mut c, path, ops_id, _) = session_with_a_stroked_source(name);
+    let fused_id = parent_of(&path, &ops_id);
+    settle_background(&mut c);
+    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_scratch"));
+    for id in [&fused_id, &ops_id] {
+        job::render_checkpoint_planes(&snapshot_of(&path), &scratch, id, None).unwrap();
+    }
+
+    // A checkpoint held in memory, then the saved op row shown again.
+    common::paint(&mut c, dab(40));
+    assert!(c.save_checkpoint(), "a checkpoint in memory");
+    common::select_panel_row(&mut c, &ops_id);
+    common::open_session(&mut c);
+    let shown = c
+        .materialize_active_tab_planes()
+        .expect("the saved row is shown");
+    assert!(c.save_active_project(|_| panic!("a saved tab never asks where")));
+    assert_eq!(saved_rows(&path).len(), 4, "the save adds a checkpoint");
+    assert_eq!(common::panel_selected(&c).as_deref(), Some(ops_id.as_str()));
+
+    let saved = Project::open(&path).unwrap();
+    assert!(
+        is_ready(&saved, &scratch, &fused_id),
+        "fused, after the save"
     );
     assert!(
-        matches!(
-            job::cached_checkpoint_planes(&saved, &scratch, &first_id).unwrap(),
-            job::CheckpointPlanes::NeedsRender
-        ),
-        "a save leaves the earlier files older than the project"
+        is_ready(&saved, &scratch, &ops_id),
+        "with ops, after the save"
     );
+
+    // The row's planes are kept: the canvas does not ask the cache again.
+    std::fs::remove_file(plane_marker(&shown.0)).unwrap();
+    assert_eq!(c.materialize_active_tab_planes(), Some(shown));
+    assert!(
+        c.settle_checkpoint_render(),
+        "no render for the kept planes"
+    );
+
+    // A held op row shows its base's planes; once saved it has its own.
+    common::paint(&mut c, dab(44));
+    assert!(c.save_checkpoint(), "a second checkpoint in memory");
+    assert!(c.save_active_project(|_| panic!("a saved tab never asks where")));
+    assert_eq!(c.materialize_active_tab_planes(), None);
+    assert!(
+        !c.settle_checkpoint_render(),
+        "the saved held row's own planes are rendered"
+    );
+    common::settle_render(&mut c);
+}
+
+#[test]
+fn checkpoint_plane_cache_refuses_incomplete_entries() {
+    let name = "incomplete_planes";
+    let mut c = controller_with_frames(name, 2);
+    fuse_and_settle(&mut c);
+    let path = save_to_proposed(&mut c);
+    let project = Project::open(&path).unwrap();
+    let checkpoint = project.checkpoint().clone();
+    let (id, blob) = (checkpoint.id.clone(), checkpoint.zmap_blob.clone());
+    let scratch = common::tree(&format!("{name}_cache"));
+    let render =
+        || job::render_checkpoint_planes(&snapshot_of(&path), &scratch, &id, None).unwrap();
+    let (composite, _) = render();
+    let marker = plane_marker(&composite);
+    let complete = std::fs::read_to_string(&marker).unwrap();
+    assert!(is_ready(&project, &scratch, &id), "a complete entry");
+
+    let rewrite = |from: &str, to: &str| {
+        assert!(complete.contains(from));
+        std::fs::write(&marker, complete.replace(from, to)).unwrap();
+    };
+    let truncate = || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&composite)
+            .unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 1).unwrap();
+    };
+    let spoils: [(&str, &dyn Fn()); 5] = [
+        // Also what an older build's entry, or a render stopped before its
+        // marker, leaves.
+        ("no marker", &|| std::fs::remove_file(&marker).unwrap()),
+        ("another checkpoint id", &|| {
+            rewrite(&id, &"0".repeat(id.len()))
+        }),
+        ("another Z-Map blob", &|| {
+            rewrite(&blob, &"0".repeat(blob.len()))
+        }),
+        ("a truncated composite", &truncate),
+        ("a removed composite", &|| {
+            std::fs::remove_file(&composite).unwrap()
+        }),
+    ];
+    for (label, spoil) in spoils {
+        spoil();
+        assert!(
+            !is_ready(&project, &scratch, &id),
+            "{label}: answers NeedsRender"
+        );
+        render();
+        assert!(
+            is_ready(&project, &scratch, &id),
+            "{label}: the re-render completes it"
+        );
+    }
+}
+
+#[test]
+fn cached_ops_planes_still_check_their_sources() {
+    let name = "cached_sources";
+    let (_c, path, ops_id, _) = session_with_a_stroked_source(name);
+    let scratch = common::tree(&format!("{name}_cache"));
+    let fresh = common::tree(&format!("{name}_fresh"));
+    job::render_checkpoint_planes(&snapshot_of(&path), &scratch, &ops_id, None).unwrap();
+    let project = Project::open(&path).unwrap();
+    assert!(
+        is_ready(&project, &scratch, &ops_id),
+        "an unchanged frame set"
+    );
+    let frame = project.source_path(&project.fuse_state(&ops_id).unwrap().sources[1]);
+    let aside = frame.with_extension("aside");
+
+    let cases: [(&str, &dyn Fn()); 2] = [
+        ("missing: ", &|| std::fs::rename(&frame, &aside).unwrap()),
+        ("changed: ", &|| {
+            std::fs::rename(&aside, &frame).unwrap();
+            let mut bytes = std::fs::read(&frame).unwrap();
+            bytes.push(0);
+            std::fs::write(&frame, bytes).unwrap();
+        }),
+    ];
+    for (state, change) in cases {
+        change();
+        let Err(cached) = job::cached_checkpoint_planes(&project, &scratch, &ops_id) else {
+            panic!("{state}the cached planes are not shown");
+        };
+        let rendered = job::render_checkpoint_planes(&snapshot_of(&path), &fresh, &ops_id, None)
+            .expect_err("a render refuses too");
+        let lines = job::render_refusal_lines(&cached);
+        assert_eq!(lines, job::render_refusal_lines(&rendered), "{state}");
+        assert!(lines[1].starts_with(state), "{lines:?}");
+    }
+}
+
+#[test]
+fn a_row_switch_keeps_the_frame_reader() {
+    let name = "kept_reader";
+    let (mut c, path, ops_id, _) = session_with_a_stroked_source(name);
+    let fused_id = parent_of(&path, &ops_id);
+    let reader = |c: &AppController| Arc::clone(&c.edit_session().expect("a session").sources);
+    let first = reader(&c);
+    for id in [&fused_id, &ops_id, &fused_id] {
+        common::select_panel_row(&mut c, id);
+        common::open_session(&mut c);
+        assert!(Arc::ptr_eq(&first, &reader(&c)), "after switching to {id}");
+    }
+
+    // Stacking mode: the fused row holds no session, the op row opens one.
+    common::stop_editing(&mut c);
+    let show_ops = |c: &mut AppController| {
+        common::select_panel_row(c, &fused_id);
+        common::select_panel_row(c, &ops_id);
+        common::open_session(c);
+        common::stop_editing(c);
+    };
+    show_ops(&mut c);
+    assert!(Arc::ptr_eq(&first, &reader(&c)), "in stacking mode");
+
+    let kept = |c: &AppController| c.kept_frame_reader().map(Arc::clone);
+    common::select_panel_row(&mut c, &fused_id);
+    assert!(
+        kept(&c).is_some_and(|r| Arc::ptr_eq(&first, &r)),
+        "kept before the reorder"
+    );
+    // Moved there and back: the same frames, each move fused again.
+    for round in 0..2 {
+        c.move_frame(0, 1);
+        // The fuse it starts settles, and commits, only in `settle_all`.
+        c.confirm_frame_change();
+        assert!(kept(&c).is_none(), "move {round} releases it");
+        settle_all(&mut c);
+        common::stop_editing(&mut c);
+    }
+    show_ops(&mut c);
+    let reordered = reader(&c);
+    assert!(
+        !Arc::ptr_eq(&first, &reordered),
+        "a reorder and its fuse release it"
+    );
+
+    common::select_panel_row(&mut c, &fused_id);
+    assert!(
+        kept(&c).is_some_and(|r| Arc::ptr_eq(&reordered, &r)),
+        "kept before the new memory limit"
+    );
+    c.set_host_memory_cap("3GiB");
+    assert!(kept(&c).is_none(), "a new memory limit releases it");
+    show_ops(&mut c);
+    assert!(
+        !Arc::ptr_eq(&reordered, &reader(&c)),
+        "a new memory limit opens a new reader"
+    );
+    c.set_host_memory_cap("");
+
+    let last = reader(&c);
+    open_mantis64_tab(&mut c, &format!("{name}_other"), 2);
+    fuse_and_settle(&mut c);
+    common::enter_editor(&mut c);
+    assert!(!Arc::ptr_eq(&last, &reader(&c)), "another project's tab");
+}
+
+#[test]
+fn cached_checkpoint_planes_match_a_fresh_render() {
+    let name = "cached_match";
+    let (c, path, ops_id, _) = session_with_a_stroked_source(name);
+    let fused_id = parent_of(&path, &ops_id);
+    let sources = Arc::clone(&c.edit_session().expect("a session").sources);
+    let project = Project::open(&path).unwrap();
+    let cache = common::tree(&format!("{name}_cache"));
+    let fresh = common::tree(&format!("{name}_fresh"));
+    let samples = |composite: &Path, zmap: &Path| {
+        let mut session = job::open_edit_session(
+            Some(zmap),
+            composite,
+            job::FrameSource::Reader(Arc::clone(&sources)),
+            Registration::default(),
+            16,
+            Vec::new(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let info = session.info();
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: info.width(),
+            height: info.height(),
+        };
+        session
+            .render_region_now(&job::RegionRender {
+                region: whole,
+                pre: job::PreImage::Base,
+                ops: Vec::new(),
+                ends_drag: false,
+            })
+            .expect("the region renders");
+        let mut out = vec![0u16; (info.width() * info.height() * 3) as usize];
+        session.tiles.overlay_into(whole, &mut out);
+        out
+    };
+    for id in [&fused_id, &ops_id] {
+        job::render_checkpoint_planes(&snapshot_of(&path), &cache, id, Some(1 << 20)).unwrap();
+        let job::CheckpointPlanes::Ready(composite, Some(zmap)) =
+            job::cached_checkpoint_planes(&project, &cache, id).unwrap()
+        else {
+            panic!("{id}: shown from the plane cache");
+        };
+        let (fresh_composite, fresh_zmap) =
+            job::render_checkpoint_planes(&snapshot_of(&path), &fresh, id, None).unwrap();
+        let fresh_zmap = fresh_zmap.expect("the fresh render has a Z-Map");
+        assert!(
+            std::fs::read(&composite).unwrap() == std::fs::read(&fresh_composite).unwrap(),
+            "{id}: composite"
+        );
+        assert!(
+            std::fs::read(&zmap).unwrap() == std::fs::read(&fresh_zmap).unwrap(),
+            "{id}: Z-Map"
+        );
+        assert!(
+            samples(&composite, &zmap) == samples(&fresh_composite, &fresh_zmap),
+            "{id}: resident samples"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -7349,76 +7428,6 @@ fn stale_dialog_answer_is_dropped_for_saves() {
 // The Composite pane's stage view follows the run.
 // ---------------------------------------------------------------------
 
-/// Writes `count` frames of 1024 x 1024 px under `root`, each a 2 x 2 tiling
-/// of a fixture frame, so a run has more than one tile.
-fn write_tiled_frames(root: &Path, count: usize) {
-    use focusforge_core::io::TiffStack;
-    const SIDE: u32 = 512;
-    for i in 0..count {
-        let source = TiffStack::open_files(&[common::fixture_frame("mantis-512", i)])
-            .expect("the fixture frame opens");
-        let tile = source
-            .read_tile(
-                0,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: SIDE,
-                    height: SIDE,
-                },
-            )
-            .expect("the fixture frame reads")
-            .samples;
-        let row = SIDE as usize * 3;
-        let mut samples = Vec::with_capacity(4 * tile.len());
-        for _ in 0..2 {
-            for line in tile.chunks(row) {
-                samples.extend_from_slice(line);
-                samples.extend_from_slice(line);
-            }
-        }
-        let mut writer = TiffWriter::create(
-            &root.join(format!("{i:02}.tif")),
-            TiffSpec {
-                width: 2 * SIDE,
-                height: 2 * SIDE,
-                samples_per_pixel: 3,
-                description: None,
-            },
-        )
-        .expect("the tiled frame is created");
-        writer
-            .write_tile(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 2 * SIDE,
-                    height: 2 * SIDE,
-                },
-                &samples,
-            )
-            .expect("the tiled frame is written");
-        writer.finish().expect("the tiled frame is finished");
-    }
-}
-
-/// A controller over `count` tiled frames (four tiles each) on `dummy-align`,
-/// with a memory cap that keeps one tile in flight so a poll or a cancel
-/// catches the result half grown.
-fn tiled_controller(name: &str, count: usize) -> AppController {
-    let root = common::tree(&format!("{name}_frames"));
-    write_tiled_frames(&root, count);
-    let mut controller = AppController::new();
-    assert!(matches!(
-        common::open_and_settle(&mut controller, &[root]),
-        OpenOutcome::Opened(_)
-    ));
-    controller.set_scratch_root_for_test(common::tree(&format!("{name}_scratch")));
-    controller.set_align_algorithm("dummy-align");
-    controller.set_host_memory_cap("64MiB");
-    controller
-}
-
 /// Every distinct stage view the active tab showed from now until the run
 /// settles, in order.
 fn watch_pane(controller: &mut AppController, timeout: Duration) -> Vec<Option<job::StageView>> {
@@ -7601,7 +7610,7 @@ fn stage_view_follows_the_running_stage() {
 
     // Fusing: the result grows tile by tile with its inset beside it, and
     // another active tab reads nothing.
-    let mut controller = tiled_controller("stage_follows_fuse", 2);
+    let mut controller = common::tiled_controller("stage_follows_fuse", 2);
     let other = common::tree("stage_follows_other_frames");
     for i in 0..2 {
         copy_frame(&other, &format!("{i:02}.tif"), i);
@@ -7723,7 +7732,7 @@ fn stage_view_clears_on_cancel_and_failure() {
     assert!(!controller.composite_ready());
 
     // Cancel during fusion of a first run, with the result half grown.
-    let mut controller = tiled_controller("stage_cancel_fuse", 2);
+    let mut controller = common::tiled_controller("stage_cancel_fuse", 2);
     assert!(controller.start_fuse());
     wait_for_pane(&controller, growing);
     controller.cancel_fuse();
@@ -7741,7 +7750,7 @@ fn stage_view_clears_on_cancel_and_failure() {
     );
 
     // Cancel during fusion of a re-fuse: the old composite stays untouched.
-    let mut controller = tiled_controller("stage_cancel_refuse", 2);
+    let mut controller = common::tiled_controller("stage_cancel_refuse", 2);
     assert!(controller.start_fuse());
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     let checkpoints = controller.checkpoint_count();
@@ -8094,7 +8103,6 @@ fn stage_view_leaves_the_bottom_bar_unchanged() {
             job::stage_word(&running, progress.as_ref()),
             job::progress_text(&running, progress.as_ref()),
             job::phase_line(&running, progress.as_ref()),
-            job::eta_text(&running, progress.as_ref(), true),
             job::bar_fraction(progress.as_ref()),
         )
     };
@@ -8107,7 +8115,16 @@ fn stage_view_leaves_the_bottom_bar_unchanged() {
         assert_eq!(bar(&plain), bar(&shown));
     };
 
-    step(&|o| o.stage(RunStage::Prepare { frames: 3 }), &[]);
+    step(
+        &|o| {
+            o.stage(RunStage::Prepare {
+                frames: 3,
+                units: 3,
+                source: focusforge_core::pipeline::PrepareSource::Computed,
+            });
+        },
+        &[],
+    );
     step(
         &|o| {
             o.stage(RunStage::Align {
@@ -8140,7 +8157,7 @@ fn stage_view_leaves_the_bottom_bar_unchanged() {
 
 #[test]
 fn stage_view_without_heatmap_subscribes_no_heat() {
-    let mut off = tiled_controller("stage_no_heat", 2);
+    let mut off = common::tiled_controller("stage_no_heat", 2);
     off.set_sharpness_heatmap(false);
     assert!(off.start_fuse());
     let seen = watch_pane(&mut off, Duration::from_secs(300));
@@ -8161,7 +8178,7 @@ fn stage_view_without_heatmap_subscribes_no_heat() {
     );
 
     // The same frames with the setting on do show the inset.
-    let mut on = tiled_controller("stage_heat", 2);
+    let mut on = common::tiled_controller("stage_heat", 2);
     assert!(on.start_fuse());
     let seen = watch_pane(&mut on, Duration::from_secs(300));
     assert!(images(&seen).iter().any(|image| image.inset.is_some()));
@@ -8197,110 +8214,524 @@ fn stage_view_on_the_gpu_path_shows_no_stale_image() {
 // Edit sessions over a RAW project: an f32 document, three DNG frames.
 // ---------------------------------------------------------------------
 
-#[path = "../../core/tests/common/raw_dng.rs"]
-mod raw_dng;
-
-const RAW_W: u32 = 37;
-const RAW_H: u32 = 23;
-
-fn raw_whole() -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width: RAW_W,
-        height: RAW_H,
-    }
-}
-
-/// Three DNG frames of `RAW_W` x `RAW_H`, an f32 staged composite holding
-/// samples above 65535, below 0 and inside, and a Z-Map over them.
-struct RawFiles {
-    dir: PathBuf,
-    _frames: Vec<tempfile::NamedTempFile>,
-    sources: Vec<PathBuf>,
-    composite: PathBuf,
-    zmap: PathBuf,
-    stored: Vec<f32>,
-}
-
-fn raw_files(name: &str) -> RawFiles {
-    let dir = common::tree(name);
-    let frames: Vec<_> = (0..3u32)
-        .map(|frame| {
-            let samples = (0..RAW_W * RAW_H)
-                .map(|i| {
-                    let (x, y) = (i % RAW_W, i / RAW_W);
-                    let checker = if (x / 2 + y / 2) % 2 == 0 { 0 } else { 380 };
-                    (2_700 + frame * 40 + checker) as u16
-                })
-                .collect();
-            let mut spec = raw_dng::DngSpec::new(12, 64, 4095, [0, 1, 1, 2], samples);
-            spec.width = RAW_W;
-            spec.height = RAW_H;
-            spec.as_shot_neutral = Some([0.5, 1.0, 0.625]);
-            raw_dng::write_dng(&spec, false)
-        })
-        .collect();
-    let sources = frames.iter().map(|f| f.path().to_path_buf()).collect();
-    let stored: Vec<f32> = (0..(RAW_W * RAW_H * 3) as usize)
-        .map(|i| (i * 7919 % 120_000) as f32 * 0.9 - 20_000.0)
-        .collect();
-    let composite = dir.join("composite.tif");
-    write_float_composite(&composite, &stored);
-    let zmap = dir.join("zmap.tif");
-    let mut map = ZMapWriter::create(&zmap, ZMapInfo::new(RAW_W, RAW_H, 3).unwrap()).unwrap();
-    map.write_tile(raw_whole(), &vec![0u16; (RAW_W * RAW_H) as usize])
-        .unwrap();
-    map.finish().unwrap();
-    RawFiles {
-        dir,
-        _frames: frames,
-        sources,
-        composite,
-        zmap,
-        stored,
-    }
-}
-
-fn write_float_composite(path: &Path, samples: &[f32]) {
-    let mut writer = TiffWriter::create_f32(
-        path,
-        TiffSpec {
-            width: RAW_W,
-            height: RAW_H,
-            samples_per_pixel: 3,
-            description: Some("staged composite".to_string()),
-        },
-    )
-    .unwrap();
-    writer.write_tile_f32(raw_whole(), samples).unwrap();
-    writer.finish().unwrap();
-}
-
 fn open_session(
     files: &RawFiles,
     composite: &Path,
     sources: &[PathBuf],
 ) -> Result<job::EditState, job::EditSessionError> {
+    open_session_at(files, composite, sources, job::host_budget())
+}
+
+fn open_session_at(
+    files: &RawFiles,
+    composite: &Path,
+    sources: &[PathBuf],
+    budget: job::HostBudget,
+) -> Result<job::EditState, job::EditSessionError> {
     job::open_edit_session(
         Some(&files.zmap),
         composite,
-        sources,
+        job::FrameSource::Open {
+            frames: sources.to_vec(),
+            budget,
+            precision: Default::default(),
+        },
         Registration::default(),
         16,
-        job::host_budget(),
         Vec::new(),
         Vec::new(),
+        std::collections::HashMap::new(),
     )
 }
 
-fn raw_stroke() -> Op {
-    Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
-        radius: 40.0,
-        softness: 0.5,
+#[test]
+#[ignore = "measurement: median session-open time per stroke count"]
+fn session_open_cost() {
+    let files = raw_files("job_session_open_cost");
+    let median_open = |strokes: usize| {
+        let chain: Vec<Op> = (0..strokes)
+            .map(|i| raw_stroke_in(BrushMode::Normal, (i % 2) as u16, (17, 10), 14.0))
+            .collect();
+        let mut times: Vec<Duration> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                open_chain(
+                    Some(&files.zmap),
+                    &files.composite,
+                    raw_source(&files),
+                    chain.clone(),
+                    HashMap::new(),
+                );
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[2]
+    };
+    println!("N   0: {:>10.3?}", median_open(0));
+    for pair in [[10, 20], [20, 40], [50, 100], [100, 200]] {
+        let [small, large] = pair.map(median_open);
+        println!(
+            "N {:>3} -> {:>3}: {:>10.3?} -> {:>10.3?}, ratio {:.2}",
+            pair[0],
+            pair[1],
+            small,
+            large,
+            large.as_secs_f64() / small.as_secs_f64()
+        );
     }
+}
+
+/// `files`' frames, opened fresh.
+fn raw_source(files: &RawFiles) -> job::FrameSource {
+    job::FrameSource::Open {
+        frames: files.sources.clone(),
+        budget: job::host_budget(),
+        precision: Default::default(),
+    }
+}
+
+/// A session over `composite` with 16 px resident tiles that replays `chain`.
+fn open_chain(
+    zmap: Option<&Path>,
+    composite: &Path,
+    source: job::FrameSource,
+    chain: Vec<Op>,
+    checkpoints: HashMap<String, job::CheckpointSource>,
+) -> job::EditState {
+    job::open_edit_session(
+        zmap,
+        composite,
+        source,
+        Registration::default(),
+        16,
+        Vec::new(),
+        chain,
+        checkpoints,
+    )
+    .expect("the session opens")
+}
+
+/// The reference replay: an empty session, then each op of `chain` rendered
+/// over its footprint from the base under every op up to it, a render error
+/// ignored and the first op whose footprint check fails ending it.
+fn per_op_replay(
+    zmap: Option<&Path>,
+    composite: &Path,
+    source: job::FrameSource,
+    chain: &[Op],
+    checkpoints: HashMap<String, job::CheckpointSource>,
+) -> job::EditState {
+    use focusforge_core::retouch::blend;
+
+    let mut session = open_chain(zmap, composite, source, Vec::new(), checkpoints);
+    let info = session.info();
+    for (at, op) in chain.iter().enumerate() {
+        let Ok(footprint) = blend::footprint(op, info) else {
+            break;
+        };
+        if let Some(region) = footprint {
+            let _ = session.render_region_now(&job::RegionRender {
+                region,
+                pre: job::PreImage::Base,
+                ops: chain[..=at].to_vec(),
+                ends_drag: false,
+            });
+        }
+    }
+    session
+}
+
+/// Every resident sample's bits over the whole map, a texel no install has
+/// covered reading as a NaN no render produces.
+fn resident_bits(session: &job::EditState) -> Vec<u32> {
+    let whole = whole_of(session);
+    let spp = session.sources.frame(0).samples_per_pixel as usize;
+    let unfilled = f32::from_bits(0x7fc0_beef);
+    let mut out = vec![unfilled; (whole.width * whole.height) as usize * spp];
+    session.tiles.overlay_into(whole, &mut out);
+    bits(&out)
+}
+
+/// Asserts that `opened` and `replayed` hold the same bits in every resident
+/// sample and the same covered texels.
+fn assert_same_resident(opened: &job::EditState, replayed: &job::EditState, case: &str) {
+    let (got, expected) = (resident_bits(opened), resident_bits(replayed));
+    let differ = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    assert_eq!(
+        differ,
+        0,
+        "{case}: {differ} of {} samples differ",
+        got.len()
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Failure {
+    Always,
+    Once,
+}
+
+/// A frame reader that counts the pixel area it is asked for and fails the
+/// reads of chosen frames, every time or only the first time.
+struct CountingReader {
+    inner: Arc<dyn FrameReader>,
+    area: AtomicUsize,
+    failing: Mutex<Vec<(usize, Failure)>>,
+}
+
+impl CountingReader {
+    fn new(inner: Arc<dyn FrameReader>, failing: &[(usize, Failure)]) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            area: AtomicUsize::new(0),
+            failing: Mutex::new(failing.to_vec()),
+        })
+    }
+
+    fn serve(&self, frame: usize, rect: Rect) -> Result<(), AlgorithmError> {
+        self.area
+            .fetch_add((rect.width * rect.height) as usize, Ordering::Relaxed);
+        let mut failing = self.failing.lock().unwrap();
+        let Some(at) = failing.iter().position(|(failed, _)| *failed == frame) else {
+            return Ok(());
+        };
+        if failing[at].1 == Failure::Once {
+            failing.remove(at);
+        }
+        Err(AlgorithmError::Failed {
+            algorithm: "counting reader".to_string(),
+            detail: "injected read failure".to_string(),
+        })
+    }
+}
+
+impl TileReader for CountingReader {
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_coverage_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_gained_into(frame, rect, gain, out)
+    }
+
+    fn sample_format(&self) -> SampleFormat {
+        self.inner.sample_format()
+    }
+
+    fn read_tile_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_coverage_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.serve(frame, rect)?;
+        self.inner.read_tile_gained_f32_into(frame, rect, gain, out)
+    }
+}
+
+impl FrameReader for CountingReader {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.inner.dimensions()
+    }
+
+    fn frame(&self, index: usize) -> &FrameDesc {
+        self.inner.frame(index)
+    }
+
+    fn demosaics(&self) -> bool {
+        self.inner.demosaics()
+    }
+}
+
+/// `files`' frames behind a [`CountingReader`] failing as `failing` says.
+fn counted_raw_source(files: &RawFiles, failing: &[(usize, Failure)]) -> Arc<CountingReader> {
+    let frames = raw_source(files).into_reader().expect("the frames open");
+    CountingReader::new(frames, failing)
+}
+
+#[test]
+fn session_open_blends_each_stroke_once() {
+    use focusforge_core::retouch::blend;
+
+    let files = raw_files("job_session_open_blends_once");
+    // Alternating frames, so no two neighbours share one source read.
+    let chain: Vec<Op> = (0..40)
+        .map(|i| raw_stroke_in(BrushMode::Normal, (i % 2) as u16, (17, 10), 6.0))
+        .collect();
+    let reader = counted_raw_source(&files, &[]);
+    let session = open_chain(
+        Some(&files.zmap),
+        &files.composite,
+        job::FrameSource::Reader(reader.clone()),
+        chain.clone(),
+        HashMap::new(),
+    );
+    let info = session.info();
+    let grown: usize = chain
+        .iter()
+        .map(|op| {
+            let footprint = blend::footprint(op, info)
+                .unwrap()
+                .expect("the stroke lies on the map");
+            let grown = blend::grow(footprint, blend::read_margin(op, info).unwrap(), info);
+            (grown.width * grown.height) as usize
+        })
+        .sum();
+    let read = reader.area.load(Ordering::Relaxed);
+    assert!(
+        read <= grown,
+        "the open read {read} px of source frames, more than the {grown} px \
+         of its strokes' grown footprints"
+    );
+}
+
+/// Chains over every brush mode: strokes apart, partly over each other, all
+/// over one spot, and a Normal stroke under Detail strokes stepped so each
+/// grows the read extent of the one before. `stroke(i, mode, at, radius)`
+/// makes a chain's `i`-th stroke.
+fn mode_chains(
+    (width, height): (u32, u32),
+    stroke: &dyn Fn(usize, BrushMode, (i32, i32), f32) -> Op,
+) -> Vec<(&'static str, Vec<Op>)> {
+    let modes = [
+        BrushMode::Normal,
+        BrushMode::Lighten,
+        BrushMode::Darken,
+        BrushMode::Detail,
+    ];
+    let (w, h) = (width as i32, height as i32);
+    let radius = (width.min(height) as f32 / 6.0).max(2.0);
+    let apart = (0..4)
+        .map(|i| {
+            let at = (
+                (i as i32 % 2 * 2 + 1) * w / 4,
+                (i as i32 / 2 * 2 + 1) * h / 4,
+            );
+            stroke(i, modes[i], at, radius)
+        })
+        .collect();
+    let partly = (0..8)
+        .map(|i| stroke(i, modes[i % 4], (w / 4 + i as i32 * w / 16, h / 2), radius))
+        .collect();
+    let full = (0..8)
+        .map(|i| stroke(i, modes[i % 4], (w / 2, h / 2), radius))
+        .collect();
+    let detail = (0..6)
+        .map(|i| {
+            let mode = if i == 0 {
+                BrushMode::Normal
+            } else {
+                BrushMode::Detail
+            };
+            stroke(i, mode, (w / 4 + i as i32 * 3, h / 2), radius)
+        })
+        .collect();
+    vec![
+        ("apart", apart),
+        ("partly overlapping", partly),
+        ("fully overlapping", full),
+        ("Detail chain", detail),
+    ]
+}
+
+#[test]
+fn session_open_matches_the_per_op_replay() {
+    let files = raw_files("job_session_open_matches_raw");
+    let raw_stroke = |i: usize, mode, at, radius| raw_stroke_in(mode, (i % 2) as u16, at, radius);
+    for (name, chain) in mode_chains((RAW_W, RAW_H), &raw_stroke) {
+        let opened = open_chain(
+            Some(&files.zmap),
+            &files.composite,
+            raw_source(&files),
+            chain.clone(),
+            HashMap::new(),
+        );
+        let replayed = per_op_replay(
+            Some(&files.zmap),
+            &files.composite,
+            raw_source(&files),
+            &chain,
+            HashMap::new(),
+        );
+        assert_same_resident(&opened, &replayed, &format!("float base, {name}"));
+    }
+
+    let (c, project, id, scratch) = session_with_a_stroked_source("job_session_open_matches_u16");
+    let session = c.edit_session().unwrap();
+    let whole = whole_of(session);
+    let base = read_u16(&session.base, whole);
+    let composite = scratch.with_file_name("base.tif");
+    write_u16_image(&composite, whole.width, whole.height, |i| base[i]);
+    let renders = AtomicUsize::new(0);
+    let checkpoints = || {
+        let n = renders.fetch_add(1, Ordering::Relaxed);
+        let path = scratch.with_file_name(format!("source-{n}.tif"));
+        let source = job::render_checkpoint_source(
+            Some(&snapshot_of(&project)),
+            &[],
+            &id,
+            &path,
+            None,
+            &scratch.with_file_name("developed"),
+            &session.base,
+        )
+        .expect("the saved checkpoint renders");
+        HashMap::from([(id.clone(), source)])
+    };
+    // Every third stroke paints from the saved checkpoint.
+    let u16_stroke = |i: usize, mode, (x, y): (i32, i32), radius| Op::BrushStroke {
+        source: if i % 3 == 2 {
+            StrokeSource::Checkpoint(id.clone())
+        } else {
+            StrokeSource::Frame((i % 2) as u16)
+        },
+        path: vec![Point { x, y }, Point { x: x + 3, y: y + 2 }],
+        radius,
+        softness: 0.3,
+        mode,
+        opacity: 0.8,
+    };
+    for (name, chain) in mode_chains((whole.width, whole.height), &u16_stroke) {
+        let source = || job::FrameSource::Reader(session.sources.clone());
+        let opened = open_chain(None, &composite, source(), chain.clone(), checkpoints());
+        let replayed = per_op_replay(None, &composite, source(), &chain, checkpoints());
+        assert_same_resident(&opened, &replayed, &format!("16-bit base, {name}"));
+    }
+}
+
+#[test]
+fn session_open_failure_matches_the_per_op_replay() {
+    let files = raw_files("job_session_open_failure");
+    let at = |source: StrokeSource, x: i32| Op::BrushStroke {
+        source,
+        path: vec![Point { x, y: 10 }, Point { x: x + 3, y: 12 }],
+        radius: 6.0,
+        softness: 0.3,
+        mode: BrushMode::Normal,
+        opacity: 0.8,
+    };
+    let around = |odd: Op| {
+        vec![
+            at(StrokeSource::Frame(0), 10),
+            at(StrokeSource::Frame(1), 14),
+            odd,
+            at(StrokeSource::Frame(0), 20),
+            at(StrokeSource::Frame(1), 24),
+            at(StrokeSource::Frame(0), 30),
+        ]
+    };
+    let gone = StrokeSource::Checkpoint("gone".to_string());
+    for (name, chain, failing) in [
+        (
+            "footprint check fails",
+            around(at(StrokeSource::Frame(9), 16)),
+            vec![],
+        ),
+        ("checkpoint source missing", around(at(gone, 16)), vec![]),
+        (
+            "frame read fails always",
+            around(at(StrokeSource::Frame(2), 16)),
+            vec![(2, Failure::Always)],
+        ),
+        (
+            "frame read fails once",
+            around(at(StrokeSource::Frame(2), 16)),
+            vec![(2, Failure::Once)],
+        ),
+    ] {
+        let source = || job::FrameSource::Reader(counted_raw_source(&files, &failing));
+        let opened = open_chain(
+            Some(&files.zmap),
+            &files.composite,
+            source(),
+            chain.clone(),
+            HashMap::new(),
+        );
+        let replayed = per_op_replay(
+            Some(&files.zmap),
+            &files.composite,
+            source(),
+            &chain,
+            HashMap::new(),
+        );
+        assert_same_resident(&opened, &replayed, name);
+    }
+}
+
+#[test]
+fn raw_edit_session_below_the_cap_is_refused_naming_the_cap() {
+    let files = raw_files("job_raw_session_cap");
+    let frame = common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2");
+    let capped = job::host_budget().capped_to(Some(1 << 20));
+    let Err(err) = open_session_at(&files, &files.composite, &[frame], capped) else {
+        panic!("a cap below one developed frame refuses the session");
+    };
+    assert!(
+        matches!(err, job::EditSessionError::Frames(_)),
+        "the refusal is a frame-set error: {err}"
+    );
+    assert!(
+        err.to_string().contains("memory limit allows"),
+        "the refusal names the cap: {err}"
+    );
+}
+
+fn raw_stroke() -> Op {
+    Op::frame_stroke(
+        1,
+        vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
+        40.0,
+        0.5,
+    )
 }
 
 /// `region` rendered from the base under `ops` into a fresh session's
@@ -8319,19 +8750,8 @@ fn live_region(session: &mut job::EditState, region: Rect, ops: Vec<Op>) -> Vec<
     out
 }
 
-fn raw_pending(files: &RawFiles, ops: Vec<Op>) -> project::PendingState {
-    project::PendingState {
-        composite: files.composite.clone(),
-        ops,
-        sources: files.sources.clone(),
-        registration: Registration::default(),
-        reference: 0,
-        description: "staged composite".to_string(),
-    }
-}
-
 fn pending_f32(state: &project::PendingState) -> Vec<f32> {
-    let image = project::CheckpointImage::prepare_pending(state).unwrap();
+    let image = project::CheckpointImage::prepare_pending(state, None).unwrap();
     let mut out = vec![0f32; (RAW_W * RAW_H * 3) as usize];
     image
         .render_f32(None, raw_whole(), &mut |band, rect| {
@@ -8358,9 +8778,6 @@ fn cut(plane: &[f32], region: Rect) -> Vec<f32> {
 
 #[test]
 fn raw_project_live_retouch_matches_saved_and_export() {
-    use focusforge_core::project::export::{ExportOptions, MetadataOptions};
-    use focusforge_core::tile::Sample;
-
     let files = raw_files("raw_live_retouch");
     let whole = raw_whole();
 
@@ -8401,19 +8818,509 @@ fn raw_project_live_retouch_matches_saved_and_export() {
     );
 
     // The 16-bit TIFF export is the narrowing of the same samples.
-    let out = files.dir.join("export.tif");
+    let (got, clipped) = exported_and_narrowed(&stroked, &live, &files.dir);
+    assert_eq!(got, clipped, "16-bit export");
+}
+
+#[test]
+fn export_position_develops_under_the_given_root() {
+    let files = raw_files("export_position_develop_root");
+    let root = files.dir.join("developed");
+    std::fs::write(&root, b"not a directory").unwrap();
+    let out = files.dir.join("edited.tif");
+    let err = job::export_position(
+        job::ExportSource::Pending {
+            state: raw_pending(&files, vec![raw_stroke()]),
+            project: None,
+        },
+        &out,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        &root,
+    )
+    .expect_err("a file at the develop root fails the export");
+    let job::ExportError::Project(project::ProjectError::ExportWriteFailed { source, .. }) = err
+    else {
+        panic!("expected a failed export write, got {err:?}");
+    };
+    match *source {
+        project::ProjectError::Container { path, message } => {
+            assert_eq!(path, files.composite, "the error names the composite");
+            assert!(message.contains("scratch"), "{message}");
+        }
+        other => panic!("expected a container error, got {other:?}"),
+    }
+    assert!(!out.exists(), "no output is left behind");
+}
+
+/// `state` exported whole as a 16-bit TIFF into `dir` and read back, and
+/// `live` narrowed through the highlight clip of `state`'s first source.
+fn exported_and_narrowed(
+    state: &project::PendingState,
+    live: &[f32],
+    dir: &Path,
+) -> (Vec<u16>, Vec<u16>) {
+    use focusforge_core::project::export::{ExportOptions, MetadataOptions};
+
+    let out = dir.join("export.tif");
     let metadata = MetadataOptions {
         exif: false,
         icc: false,
         xmp: false,
         iptc: false,
     };
-    project::export_pending(&stroked, &out, &ExportOptions::default(), &metadata).unwrap();
+    project::export_pending(
+        state,
+        None,
+        &out,
+        &ExportOptions::default(),
+        &metadata,
+        None,
+    )
+    .unwrap();
     let exported = focusforge_core::io::TiffStack::open_files(std::slice::from_ref(&out)).unwrap();
     let mut got = vec![0u16; live.len()];
-    exported.read_tile_into(0, whole, &mut got).unwrap();
-    let narrowed: Vec<u16> = live.iter().map(|&s| u16::narrow(s)).collect();
-    assert_eq!(got, narrowed, "16-bit export");
+    exported.read_tile_into(0, raw_whole(), &mut got).unwrap();
+    let clip =
+        focusforge_core::io::raw::highlight_clip(&state.sources[0], state.registration.gains())
+            .unwrap()
+            .expect("a colour RAW source has a clip");
+    let mut clipped = vec![0u16; live.len()];
+    clip.narrow_band(live, &mut clipped);
+    (got, clipped)
+}
+
+fn raw_stroke_in(mode: BrushMode, source_id: u16, (x, y): (i32, i32), radius: f32) -> Op {
+    Op::BrushStroke {
+        source: StrokeSource::Frame(source_id),
+        path: vec![Point { x, y }, Point { x: x + 3, y: y + 2 }],
+        radius,
+        softness: 0.3,
+        mode,
+        opacity: 0.8,
+    }
+}
+
+#[test]
+fn raw_detail_region_reads_its_margin_and_installs_only_the_region() {
+    // Pass radius 2, margin 6: the region's edge samples blur past the region.
+    let earlier = raw_stroke_in(BrushMode::Normal, 2, (16, 10), 9.0);
+    let detail = raw_stroke_in(BrushMode::Detail, 1, (18, 10), 6.0);
+    let both = vec![earlier.clone(), detail.clone()];
+    let region = Rect {
+        x: 14,
+        y: 6,
+        width: 9,
+        height: 8,
+    };
+    let files = raw_files("raw_detail_region");
+    let expected = cut(&pending_f32(&raw_pending(&files, both.clone())), region);
+    let alone = cut(
+        &pending_f32(&raw_pending(&files, vec![detail.clone()])),
+        region,
+    );
+    assert_ne!(bits(&expected), bits(&alone), "the earlier stroke matters");
+
+    for pre in [
+        job::PreImage::Base,
+        job::PreImage::Current,
+        job::PreImage::Snapshot,
+    ] {
+        let mut session = open_session(&files, &files.composite, &files.sources).unwrap();
+        let ops = if matches!(pre, job::PreImage::Base) {
+            both.clone()
+        } else {
+            live_region(&mut session, raw_whole(), vec![earlier.clone()]);
+            vec![detail.clone()]
+        };
+        session.tiles.take_rendered_regions();
+        session
+            .render_region_now(&job::RegionRender {
+                region,
+                pre,
+                ops,
+                ends_drag: false,
+            })
+            .expect("the region renders");
+        assert_eq!(
+            session.tiles.take_rendered_regions(),
+            vec![region],
+            "{pre:?} installs only the region"
+        );
+        let mut got = vec![f32::NAN; (region.width * region.height * 3) as usize];
+        session.tiles.overlay_into(region, &mut got);
+        assert_eq!(bits(&got), bits(&expected), "{pre:?}: region samples");
+        if matches!(pre, job::PreImage::Base) {
+            let mut around = vec![f32::NAN; (RAW_W * RAW_H * 3) as usize];
+            session.tiles.overlay_into(raw_whole(), &mut around);
+            let filled = around.iter().filter(|s| !s.is_nan()).count();
+            assert_eq!(filled, got.len(), "no texel outside the region is filled");
+        }
+    }
+}
+
+/// Queues one live-drag segment over `region` and installs it once settled.
+fn live_segment(
+    session: &mut job::EditState,
+    wake: &job::RegionRenderWake,
+    region: Rect,
+    stroke: Op,
+) {
+    session.queue_region_render(
+        job::RegionRender {
+            region,
+            pre: job::PreImage::Snapshot,
+            ops: vec![stroke],
+            ends_drag: false,
+        },
+        Default::default(),
+        wake,
+    );
+    settle_session(session, wake);
+}
+
+fn settle_session(session: &mut job::EditState, wake: &job::RegionRenderWake) {
+    let start = Instant::now();
+    while !session.settle_region_renders(wake) {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the region renders did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn no_wake() -> job::RegionRenderWake {
+    Arc::new(|| {})
+}
+
+/// A cache with no tile, shaped like `open_session`'s.
+fn no_tiles() -> focusforge_gui::canvas::ResidentTiles {
+    focusforge_gui::canvas::ResidentTiles::new(16, RAW_W, RAW_H, 3)
+}
+
+#[test]
+fn live_drag_dispatch_copies_only_newly_reached_tiles() {
+    let files = raw_files("drag_snapshot_shared");
+    let mut session = open_session(&files, &files.composite, &files.sources).unwrap();
+    let wake = no_wake();
+    let mut touched = Vec::new();
+    let mut previous = session.drag_snapshot().clone();
+    for n in 1..=100u32 {
+        // The 37 x 23 map is six 16 px tiles; the path wanders over all of them.
+        let region = Rect {
+            x: (n * 5) % 27,
+            y: (n * 3) % 13,
+            width: 10,
+            height: 10,
+        };
+        let stroke = raw_stroke_in(
+            BrushMode::Normal,
+            1,
+            (region.x as i32 + 3, region.y as i32 + 3),
+            4.0,
+        );
+        live_segment(&mut session, &wake, region, stroke);
+        touched.push(region);
+        assert!(
+            previous.shares_tiles_with(session.drag_snapshot()),
+            "segment {n}: a tile the snapshot held was copied"
+        );
+        previous = session.drag_snapshot().clone();
+    }
+    assert!(
+        !previous.shares_tiles_with(&no_tiles()),
+        "the drag's snapshot holds the tiles it reached"
+    );
+
+    session.end_drag(&touched, vec![raw_stroke()], 0, false, &wake);
+    settle_session(&mut session, &wake);
+    assert!(
+        session.drag_snapshot().shares_tiles_with(&no_tiles()),
+        "the release empties the snapshot"
+    );
+}
+
+/// Paints `op` as a drag that lands: one live segment over its footprint,
+/// then the drag's end once the op is pending.
+fn land_stroke(session: &mut job::EditState, wake: &job::RegionRenderWake, op: Op) {
+    let region = session
+        .append(op.clone())
+        .unwrap()
+        .expect("the stroke has a footprint");
+    live_segment(session, wake, region, op.clone());
+    session.end_drag(&[region], vec![op], 0, true, wake);
+    settle_session(session, wake);
+}
+
+/// Undoes or, with `redo`, redoes the last op and installs its render.
+fn step_back_or_forth(session: &mut job::EditState, wake: &job::RegionRenderWake, redo: bool) {
+    let region = if redo { session.redo() } else { session.undo() }
+        .expect("an op to step over")
+        .expect("the op has a footprint");
+    session.queue_undo_or_redo(region, redo, wake);
+    settle_session(session, wake);
+}
+
+#[test]
+fn undo_and_redo_over_an_f32_base_restore_the_render_without_reading_sources() {
+    let files = raw_files("raw_undo_redo_retained");
+    let mut session = open_session(&files, &files.composite, &files.sources).unwrap();
+    session.set_retained_budget(u64::MAX);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.sources = Arc::new(Tripwire {
+        inner: Arc::clone(&session.sources),
+        armed: Arc::clone(&armed),
+    });
+    let wake = no_wake();
+    // The resident samples where filled, else the stored ones.
+    let effective = |session: &job::EditState| {
+        let mut samples = files.stored.clone();
+        session.tiles.overlay_into(raw_whole(), &mut samples);
+        samples
+    };
+    let shown = |session: &job::EditState, ops: &[Op], case: &str| {
+        let expected = pending_f32(&raw_pending(&files, ops.to_vec()));
+        assert_eq!(bits(&effective(session)), bits(&expected), "{case}");
+    };
+    // Overlapping, and the last one blurs past its footprint.
+    let strokes = vec![
+        raw_stroke_in(BrushMode::Normal, 1, (8, 8), 7.0),
+        raw_stroke_in(BrushMode::Darken, 2, (14, 11), 8.0),
+        raw_stroke_in(BrushMode::Detail, 0, (18, 10), 6.0),
+    ];
+    for (n, op) in strokes.iter().enumerate() {
+        land_stroke(&mut session, &wake, op.clone());
+        shown(&session, &strokes[..=n], &format!("stroke {n}"));
+    }
+    let held = session.retained_bytes();
+    assert!(held > 0, "the strokes keep their pre-drag tiles");
+
+    // From here a source read panics in the worker, and its region stays stale.
+    armed.store(true, Ordering::SeqCst);
+    for n in (0..strokes.len()).rev() {
+        step_back_or_forth(&mut session, &wake, false);
+        shown(&session, &strokes[..n], &format!("undo to {n} strokes"));
+    }
+    for n in 1..=strokes.len() {
+        step_back_or_forth(&mut session, &wake, true);
+        shown(&session, &strokes[..n], &format!("redo to {n} strokes"));
+    }
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(session.retained_bytes(), held, "every image is still held");
+
+    let state = raw_pending(&files, strokes.clone());
+    let (got, clipped) = exported_and_narrowed(&state, &effective(&session), &files.dir);
+    assert_eq!(got, clipped, "the 16-bit export narrows the same samples");
+
+    // Dropped with an undo still queued: once its worker exits, nothing holds
+    // a retained image.
+    let images = session.retained_images_for_test();
+    assert!(
+        images
+            .iter()
+            .all(|slot| slot.upgrade().is_some_and(|s| s.lock().unwrap().is_some())),
+        "every op holds its image"
+    );
+    let region = session.undo().unwrap().unwrap();
+    session.queue_undo_or_redo(region, false, &wake);
+    let worker = session.region_worker().expect("the worker runs");
+    drop(session);
+    let start = Instant::now();
+    while worker.upgrade().is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the worker did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        images.iter().all(|slot| slot.strong_count() == 0),
+        "dropping the session frees every retained image"
+    );
+}
+
+/// A frame reader that panics in every read while `armed`, and otherwise
+/// serves what `inner` does.
+struct Tripwire {
+    inner: Arc<dyn FrameReader>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Tripwire {
+    fn trip(&self) {
+        assert!(
+            !self.armed.load(Ordering::SeqCst),
+            "tripwire: a source read"
+        );
+    }
+}
+
+impl TileReader for Tripwire {
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_coverage_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_gained_into(frame, rect, gain, out)
+    }
+
+    fn sample_format(&self) -> SampleFormat {
+        self.inner.sample_format()
+    }
+
+    fn read_tile_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_coverage_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [f32],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_coverage_f32_into(frame, rect, out)
+    }
+
+    fn read_tile_gained_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        gain: u32,
+        out: &mut [f32],
+    ) -> Result<(), AlgorithmError> {
+        self.trip();
+        self.inner.read_tile_gained_f32_into(frame, rect, gain, out)
+    }
+
+    fn linear_means(&self, frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {
+        self.inner.linear_means(frame)
+    }
+}
+
+impl FrameReader for Tripwire {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.inner.dimensions()
+    }
+
+    fn frame(&self, index: usize) -> &FrameDesc {
+        self.inner.frame(index)
+    }
+
+    fn demosaics(&self) -> bool {
+        self.inner.demosaics()
+    }
+}
+
+#[test]
+fn a_panicked_region_worker_keeps_or_clears_the_shared_snapshot() {
+    let files = raw_files("panicked_region_worker");
+    let mut session = open_session(&files, &files.composite, &files.sources).unwrap();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.sources = Arc::new(Tripwire {
+        inner: Arc::clone(&session.sources),
+        armed: Arc::clone(&armed),
+    });
+    let wake = no_wake();
+    let first = Rect {
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+    };
+    // Tiles (1, 0) and (1, 1): none of the first region's.
+    let second = Rect {
+        x: 20,
+        y: 12,
+        width: 12,
+        height: 10,
+    };
+    let stroke_in = |region: Rect| {
+        raw_stroke_in(
+            BrushMode::Normal,
+            1,
+            (region.x as i32 + 3, region.y as i32 + 3),
+            4.0,
+        )
+    };
+    let view = |tiles: &focusforge_gui::canvas::ResidentTiles, region: Rect| {
+        let mut out = vec![f32::NAN; (region.width * region.height * 3) as usize];
+        tiles.overlay_into(region, &mut out);
+        bits(&out)
+    };
+
+    live_segment(&mut session, &wake, first, stroke_in(first));
+    let held = session.drag_snapshot().clone();
+    assert!(
+        !held.shares_tiles_with(&no_tiles()),
+        "the drag holds a tile"
+    );
+    let resident = view(&session.tiles, raw_whole());
+
+    // A batch that panics on a live segment leaves the snapshot as it was.
+    armed.store(true, Ordering::SeqCst);
+    live_segment(&mut session, &wake, second, stroke_in(second));
+    assert!(
+        held.shares_tiles_with(session.drag_snapshot())
+            && session.drag_snapshot().shares_tiles_with(&held),
+        "the live batch's tiles are not kept"
+    );
+    assert_eq!(view(&session.tiles, raw_whole()), resident, "live panic");
+
+    // A batch that panics while ending the drag clears it.
+    session.end_drag(&[first], vec![stroke_in(first)], 0, false, &wake);
+    settle_session(&mut session, &wake);
+    assert!(
+        session.drag_snapshot().shares_tiles_with(&no_tiles()),
+        "the ending batch empties the snapshot"
+    );
+    assert_eq!(view(&session.tiles, raw_whole()), resident, "ending panic");
+
+    // The next drag renders as it would on a fresh session.
+    armed.store(false, Ordering::SeqCst);
+    live_segment(&mut session, &wake, second, stroke_in(second));
+    let mut fresh = open_session(&files, &files.composite, &files.sources).unwrap();
+    live_segment(&mut fresh, &wake, second, stroke_in(second));
+    let expected = view(&fresh.tiles, second);
+    assert!(
+        !expected.contains(&f32::NAN.to_bits()),
+        "the fresh session renders the region"
+    );
+    assert_eq!(view(&session.tiles, second), expected, "the next drag");
 }
 
 #[test]
@@ -8518,4 +9425,1599 @@ fn raw_session_blends_on_the_cpu() {
         "samples above white survive"
     );
     assert_eq!(bits(&with_device), bits(&plain));
+}
+
+/// A stroke painted from unsaved checkpoint `entry`.
+fn held_dab(entry: usize, x: i32) -> job::Op {
+    job::Op::BrushStroke {
+        source: job::StrokeSource::Checkpoint(format!("held:{entry}")),
+        path: vec![Point { x, y: 10 }],
+        radius: 0.5,
+        softness: 0.0,
+        mode: job::BrushMode::Normal,
+        opacity: 1.0,
+    }
+}
+
+/// The checkpoint every op paints from, `None` for a frame stroke.
+fn painted_from(ops: &[job::Op]) -> Vec<Option<&str>> {
+    ops.iter().map(job::Op::checkpoint_source).collect()
+}
+
+/// The panel index of the row with `id`.
+fn row_of(controller: &AppController, id: &str) -> usize {
+    controller
+        .checkpoints_panel()
+        .entries
+        .iter()
+        .position(|entry| entry.id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("no row for {id}"))
+}
+
+#[test]
+fn held_source_files_kept() {
+    for uses_source in [false, true] {
+        let (mut c, path) = two_saved(&format!("held_source_files_{uses_source}"));
+        let root = saved_rows(&path)[0].0.clone();
+        // Held 0 hangs from the head, held 1 from the root: neither is the
+        // other's parent.
+        fuse_and_settle(&mut c);
+        c.select_checkpoint_row(row_of(&c, &root));
+        fuse_and_settle(&mut c);
+        assert_eq!(c.held_checkpoints().len(), 2);
+        common::enter_editor(&mut c);
+        common::paint(
+            &mut c,
+            if uses_source {
+                held_dab(0, 12)
+            } else {
+                dab(12)
+            },
+        );
+        assert!(c.save_checkpoint(), "the stroke becomes an entry");
+
+        let first = c.held_checkpoints()[0].composite.clone();
+        assert!(first.is_file());
+        c.request_checkpoint_delete(row_of(&c, "held:0"));
+        c.confirm_checkpoint_delete();
+        assert_eq!(
+            first.is_file(),
+            uses_source,
+            "a deleted fuse a stroke paints from keeps its files, any other loses them"
+        );
+    }
+}
+
+#[test]
+fn held_source_rewritten_after_save() {
+    let mut c = painted_tab("held_source_rewritten", 2, 0);
+    common::enter_editor(&mut c);
+    common::paint(&mut c, held_dab(0, 12));
+    let sources = |c: &AppController| {
+        painted_from(&c.edit_session().unwrap().stack_ops())
+            .into_iter()
+            .map(|id| id.map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+
+    // A failed save changes no reference.
+    let held_before = held_paths(&c);
+    let blocked = unwritable_target("held_source_rewritten_blocked");
+    assert!(!common::save_and_settle(&mut c, |_| Some(blocked.clone())));
+    assert_eq!(sources(&c), [Some("held:0".to_string())]);
+    assert_eq!(held_paths(&c), held_before);
+
+    // A successful one names the saved id in the chain, in a stroke drawn
+    // while it ran and in one undone meanwhile.
+    let target = common::tree("held_source_rewritten_target").join("saved.ffp");
+    assert!(c.start_save_active_project(|_| Some(target.clone())));
+    common::paint(&mut c, held_dab(0, 20));
+    common::paint(&mut c, held_dab(0, 28));
+    c.edit_session_mut()
+        .unwrap()
+        .undo()
+        .expect("a stroke to undo");
+    c.join_save();
+    assert_eq!(c.settle_save(), Some(true));
+
+    let root = saved_rows(&target)
+        .into_iter()
+        .find(|row| row.3)
+        .expect("the fuse is saved")
+        .0;
+    assert_eq!(sources(&c), vec![Some(root.clone()); 2]);
+    c.edit_session_mut()
+        .unwrap()
+        .redo()
+        .expect("a stroke to redo");
+    assert_eq!(sources(&c), vec![Some(root); 3]);
+}
+
+#[test]
+fn held_source_not_written_cannot_alias_a_new_entry() {
+    let (mut c, path) = two_saved("held_source_gone");
+    let root = saved_rows(&path)[0].0.clone();
+    fuse_and_settle(&mut c);
+    c.select_checkpoint_row(row_of(&c, &root));
+    fuse_and_settle(&mut c);
+    common::enter_editor(&mut c);
+    // An undone stroke is no entry's, so nothing written paints from held 0.
+    common::paint(&mut c, held_dab(0, 12));
+    c.edit_session_mut()
+        .unwrap()
+        .undo()
+        .expect("a stroke to undo");
+    c.request_checkpoint_delete(row_of(&c, "held:0"));
+    c.confirm_checkpoint_delete();
+    assert!(c.save_active_project(|_| panic!("a saved tab never asks where")));
+
+    // Held 0 is a new entry's name from here on; the undone stroke is not its.
+    assert!(c.held_checkpoints().is_empty());
+    c.edit_session_mut()
+        .unwrap()
+        .redo()
+        .expect("a stroke to redo");
+    let ops = c.edit_session().unwrap().stack_ops();
+    assert_eq!(painted_from(&ops), [Some(job::GONE_KEY)]);
+}
+
+/// An editor session over a saved head with 16 px resident tiles, the project's
+/// path, the id of a saved checkpoint that carries strokes (so its pixels
+/// differ from the head's) and a scratch path for its render.
+fn session_with_a_stroked_source(name: &str) -> (AppController, PathBuf, String, PathBuf) {
+    let (mut c, path) = two_saved(name);
+    c.set_resident_tile_size_for_test(16);
+    common::enter_editor(&mut c);
+    for x in [14, 26, 38] {
+        common::paint(
+            &mut c,
+            job::Op::frame_stroke(
+                1,
+                vec![Point { x, y: 20 }, Point { x: x + 6, y: 30 }],
+                7.0,
+                0.2,
+            ),
+        );
+    }
+    assert!(c.save_active_project(|_| panic!("a saved tab never asks where")));
+    let id = saved_rows(&path)
+        .into_iter()
+        .find(|row| row.2 > 0)
+        .expect("a saved checkpoint carries the strokes")
+        .0;
+    common::open_session(&mut c);
+    let scratch = common::tree(&format!("{name}_source")).join("source.tif");
+    (c, path, id, scratch)
+}
+
+fn checkpoint_stroke(id: &str, mode: job::BrushMode) -> job::Op {
+    job::Op::BrushStroke {
+        source: job::StrokeSource::Checkpoint(id.to_string()),
+        path: vec![Point { x: 10, y: 24 }, Point { x: 44, y: 30 }],
+        radius: 11.0,
+        softness: 0.3,
+        mode,
+        opacity: 0.8,
+    }
+}
+
+fn read_u16(stack: &focusforge_core::io::TiffStack, rect: Rect) -> Vec<u16> {
+    let mut out = vec![0u16; (rect.width * rect.height * 3) as usize];
+    stack.read_tile_into(0, rect, &mut out).unwrap();
+    out
+}
+
+fn whole_of(session: &job::EditState) -> Rect {
+    let (width, height) = session.base.dimensions();
+    Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn checkpoint_source_region_equals_the_blend_over_the_source() {
+    use focusforge_core::retouch::blend;
+
+    let (mut c, project, id, scratch) = session_with_a_stroked_source("checkpoint_source_region");
+    let session = c.edit_session_mut().unwrap();
+    let source = job::render_checkpoint_source(
+        Some(&snapshot_of(&project)),
+        &[],
+        &id,
+        &scratch,
+        None,
+        &scratch.with_file_name("developed"),
+        &session.base,
+    )
+    .expect("the saved checkpoint renders");
+    let whole = whole_of(session);
+    let base = read_u16(&session.base, whole);
+    let rendered = focusforge_core::io::TiffStack::open_staged(&scratch).unwrap();
+    let source_samples = read_u16(&rendered, whole);
+    assert_ne!(
+        base, source_samples,
+        "the source differs from the edited image"
+    );
+    session.set_checkpoint_source(id.clone(), source);
+
+    let part = Rect {
+        x: 5,
+        y: 3,
+        width: 40,
+        height: 33,
+    };
+    for (mode, region) in [
+        (job::BrushMode::Normal, whole),
+        (job::BrushMode::Normal, part),
+        (job::BrushMode::Detail, whole),
+    ] {
+        let op = checkpoint_stroke(&id, mode);
+        session
+            .render_region_now(&job::RegionRender {
+                region,
+                pre: job::PreImage::Base,
+                ops: vec![op.clone()],
+                ends_drag: false,
+            })
+            .expect("the region renders");
+        let mut got = vec![0u16; (region.width * region.height * 3) as usize];
+        session.tiles.overlay_into(region, &mut got);
+
+        let mut expected = read_u16(&session.base, region);
+        let src = read_u16(&rendered, region);
+        blend::apply(&op, session.info(), region, &mut expected, region, &src, 3).unwrap();
+        assert_ne!(expected, read_u16(&session.base, region), "{mode:?} paints");
+        assert_eq!(got, expected, "{mode:?} over {region:?}");
+    }
+}
+
+/// A 16-bit three-sample TIFF of `width` x `height` pixels, `sample(i)` the
+/// `i`-th sample. The description is fixed: the default one names the version,
+/// which would change the file's bytes with every release.
+fn write_u16_image(path: &Path, width: u32, height: u32, sample: impl Fn(usize) -> u16) {
+    let mut writer = TiffWriter::create(
+        path,
+        TiffSpec {
+            width,
+            height,
+            samples_per_pixel: 3,
+            description: Some("test image".to_string()),
+        },
+    )
+    .unwrap();
+    let samples: Vec<u16> = (0..(width * height * 3) as usize).map(sample).collect();
+    writer
+        .write_tile(
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            &samples,
+        )
+        .unwrap();
+    writer.finish().unwrap();
+}
+
+/// A 256 px wide image one row taller than the fewest rows that hold
+/// `DEVICE_BLEND_MIN_SAMPLES` samples: its composite, one frame and a Z-Map
+/// naming that frame, and that row count.
+#[cfg(feature = "gpu-tests")]
+fn device_threshold_image(name: &str) -> (PathBuf, PathBuf, PathBuf, u32) {
+    const WIDTH: u32 = 256;
+    let rows = job::DEVICE_BLEND_MIN_SAMPLES.div_ceil(3 * WIDTH as usize) as u32;
+    let height = rows + 1;
+    let dir = common::tree(name);
+    let (composite, frame, zmap) = (
+        dir.join("composite.tif"),
+        dir.join("frame.tif"),
+        dir.join("zmap.tif"),
+    );
+    write_u16_image(&composite, WIDTH, height, |i| (i * 7 % 40_000) as u16);
+    write_u16_image(&frame, WIDTH, height, |i| (i * 13 % 60_000 + 500) as u16);
+    let info = ZMapInfo::new(WIDTH, height, 1).unwrap();
+    let mut map = ZMapWriter::create(&zmap, info).unwrap();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height,
+    };
+    map.write_tile(whole, &vec![0u16; (WIDTH * height) as usize])
+        .unwrap();
+    map.finish().unwrap();
+    (composite, frame, zmap, rows)
+}
+
+/// The samples of `region` rendered from the base with `ops`, on the device
+/// when `blender` is given, and the readbacks made rendering it.
+#[cfg(feature = "gpu-tests")]
+fn render_on(
+    (composite, frame, zmap): (&Path, &Path, &Path),
+    blender: Option<focusforge_gpu::blend::Blender>,
+    region: Rect,
+    ops: Vec<Op>,
+) -> (Vec<f32>, u64) {
+    let mut session = job::open_edit_session(
+        Some(zmap),
+        composite,
+        job::FrameSource::Open {
+            frames: vec![frame.to_path_buf()],
+            budget: job::host_budget(),
+            precision: Default::default(),
+        },
+        Registration::default(),
+        64,
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashMap::new(),
+    )
+    .unwrap();
+    session.set_blender(blender);
+    let before = focusforge_gpu::transfer::readback_count();
+    let samples = live_region(&mut session, region, ops);
+    (samples, focusforge_gpu::transfer::readback_count() - before)
+}
+
+/// A Normal stroke from frame 0 along `path`.
+#[cfg(feature = "gpu-tests")]
+fn frame_stroke_along(path: &[(i32, i32)], radius: f32) -> Op {
+    Op::BrushStroke {
+        source: job::StrokeSource::Frame(0),
+        path: path.iter().map(|&(x, y)| Point { x, y }).collect(),
+        radius,
+        softness: 0.5,
+        mode: job::BrushMode::Normal,
+        opacity: 1.0,
+    }
+}
+
+/// A stroke whose own region holds fewer than `DEVICE_BLEND_MIN_SAMPLES`
+/// samples blends on the CPU without a readback, one whose region holds that
+/// many on the device with one, and both leave the samples of a session with
+/// no device. The stroke covers the image, so the region rendered bounds its
+/// own.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn region_blend_path_follows_size_threshold() {
+    use focusforge_gpu::blend::Blender;
+
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let (composite, frame, zmap, rows) =
+        device_threshold_image("region_blend_path_follows_size_threshold");
+    let files = (composite.as_path(), frame.as_path(), zmap.as_path());
+    let middle = rows as i32 / 2;
+    let op = frame_stroke_along(&[(0, middle), (256, middle)], 140.0);
+    let region = |rows| Rect {
+        x: 0,
+        y: 0,
+        width: 256,
+        height: rows,
+    };
+    let unpainted = {
+        let stack = focusforge_core::io::TiffStack::open_staged(&composite).unwrap();
+        read_u16(&stack, region(rows))
+    };
+    for (label, area, reads_back) in [("below", rows - 1, false), ("at", rows, true)] {
+        let (plain, _) = render_on(files, None, region(area), vec![op.clone()]);
+        let (with_device, readbacks) = render_on(
+            files,
+            Some(Blender::new(shared.device(), shared.queue())),
+            region(area),
+            vec![op.clone()],
+        );
+        assert!(
+            plain
+                .iter()
+                .zip(&unpainted)
+                .any(|(painted, base)| *painted != f32::from(*base)),
+            "the stroke paints the region {label} the threshold"
+        );
+        assert_eq!(bits(&with_device), bits(&plain), "{label} the threshold");
+        assert_eq!(
+            readbacks >= 1,
+            reads_back,
+            "{label} the threshold: {readbacks} readbacks"
+        );
+    }
+}
+
+/// In one job over a region past `DEVICE_BLEND_MIN_SAMPLES`, only the stroke
+/// whose own region reaches it goes to the device; twenty small dabs blend on
+/// the CPU, and the samples equal those of a session with no device.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn device_gate_follows_each_ops_own_region() {
+    use focusforge_gpu::blend::Blender;
+
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let (composite, frame, zmap, rows) =
+        device_threshold_image("device_gate_follows_each_ops_own_region");
+    let files = (composite.as_path(), frame.as_path(), zmap.as_path());
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: 256,
+        height: rows + 1,
+    };
+    let middle = rows as i32 / 2;
+    let mut ops = vec![frame_stroke_along(&[(0, middle), (256, middle)], 140.0)];
+    ops.extend((0..20).map(|i| frame_stroke_along(&[(12 * i + 8, 10 + 12 * i)], 3.0)));
+
+    let (plain, _) = render_on(files, None, whole, ops.clone());
+    let (with_device, readbacks) = render_on(
+        files,
+        Some(Blender::new(shared.device(), shared.queue())),
+        whole,
+        ops,
+    );
+    assert_eq!(readbacks, 1, "only the large stroke reads back");
+    assert_eq!(bits(&with_device), bits(&plain), "device and CPU samples");
+}
+
+/// A live tick over a region at `DEVICE_BLEND_MIN_SAMPLES` blends on the
+/// device and ticks below it on the CPU from the stroke's running distances;
+/// after a back-and-forth path, with three device ticks in a row before the
+/// CPU tick that folds what they skipped, both leave the samples of a session
+/// with no device.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn live_tick_on_the_device_matches_the_cpu_tick() {
+    use focusforge_gpu::blend::Blender;
+
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    const WIDTH: u32 = 256;
+    let rows = job::DEVICE_BLEND_MIN_SAMPLES.div_ceil(3 * WIDTH as usize) as u32;
+    let height = rows + 1;
+    let dir = common::tree("live_tick_on_the_device");
+    let (composite, frame, zmap) = (
+        dir.join("composite.tif"),
+        dir.join("frame.tif"),
+        dir.join("zmap.tif"),
+    );
+    write_u16_image(&composite, WIDTH, height, |i| (i * 7 % 40_000) as u16);
+    write_u16_image(&frame, WIDTH, height, |i| (i * 13 % 60_000 + 500) as u16);
+    let info = ZMapInfo::new(WIDTH, height, 1).unwrap();
+    let mut map = ZMapWriter::create(&zmap, info).unwrap();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height,
+    };
+    map.write_tile(whole, &vec![0u16; (WIDTH * height) as usize])
+        .unwrap();
+    map.finish().unwrap();
+    let big = Rect {
+        height: rows,
+        ..whole
+    };
+    let small = Rect {
+        x: 0,
+        y: rows / 2 - 16,
+        width: 48,
+        height: 32,
+    };
+
+    for mode in [job::BrushMode::Normal, job::BrushMode::Detail] {
+        // Scrubs 70 px forth and back along one row, then runs on to new
+        // ground. The brush reaches past the image, so the third to fifth
+        // ticks, over `big`, blend on the device; the others render a small
+        // region on the CPU, and the sixth folds what the device ticks reach.
+        // The image is read after the last two.
+        let shown = |blender: Option<Blender>| {
+            let mut session = job::open_edit_session(
+                Some(&zmap),
+                &composite,
+                job::FrameSource::Open {
+                    frames: vec![frame.clone()],
+                    budget: job::host_budget(),
+                    precision: Default::default(),
+                },
+                Registration::default(),
+                64,
+                Vec::new(),
+                Vec::new(),
+                std::collections::HashMap::new(),
+            )
+            .unwrap();
+            session.set_blender(blender);
+            let wake = no_wake();
+            session.stroke = Some(focusforge_gui::brush::LiveStroke::new(
+                job::StrokeSource::Frame(0),
+                140.0,
+                0.5,
+                mode,
+                1.0,
+                30.0,
+                (rows / 2) as f32,
+            ));
+            let before = focusforge_gpu::transfer::readback_count();
+            let mut images = Vec::new();
+            for (leg, dx) in [70.0f32, -70.0, 70.0, 60.0, 60.0, 20.0]
+                .into_iter()
+                .enumerate()
+            {
+                let stroke = session.stroke.as_mut().expect("the stroke is live");
+                stroke.push(dx, 0.0);
+                stroke.take_segment().expect("motion arrived");
+                let region = if (2..=4).contains(&leg) { big } else { small };
+                session.queue_live_tick(region, Default::default(), &wake);
+                settle_session(&mut session, &wake);
+                if leg >= 4 {
+                    let mut out = vec![0f32; (WIDTH * height * 3) as usize];
+                    session.tiles.overlay_into(whole, &mut out);
+                    images.push(out);
+                }
+            }
+            (images, focusforge_gpu::transfer::readback_count() - before)
+        };
+        let (plain, _) = shown(None);
+        let (with_device, readbacks) = shown(Some(Blender::new(shared.device(), shared.queue())));
+        let unpainted = {
+            let stack = focusforge_core::io::TiffStack::open_staged(&composite).unwrap();
+            read_u16(&stack, whole)
+        };
+        for (at, (device, cpu)) in with_device.iter().zip(&plain).enumerate() {
+            assert!(
+                cpu.iter()
+                    .zip(&unpainted)
+                    .any(|(painted, base)| *painted != f32::from(*base)),
+                "{mode:?}: the stroke paints"
+            );
+            assert_eq!(
+                bits(device),
+                bits(cpu),
+                "{mode:?}: device and CPU ticks, image {at}"
+            );
+        }
+        assert!(
+            readbacks >= 1,
+            "{mode:?}: the tick at the threshold used the device"
+        );
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn checkpoint_source_region_the_device_refuses_blends_on_the_cpu() {
+    use focusforge_gpu::blend::{BlendError, Blender};
+
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    const WIDTH: u32 = 16_400;
+    let dir = common::tree("checkpoint_source_past_the_device_range");
+    let (composite, frame, held_composite) = (
+        dir.join("composite.tif"),
+        dir.join("frame.tif"),
+        dir.join("held.tif"),
+    );
+    write_u16_image(&composite, WIDTH, 2, |i| (i * 7 % 40_000) as u16);
+    write_u16_image(&frame, WIDTH, 2, |i| (i * 13 % 60_000 + 500) as u16);
+    write_u16_image(&held_composite, WIDTH, 2, |i| {
+        (i * 29 % 56_000 + 9_000) as u16
+    });
+    let zmap = dir.join("zmap.tif");
+    let info = ZMapInfo::new(WIDTH, 2, 1).unwrap();
+    let mut map = ZMapWriter::create(&zmap, info).unwrap();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: 2,
+    };
+    map.write_tile(whole, &vec![0u16; (WIDTH * 2) as usize])
+        .unwrap();
+    map.finish().unwrap();
+    let held = job::InMemoryCheckpoint {
+        kind: job::InMemoryKind::Fused(job::HeldCheckpoint {
+            composite: held_composite,
+            zmap: zmap.clone(),
+            width: WIDTH,
+            height: 2,
+            sources: vec![frame.clone()],
+            algorithm: "laplacian".to_string(),
+            params: Default::default(),
+            align: None,
+            registration: Registration::default(),
+            composite_description: "held composite".to_string(),
+            metrics: Default::default(),
+            created_at: 900,
+            raw_precision: Default::default(),
+            compressed_composite: None,
+        }),
+        parent: None,
+    };
+    let region = Rect {
+        x: 16_384,
+        y: 0,
+        width: 16,
+        height: 2,
+    };
+    let op = job::Op::BrushStroke {
+        source: job::StrokeSource::Checkpoint("held:0".to_string()),
+        path: vec![Point { x: 16_391, y: 1 }],
+        radius: 6.0,
+        softness: 0.3,
+        mode: job::BrushMode::Normal,
+        opacity: 1.0,
+    };
+
+    let shown = |blender: Option<Blender>, scratch: &str| {
+        let mut session = job::open_edit_session(
+            Some(&zmap),
+            &composite,
+            job::FrameSource::Open {
+                frames: vec![frame.clone()],
+                budget: job::host_budget(),
+                precision: Default::default(),
+            },
+            Registration::default(),
+            16,
+            Vec::new(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let source = job::render_checkpoint_source(
+            None,
+            std::slice::from_ref(&held),
+            "held:0",
+            &dir.join(scratch),
+            None,
+            &dir.join("developed"),
+            &session.base,
+        )
+        .expect("the held fuse renders");
+        session.set_checkpoint_source("held:0".to_string(), source);
+        session.set_blender(blender);
+        live_region(&mut session, region, vec![op.clone()])
+    };
+    let plain = shown(None, "source_cpu.tif");
+    let with_device = shown(
+        Some(Blender::new(shared.device(), shared.queue())),
+        "source_device.tif",
+    );
+    let unpainted = {
+        let stack = focusforge_core::io::TiffStack::open_staged(&composite).unwrap();
+        read_u16(&stack, region)
+    };
+    assert!(
+        plain
+            .iter()
+            .zip(&unpainted)
+            .any(|(painted, base)| *painted != f32::from(*base)),
+        "the stroke paints the region"
+    );
+    assert_eq!(bits(&with_device), bits(&plain));
+
+    let mut out = unpainted.clone();
+    let err = Blender::new(shared.device(), shared.queue())
+        .apply(&op, info, region, &mut out, region, &unpainted, 3)
+        .expect_err("a region at 2^14 or more is the device's to refuse");
+    assert!(matches!(err, BlendError::Refused { .. }), "{err}");
+}
+
+#[test]
+fn checkpoint_source_missing_leaves_the_tiles_unchanged() {
+    let (mut c, _, id, _) = session_with_a_stroked_source("checkpoint_source_missing");
+    let session = c.edit_session_mut().unwrap();
+    assert!(!session.has_checkpoint_source(&id));
+    let region = whole_of(session);
+    let error = session
+        .render_region_now(&job::RegionRender {
+            region,
+            pre: job::PreImage::Base,
+            ops: vec![checkpoint_stroke(&id, job::BrushMode::Normal)],
+            ends_drag: false,
+        })
+        .expect_err("a source nobody rendered cannot be read");
+    assert!(
+        error.contains(&id),
+        "the error names the checkpoint: {error}"
+    );
+    let mut after = vec![f32::NAN; (region.width * region.height * 3) as usize];
+    session.tiles.overlay_into(region, &mut after);
+    assert!(after.iter().all(|s| s.is_nan()), "no tile was filled");
+}
+
+#[test]
+fn checkpoint_source_of_another_size_or_format_is_refused() {
+    let (mut c, project, id, scratch) = session_with_a_stroked_source("checkpoint_source_mismatch");
+    let session = c.edit_session_mut().unwrap();
+    let dir = scratch.parent().unwrap();
+    let write = |name: &str, width: u32, float: bool| {
+        let path = dir.join(name);
+        let spec = TiffSpec {
+            width,
+            height: 8,
+            samples_per_pixel: 3,
+            description: None,
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 8,
+        };
+        if float {
+            let mut w = TiffWriter::create_f32(&path, spec).unwrap();
+            w.write_tile_f32(rect, &vec![0f32; (width * 8 * 3) as usize])
+                .unwrap();
+            w.finish().unwrap();
+        } else {
+            let mut w = TiffWriter::create(&path, spec).unwrap();
+            w.write_tile(rect, &vec![0u16; (width * 8 * 3) as usize])
+                .unwrap();
+            w.finish().unwrap();
+        }
+        focusforge_core::io::TiffStack::open_staged(&path).unwrap()
+    };
+    let (width, _) = session.base.dimensions();
+    for (label, other) in [
+        ("size", write("small.tif", 8, false)),
+        ("format", write("float.tif", width, true)),
+    ] {
+        let _ = std::fs::remove_file(&scratch);
+        let Err(error) = job::render_checkpoint_source(
+            Some(&snapshot_of(&project)),
+            &[],
+            &id,
+            &scratch,
+            None,
+            &scratch.with_file_name("developed"),
+            &other,
+        ) else {
+            panic!("a {label} mismatch is refused");
+        };
+        assert!(
+            matches!(&error, job::CheckpointSourceError::Mismatch { key, .. } if *key == id),
+            "{label}: {error}"
+        );
+        assert!(
+            !scratch.exists(),
+            "{label}: the refused render leaves no file"
+        );
+    }
+}
+
+/// The parsed state of the project at `path`, as a worker job receives it.
+fn snapshot_of(path: &Path) -> project::ProjectSnapshot {
+    Project::open(path).unwrap().snapshot()
+}
+
+/// A held fuse over one synthetic 32x24 frame in `dir`, then `ops` op
+/// entries chained on it, every entry stamped `created_at`.
+fn held_chain(dir: &Path, ops: usize, created_at: i64) -> Vec<job::InMemoryCheckpoint> {
+    const W: u32 = 32;
+    const H: u32 = 24;
+    std::fs::create_dir_all(dir).unwrap();
+    let composite = dir.join("composite.tif");
+    let frame = dir.join("frame.tif");
+    write_u16_image(&composite, W, H, |i| (i * 7 % 40_000) as u16);
+    write_u16_image(&frame, W, H, |i| (i * 13 % 60_000 + 500) as u16);
+    let zmap = dir.join("zmap.tif");
+    let mut map = ZMapWriter::create(&zmap, ZMapInfo::new(W, H, 1).unwrap()).unwrap();
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: W,
+        height: H,
+    };
+    map.write_tile(whole, &vec![0u16; (W * H) as usize])
+        .unwrap();
+    map.finish().unwrap();
+    let mut entries = vec![job::InMemoryCheckpoint {
+        kind: job::InMemoryKind::Fused(job::HeldCheckpoint {
+            composite,
+            zmap,
+            width: W,
+            height: H,
+            sources: vec![frame],
+            algorithm: "laplacian".to_string(),
+            params: Default::default(),
+            align: None,
+            registration: Registration::default(),
+            composite_description: "held composite".to_string(),
+            metrics: Default::default(),
+            created_at,
+            raw_precision: Default::default(),
+            compressed_composite: None,
+        }),
+        parent: None,
+    }];
+    for n in 0..ops {
+        let x = 4 + 6 * n as i32;
+        entries.push(job::InMemoryCheckpoint {
+            kind: job::InMemoryKind::Ops {
+                ops: vec![job::Op::frame_stroke(
+                    0,
+                    vec![Point { x, y: 6 }, Point { x: x + 4, y: 18 }],
+                    4.0,
+                    0.5,
+                )],
+                created_at,
+            },
+            parent: Some(job::ParentRef::Entry(n)),
+        });
+    }
+    entries
+}
+
+fn saved_ids(path: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = Project::open(path)
+        .unwrap()
+        .history()
+        .all()
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A hash of the project file at `path`: every entry in index order, by name
+/// and bytes, with what differs between two saves of the same inputs blanked
+/// in its JSON entries -- the producer's version and each source's
+/// modification time and file id.
+fn saved_digest(path: &Path) -> u64 {
+    let index = focusforge_core::project::container::Index::read(path).unwrap();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut fold = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (name, _, _) in index.entries() {
+        fold(name.as_bytes());
+        let bytes = index.read_entry(path, name).unwrap();
+        if name.ends_with(".json") {
+            fold(&blank_stamps(&bytes));
+        } else {
+            fold(&bytes);
+        }
+    }
+    hash
+}
+
+/// `json` without the value of each `"modified_ns"`, `"file_id"` and
+/// `"producer"` key.
+fn blank_stamps(json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while at < json.len() {
+        let Some(key) = [&b"\"modified_ns\":"[..], b"\"file_id\":", b"\"producer\":"]
+            .into_iter()
+            .find(|key| json[at..].starts_with(key))
+        else {
+            out.push(json[at]);
+            at += 1;
+            continue;
+        };
+        out.extend_from_slice(key);
+        at += key.len();
+        let mut depth = 0;
+        while depth > 0 || !matches!(json[at], b',' | b'}') {
+            match json[at] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn save_opens_the_project_once() {
+    let dir = common::tree("save_opens_the_project_once");
+    // `digest` is the [`saved_digest`] these inputs must produce.
+    let check = |label: &str,
+                 target: &Path,
+                 entries: &[job::InMemoryCheckpoint],
+                 onto: bool,
+                 digest: u64| {
+        let reference = target.with_extension("reference.ffp");
+        if onto {
+            std::fs::copy(target, &reference).unwrap();
+        }
+        project::seal_in_memory(&reference, entries, &[], None, onto).unwrap();
+        let before = project::structural_opens();
+        let (saved, ids) = job::save_in_memory(target, entries, &[], None, onto).unwrap();
+        assert_eq!(
+            project::structural_opens() - before,
+            1,
+            "{label}: one open per save"
+        );
+        assert_eq!(saved.path(), target, "{label}");
+        let fresh = Project::open(target).unwrap();
+        assert_eq!(saved.manifest(), fresh.manifest(), "{label}");
+        let mut held: Vec<String> = saved.history().all().iter().map(|c| c.id.clone()).collect();
+        held.sort();
+        assert_eq!(held, saved_ids(target), "{label}");
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            std::fs::read(&reference).unwrap(),
+            "{label}: the saved bytes are unchanged"
+        );
+        assert_eq!(saved_digest(target), digest, "{label}: the pinned save");
+        (saved, ids)
+    };
+
+    // Each project sits beside its frame, so the recorded source path is
+    // the same on every platform.
+    let root = dir.join("root");
+    check(
+        "root only",
+        &root.join("root.ffp"),
+        &held_chain(&root, 0, 900),
+        false,
+        0xaa57_f295_2f7c_77e1,
+    );
+    let ops = dir.join("ops");
+    let path = ops.join("ops.ffp");
+    let (_, ids) = check(
+        "new file",
+        &path,
+        &held_chain(&ops, 3, 900),
+        false,
+        0x7889_46be_5049_63d4,
+    );
+    assert_eq!(ids.len(), 4);
+    let more = held_chain(&dir.join("more"), 1, 901).split_off(1);
+    let onto = vec![job::InMemoryCheckpoint {
+        parent: Some(job::ParentRef::Saved(ids[3].clone())),
+        ..more.into_iter().next().unwrap()
+    }];
+    check("onto existing", &path, &onto, true, 0x0fc7_29a3_e052_c486);
+}
+
+/// A save of a project whose frames were located in another folder keeps
+/// that folder: the saved row's frames still resolve there, so the editor
+/// stays available.
+#[test]
+fn save_opens_the_project_once_keeping_the_located_folder() {
+    let name = "save_keeps_the_located_folder";
+    let (_, path) = two_saved(name);
+    let located = common::tree(&format!("{name}_located"));
+    let saved = Project::open(&path).unwrap();
+    for source in &saved.manifest().sources {
+        let frame = saved.source_path(source);
+        std::fs::rename(&frame, located.join(frame.file_name().unwrap())).unwrap();
+    }
+    let mut c = AppController::new();
+    c.set_scratch_root_for_test(common::tree(&format!("{name}_reopened")));
+    common::open_and_settle(&mut c, &[path]);
+    let tab = c.tab_id_at(0).unwrap();
+    common::locate_and_settle(
+        &mut c,
+        focusforge_gui::entry::LocateTarget::Tab(tab),
+        located,
+    );
+    assert!(c.editor_enabled(), "the located frames are the saved row's");
+    common::enter_editor(&mut c);
+    common::paint(
+        &mut c,
+        job::Op::frame_stroke(
+            1,
+            vec![Point { x: 14, y: 20 }, Point { x: 20, y: 30 }],
+            7.0,
+            0.2,
+        ),
+    );
+    assert!(common::save_and_settle(&mut c, |_| panic!(
+        "a saved tab never asks where"
+    )));
+    assert!(
+        c.editor_enabled(),
+        "after the save the saved row's frames still resolve into the located folder"
+    );
+}
+
+#[test]
+fn worker_jobs_reuse_the_held_project() {
+    let dir = common::tree("worker_jobs_reuse_the_held_project");
+    let path = dir.join("jobs.ffp");
+    let (held, ids) = job::save_in_memory(
+        &path,
+        &held_chain(&dir.join("in"), 3, 900),
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let snapshot = held.snapshot();
+    let fresh_render = |id: &str, out: &Path| {
+        let mut project = Project::open(&path).unwrap();
+        project::render_checkpoint(&mut project, id, out, None, None).unwrap();
+        std::fs::read(out).unwrap()
+    };
+    let opens = project::structural_opens;
+
+    let before = opens();
+    let (composite, _) =
+        job::render_checkpoint_planes(&snapshot, &dir.join("planes"), &ids[3], None).unwrap();
+    assert_eq!(opens() - before, 0, "saved row render parses nothing");
+    assert_eq!(
+        std::fs::read(&composite).unwrap(),
+        fresh_render(&ids[3], &dir.join("fresh-planes.tif"))
+    );
+
+    let unsaved = vec![job::InMemoryCheckpoint {
+        parent: Some(job::ParentRef::Saved(ids[3].clone())),
+        ..held_chain(&dir.join("unsaved"), 1, 901).swap_remove(1)
+    }];
+    let before = opens();
+    let (row, _) = job::render_held_checkpoint_planes(
+        Some(&snapshot),
+        &unsaved,
+        0,
+        &dir.join("held-row.tif"),
+        None,
+        &dir.join("developed"),
+    )
+    .unwrap();
+    assert_eq!(opens() - before, 0, "held row render parses nothing");
+    let reference = dir.join("fresh-held-row.tif");
+    let mut fresh = Project::open(&path).unwrap();
+    project::render_unsaved_checkpoint(&unsaved, 0, Some(&mut fresh), &reference, None, None)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&row).unwrap(),
+        std::fs::read(&reference).unwrap()
+    );
+
+    let wanted = vec![
+        (ids[1].clone(), dir.join("source-1.tif")),
+        (ids[2].clone(), dir.join("source-2.tif")),
+    ];
+    let before = opens();
+    let sources = job::render_checkpoint_sources(
+        &composite,
+        Some(&snapshot),
+        &[],
+        wanted.clone(),
+        None,
+        &dir.join("developed"),
+    );
+    assert_eq!(opens() - before, 0, "K = 2 brush sources parse nothing");
+    assert_eq!(sources.len(), 2);
+    for (id, out) in &wanted {
+        assert_eq!(
+            std::fs::read(out).unwrap(),
+            fresh_render(id, &dir.join(format!("fresh-{id}.tif")))
+        );
+    }
+
+    let exported = dir.join("export.tif");
+    let before = opens();
+    job::export_position(
+        job::ExportSource::Saved {
+            project: snapshot.clone(),
+            id: ids[3].clone(),
+        },
+        &exported,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        &dir.join("developed"),
+    )
+    .unwrap();
+    assert_eq!(opens() - before, 0, "saved export parses nothing");
+    let reference = dir.join("fresh-export.tif");
+    project::export_checkpoint(
+        &mut Project::open(&path).unwrap(),
+        &ids[3],
+        &reference,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&exported).unwrap(),
+        std::fs::read(&reference).unwrap()
+    );
+
+    // Pending strokes, one painting from a saved checkpoint.
+    let pending = project::PendingState {
+        composite: composite.clone(),
+        ops: vec![Op::BrushStroke {
+            source: StrokeSource::Checkpoint(ids[1].clone()),
+            path: vec![Point { x: 6, y: 4 }, Point { x: 24, y: 20 }],
+            radius: 6.0,
+            softness: 0.3,
+            mode: BrushMode::Normal,
+            opacity: 0.8,
+        }],
+        sources: vec![dir.join("in/frame.tif")],
+        registration: Registration::default(),
+        reference: 0,
+        description: "pending".to_string(),
+        held: Vec::new(),
+        raw_precision: Default::default(),
+    };
+    let export_pending = |out: &Path| {
+        job::export_position(
+            job::ExportSource::Pending {
+                state: pending.clone(),
+                project: Some(snapshot.clone()),
+            },
+            out,
+            &job::ExportOptions::default(),
+            &job::MetadataOptions::default(),
+            &dir.join("developed"),
+        )
+        .unwrap();
+        std::fs::read(out).unwrap()
+    };
+    let before = opens();
+    let pending_export = export_pending(&dir.join("pending.tif"));
+    assert_eq!(opens() - before, 0, "pending export parses nothing");
+    let reference = dir.join("fresh-pending.tif");
+    project::export_pending(
+        &pending,
+        Some(&mut Project::open(&path).unwrap()),
+        &reference,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pending_export, std::fs::read(&reference).unwrap());
+
+    let preview = focusforge_gui::source_previews::PreviewSource::Checkpoint {
+        project: Some(focusforge_gui::source_previews::PreviewProject(
+            snapshot.clone(),
+        )),
+        key: ids[3].clone(),
+        stamp: 0,
+        held: Default::default(),
+        planes: Default::default(),
+    };
+    let render_preview = || {
+        focusforge_gui::source_previews::render_source(
+            &preview,
+            job::host_budget(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let before = opens();
+    let pixels = render_preview();
+    assert_eq!(opens() - before, 0, "checkpoint preview parses nothing");
+
+    // None of these jobs reads the head Z-Map: with its blob corrupted in
+    // place (same length, index unchanged) a fresh open refuses the file,
+    // and each job still gives the output it gave before.
+    let original = std::fs::read(&path).unwrap();
+    let zmap = format!("blobs/{}.zst", held.checkpoint().zmap_blob);
+    let (offset, len) = focusforge_core::project::container::Index::read(&path)
+        .unwrap()
+        .get(&zmap)
+        .unwrap();
+    let mut corrupted = original.clone();
+    // A zstd skippable frame, which decodes to no bytes.
+    let blob = &mut corrupted[offset as usize..(offset + len) as usize];
+    blob.fill(0);
+    blob[..4].copy_from_slice(&0x184D_2A50u32.to_le_bytes());
+    blob[4..8].copy_from_slice(&(len as u32 - 8).to_le_bytes());
+    std::fs::write(&path, &corrupted).unwrap();
+    let refused = Project::open(&path)
+        .err()
+        .expect("a fresh open hashes the head Z-Map");
+    assert!(
+        matches!(&refused, project::ProjectError::Io { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{refused:?}"
+    );
+    let before = opens();
+    let again: Vec<(String, PathBuf)> = wanted
+        .iter()
+        .map(|(id, out)| (id.clone(), out.with_extension("again.tif")))
+        .collect();
+    let sources = job::render_checkpoint_sources(
+        &composite,
+        Some(&snapshot),
+        &[],
+        again.clone(),
+        None,
+        &dir.join("developed"),
+    );
+    assert_eq!(sources.len(), 2, "brush sources read no head Z-Map");
+    for ((_, first), (_, out)) in wanted.iter().zip(&again) {
+        assert_eq!(std::fs::read(out).unwrap(), std::fs::read(first).unwrap());
+    }
+    let out = dir.join("export-again.tif");
+    job::export_position(
+        job::ExportSource::Saved {
+            project: snapshot.clone(),
+            id: ids[3].clone(),
+        },
+        &out,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        &dir.join("developed"),
+    )
+    .expect("the saved export reads no head Z-Map");
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        std::fs::read(&exported).unwrap()
+    );
+    assert_eq!(
+        export_pending(&dir.join("pending-again.tif")),
+        pending_export
+    );
+    assert_eq!(render_preview(), pixels, "the preview reads no head Z-Map");
+    assert_eq!(
+        opens() - before,
+        0,
+        "the corrupted file is still the held state"
+    );
+    std::fs::write(&path, &original).unwrap();
+
+    // A relocated project's jobs read the frames from the located folder.
+    let located = dir.join("located");
+    std::fs::create_dir_all(&located).unwrap();
+    std::fs::rename(dir.join("in/frame.tif"), located.join("frame.tif")).unwrap();
+    let mut held = held;
+    held.relocate_sources(located.clone());
+    let (composite, _) =
+        job::render_checkpoint_planes(&held.snapshot(), &dir.join("located-planes"), &ids[3], None)
+            .expect("the located frames are read");
+    let reference = dir.join("fresh-located.tif");
+    let mut fresh = Project::open(&path).unwrap();
+    fresh.relocate_sources(located);
+    project::render_checkpoint(&mut fresh, &ids[3], &reference, None, None).unwrap();
+    assert_eq!(
+        std::fs::read(&composite).unwrap(),
+        std::fs::read(&reference).unwrap()
+    );
+}
+
+/// The result worker's preview of `source` at `edge`, waiting for its outcome.
+fn result_preview(
+    edge: u32,
+    source: focusforge_gui::source_previews::PreviewSource,
+) -> focusforge_gui::source_previews::PreviewPixels {
+    use focusforge_gui::source_previews::{PreviewRequest, PreviewWorker};
+    let worker = PreviewWorker::for_results(edge);
+    worker.set_visible(
+        vec![PreviewRequest { tab_id: 1, source }],
+        job::host_budget(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(outcome) = worker.drain().pop() {
+            return (*outcome.result.expect("the preview renders")).clone();
+        }
+        assert!(Instant::now() < deadline, "the preview never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `image` rendered whole, reduced to `edge` the way a preview is, and
+/// tonemapped for display.
+fn reduced_render(
+    image: &project::CheckpointImage,
+    project: Option<&mut Project>,
+    edge: u32,
+) -> (u32, u32, Vec<u8>) {
+    let spp = image.samples_per_pixel;
+    assert_eq!(spp, 3, "the fixtures are three-sample");
+    let scale = (f64::from(edge) / f64::from(image.width.max(image.height))).min(1.0);
+    let target = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+    let (width, height) = (target(image.width), target(image.height));
+    let mut whole = vec![0u16; (image.width * image.height * spp) as usize];
+    image
+        .render(project, image.full(), &mut |band, rect| {
+            for row in 0..rect.height {
+                let at = (((rect.y + row) * image.width + rect.x) * spp) as usize;
+                let from = (row * rect.width * spp) as usize;
+                let len = (rect.width * spp) as usize;
+                whole[at..at + len].copy_from_slice(&band[from..from + len]);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut reducer = focusforge_core::display::Downsampler::new_full_source(
+        image.width,
+        image.height,
+        spp,
+        width,
+        height,
+    );
+    reducer.add_band(&whole, image.full());
+    let samples = reducer.finish();
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    focusforge_core::display::tonemap_cpu(&samples, width, height, 3, 0, &mut rgba);
+    (width, height, rgba)
+}
+
+#[test]
+fn render_ahead_preview_is_a_reduction_of_the_render() {
+    use focusforge_gui::source_previews::{HeldSnapshot, PreviewProject, PreviewSource};
+    let dir = common::tree("render_ahead_preview_is_a_reduction_of_the_render");
+    let path = dir.join("previews.ffp");
+    let chain = held_chain(&dir.join("in"), 1, 900);
+    let (saved, ids) = job::save_in_memory(&path, &chain, &[], None, false).unwrap();
+    let snapshot = saved.snapshot();
+    let source = |project: Option<&project::ProjectSnapshot>,
+                  key: &str,
+                  held: &[job::InMemoryCheckpoint]| {
+        PreviewSource::Checkpoint {
+            project: project.map(|snapshot| PreviewProject(snapshot.clone())),
+            key: key.to_string(),
+            stamp: 0,
+            held: HeldSnapshot(held.to_vec().into()),
+            planes: Default::default(),
+        }
+    };
+    let files = raw_files("render_ahead_preview_is_a_reduction_of_the_render_f32");
+    let float_chain = vec![job::InMemoryCheckpoint {
+        kind: job::InMemoryKind::Fused(job::HeldCheckpoint {
+            composite: files.composite.clone(),
+            zmap: files.zmap.clone(),
+            width: RAW_W,
+            height: RAW_H,
+            sources: files.sources.clone(),
+            algorithm: "laplacian".to_string(),
+            params: Default::default(),
+            align: None,
+            registration: Registration::default(),
+            composite_description: "held composite".to_string(),
+            metrics: Default::default(),
+            created_at: 900,
+            raw_precision: Default::default(),
+            compressed_composite: None,
+        }),
+        parent: None,
+    }];
+    let mut opened = Project::open(&path).unwrap();
+    let saved_fused = project::CheckpointImage::prepare(&opened, &ids[0]).unwrap();
+    let saved_retouched = project::CheckpointImage::prepare(&opened, &ids[1]).unwrap();
+    let unsaved = project::CheckpointImage::prepare_unsaved(&chain, 1, None).unwrap();
+    let float = project::CheckpointImage::prepare_unsaved(&float_chain, 0, None).unwrap();
+    assert_eq!(float.sample_format, SampleFormat::F32);
+    let cases = [
+        (
+            "saved fused",
+            source(Some(&snapshot), &ids[0], &[]),
+            [
+                reduced_render(&saved_fused, Some(&mut opened), 24),
+                reduced_render(&saved_fused, Some(&mut opened), 4096),
+            ],
+        ),
+        (
+            "saved retouched",
+            source(Some(&snapshot), &ids[1], &[]),
+            [
+                reduced_render(&saved_retouched, Some(&mut opened), 24),
+                reduced_render(&saved_retouched, Some(&mut opened), 4096),
+            ],
+        ),
+        (
+            "unsaved retouched",
+            source(None, "held:1", &chain),
+            [
+                reduced_render(&unsaved, None, 24),
+                reduced_render(&unsaved, None, 4096),
+            ],
+        ),
+        (
+            "32-bit float",
+            source(None, "held:0", &float_chain),
+            [
+                reduced_render(&float, None, 12),
+                reduced_render(&float, None, 4096),
+            ],
+        ),
+    ];
+    for (label, source, [below, above]) in cases {
+        let low = if label == "32-bit float" { 12 } else { 24 };
+        for (edge, (width, height, rgba)) in [(low, below), (4096, above)] {
+            let preview = result_preview(edge, source.clone());
+            assert_eq!(
+                (preview.width, preview.height),
+                (width, height),
+                "{label} at edge {edge}"
+            );
+            assert!(
+                preview.rgba == rgba,
+                "{label} at edge {edge}: the pixels differ from the reduced render"
+            );
+        }
+    }
+    let (width, height, _) = reduced_render(&saved_fused, Some(&mut opened), 4096);
+    assert_eq!((width, height), (32, 24), "an edge above the size keeps it");
+}
+
+#[test]
+fn held_project_reuse_detects_a_changed_file() {
+    let dir = common::tree("held_project_reuse_detects_a_changed_file");
+    let path = dir.join("a.ffp");
+    let other = dir.join("b.ffp");
+    job::save_in_memory(&path, &held_chain(&dir.join("a"), 1, 900), &[], None, false).unwrap();
+    job::save_in_memory(
+        &other,
+        &held_chain(&dir.join("b"), 1, 901),
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let render = |snapshot: &project::ProjectSnapshot, id: &str, label: &str| {
+        let before = project::structural_opens();
+        let (composite, _) =
+            job::render_checkpoint_planes(snapshot, &dir.join(label), id, None).unwrap();
+        assert_eq!(
+            project::structural_opens() - before,
+            1,
+            "{label}: the changed file is opened in full"
+        );
+        let reference = dir.join(format!("{label}-fresh.tif"));
+        let mut fresh = Project::open(&path).unwrap();
+        project::render_checkpoint(&mut fresh, id, &reference, None, None).unwrap();
+        assert_eq!(
+            std::fs::read(&composite).unwrap(),
+            std::fs::read(&reference).unwrap(),
+            "{label}"
+        );
+    };
+
+    // A snapshot starts with nothing verified.
+    let held = Project::open(&path).unwrap();
+    assert!(!held.verified_blobs().is_empty());
+    let reopened = held.snapshot().open().unwrap();
+    assert!(reopened.verified_blobs().is_empty());
+    assert_eq!(reopened.plane_reads(&held.checkpoint().zmap_blob), 0);
+
+    // Another process appends a checkpoint.
+    let snapshot = held.snapshot();
+    let appended = project::append_ops(
+        &path,
+        vec![job::Op::frame_stroke(
+            0,
+            vec![Point { x: 20, y: 4 }, Point { x: 26, y: 20 }],
+            4.0,
+            0.5,
+        )],
+        None,
+    )
+    .unwrap()
+    .checkpoint;
+    render(&snapshot, &appended, "appended");
+
+    // The file is replaced by another project of the same length.
+    std::fs::remove_file(&path).unwrap();
+    job::save_in_memory(&path, &held_chain(&dir.join("a"), 1, 900), &[], None, false).unwrap();
+    let snapshot = snapshot_of(&path);
+    let replaced = std::fs::read(&other).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        replaced.len() as u64
+    );
+    assert_ne!(std::fs::read(&path).unwrap(), replaced);
+    std::fs::write(&path, &replaced).unwrap();
+    let head = Project::open(&other).unwrap().checkpoint().id.clone();
+    render(&snapshot, &head, "replaced");
+
+    // The file is truncated.
+    let snapshot = snapshot_of(&path);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..100]).unwrap();
+    let out = dir.join("truncated.tif");
+    let refused = job::export_position(
+        job::ExportSource::Saved {
+            project: snapshot,
+            id: head,
+        },
+        &out,
+        &job::ExportOptions::default(),
+        &job::MetadataOptions::default(),
+        &dir.join("developed"),
+    )
+    .unwrap_err();
+    let project::ProjectError::Truncated { .. } = Project::open(&path).err().unwrap() else {
+        panic!("a fresh open refuses the truncated file as truncated");
+    };
+    assert_eq!(
+        refused.to_string(),
+        Project::open(&path).err().unwrap().to_string()
+    );
+    assert!(!out.exists() && !project::partial_path(&out).exists());
+}
+
+// ---------------------------------------------------------------------
+// The poll timer's job view is built only when the run state, its
+// progress, the fuse control or the toolbar preview changed.
+// ---------------------------------------------------------------------
+
+/// Calls [`AppController::job_view_if_changed`] until two successive reads
+/// of the progress 200 ms apart agree, returning the last view it built.
+fn job_view_once_still(controller: &mut AppController) -> focusforge_gui::JobView {
+    let mut built = controller.job_view_if_changed();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        match controller.job_view_if_changed() {
+            Some(view) => built = Some(view),
+            None => return built.expect("a changed state builds one view"),
+        }
+    }
+}
+
+#[test]
+fn job_view_is_rebuilt_only_on_change() {
+    let mut controller = controller_with_two_tabs("job_view_on_change");
+    start_and_hold_at_pause(&mut controller, Duration::from_secs(60));
+    let held = job_view_once_still(&mut controller);
+    assert_eq!(held, controller.job_view(), "held at pause");
+    for _ in 0..3 {
+        assert_eq!(controller.job_view_if_changed(), None, "nothing changed");
+    }
+
+    controller.pause_or_resume();
+    let resumed = controller.job_view_if_changed();
+    assert_eq!(
+        resumed.map(|view| view.state),
+        Some(job::RunState::Running),
+        "resuming changes the run state"
+    );
+    let start = Instant::now();
+    while controller.job_view().fraction <= held.fraction {
+        assert!(start.elapsed() < Duration::from_secs(60), "no progress");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    controller.pause_or_resume();
+    let advanced = job_view_once_still(&mut controller);
+    assert!(advanced.fraction > held.fraction, "progress advanced");
+    assert_eq!(advanced, controller.job_view(), "advanced progress");
+    assert_eq!(controller.job_view_if_changed(), None);
+
+    controller.select_project(1);
+    let other = controller.job_view_if_changed();
+    assert_eq!(other, Some(controller.job_view()), "a tab switch");
+    assert_eq!(controller.job_view_if_changed(), None);
+    controller.select_project(0);
+    assert_eq!(
+        controller.job_view_if_changed(),
+        Some(controller.job_view()),
+        "back on the running tab"
+    );
+    assert_eq!(controller.job_view_if_changed(), None);
+
+    controller.set_toolbar_preview("failed");
+    assert_eq!(
+        controller.job_view_if_changed(),
+        Some(controller.job_view()),
+        "a toolbar preview"
+    );
+    assert_eq!(controller.job_view_if_changed(), None);
+    controller.cancel_fuse();
+    common::settle_all(&mut controller);
+
+    let mut failing = AppController::new();
+    failing.set_scratch_root_for_test(common::tree("job_view_on_change_failing_scratch"));
+    common::open_unreadable_frames(&mut failing, "job_view_on_change_failing");
+    assert_eq!(failing.job_view_if_changed(), Some(failing.job_view()));
+    assert_eq!(failing.job_view_if_changed(), None);
+    assert!(failing.start_fuse());
+    common::settle_all(&mut failing);
+    let failed = failing.job_view_if_changed();
+    assert!(
+        matches!(&failed, Some(view) if matches!(view.state, job::RunState::Failed(_))),
+        "a failure: {failed:?}"
+    );
+    assert_eq!(failed, Some(failing.job_view()));
+    assert_eq!(failing.job_view_if_changed(), None);
 }

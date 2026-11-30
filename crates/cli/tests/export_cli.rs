@@ -11,10 +11,12 @@
 //! and `.current_dir(dir)`: `stack`'s scratch tree is cwd-relative, so
 //! concurrent test runs sharing one `target/` -- or two tests in the same
 //! run under cargo's default parallel execution -- must never share a
-//! working directory either. `export` writes no scratch state, so its spawns
-//! run in the shared `stack` run's cwd.
+//! working directory either. `export` of a TIFF project writes no scratch
+//! state, so its spawns run in the shared `stack` run's cwd.
 
 mod common;
+#[path = "../../core/tests/common/raw_dng.rs"]
+mod raw_dng;
 
 use std::path::{Path, PathBuf};
 
@@ -24,12 +26,14 @@ use focusforge_core::io::{Rect, TiffHeader, TiffSpec, TiffStack, TiffWriter, ope
 use focusforge_core::params::ParamValues;
 use focusforge_core::project::container::{ContainerWriter, Index};
 use focusforge_core::project::{
-    self, AlignRecord, AppendRequest, Metrics, Op, Plane, Point, Project, SealRequest, partial_path,
+    self, AlignRecord, AppendRequest, Metrics, Op, Plane, Point, Project, SealRequest,
+    SourceResolution, partial_path,
 };
 use focusforge_core::tile::HostBudget;
 use focusforge_core::zmap::{ZMapInfo, ZMapReader, ZMapWriter};
 
 use common::{CliOutput, bin, only_project, partial_of};
+use raw_dng::{DngSpec, write_dng};
 
 fn run_cli_in(dir: &Path, args: &[&str]) -> CliOutput {
     common::run_in(&mut bin(), dir, args)
@@ -125,6 +129,7 @@ fn exports_of_the_laplacian_run_match_the_stored_composite_and_the_golden_map() 
         &in_process,
         &project::export::ExportOptions::default(),
         &project::export::MetadataOptions::default(),
+        None,
     )
     .expect("in-process export must succeed");
     assert!(
@@ -141,23 +146,10 @@ fn exports_of_the_laplacian_run_match_the_stored_composite_and_the_golden_map() 
         "[image] the exported pixels must be the head's stored composite"
     );
 
-    // Unresolved sources are a warning on the same export, not a refusal.
+    // Every source is on disk, so nothing is reported.
     assert!(
-        result.stderr.contains("unresolved"),
-        "[unresolved sources] the warning must appear on stderr: {}",
-        result.stderr
-    );
-    assert!(
-        result
-            .stderr
-            .contains("unedited image export reads no source frame")
-            && !result.stderr.contains("re-reads every source frame"),
-        "[unresolved sources] the warning must say an unedited export needs no source: {}",
-        result.stderr
-    );
-    assert!(
-        result.stderr.contains(".tif"),
-        "[unresolved sources] the warning must name the sources: {}",
+        !result.stderr.contains("unresolved"),
+        "[unresolved sources] a present as-given source must not warn: {}",
         result.stderr
     );
 
@@ -217,7 +209,7 @@ fn exports_of_the_laplacian_run_match_the_stored_composite_and_the_golden_map() 
     assert_eq!(report["samples_per_pixel"], serde_json::json!(3));
     assert_eq!(report["algorithm"], serde_json::json!("laplacian"));
     assert!(report["frame_count"].as_u64().unwrap() >= 2);
-    assert!(!report["unresolved_sources"].as_array().unwrap().is_empty());
+    assert!(report["unresolved_sources"].as_array().unwrap().is_empty());
     assert!(composite.exists() && zmap.exists());
 }
 
@@ -369,9 +361,18 @@ fn branched_extent(branched: &Branched, id: &str) -> (u32, u32) {
 }
 
 fn build_branched(name: &str) -> Branched {
+    build_branched_at(name, None)
+}
+
+/// [`build_branched`] with the project file sealed in `project_subdir` of the
+/// temp directory instead of beside its frames, which records every source
+/// as an absolute, as-given path.
+fn build_branched_at(name: &str, project_subdir: Option<&str>) -> Branched {
     let dir = common::tmp_dir(name);
     let staging = dir.join("staging");
     std::fs::create_dir_all(&staging).unwrap();
+    let project_dir = project_subdir.map_or_else(|| dir.to_path_buf(), |sub| dir.join(sub));
+    std::fs::create_dir_all(&project_dir).unwrap();
 
     let source_paths: Vec<PathBuf> = (0..BFRAMES)
         .map(|i| {
@@ -399,7 +400,7 @@ fn build_branched(name: &str) -> Branched {
         .collect();
     write_branched_zmap(&root_zmap_path, BW, BH, BFRAMES as u32, &root_zmap);
 
-    let project_path = dir.join(format!("branched.{}", project::PROJECT_EXTENSION));
+    let project_path = project_dir.join(format!("branched.{}", project::PROJECT_EXTENSION));
     let sealed = project::seal(SealRequest {
         project_path: &project_path,
         staged_composite: &root_composite_path,
@@ -458,12 +459,7 @@ fn build_branched(name: &str) -> Branched {
     let branch_a = project::append_ops_onto(
         &project_path,
         &root,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 2, y: 2 }],
-            radius: 1.5,
-            softness: 0.0,
-        }],
+        vec![Op::frame_stroke(1, vec![Point { x: 2, y: 2 }], 1.5, 0.0)],
         Some("branch-a".to_string()),
         1,
     )
@@ -473,12 +469,7 @@ fn build_branched(name: &str) -> Branched {
     let branch_b = project::append_ops_onto(
         &project_path,
         &refuse,
-        vec![Op::BrushStroke {
-            source_id: 2,
-            path: vec![Point { x: 3, y: 3 }],
-            radius: 1.5,
-            softness: 0.0,
-        }],
+        vec![Op::frame_stroke(2, vec![Point { x: 3, y: 3 }], 1.5, 0.0)],
         Some("branch-b".to_string()),
         2,
     )
@@ -494,6 +485,87 @@ fn build_branched(name: &str) -> Branched {
         branch_a,
         branch_b,
     }
+}
+
+/// A project sealed outside its frames' directory records them as given. The
+/// warning names a source only once it is absent, and only an edited export
+/// then fails.
+#[test]
+fn an_as_given_source_warns_only_when_absent() {
+    let branched = build_branched_at("export_cli_as_given_sources", Some("project"));
+    let dir = common::tmp_dir("export_cli_as_given_sources_out");
+    let cwd = branched.project_path.parent().unwrap();
+    let project_arg = branched.project_path.to_str().unwrap();
+    for source in &Project::open(&branched.project_path)
+        .unwrap()
+        .manifest()
+        .sources
+    {
+        assert_eq!(source.resolution, SourceResolution::AsGiven);
+    }
+
+    // Present: the edited head exports without a warning.
+    let head_out = dir.join("head.tif");
+    let result = run_cli_in(
+        cwd,
+        &["export", project_arg, "-o", head_out.to_str().unwrap()],
+    );
+    assert!(result.success, "[present] stderr: {}", result.stderr);
+    assert!(
+        !result.stderr.contains("unresolved"),
+        "[present] no warning for sources that are there: {}",
+        result.stderr
+    );
+
+    // Absent: the plain export of the root warns, naming the file.
+    let gone = &branched.source_paths[0];
+    std::fs::remove_file(gone).unwrap();
+    let root_out = dir.join("root.tif");
+    let result = run_cli_in(
+        cwd,
+        &[
+            "export",
+            project_arg,
+            "--checkpoint",
+            &branched.root,
+            "-o",
+            root_out.to_str().unwrap(),
+        ],
+    );
+    assert!(result.success, "[absent] stderr: {}", result.stderr);
+    let name = gone.file_name().unwrap().to_str().unwrap();
+    assert!(
+        result.stderr.contains("unresolved") && result.stderr.contains(name),
+        "[absent] the warning names the missing source: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("not found")
+            && !result.stderr.contains("fails")
+            && !result.stderr.contains("either"),
+        "[absent] the warning names one cause and promises no failure: {}",
+        result.stderr
+    );
+
+    // An edited checkpoint re-reads the frame and is refused.
+    let branch_out = dir.join("branch-a.tif");
+    let result = run_cli_in(
+        cwd,
+        &[
+            "export",
+            project_arg,
+            "--checkpoint",
+            &branched.branch_a,
+            "-o",
+            branch_out.to_str().unwrap(),
+        ],
+    );
+    assert!(!result.success, "[edited] must be refused");
+    assert!(
+        result.stderr.contains("missing:") && result.stderr.contains(name),
+        "[edited] the refusal names the missing source: {}",
+        result.stderr
+    );
 }
 
 #[test]
@@ -529,6 +601,7 @@ fn exports_every_checkpoint_of_a_branched_history() {
             &in_process_out,
             &project::export::ExportOptions::default(),
             &project::export::MetadataOptions::default(),
+            None,
         )
         .expect("in-process export must succeed");
         assert_eq!(
@@ -637,6 +710,7 @@ fn plain_export_of_an_edited_head_renders_the_edit() {
         &expected,
         &project::export::ExportOptions::default(),
         &project::export::MetadataOptions::default(),
+        None,
     )
     .expect("in-process export of the head must succeed");
     assert_eq!(
@@ -655,6 +729,89 @@ fn plain_export_of_an_edited_head_renders_the_edit() {
         vec![REFUSE_COMPOSITE_VALUE; (RW * RH * BSPP) as usize],
         "the export must differ from the ancestor's stale composite"
     );
+}
+
+/// A one-frame RAW project whose head paints from that frame: its export
+/// develops the frame.
+fn build_edited_raw(name: &str) -> (common::TmpDir, PathBuf) {
+    let dir = common::tmp_dir(name);
+    let staging = dir.join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let spec = DngSpec::new(12, 0, 4095, [0, 1, 1, 2], vec![1000u16; 64]);
+    let frame_path = dir.join("00.dng");
+    std::fs::copy(write_dng(&spec, false).path(), &frame_path).unwrap();
+    let composite_path = staging.join("composite.tif");
+    let mut composite = TiffWriter::create_f32(
+        &composite_path,
+        TiffSpec {
+            width: 8,
+            height: 8,
+            samples_per_pixel: 3,
+            description: Some("staged composite".to_string()),
+        },
+    )
+    .unwrap();
+    composite
+        .write_tile_f32(branched_full(8, 8), &[700.0; 8 * 8 * 3])
+        .unwrap();
+    composite.finish().unwrap();
+    let zmap_path = staging.join("zmap.tif");
+    let mut map = ZMapWriter::create(&zmap_path, ZMapInfo::new(8, 8, 1).unwrap()).unwrap();
+    map.write_tile(branched_full(8, 8), &[0u16; 64]).unwrap();
+    map.finish().unwrap();
+    let project_path = dir.join(format!("raw.{}", project::PROJECT_EXTENSION));
+    let root = project::seal(SealRequest {
+        project_path: &project_path,
+        staged_composite: &composite_path,
+        staged_zmap: &zmap_path,
+        sources: &[frame_path],
+        algorithm: "laplacian",
+        params: &ParamValues::new(),
+        align: None,
+        registration: Registration::default(),
+        composite_description: "staged composite".to_string(),
+        label: None,
+        metrics: Metrics::default(),
+    })
+    .expect("seal must succeed")
+    .checkpoint;
+    let stroke = Op::frame_stroke(
+        0,
+        vec![Point { x: 1, y: 4 }, Point { x: 6, y: 4 }],
+        3.0,
+        1.0,
+    );
+    project::append_ops_onto(&project_path, &root, vec![stroke], None, 1)
+        .expect("the stroke must append");
+    (dir, project_path)
+}
+
+#[test]
+fn edited_raw_export_develops_under_the_scratch_root() {
+    let (dir, project_path) = build_edited_raw("export_cli_raw_scratch_root");
+    std::fs::write(dir.join(".scratch"), b"not a directory").unwrap();
+    let out = dir.join("edited.tif");
+    let result = run_cli_in(
+        &dir,
+        &[
+            "export",
+            project_path.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !result.success,
+        "a file at .scratch must fail the develop; stderr: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("scratch"),
+        "stderr: {}",
+        result.stderr
+    );
+    assert!(!out.exists(), "no output is left behind");
+    assert!(!partial_of(&out).exists(), "no partial is left behind");
 }
 
 // ---------------------------------------------------------------------
@@ -1050,12 +1207,7 @@ fn build_unrecorded_alignment(name: &str) -> (common::TmpDir, PathBuf, String, S
     let child = project::append_ops_onto(
         &project_path,
         &sealed.checkpoint,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: 1, y: 1 }],
-            radius: 1.0,
-            softness: 0.0,
-        }],
+        vec![Op::frame_stroke(1, vec![Point { x: 1, y: 1 }], 1.0, 0.0)],
         None,
         1,
     )

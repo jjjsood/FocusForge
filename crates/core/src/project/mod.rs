@@ -52,39 +52,49 @@ pub mod container;
 pub mod error;
 pub mod export;
 pub mod manifest;
+pub mod pixel_grid;
 mod render;
 pub mod review;
 pub mod seal;
 pub mod validate;
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 pub use append::{
-    AppendRequest, Deleted, append, append_at, append_op_chain, append_ops, append_ops_at,
-    append_ops_onto, delete_checkpoint,
+    AppendRequest, Deleted, append, append_at, append_at_precision, append_op_chain, append_ops,
+    append_ops_at, append_ops_onto, delete_checkpoint, delete_checkpoint_in,
 };
 pub use blob::{
-    FileStamp, Plane, StagedBlob, short_hash, source_hash, source_hash_change_checked,
+    FileStamp, Plane, PlaneBlob, StagedBlob, short_hash, source_hash, source_hash_change_checked,
     stack_fingerprint,
 };
-pub use checkpoint::{Checkpoint, FuseRecord, History, Op, Point};
+pub use checkpoint::{
+    BrushMode, Checkpoint, FuseRecord, History, Op, Point, StrokeSource, strokes_using_in,
+};
 pub use container::partial_path;
 use container::{ContainerWriter, Index};
 pub use error::ProjectError;
 pub use export::{export_checkpoint, export_held, export_pending};
 pub use manifest::{
     AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
-    SourceResolution,
+    SourceResolution, required_format_version,
 };
 use manifest::{FORMAT_VERSION, FormatProbe};
-pub use render::{CheckpointImage, PendingState, render_checkpoint};
+pub use pixel_grid::{GridMismatch, PixelGrid};
+pub use render::{
+    CheckpointImage, PendingState, check_checkpoint_sources, render_checkpoint,
+    render_unsaved_checkpoint,
+};
 pub use review::ReviewMetrics;
 pub use seal::{
-    HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, SealRequest, SealedProject,
-    kept_entries, now_unix, seal, seal_at, seal_in_memory,
+    GONE_KEY, HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, SealRequest,
+    SealedProject, entry_colour_index, held_index, held_key, kept_entries, now_unix, seal, seal_at,
+    seal_at_precision, seal_in_memory, seal_in_memory_opened, stroke_chain,
 };
 pub use validate::{
     FingerprintMismatch, Opened, PendingProject, SourceCheck, Validation, check_sources,
@@ -180,7 +190,7 @@ fn stream_bands<W: PlaneWriter>(
     mut writer: W,
 ) -> Result<W, ProjectError> {
     let mut failure: Option<String> = None;
-    project.read_plane_ref_into(plane_ref, &mut |band, rect| {
+    project.read_plane_ref_into(plane_ref, None, &mut |band, rect| {
         if failure.is_some() {
             return;
         }
@@ -250,9 +260,13 @@ pub(super) fn full_blob<'a>(
 }
 
 use crate::algorithm::StackAlgorithm;
+use crate::defect_repair::DefectSettings;
 use crate::equalize::EqualizeSettings;
+use crate::io::RawPrecision;
+use crate::io::raw::{HighlightClip, document_clip, narrow_document_band};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues, validate};
 use crate::tile::{Rect, Sample, SampleFormat};
+use crate::timing::{measurement_scope, measurement_scope_with_fields};
 
 /// The alignment switch: `align`. The settings panel's align section renders
 /// exactly this schema, ahead of the algorithm's own parameters.
@@ -290,9 +304,14 @@ pub static FINISH_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     }]
 });
 
+/// The default of `hot-pixel-threshold`: how many times its neighbourhood's
+/// spread a pixel must differ from the neighbourhood's median to count as a
+/// hot pixel.
+pub const HOT_PIXEL_THRESHOLD_DEFAULT: f64 = 7.0;
+
 /// The project parameters that change the frames before alignment and
-/// fusing: the brightness-equalization parameters. The settings panel's
-/// prepare section renders exactly this schema.
+/// fusing: brightness equalization and sensor-defect removal. The settings
+/// panel's prepare section renders exactly this schema.
 pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
@@ -344,6 +363,67 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 logarithmic: false,
             },
             default: ParamValue::Float(0.0),
+            advanced: true,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+        },
+        ParamDesc {
+            id: "defect-removal".to_string(),
+            label: "Remove sensor defects".to_string(),
+            help: "Replaces stuck, hot and dead sensor pixels from their \
+                   neighbours before the frames are aligned, leaving the \
+                   source files unchanged."
+                .to_string(),
+            kind: ParamKind::Bool,
+            default: ParamValue::Bool(false),
+            advanced: true,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+        },
+        ParamDesc {
+            id: "hot-pixels".to_string(),
+            label: "Find hot pixels".to_string(),
+            help: "Only used when defect removal is on: finds pixels that \
+                   differ from their neighbours at the same position in more \
+                   than half the frames."
+                .to_string(),
+            kind: ParamKind::Bool,
+            default: ParamValue::Bool(true),
+            advanced: true,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+        },
+        ParamDesc {
+            id: "hot-pixel-threshold".to_string(),
+            label: "Hot pixel threshold".to_string(),
+            help: "Only used when hot pixels are found automatically: how \
+                   many times its neighbourhood's spread a pixel must differ \
+                   from the neighbourhood's median to count as a hot pixel; \
+                   higher finds fewer."
+                .to_string(),
+            kind: ParamKind::Float {
+                min: 2.0,
+                max: 50.0,
+                step: 0.5,
+                logarithmic: false,
+            },
+            default: ParamValue::Float(HOT_PIXEL_THRESHOLD_DEFAULT),
+            advanced: true,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+        },
+        ParamDesc {
+            id: "defect-grow-radius".to_string(),
+            label: "Grow defect mask".to_string(),
+            help: "Only used with a defect mask file: widens every painted \
+                   defect by this many pixels; 0 keeps the mask as painted."
+                .to_string(),
+            kind: ParamKind::Int { min: 0, max: 16 },
+            default: ParamValue::Int(0),
             advanced: true,
             auto: None,
             host_default: None,
@@ -420,6 +500,38 @@ pub fn equalization_settings(
     })
 }
 
+/// The settings sensor defect repair runs with, `None` when the
+/// `defect-removal` switch is off or neither source is active: the hot-pixel
+/// detection (`hot-pixels`) and the painted mask file `mask`. An absent key
+/// reads as its default in `schema`.
+pub fn defect_settings(
+    schema: &[ParamDesc],
+    values: &ParamValues,
+    mask: Option<&Path>,
+) -> Option<DefectSettings> {
+    let read = |id: &str| {
+        let desc = schema
+            .iter()
+            .find(|d| d.id == id)
+            .expect("the project schema declares the defect parameters");
+        values.get(id).unwrap_or(&desc.default).clone()
+    };
+    read("defect-removal").as_bool().filter(|&on| on)?;
+    let hot_pixels = read("hot-pixels").as_bool()?;
+    if !hot_pixels && mask.is_none() {
+        return None;
+    }
+    Some(DefectSettings {
+        hot_pixel_threshold: if hot_pixels {
+            Some(read("hot-pixel-threshold").as_f64()?)
+        } else {
+            None
+        },
+        mask: mask.map(Path::to_path_buf),
+        grow_radius: u32::try_from(read("defect-grow-radius").as_i64()?).ok()?,
+    })
+}
+
 /// The project file's extension.
 pub const PROJECT_EXTENSION: &str = "ffp";
 
@@ -438,24 +550,96 @@ pub struct Project {
     file: File,
     /// The records of the committed state; [`Self::index`] adds a pending
     /// save's.
-    index: Index,
+    index: Arc<Index>,
     /// The appends of a save in progress, written by [`Self::commit`].
     pending: Option<ContainerWriter>,
     /// Whether `manifest` changed since it was last written.
     manifest_changed: bool,
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     checkpoint: Checkpoint,
-    history: History,
-    /// Every blob hashed since open, in the order it was read: `(hash,
-    /// uncompressed bytes)`. Verification is lazy -- a blob outside this
-    /// list has not been checked yet.
+    history: Arc<History>,
+    /// Every blob hashed in full since open, each once, in order of first
+    /// verification: `(hash, uncompressed bytes)`. Verification is lazy --
+    /// a blob outside this list has not been checked yet, and one on it is
+    /// not hashed again.
     verified: Vec<(String, u64)>,
+    /// Plane reads started since open, per blob hash.
+    plane_reads: HashMap<String, u32>,
     /// The fingerprint mismatch [`PendingProject::proceed`] accepted to
     /// produce this project, carried forward as a warning.
     accepted_mismatch: Option<FingerprintMismatch>,
     /// A folder [`Self::relocate_sources`] pointed every source at, in
     /// memory only -- never written to the `.ffp`.
     relocated: Option<PathBuf>,
+}
+
+thread_local! {
+    static STRUCTURAL_OPENS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times this thread has parsed a project's checkpoints to open it.
+#[doc(hidden)]
+pub fn structural_opens() -> u64 {
+    STRUCTURAL_OPENS.with(Cell::get)
+}
+
+/// A project's parsed state, cheap to clone and to send to another thread:
+/// see [`Project::snapshot`].
+#[derive(Clone)]
+pub struct ProjectSnapshot {
+    path: PathBuf,
+    index: Arc<Index>,
+    manifest: Arc<Manifest>,
+    history: Arc<History>,
+    /// False when the state held changes not yet committed to the file.
+    committed: bool,
+    accepted_mismatch: Option<FingerprintMismatch>,
+    relocated: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ProjectSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectSnapshot")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProjectSnapshot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Opens the project file on a new handle over this parsed state when
+    /// the file still ends with the footer the state was read from: its
+    /// length and its index hash are unchanged. Otherwise the file is opened
+    /// in full, as [`Project::open_unhashed`] does. Either way the located
+    /// folder and the accepted mismatch carry over, and no blob counts as
+    /// verified yet.
+    pub fn open(&self) -> Result<Project, ProjectError> {
+        let file = File::open(&self.path).map_err(|source| ProjectError::io(&self.path, source))?;
+        let mut project = if self.committed && self.index.is_committed_state_of(&file) {
+            Project {
+                path: self.path.clone(),
+                file,
+                index: Arc::clone(&self.index),
+                pending: None,
+                manifest_changed: false,
+                manifest: Arc::clone(&self.manifest),
+                checkpoint: self.history.get(&self.manifest.checkpoint)?.clone(),
+                history: Arc::clone(&self.history),
+                verified: Vec::new(),
+                plane_reads: HashMap::new(),
+                accepted_mismatch: None,
+                relocated: None,
+            }
+        } else {
+            Project::open_unhashed(&self.path)?
+        };
+        project.accepted_mismatch = self.accepted_mismatch.clone();
+        project.relocated = self.relocated.clone();
+        Ok(project)
+    }
 }
 
 impl Project {
@@ -466,6 +650,16 @@ impl Project {
     /// disagreeing with its sources); verifies the head's own Z-Map
     /// by hash. Never reads a source frame.
     pub fn open(path: &Path) -> Result<Self, ProjectError> {
+        Self::open_structural(path, true)
+    }
+
+    /// [`Self::open`] without hashing the head's Z-Map: every structural
+    /// check runs, and no blob is hashed until it is first read.
+    pub fn open_unhashed(path: &Path) -> Result<Self, ProjectError> {
+        Self::open_structural(path, false)
+    }
+
+    fn open_structural(path: &Path, hash_head: bool) -> Result<Self, ProjectError> {
         let file = File::open(path).map_err(|source| ProjectError::io(path, source))?;
         let index = Index::read_from(&file, path)?;
         if !index.contains("manifest.json") {
@@ -490,18 +684,36 @@ impl Project {
                 supported: FORMAT_VERSION,
             });
         }
+        if let Some(value) = &probe.raw_precision
+            && value
+                .as_str()
+                .is_none_or(|name| name.parse::<RawPrecision>().is_err())
+        {
+            return Err(ProjectError::container(
+                path,
+                format!("manifest.json: raw_precision: unknown value {value}; expected f16 or f32"),
+            ));
+        }
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|err| ProjectError::container(path, format!("manifest.json: {err}")))?;
 
-        let mut checkpoints = Vec::new();
-        for name in index.names() {
-            if let Some(rest) = name.strip_prefix("checkpoints/")
-                && rest.ends_with(".json")
-            {
-                checkpoints.push(read_json::<Checkpoint>(&file, &index, path, name)?);
-            }
-        }
+        STRUCTURAL_OPENS.with(|count| count.set(count.get() + 1));
+        let names: Vec<&str> = index
+            .names()
+            .filter(|name| {
+                name.strip_prefix("checkpoints/")
+                    .is_some_and(|rest| rest.ends_with(".json"))
+            })
+            .collect();
+        let _open =
+            measurement_scope_with_fields("project_open", 0, 0, names.len() as u64, 0, false, 0);
+        let parse = measurement_scope("project_open_parse");
+        let checkpoints = names
+            .into_iter()
+            .map(|name| read_json::<Checkpoint>(&file, &index, path, name))
+            .collect::<Result<Vec<_>, _>>()?;
         let history = History::build(checkpoints, path)?;
+        drop(parse);
         let checkpoint = history
             .get(&manifest.checkpoint)
             .map_err(|_| ProjectError::MissingEntry {
@@ -587,31 +799,63 @@ impl Project {
             });
         }
 
-        let mut head_ref = manifest.zmap.clone();
-        head_ref.blob = checkpoint.zmap_blob.clone();
-
         let mut project = Project {
             path: path.to_path_buf(),
             file,
-            index,
+            index: Arc::new(index),
             pending: None,
             manifest_changed: false,
-            manifest,
+            manifest: Arc::new(manifest),
             checkpoint,
-            history,
+            history: Arc::new(history),
             verified: Vec::new(),
+            plane_reads: HashMap::new(),
             accepted_mismatch: None,
             relocated: None,
         };
-        project.read_plane_ref_into(&head_ref, &mut |_, _| {})?;
+        if hash_head {
+            let mut head_ref = project.manifest.zmap.clone();
+            head_ref.blob = project.checkpoint.zmap_blob.clone();
+            let _hash = measurement_scope("project_open_zmap_hash");
+            project.read_plane_ref_into(&head_ref, None, &mut |_, _| {})?;
+        }
         Ok(project)
     }
 
-    /// Every blob hashed since open, in the order it was verified: `(hash,
-    /// uncompressed bytes)`. Verification is lazy, so a blob this project
-    /// has not read yet is not in this list.
+    /// The parsed state of this project's committed file, to reopen on
+    /// another thread with [`ProjectSnapshot::open`] without parsing it
+    /// again. A save in progress is not part of it.
+    pub fn snapshot(&self) -> ProjectSnapshot {
+        ProjectSnapshot {
+            path: self.path.clone(),
+            index: Arc::clone(&self.index),
+            manifest: Arc::clone(&self.manifest),
+            history: Arc::clone(&self.history),
+            committed: self.pending.is_none() && !self.manifest_changed,
+            accepted_mismatch: self.accepted_mismatch.clone(),
+            relocated: self.relocated.clone(),
+        }
+    }
+
+    /// Takes over the located folder and the accepted fingerprint mismatch
+    /// of `other`, an earlier state of the same project.
+    pub fn carry_session_state(&mut self, other: &Project) {
+        self.accepted_mismatch = other.accepted_mismatch.clone();
+        self.relocated = other.relocated.clone();
+    }
+
+    /// Every blob hashed in full since open, each once, in order of first
+    /// verification: `(hash, uncompressed bytes)`. Verification is lazy,
+    /// so a blob this project has not read yet is not in this list; a blob
+    /// on it is not hashed again while the project stays open.
     pub fn verified_blobs(&self) -> &[(String, u64)] {
         &self.verified
+    }
+
+    /// How many plane reads of the blob `blob` this project has started
+    /// since open, whether or not they ran to the last row.
+    pub fn plane_reads(&self, blob: &str) -> u32 {
+        self.plane_reads.get(blob).copied().unwrap_or(0)
     }
 
     /// The fingerprint mismatch a [`PendingProject::proceed`] accepted to
@@ -656,11 +900,45 @@ impl Project {
     /// `checkpoint` sits under: the nearest op-less ancestor's own
     /// [`Checkpoint::fuse`] record.
     pub fn fuse_state(&self, checkpoint: &str) -> Result<FuseRecord, ProjectError> {
+        self.fuse_record(checkpoint).cloned()
+    }
+
+    /// [`Self::fuse_state`], borrowed.
+    pub fn fuse_record(&self, checkpoint: &str) -> Result<&FuseRecord, ProjectError> {
         Ok(self
             .fused_ancestor(checkpoint)?
             .fuse
-            .clone()
+            .as_ref()
             .expect("open refuses an op-less checkpoint without a fuse record"))
+    }
+
+    /// The pixel grid `fuse` renders on, with its sources resolved through
+    /// [`Self::source_path`] so a held fuse made from the same files
+    /// compares equal.
+    pub fn pixel_grid<'a>(&self, fuse: &'a FuseRecord) -> PixelGrid<'a> {
+        PixelGrid {
+            hashes: Some(fuse.sources.iter().map(|s| s.hash.as_str()).collect()),
+            paths: fuse.sources.iter().map(|s| self.source_path(s)).collect(),
+            registration: &fuse.registration,
+            width: fuse.composite.width,
+            height: fuse.composite.height,
+        }
+    }
+
+    /// Why `candidate` cannot be painted from while `edited` is being
+    /// edited, `None` when their pixels line up one-to-one. Each id is
+    /// judged through the fuse it renders against, so retouch checkpoints on
+    /// one fuse are always compatible. A held retouch entry is judged by the
+    /// caller through its fused parent.
+    pub fn grid_mismatch(
+        &self,
+        edited: &str,
+        candidate: &str,
+    ) -> Result<Option<GridMismatch>, ProjectError> {
+        let (edited, candidate) = (self.fuse_state(edited)?, self.fuse_state(candidate)?);
+        Ok(self
+            .pixel_grid(&edited)
+            .mismatch(&self.pixel_grid(&candidate)))
     }
 
     /// The nearest ancestor of `id` (self included) whose `ops` is empty --
@@ -710,7 +988,7 @@ impl Project {
     pub(super) fn index(&self) -> &Index {
         self.pending
             .as_ref()
-            .map_or(&self.index, ContainerWriter::index)
+            .map_or(&*self.index, ContainerWriter::index)
     }
 
     fn writer(&mut self) -> Result<&mut ContainerWriter, ProjectError> {
@@ -723,9 +1001,17 @@ impl Project {
     /// Adds the staged blob to the pending save, unless the project already
     /// holds that hash.
     pub(super) fn put_blob(&mut self, blob: &StagedBlob) -> Result<(), ProjectError> {
-        let mut source =
-            File::open(&blob.path).map_err(|source| ProjectError::io(&blob.path, source))?;
-        self.writer()?.put(&blob_entry(&blob.hash), &mut source)
+        blob::put_staged(self.writer()?, blob)
+    }
+
+    /// Compresses the staged plane at `source` straight into the pending
+    /// save, unless the project already holds that hash.
+    pub(super) fn put_plane(
+        &mut self,
+        source: &Path,
+        plane: Plane,
+    ) -> Result<PlaneBlob, ProjectError> {
+        blob::put_plane(self.writer()?, source, plane)
     }
 
     /// Adds `checkpoint` to the pending save and to the history reads see.
@@ -734,16 +1020,7 @@ impl Project {
             .map_err(|err| ProjectError::container(&self.path, err))?;
         self.writer()?
             .put_bytes(&checkpoint_entry(&checkpoint.id), &bytes)?;
-        let mut all: Vec<Checkpoint> = self
-            .history
-            .all()
-            .into_iter()
-            .filter(|c| c.id != checkpoint.id)
-            .cloned()
-            .collect();
-        all.push(checkpoint.clone());
-        self.history = History::build(all, &self.path)?;
-        Ok(())
+        Arc::make_mut(&mut self.history).insert(checkpoint.clone())
     }
 
     /// Makes `manifest` the project's manifest and its checkpoint the head;
@@ -751,7 +1028,7 @@ impl Project {
     /// checkpoint must be in the history already.
     pub(super) fn set_manifest(&mut self, manifest: Manifest) -> Result<(), ProjectError> {
         self.checkpoint = self.history.get(&manifest.checkpoint)?.clone();
-        self.manifest = manifest;
+        self.manifest = Arc::new(manifest);
         self.manifest_changed = true;
         Ok(())
     }
@@ -769,7 +1046,7 @@ impl Project {
             .filter(|c| !ids.contains(&c.id))
             .cloned()
             .collect();
-        self.history = History::build(rest, &self.path)?;
+        self.history = Arc::new(History::build(rest, &self.path)?);
         Ok(())
     }
 
@@ -780,34 +1057,32 @@ impl Project {
     }
 
     /// Writes the manifest if it changed, then the footer: every record put
-    /// since the project was opened becomes the committed state at once. After
-    /// an error the project is stale; reopen it.
+    /// since the project was opened becomes the committed state at once. The
+    /// manifest's `format_version` is raised to what the history needs and
+    /// never lowered. After an error the project is stale; reopen it.
     pub(super) fn commit(&mut self) -> Result<(), ProjectError> {
+        let required = required_format_version(&self.history);
+        if required > self.manifest.format_version.unwrap_or(1).max(1) {
+            Arc::make_mut(&mut self.manifest).format_version = Some(required);
+            self.manifest_changed = true;
+        }
         if self.manifest_changed {
-            let bytes = serde_json::to_vec(&self.manifest)
+            let bytes = serde_json::to_vec(&*self.manifest)
                 .map_err(|err| ProjectError::container(&self.path, err))?;
             self.writer()?.put_bytes("manifest.json", &bytes)?;
             self.manifest_changed = false;
         }
         if let Some(writer) = self.pending.take() {
-            self.index = writer.finish()?;
+            self.index = Arc::new(writer.finish()?);
         }
         Ok(())
     }
 
-    /// Every source this project cannot resolve, for either of the two
-    /// reasons a project has:
-    ///
-    /// - it was recorded [`SourceResolution::AsGiven`], because it was not a
-    ///   descendant of the project's own directory and so was never portable
-    ///   in the first place -- what an `-o <dir>` run produces by
-    ///   construction; or
-    /// - it was recorded relative and **is not there**, which is what a user
-    ///   hits first on copying a project to another disk without its frames.
-    ///
-    /// Both are the same fact to whoever opens the project -- "the pixels
-    /// these indices point at are not reachable from here" -- so they are one
-    /// list rather than two.
+    /// Every source with no file at the path it resolves to: the located
+    /// folder, the project's directory, or the absolute path as given. A
+    /// source recorded [`SourceResolution::AsGiven`] is listed only when that
+    /// path is absent, like a relative one -- what a user hits first on
+    /// copying a project to another disk without its frames.
     ///
     /// Returned as data, never printed: `core` neither prints nor links the
     /// GUI. The CLI is what names them on stderr, as a **warning**: a
@@ -817,7 +1092,7 @@ impl Project {
         self.manifest
             .sources
             .iter()
-            .filter(|s| s.resolution == SourceResolution::AsGiven || !self.source_path(s).is_file())
+            .filter(|s| !self.source_path(s).is_file())
     }
 
     /// The [`PlaneRef`] of one payload plane.
@@ -842,32 +1117,48 @@ impl Project {
     /// the sink hands it must therefore write to a `.partial` and rename
     /// only once this call returns `Ok` -- which is exactly what `export`
     /// does.
+    ///
+    /// A composite of `f32` samples narrows to 16 bits as an export of the
+    /// checkpoint does: a RAW document's highlights clip in camera space.
     pub fn read_plane_into(
         &mut self,
         which: Plane,
         sink: &mut impl FnMut(&[u16], Rect),
     ) -> Result<(), ProjectError> {
         let plane = self.plane(which).clone();
-        self.read_plane_ref_into(&plane, sink)
+        let clip = match which {
+            Plane::Composite => {
+                let record = self.fuse_state(&self.checkpoint.id)?;
+                let first_source = record.sources.first().map(|s| self.source_path(s));
+                document_clip(
+                    first_source.as_deref(),
+                    record.registration.gains(),
+                    self.plane_format(&plane)?,
+                    plane.samples_per_pixel,
+                )
+            }
+            Plane::ZMap => None,
+        };
+        self.read_plane_ref_into(&plane, clip.as_ref(), sink)
     }
 
     /// [`Self::read_plane_into`]'s body, over an arbitrary [`PlaneRef`]
     /// rather than one of `self.manifest`'s own two -- what
     /// [`materialize_zmap`] uses to read a non-head checkpoint's own Z-Map
     /// blob under the manifest's declared shape. A blob of `f32` samples is
-    /// narrowed with `u16::narrow`.
+    /// narrowed with `clip`, clamped per sample without one.
     fn read_plane_ref_into(
         &mut self,
         plane: &PlaneRef,
+        clip: Option<&HighlightClip>,
         sink: &mut impl FnMut(&[u16], Rect),
     ) -> Result<(), ProjectError> {
         match self.plane_format(plane)? {
-            SampleFormat::U16 => self.read_plane_ref_as::<u16>(plane, sink),
+            SampleFormat::U16 => self.read_plane_ref_as::<u16>(plane, plane.height, sink),
             SampleFormat::F32 => {
                 let mut narrowed: Vec<u16> = Vec::new();
-                self.read_plane_ref_as::<f32>(plane, &mut |band, rect| {
-                    narrowed.clear();
-                    narrowed.extend(band.iter().map(|&v| u16::narrow(v)));
+                self.read_plane_ref_as::<f32>(plane, plane.height, &mut |band, rect| {
+                    narrow_document_band(clip, band, &mut narrowed);
                     sink(&narrowed, rect);
                 })
             }
@@ -888,10 +1179,15 @@ impl Project {
     }
 
     /// [`Self::read_plane_ref_into`] in the blob's own sample type `S`;
-    /// a blob that holds the other type is refused.
+    /// a blob that holds the other type is refused. The first read of a blob
+    /// in this project hashes every byte and checks its length and hash after
+    /// the last band, whatever `rows` is. A blob already on
+    /// [`Self::verified_blobs`] is not hashed again, and the read stops after
+    /// the band that reaches row `rows` (exclusive; `plane.height` for all).
     pub(super) fn read_plane_ref_as<S: LeSample>(
         &mut self,
         plane: &PlaneRef,
+        rows: u32,
         sink: &mut impl FnMut(&[S], Rect),
     ) -> Result<(), ProjectError> {
         let held = self.plane_format(plane)?;
@@ -905,6 +1201,7 @@ impl Project {
                 ),
             ));
         }
+        *self.plane_reads.entry(plane.blob.clone()).or_default() += 1;
         let width = S::FORMAT.bytes() as usize;
         let expected_len = plane.width as u64
             * plane.height as u64
@@ -919,24 +1216,32 @@ impl Project {
         )?;
         let mut decoder = zstd::stream::read::Decoder::new(file)
             .map_err(|source| ProjectError::io(&self.path, source))?;
+        let known = self.verified.iter().any(|(blob, _)| *blob == plane.blob);
+        let stop = if known {
+            rows.min(plane.height)
+        } else {
+            plane.height
+        };
 
         let row_samples = plane.width as usize * plane.samples_per_pixel as usize;
-        let rows = (READ_BAND_BYTES / (row_samples * width)).clamp(1, plane.height as usize) as u32;
+        let band = (READ_BAND_BYTES / (row_samples * width)).clamp(1, plane.height as usize) as u32;
 
         let mut hasher = blake3::Hasher::new();
-        let mut bytes = vec![0u8; row_samples * rows as usize * width];
-        let mut samples = vec![S::default(); row_samples * rows as usize];
+        let mut bytes = vec![0u8; row_samples * band as usize * width];
+        let mut samples = vec![S::default(); row_samples * band as usize];
         let mut total = 0u64;
 
         let mut y = 0;
-        while y < plane.height {
-            let band_rows = rows.min(plane.height - y);
+        while y < stop {
+            let band_rows = band.min(plane.height - y);
             let len = row_samples * band_rows as usize;
             decoder
                 .read_exact(&mut bytes[..len * width])
                 .map_err(|source| ProjectError::io(&self.path, source))?;
-            hasher.update(&bytes[..len * width]);
-            total += (len * width) as u64;
+            if !known {
+                hasher.update(&bytes[..len * width]);
+                total += (len * width) as u64;
+            }
             for (sample, chunk) in samples[..len]
                 .iter_mut()
                 .zip(bytes[..len * width].chunks_exact(width))
@@ -955,6 +1260,9 @@ impl Project {
             y += band_rows;
         }
 
+        if known {
+            return Ok(());
+        }
         if total != expected_len {
             return Err(ProjectError::container(
                 &self.path,
@@ -1048,7 +1356,11 @@ mod tests {
                 "auto-crop",
                 "equalize",
                 "equalize-max-gain",
-                "equalize-target"
+                "equalize-target",
+                "defect-removal",
+                "hot-pixels",
+                "hot-pixel-threshold",
+                "defect-grow-radius"
             ]
         );
 
@@ -1183,7 +1495,15 @@ mod tests {
         assert_eq!(ids(&ALIGN_PARAMS), ["align"]);
         assert_eq!(
             ids(&PREPARE_PARAMS),
-            ["equalize", "equalize-max-gain", "equalize-target"]
+            [
+                "equalize",
+                "equalize-max-gain",
+                "equalize-target",
+                "defect-removal",
+                "hot-pixels",
+                "hot-pixel-threshold",
+                "defect-grow-radius"
+            ]
         );
         assert_eq!(ids(&FINISH_PARAMS), ["auto-crop"]);
         assert_eq!(
@@ -1193,7 +1513,11 @@ mod tests {
                 "auto-crop",
                 "equalize",
                 "equalize-max-gain",
-                "equalize-target"
+                "equalize-target",
+                "defect-removal",
+                "hot-pixels",
+                "hot-pixel-threshold",
+                "defect-grow-radius"
             ]
         );
         for d in PROJECT_PARAMS.iter() {
@@ -1213,7 +1537,15 @@ mod tests {
         let finish = params_for_group(&FINISH_PARAMS, focus_map);
         assert_eq!(
             ids(&prepare),
-            ["equalize", "equalize-max-gain", "equalize-target"]
+            [
+                "equalize",
+                "equalize-max-gain",
+                "equalize-target",
+                "defect-removal",
+                "hot-pixels",
+                "hot-pixel-threshold",
+                "defect-grow-radius"
+            ]
         );
         assert_eq!(ids(&finish), ["auto-crop"]);
         assert_eq!(default_of(&prepare, "equalize"), ParamValue::Bool(false));
@@ -1225,6 +1557,46 @@ mod tests {
         assert_eq!(
             default_of(&prepare, "equalize-target"),
             ParamValue::Float(0.0)
+        );
+        assert_eq!(
+            default_of(&prepare, "defect-removal"),
+            ParamValue::Bool(false)
+        );
+        assert_eq!(default_of(&prepare, "hot-pixels"), ParamValue::Bool(true));
+        assert_eq!(
+            default_of(&prepare, "hot-pixel-threshold"),
+            ParamValue::Float(HOT_PIXEL_THRESHOLD_DEFAULT)
+        );
+        assert_eq!(
+            default_of(&prepare, "defect-grow-radius"),
+            ParamValue::Int(0)
+        );
+    }
+
+    #[test]
+    fn defect_grow_radius_is_an_int_from_0_to_16_after_the_hot_pixel_threshold() {
+        let at = PREPARE_PARAMS
+            .iter()
+            .position(|d| d.id == "defect-grow-radius")
+            .expect("the radius is a PREPARE parameter");
+        assert_eq!(PREPARE_PARAMS[at - 1].id, "hot-pixel-threshold");
+        assert_eq!(at, PREPARE_PARAMS.len() - 1);
+        let radius = &PREPARE_PARAMS[at];
+        assert_eq!(radius.kind, ParamKind::Int { min: 0, max: 16 });
+        assert_eq!(radius.default, ParamValue::Int(0));
+        assert!(radius.advanced);
+        let check = |value| {
+            let values = ParamValues::from([("defect-grow-radius".to_string(), value)]);
+            crate::params::validate(&PREPARE_PARAMS, &values)
+        };
+        assert!(check(ParamValue::Int(0)).is_ok());
+        assert!(check(ParamValue::Int(16)).is_ok());
+        let refused = check(ParamValue::Int(17)).expect_err("17 is out of range");
+        assert!(
+            refused
+                .to_string()
+                .contains("outside the allowed range [0, 16]"),
+            "{refused}"
         );
     }
 
@@ -1273,5 +1645,44 @@ mod tests {
                 target_stops: -0.3
             })
         );
+    }
+
+    #[test]
+    fn defect_settings_need_the_switch_and_a_source() {
+        use crate::defect_repair::DefectSettings;
+        let schema = schema_for("laplacian");
+        let mask = Path::new("spots.tif");
+        let mut values = ParamValues::new();
+        assert_eq!(defect_settings(&schema, &values, Some(mask)), None);
+
+        values.insert("defect-removal".into(), ParamValue::Bool(true));
+        assert_eq!(
+            defect_settings(&schema, &values, None),
+            Some(DefectSettings {
+                hot_pixel_threshold: Some(HOT_PIXEL_THRESHOLD_DEFAULT),
+                mask: None,
+                grow_radius: 0,
+            })
+        );
+        values.insert("hot-pixel-threshold".into(), ParamValue::Float(9.5));
+        values.insert("defect-grow-radius".into(), ParamValue::Int(3));
+        assert_eq!(
+            defect_settings(&schema, &values, Some(mask)),
+            Some(DefectSettings {
+                hot_pixel_threshold: Some(9.5),
+                mask: Some(mask.to_path_buf()),
+                grow_radius: 3,
+            })
+        );
+        values.insert("hot-pixels".into(), ParamValue::Bool(false));
+        assert_eq!(
+            defect_settings(&schema, &values, Some(mask)),
+            Some(DefectSettings {
+                hot_pixel_threshold: None,
+                mask: Some(mask.to_path_buf()),
+                grow_radius: 3,
+            })
+        );
+        assert_eq!(defect_settings(&schema, &values, None), None);
     }
 }

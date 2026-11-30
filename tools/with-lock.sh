@@ -9,8 +9,8 @@
 # builds and GPU runs on this machine.
 #
 # Never wrap a script that already takes this lock itself (check-all.sh does,
-# per gate) -- the outer call would hold the lock for the whole run while the
-# inner one waits on it forever. `with_lock` refuses that shape immediately;
+# once for the whole run) -- the outer call would hold the lock for the whole
+# run while the inner one waits on it forever. `with_lock` refuses that shape immediately;
 # FF_LOCK_TIMEOUT (default 1800s) bounds every other wait.
 #
 # Exit code: the wrapped command's own, or 2 on a usage error, 3 refusing a

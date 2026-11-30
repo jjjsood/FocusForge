@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use focusforge_core::bytes::parse_byte_size;
+pub use focusforge_core::host::limit_allocator_retention;
 use serde::Serialize;
 
 use crate::settings::{self, WriteError};

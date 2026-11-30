@@ -104,6 +104,11 @@ impl Drop for Diagnostics {
         if self.trace_accounting {
             focusforge_core::timing::emit_timing_summary();
         }
+        // Drivers still log after `main` returns (EGL destroys its contexts
+        // from an exit handler, and wgpu forwards their debug messages to
+        // `log`). By then the subscriber's thread-locals are gone and a
+        // record reaching it aborts the process, so the bridge closes here.
+        tracing_log::log::set_max_level(tracing_log::log::LevelFilter::Off);
     }
 }
 

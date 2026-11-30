@@ -4,6 +4,10 @@
 //! op-bearing checkpoint its ancestor's composite with each brush stroke
 //! blended in from the ancestor's aligned, cropped sources.
 
+mod common;
+#[path = "common/raw_dng.rs"]
+mod raw_dng;
+
 use std::path::{Path, PathBuf};
 
 use focusforge_core::algorithm::TileReader;
@@ -11,9 +15,11 @@ use focusforge_core::align::{Registration, Transform, WarpingReader};
 use focusforge_core::io::{Rect, TiffSpec, TiffStack, TiffWriter};
 use focusforge_core::params::ParamValues;
 use focusforge_core::project::{
-    self, AlignRecord, CheckpointImage, Metrics, Op, Point, Project, SealRequest,
+    self, AlignRecord, CheckpointImage, InMemoryCheckpoint, InMemoryKind, Metrics, Op, Point,
+    Project, SealRequest,
 };
 use focusforge_core::retouch::blend;
+use focusforge_core::tile::SampleFormat;
 use focusforge_core::zmap::{NO_SOURCE, ZMapInfo, ZMapWriter};
 
 const FRAME_W: u32 = 12;
@@ -174,12 +180,20 @@ fn render_to_bands(
     id: &str,
 ) -> (CheckpointImageShape, Vec<(Rect, Vec<u16>)>) {
     let image = CheckpointImage::prepare(project, id).expect("prepare must succeed");
-    let shape = CheckpointImageShape {
+    (shape_of(&image), bands_of(&image, project))
+}
+
+fn shape_of(image: &CheckpointImage) -> CheckpointImageShape {
+    CheckpointImageShape {
         width: image.width,
         height: image.height,
         samples_per_pixel: image.samples_per_pixel,
         description: image.description.clone(),
-    };
+    }
+}
+
+/// Every band [`CheckpointImage::render`] hands its sink, in order.
+fn bands_of(image: &CheckpointImage, project: &mut Project) -> Vec<(Rect, Vec<u16>)> {
     let mut bands = Vec::new();
     image
         .render(Some(project), image.full(), &mut |band, rect| {
@@ -187,9 +201,22 @@ fn render_to_bands(
             Ok(())
         })
         .expect("render must succeed");
-    (shape, bands)
+    bands
 }
 
+/// [`bands_of`] in `f32`, flattened.
+fn samples_f32(image: &CheckpointImage, project: &mut Project) -> Vec<u32> {
+    let mut samples = Vec::new();
+    image
+        .render_f32(Some(project), image.full(), &mut |band, _| {
+            samples.extend(band.iter().map(|sample| sample.to_bits()));
+            Ok(())
+        })
+        .expect("the f32 render must succeed");
+    samples
+}
+
+#[derive(Debug, PartialEq)]
 struct CheckpointImageShape {
     width: u32,
     height: u32,
@@ -230,12 +257,12 @@ fn unedited_child_renders_the_ancestor_composite() {
     let child = project::append_ops_onto(
         &root.project_path,
         &root.root_id,
-        vec![Op::BrushStroke {
-            source_id: 1,
-            path: vec![Point { x: -40, y: -40 }],
-            radius: 3.0,
-            softness: 0.5,
-        }],
+        vec![Op::frame_stroke(
+            1,
+            vec![Point { x: -40, y: -40 }],
+            3.0,
+            0.5,
+        )],
         None,
         1,
     )
@@ -257,12 +284,12 @@ fn unedited_child_renders_the_ancestor_composite() {
 fn op_bearing_render_blends_the_stroke_over_the_ancestor_composite() {
     let root = seal_root("checkpoint_render_blend");
     // From the translated frame, so the alignment and the crop origin both matter.
-    let stroke = Op::BrushStroke {
-        source_id: 2,
-        path: vec![Point { x: 2, y: 2 }, Point { x: 4, y: 3 }],
-        radius: 3.0,
-        softness: 0.5,
-    };
+    let stroke = Op::frame_stroke(
+        2,
+        vec![Point { x: 2, y: 2 }, Point { x: 4, y: 3 }],
+        3.0,
+        0.5,
+    );
     let child = project::append_ops_onto(
         &root.project_path,
         &root.root_id,
@@ -406,4 +433,116 @@ fn write_frame_of(path: &Path, width: u32, height: u32, spp: u32) {
         )
         .unwrap();
     writer.finish().unwrap();
+}
+
+/// A sealed RAW document of three DNG frames whose red channel the as-shot
+/// white balance pushes past white: its fused root and a stroked child.
+fn seal_raw_document(dir: &Path) -> (Vec<tempfile::NamedTempFile>, PathBuf, Vec<String>) {
+    let (width, height) = (37u32, 23u32);
+    let frames: Vec<_> = (0..3u32)
+        .map(|frame| {
+            let samples = (0..width * height)
+                .map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    let checker = if (x / 2 + y / 2) % 2 == 0 { 0 } else { 380 };
+                    (2_700 + frame * 40 + checker) as u16
+                })
+                .collect();
+            let mut spec = raw_dng::DngSpec::new(12, 64, 4095, [0, 1, 1, 2], samples);
+            spec.width = width;
+            spec.height = height;
+            spec.as_shot_neutral = Some([0.5, 1.0, 0.625]);
+            raw_dng::write_dng(&spec, false)
+        })
+        .collect();
+    let sources: Vec<PathBuf> = frames.iter().map(|f| f.path().to_path_buf()).collect();
+    let held = common::fuse_held(&sources, "weighted-average", false, dir);
+    assert!(
+        common::read_f32(&held.composite)
+            .iter()
+            .any(|&s| s > 65_535.0),
+        "samples above white, so the highlight clip shapes the narrowed render"
+    );
+    let path = dir.join(format!("raw.{}", project::PROJECT_EXTENSION));
+    let entry = InMemoryCheckpoint {
+        kind: InMemoryKind::Fused(held),
+        parent: None,
+    };
+    let root = project::seal_in_memory(&path, &[entry], &[], None, false)
+        .expect("the held result must seal")
+        .remove(0);
+    let stroke = Op::frame_stroke(
+        1,
+        vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
+        40.0,
+        0.5,
+    );
+    let child = project::append_ops_onto(&path, &root, vec![stroke], None, 1)
+        .expect("the stroke must append")
+        .checkpoint;
+    (frames, path, vec![root, child])
+}
+
+#[test]
+fn materialized_planes_render_like_the_checkpoint() {
+    let root = seal_root("checkpoint_render_materialized");
+    let stroke = Op::frame_stroke(
+        2,
+        vec![Point { x: 2, y: 2 }, Point { x: 4, y: 3 }],
+        3.0,
+        0.5,
+    );
+    let child = project::append_ops_onto(&root.project_path, &root.root_id, vec![stroke], None, 1)
+        .expect("append_ops_onto must succeed")
+        .checkpoint;
+    let dir = tmp_dir("checkpoint_render_materialized_raw");
+    let (_frames, raw_path, raw_ids) = seal_raw_document(&dir);
+
+    for (label, path, ids, format) in [
+        (
+            "u16",
+            &root.project_path,
+            vec![root.root_id.clone(), child],
+            SampleFormat::U16,
+        ),
+        ("f32 RAW", &raw_path, raw_ids, SampleFormat::F32),
+    ] {
+        let mut project = Project::open(path).unwrap();
+        for (kind, id) in ["fused", "op"].into_iter().zip(&ids) {
+            let at = format!("{label} {kind}");
+            let image = CheckpointImage::prepare(&project, id).expect("prepare must succeed");
+            assert_eq!(image.sample_format, format, "{at}");
+            let cached = dir.join(format!("{label}-{kind}.tif").replace(' ', "-"));
+            project::render_checkpoint(&mut project, id, &cached, None, None)
+                .expect("the render writes");
+
+            let materialized = CheckpointImage::prepare_materialized(&project, id, &cached)
+                .expect("the rendered TIFF matches the checkpoint");
+            assert_eq!(materialized.sample_format, format, "{at}");
+            assert_eq!(shape_of(&materialized), shape_of(&image), "{at}");
+            assert_eq!(
+                flatten(&bands_of(&materialized, &mut project)),
+                flatten(&bands_of(&image, &mut project)),
+                "{at}: narrowed samples"
+            );
+            if format == SampleFormat::F32 {
+                assert_eq!(
+                    samples_f32(&materialized, &mut project),
+                    samples_f32(&image, &mut project),
+                    "{at}: f32 samples"
+                );
+            }
+        }
+    }
+
+    let other = dir.join("other-size.tif");
+    write_frame_of(&other, CROP.width + 1, CROP.height, SPP);
+    let project = Project::open(&root.project_path).unwrap();
+    let Err(error) = CheckpointImage::prepare_materialized(&project, &root.root_id, &other) else {
+        panic!("a TIFF of another size is refused");
+    };
+    assert!(
+        error.to_string().contains("not the checkpoint's"),
+        "{error}"
+    );
 }

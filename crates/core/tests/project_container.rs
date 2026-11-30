@@ -34,12 +34,7 @@ fn params() -> ParamValues {
 }
 
 fn stroke(x: i32, y: i32) -> Vec<Op> {
-    vec![Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x, y }],
-        radius: 3.0,
-        softness: 0.0,
-    }]
+    vec![Op::frame_stroke(1, vec![Point { x, y }], 3.0, 0.0)]
 }
 
 /// A project over `fixtures/mantis-512`'s golden planes, in its own directory.
@@ -144,6 +139,7 @@ impl Fixture {
             composite_description: "golden".to_string(),
             metrics: Metrics::default(),
             created_at,
+            raw_precision: Default::default(),
             compressed_composite: None,
         }
     }
@@ -775,10 +771,212 @@ fn compressed_composite_is_appended_without_the_tiff() {
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         let index = Index::read(&target).unwrap();
         assert_eq!(
-            index.read_entry(&target, &blob_name(&blob.hash)).unwrap(),
+            index
+                .read_entry(&target, &blob_name(&blob.blob.hash))
+                .unwrap(),
             std::fs::read(&blob.path).unwrap(),
             "{name}: the record is the staged file"
         );
         assert!(blob.path.exists(), "{name}: the held blob is not consumed");
     }
+}
+
+/// The eight `fixtures/mantis-512` frames, the sources a seal records.
+fn mantis_sources() -> Vec<PathBuf> {
+    (0..8)
+        .map(|i| {
+            common::mantis_512_dir()
+                .join("frames")
+                .join(format!("{i:02}.tif"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn seal_and_append_need_no_temp_blob() {
+    let sources = mantis_sources();
+    let values = params();
+    for (float, label) in [(false, "u16"), (true, "f32")] {
+        let dir = tmp_dir(&format!("container_no_temp_blob_{label}"));
+        let first = common::staged::stage_sized_planes(&dir.join("first"), 1000, 700, 3, float, 1);
+        let second =
+            common::staged::stage_sized_planes(&dir.join("second"), 1000, 700, 3, float, 2);
+        let _locked = [
+            common::staged::ReadOnlyDir::new(&dir.join("first")),
+            common::staged::ReadOnlyDir::new(&dir.join("second")),
+        ];
+        let listings = || ["first", "second"].map(|d| common::staged::listing(&dir.join(d)));
+        let before = listings();
+
+        let project = dir.join("demo.ffp");
+        let sealed = project::seal_at(
+            SealRequest {
+                project_path: &project,
+                staged_composite: &first.composite,
+                staged_zmap: &first.zmap,
+                sources: &sources,
+                algorithm: "laplacian",
+                params: &values,
+                align: None,
+                registration: Registration::default(),
+                composite_description: "staged".to_string(),
+                label: None,
+                metrics: Metrics::default(),
+            },
+            T0,
+        )
+        .unwrap_or_else(|err| panic!("{label}: seal: {err}"));
+        let appended = project::append_at(
+            AppendRequest {
+                project_path: &project,
+                staged_composite: &second.composite,
+                staged_zmap: &second.zmap,
+                sources: &sources,
+                algorithm: "laplacian",
+                params: &values,
+                align: None,
+                registration: Registration::default(),
+                composite_description: "staged".to_string(),
+                label: None,
+                metrics: Metrics::default(),
+            },
+            T0 + 10,
+        )
+        .unwrap_or_else(|err| panic!("{label}: append: {err}"));
+
+        assert_eq!(
+            listings(),
+            before,
+            "{label}: a file appeared in a staging directory"
+        );
+        let index = Index::read(&project).unwrap();
+        for (written, planes) in [(&sealed, &first), (&appended, &second)] {
+            for (record, le) in [
+                (&written.composite, &planes.composite_le),
+                (&written.zmap, &planes.zmap_le),
+            ] {
+                let stored = index
+                    .read_entry(&project, &blob_name(&record.hash))
+                    .unwrap();
+                assert_eq!(
+                    &zstd::stream::decode_all(&stored[..]).unwrap(),
+                    le,
+                    "{label}: the record holds the plane's samples"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn streamed_blob_duplicate_and_truncated_plane() {
+    let fx = Fixture::new("container_streamed_duplicate");
+    let values = params();
+    let stage = |name: &str, zmap_len: Option<u64>| {
+        let dir = fx.dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&fx.composite, dir.join("composite.tif")).unwrap();
+        std::fs::copy(&fx.zmap, dir.join("zmap.tif")).unwrap();
+        if let Some(len) = zmap_len {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("zmap.tif"))
+                .unwrap();
+            file.set_len(len).unwrap();
+        }
+        dir
+    };
+    let append_from = |dir: &Path, created_at: i64| {
+        project::append_at(
+            AppendRequest {
+                project_path: &fx.project,
+                staged_composite: &dir.join("composite.tif"),
+                staged_zmap: &dir.join("zmap.tif"),
+                sources: &fx.sources,
+                algorithm: "laplacian",
+                params: &values,
+                align: None,
+                registration: Registration::default(),
+                composite_description: "golden".to_string(),
+                label: None,
+                metrics: Metrics::default(),
+            },
+            created_at,
+        )
+    };
+
+    // Planes the project already holds: the record is written and cut back off.
+    let same = stage("same", None);
+    let _locked = common::staged::ReadOnlyDir::new(&same);
+    let before = std::fs::read(&fx.project).unwrap();
+    let old = Index::read(&fx.project).unwrap();
+    append_from(&same, T0 + 10).expect("an append of held planes succeeds");
+    let new = assert_pure_append(&before, &old, &fx.project);
+    let appended: Vec<&str> = new
+        .entries()
+        .filter(|&(_, offset, _)| offset >= old.end())
+        .map(|(name, _, _)| name)
+        .collect();
+    assert_eq!(appended.len(), 2, "{appended:?}");
+    assert!(
+        appended.iter().any(|n| n.starts_with("checkpoints/"))
+            && appended.contains(&"manifest.json"),
+        "only the checkpoint and the manifest were added: {appended:?}"
+    );
+    for (name, offset, len) in old
+        .entries()
+        .filter(|&(name, _, _)| name != "manifest.json")
+    {
+        assert_eq!(new.get(name), Some((offset, len)), "{name} moved");
+    }
+    assert_eq!(
+        new.dead_bytes(),
+        old.dead_bytes() + old.get("manifest.json").unwrap().1 + (old.end() - old.footer_start()),
+        "only the replaced manifest and the old footer went dead"
+    );
+
+    // A Z-Map cut short mid-plane: the seal leaves no file, the append the old bytes.
+    let zmap_len = std::fs::metadata(&fx.zmap).unwrap().len();
+    let cut = stage("cut", Some(zmap_len / 2));
+    let _locked_cut = common::staged::ReadOnlyDir::new(&cut);
+    let target = fx.dir.join("cut.ffp");
+    let err = project::seal_at(
+        SealRequest {
+            project_path: &target,
+            staged_composite: &cut.join("composite.tif"),
+            staged_zmap: &cut.join("zmap.tif"),
+            sources: &fx.sources,
+            algorithm: "laplacian",
+            params: &values,
+            align: None,
+            registration: Registration::default(),
+            composite_description: "golden".to_string(),
+            label: None,
+            metrics: Metrics::default(),
+        },
+        T0,
+    )
+    .expect_err("a truncated Z-Map cannot be sealed");
+    let zmap_path = cut.join("zmap.tif");
+    assert!(
+        err.to_string().contains(&*zmap_path.to_string_lossy()),
+        "the error names the Z-Map: {err}"
+    );
+    assert!(!target.exists(), "a failed seal left a project");
+    no_partial_beside(&target);
+
+    let before = std::fs::read(&fx.project).unwrap();
+    let head = fx.head();
+    let err = append_from(&cut, T0 + 20).expect_err("a truncated Z-Map cannot be appended");
+    assert!(
+        err.to_string().contains(&*zmap_path.to_string_lossy()),
+        "the error names the Z-Map: {err}"
+    );
+    assert!(
+        std::fs::read(&fx.project).unwrap() == before,
+        "the project changed"
+    );
+    assert_eq!(fx.head(), head);
 }

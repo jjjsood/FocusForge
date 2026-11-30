@@ -48,6 +48,29 @@ pub(crate) fn unique_child_dir(base: &Path) -> Result<PathBuf, (PathBuf, std::io
     Err(last_err.expect("MAX_RETRIES > 0"))
 }
 
+/// Removes the `focusforge-<pid>-…` directories directly under `base` whose
+/// process `alive` reports as gone, best-effort, and returns how many went.
+/// Files, other names and a missing `base` are left alone.
+pub fn remove_orphaned_dirs(base: &Path, alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let owner = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("focusforge-"))
+                .and_then(|rest| rest.split_once('-'))
+                .and_then(|(pid, _)| pid.parse::<u32>().ok());
+            owner.is_some_and(|pid| !alive(pid))
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && fs::remove_dir_all(entry.path()).is_ok()
+        })
+        .count()
+}
+
 /// A uniquely named, run-scoped directory under some `base`, removed
 /// (recursively, best-effort) when this value is dropped.
 #[derive(Debug)]
@@ -126,6 +149,36 @@ mod tests {
             assert!(path.is_dir());
         }
         assert!(!path.exists(), "directory must be gone after drop");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn orphaned_dirs_of_ended_processes_are_removed() {
+        let tmp = std::env::temp_dir().join(format!("ff-scratch-test-{}-orphans", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let kept = [
+            "focusforge-4242-1-0",
+            "not-a-store",
+            "focusforge-notapid-1-0",
+        ];
+        let removed = ["focusforge-4243-1-0", "focusforge-4244-99-7"];
+        for name in kept.iter().chain(&removed) {
+            fs::create_dir_all(tmp.join(name)).unwrap();
+            fs::write(tmp.join(name).join("0.f16"), b"x").unwrap();
+        }
+        fs::write(tmp.join("focusforge-4243-file"), b"x").unwrap();
+
+        let count = remove_orphaned_dirs(&tmp, |pid| pid == 4242);
+
+        assert_eq!(count, 2);
+        for name in kept {
+            assert!(tmp.join(name).is_dir(), "{name} is kept");
+        }
+        for name in removed {
+            assert!(!tmp.join(name).exists(), "{name} is removed");
+        }
+        assert!(tmp.join("focusforge-4243-file").is_file(), "a file is kept");
+        assert_eq!(remove_orphaned_dirs(&tmp.join("absent"), |_| false), 0);
         let _ = fs::remove_dir_all(&tmp);
     }
 

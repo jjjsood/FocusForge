@@ -13,18 +13,25 @@ in the repository.
 ## What your computer needs
 
 - **Free RAM.** What counts is the memory that is free when you fuse, not the
-  memory installed. Plan on about 4 GB free for a stack of TIFF files, 5 GB
-  for JPEG, 8 GB for camera RAW from a 24 to 26 megapixel camera and 15 GB
-  for camera RAW from a 45 to 61 megapixel one. The number of frames hardly
-  matters.
+  memory installed. For stacks up to about 26 megapixels plan on 5 GB free;
+  larger frames, such as those of a 45 to 61 megapixel camera, and more frames
+  need more. With less FocusForge works more slowly or refuses the run with a message
+  that says what to do. FocusForge uses more when more is free. The amount
+  each kind of frame needs is in [How much free RAM a stack
+  needs](free-ram.md).
 - **Graphics card.** Optional. FocusForge uses one when it finds one and gives
   the same result without, only more slowly (see
   [Machines without a GPU](#machines-without-a-gpu)).
 - **Disk space.** Room for your project files and exported images. A camera
-  RAW stack that does not fit in memory also uses temporary files, 160 to
-  370 MB per frame. FocusForge checks the free space before a run and tells
-  you if it is too little ([Not enough free
-  space](troubleshooting.md#not-enough-free-space)).
+  RAW, JPEG, 8-bit TIFF, or compressed or tiled TIFF stack that does not fit
+  in memory also uses temporary files while it fuses, about 370 MB per frame at
+  61 megapixels (about half for JPEG). FocusForge checks the free space before a run and tells you if
+  it is too little ([Not enough free
+  space](troubleshooting.md#not-enough-free-space)). While you edit a camera
+  RAW project, FocusForge also keeps its developed frames on disk so that you
+  can switch between them quickly: about 270 MB per 45-megapixel frame, deleted
+  when you quit. A RAW project [stacked at full
+  precision](guide/stacking.md#raw-frames) takes twice these amounts.
 - **Files.** FocusForge opens TIFF, JPEG and camera RAW frames and never
   changes them. It writes project files (`.ffp`), the images you export
   (TIFF, PNG, JPEG, and DNG for a RAW project) and, in its own folders, its

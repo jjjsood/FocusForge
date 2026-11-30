@@ -17,6 +17,9 @@ export component FFCanvas inherits Rectangle {
     // `FFPane::message-lines`.
     in property <image> frame-source;
     in property <string> frame-label: "";
+    in property <bool> frame-label-icon: false;
+    in property <bool> frame-label-swatch: false;
+    in property <color> frame-label-icon-color;
     in property <[string]> frame-message-lines: [];
     // The right pane's refusal -- see `FFPane::message-lines`.
     in property <[string]> composite-message-lines: [];
@@ -88,11 +91,21 @@ export component FFCanvas inherits Rectangle {
     in property <string> cursor-core-commands;
     in property <bool> cursor-picking: false;
     in property <color> cursor-pick-color;
+    in property <string> cursor-mode-tag: "";
+    in property <length> cursor-tag-origin;
+    in property <bool> cursor-checkpoint-source: false;
     in property <bool> cursor-visible: false;
     in property <length> cursor-frame-x;
     in property <length> cursor-frame-y;
     in property <length> cursor-composite-x;
     in property <length> cursor-composite-y;
+    // The stroke preview layer over the composite cursor, its rectangle in
+    // that cursor's own square.
+    in property <image> cursor-preview;
+    in property <length> cursor-preview-x;
+    in property <length> cursor-preview-y;
+    in property <length> cursor-preview-width;
+    in property <length> cursor-preview-height;
     out property <bool> pane-hovered: hit-area.has-hover
         && ((pane-left.visible && hit-area.mouse-x >= pane-left.x
                 && hit-area.mouse-x <= pane-left.x + pane-left.width
@@ -194,6 +207,9 @@ export component FFCanvas inherits Rectangle {
         visible: root.detached-pane != "frame";
         source: root.frame-source;
         label: root.frame-label;
+        label-icon: root.frame-label-icon;
+        label-swatch: root.frame-label-swatch;
+        label-icon-color: root.frame-label-icon-color;
         message-lines: root.frame-message-lines;
         undock-enabled: root.undock-enabled;
         project-loaded: root.project-loaded;
@@ -306,6 +322,9 @@ export component FFCanvas inherits Rectangle {
             core-commands: root.cursor-core-commands;
             picking: root.cursor-picking;
             pick-color: root.cursor-pick-color;
+            mode-tag: root.cursor-mode-tag;
+            tag-origin: root.cursor-tag-origin;
+            checkpoint-source: root.cursor-checkpoint-source;
         }
     }
 
@@ -325,6 +344,15 @@ export component FFCanvas inherits Rectangle {
             core-commands: root.cursor-core-commands;
             picking: root.cursor-picking;
             pick-color: root.cursor-pick-color;
+            mode-tag: root.cursor-mode-tag;
+            tag-origin: root.cursor-tag-origin;
+            checkpoint-source: root.cursor-checkpoint-source;
+            preview: root.cursor-preview;
+            preview-x: root.cursor-preview-x;
+            preview-y: root.cursor-preview-y;
+            preview-width: root.cursor-preview-width;
+            preview-height: root.cursor-preview-height;
+            preview-pixelated: root.pixelated;
         }
     }
 

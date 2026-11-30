@@ -189,11 +189,17 @@ impl TiffStack {
         out: &mut [u16],
     ) -> Result<(), TiffError> {
         match self.format {
-            SampleFormat::U16 => self.read_step_as(frame, rect, step, out, |order, c| {
-                order.u16_from([c[0], c[1]])
+            SampleFormat::U16 => self.read_step_as(frame, rect, step, out, |order, src, dst| {
+                convert_rows(order, src, dst, u16::from_le_bytes, u16::from_be_bytes);
             }),
-            SampleFormat::F32 => self.read_step_as(frame, rect, step, out, |order, c| {
-                u16::narrow(order.f32_from([c[0], c[1], c[2], c[3]]))
+            SampleFormat::F32 => self.read_step_as(frame, rect, step, out, |order, src, dst| {
+                convert_rows(
+                    order,
+                    src,
+                    dst,
+                    |b| u16::narrow(f32::from_le_bytes(b)),
+                    |b| u16::narrow(f32::from_be_bytes(b)),
+                );
             }),
         }
     }
@@ -206,26 +212,44 @@ impl TiffStack {
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), TiffError> {
-        let step = NonZeroU32::MIN;
+        self.read_tile_step_f32_into(frame, rect, NonZeroU32::MIN, out)
+    }
+
+    /// [`Self::read_tile_f32_into`] over every `step`-th row and column of
+    /// `rect`, sized and sampled as [`Self::read_tile_step_into`].
+    pub fn read_tile_step_f32_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        step: NonZeroU32,
+        out: &mut [f32],
+    ) -> Result<(), TiffError> {
         match self.format {
-            SampleFormat::U16 => self.read_step_as(frame, rect, step, out, |order, c| {
-                f32::from(order.u16_from([c[0], c[1]]))
+            SampleFormat::U16 => self.read_step_as(frame, rect, step, out, |order, src, dst| {
+                convert_rows(
+                    order,
+                    src,
+                    dst,
+                    |b| f32::from(u16::from_le_bytes(b)),
+                    |b| f32::from(u16::from_be_bytes(b)),
+                );
             }),
-            SampleFormat::F32 => self.read_step_as(frame, rect, step, out, |order, c| {
-                order.f32_from([c[0], c[1], c[2], c[3]])
+            SampleFormat::F32 => self.read_step_as(frame, rect, step, out, |order, src, dst| {
+                convert_rows(order, src, dst, f32::from_le_bytes, f32::from_be_bytes);
             }),
         }
     }
 
-    /// The strip walk behind every read: `decode` turns one stored sample (the
-    /// frame's `bytes_per_sample` bytes) into the requested type.
+    /// The strip walk behind every read: `convert` turns a run of stored
+    /// samples (whole samples of the frame's `bytes_per_sample` bytes) into
+    /// the requested type, one slice per call.
     fn read_step_as<T: Copy>(
         &self,
         frame: usize,
         rect: Rect,
         step: NonZeroU32,
         out: &mut [T],
-        decode: impl Fn(ByteOrder, &[u8]) -> T,
+        convert: impl Fn(ByteOrder, &[u8], &mut [T]),
     ) -> Result<(), TiffError> {
         let _scope = measurement_scope("tiff_read");
         let header = &self.headers[frame];
@@ -314,20 +338,15 @@ impl TiffStack {
             let row_slice = &map[start as usize..end as usize];
             let out_row = &mut out[out_off..out_off + out_row_len];
 
-            let width = bytes_per_sample as usize;
             if step == 1 {
-                // The CPU pipeline's hot path: one flat per-sample loop.
-                for (i, chunk) in row_slice.chunks_exact(width).enumerate() {
-                    out_row[i] = decode(header.byte_order, chunk);
-                }
+                // The CPU pipeline's hot path: the whole row in one call.
+                convert(header.byte_order, row_slice, out_row);
             } else {
                 let pixels = row_slice
                     .chunks_exact(stride as usize)
                     .step_by(step as usize);
                 for (dst, pixel) in out_row.chunks_exact_mut(spp).zip(pixels) {
-                    for (d, chunk) in dst.iter_mut().zip(pixel.chunks_exact(width)) {
-                        *d = decode(header.byte_order, chunk);
-                    }
+                    convert(header.byte_order, pixel, dst);
                 }
             }
             out_off += out_row_len;
@@ -338,6 +357,26 @@ impl TiffStack {
             std::mem::size_of_val(out) as u64,
         );
         Ok(())
+    }
+}
+
+/// Decodes the `N`-byte samples of `src` into `dst` with `little` or `big`,
+/// chosen once for the whole slice by the file's byte order.
+fn convert_rows<T, const N: usize>(
+    order: ByteOrder,
+    src: &[u8],
+    dst: &mut [T],
+    little: impl Fn([u8; N]) -> T,
+    big: impl Fn([u8; N]) -> T,
+) {
+    fn fill<T, const N: usize>(src: &[u8], dst: &mut [T], decode: impl Fn([u8; N]) -> T) {
+        for (sample, out) in src.chunks_exact(N).zip(dst) {
+            *out = decode(sample.try_into().expect("chunks_exact yields N bytes"));
+        }
+    }
+    match order {
+        ByteOrder::Little => fill(src, dst, little),
+        ByteOrder::Big => fill(src, dst, big),
     }
 }
 

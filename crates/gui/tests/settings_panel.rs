@@ -300,6 +300,54 @@ fn the_align_rows_are_disabled_exactly_while_the_switch_is_off() {
 }
 
 #[test]
+fn the_defect_rows_are_disabled_exactly_while_the_switch_is_off() {
+    let mut controller = AppController::new();
+    open_mantis_512(&mut controller);
+    controller.toggle_section_more("prepare");
+    let disabled = |controller: &AppController, id: &str| {
+        controller
+            .settings_panel()
+            .rows
+            .iter()
+            .find(|r| r.section == "prepare" && r.id == id)
+            .unwrap_or_else(|| panic!("no {id} row"))
+            .disabled
+    };
+    let defect_rows = ["hot-pixels", "hot-pixel-threshold", "defect-grow-radius"];
+
+    for id in defect_rows {
+        assert!(disabled(&controller, id), "{id}: off with the switch");
+    }
+    assert!(
+        !disabled(&controller, "defect-removal"),
+        "the switch is live"
+    );
+    assert!(!disabled(&controller, "equalize"));
+    assert!(disabled(&controller, "equalize-max-gain"));
+
+    controller.set_param_value("prepare", "defect-removal", ParamValue::Bool(true));
+    for id in defect_rows {
+        assert!(!disabled(&controller, id), "{id}: live with both switches");
+    }
+    assert!(!disabled(&controller, "defect-removal"));
+    assert!(
+        disabled(&controller, "equalize-max-gain"),
+        "the equalize rows follow `equalize` only"
+    );
+
+    controller.set_param_value("prepare", "hot-pixels", ParamValue::Bool(false));
+    assert!(!disabled(&controller, "hot-pixels"));
+    assert!(
+        disabled(&controller, "hot-pixel-threshold"),
+        "the threshold needs detection"
+    );
+    assert!(!disabled(&controller, "defect-grow-radius"));
+
+    controller.set_param_value("prepare", "defect-removal", ParamValue::Bool(false));
+    assert!(!disabled(&controller, "defect-removal"));
+}
+
+#[test]
 fn provenance_is_shown_per_section() {
     let mut controller = AppController::new();
     open_mantis_512(&mut controller);
@@ -615,6 +663,65 @@ fn a_reopened_project_without_an_align_record_opens_with_align_explicit() {
     assert_eq!(
         heading(&controller.settings_panel().rows, "align").heading_state,
         HeadingState::Explicit
+    );
+}
+
+fn section_order(rows: &[SettingsRow]) -> Vec<&str> {
+    rows.iter()
+        .filter(|r| r.kind == RowKind::SectionHeading)
+        .map(|r| r.section.as_str())
+        .collect()
+}
+
+#[test]
+fn align_precedes_fuse() {
+    let order = ["prepare", "align", "fuse", "finish"];
+
+    let rows = AppController::new().settings_panel().rows;
+    assert_eq!(section_order(&rows), order, "no tab active");
+    let after_heading = rows
+        .iter()
+        .skip_while(|r| !(r.kind == RowKind::SectionHeading && r.section == "align"))
+        .nth(1)
+        .expect("a row follows the ALIGN heading");
+    assert_eq!(
+        (
+            after_heading.section.as_str(),
+            after_heading.id.as_str(),
+            after_heading.kind
+        ),
+        ("align-switch", "align", RowKind::Bool),
+        "the switch row heads the ALIGN section"
+    );
+
+    let mut controller = AppController::new();
+    let project = seal_without_align("align_precedes_fuse", "depth-map");
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[project]),
+        OpenOutcome::Opened(_)
+    ));
+    let rows = controller.settings_panel().rows;
+    assert_eq!(
+        section_order(&rows),
+        order,
+        "reopened without an align record"
+    );
+    let switch = rows
+        .iter()
+        .find(|r| r.section == "align-switch" && r.id == "align")
+        .expect("the ALIGN switch row");
+    assert_eq!(switch.selected, "false");
+    let align_below: Vec<&SettingsRow> = rows
+        .iter()
+        .filter(|r| r.section == "align" && r.kind != RowKind::SectionHeading)
+        .collect();
+    assert!(!align_below.is_empty());
+    assert!(align_below.iter().all(|r| r.disabled), "ALIGN rows grey");
+    assert!(
+        rows.iter()
+            .filter(|r| r.section == "fuse")
+            .all(|r| !r.disabled),
+        "FUSE rows stay enabled"
     );
 }
 
@@ -1422,9 +1529,9 @@ fn auto_crop_defaults_on_and_is_a_reversible_flag() {
     );
 }
 
-/// The panel's disable is one bool for the *whole* panel -- opacity and the
-/// scroll/click hit-area together, not a per-field disable -- so the property
-/// is driven directly on the window.
+/// The panel's disable is one bool for the *whole* panel -- a scrim over the
+/// scroll area and the scroll/click hit-area together, not a per-field
+/// disable -- so the property is driven directly on the window.
 #[test]
 fn panel_disable_is_whole_panel() {
     use i_slint_backend_testing::ElementQuery;
@@ -1436,21 +1543,42 @@ fn panel_disable_is_whole_panel() {
     app.set_project_loaded(true);
     app.set_dock_tab("settings".into());
 
-    let opacity = || {
-        ElementQuery::from_root(&app)
-            .match_id("FFDock::settings-panel")
-            .find_first()
+    let find = |id: &str| ElementQuery::from_root(&app).match_id(id).find_first();
+    let panel = || {
+        find("FFDock::settings-panel")
             .expect("a loaded project on the settings tab always shows the panel")
-            .computed_opacity()
     };
 
     app.set_settings_enabled(true);
-    assert_eq!(opacity(), 1.0, "enabled draws at full opacity");
+    assert_eq!(
+        panel().computed_opacity(),
+        1.0,
+        "enabled draws at full opacity"
+    );
+    assert!(
+        find("FFSettingsPanel::disabled-scrim").is_none(),
+        "enabled shows no scrim"
+    );
     app.set_settings_enabled(false);
     assert_eq!(
-        opacity(),
-        0.5,
-        "disabling reads as one whole-panel opacity drop, not a per-field one"
+        panel().computed_opacity(),
+        1.0,
+        "disabling dims through a scrim, not a group opacity on the panel"
+    );
+    let scrim = find("FFSettingsPanel::disabled-scrim").expect("disabling shows the scrim");
+    let clip_area = find("FFSettingsPanel::clip-area").expect("the panel has its scroll area");
+    assert!(
+        clip_area.absolute_position().x < panel().absolute_position().x,
+        "the scroll area reaches left of the panel"
+    );
+    assert!(
+        common::covers(&scrim, &clip_area),
+        "the scrim covers the scroll area, including its part left of the panel"
+    );
+    app.set_settings_enabled(true);
+    assert!(
+        find("FFSettingsPanel::disabled-scrim").is_none(),
+        "re-enabling removes the scrim"
     );
 }
 
@@ -1783,6 +1911,17 @@ fn more_rows<'a>(rows: &'a [SettingsRow], section: &str) -> Vec<&'a SettingsRow>
         .collect()
 }
 
+/// The prepare section's parameter ids, in schema order.
+const PREPARE_IDS: [&str; 7] = [
+    "equalize",
+    "equalize-max-gain",
+    "equalize-target",
+    "defect-removal",
+    "hot-pixels",
+    "hot-pixel-threshold",
+    "defect-grow-radius",
+];
+
 fn field_ids(rows: &[SettingsRow], section: &str) -> Vec<String> {
     field_rows(rows, section)
         .iter()
@@ -1897,10 +2036,7 @@ fn more_reveals_that_sections_advanced_rows() {
     controller.set_fuse_algorithm("depth-map");
     controller.toggle_section_more("prepare");
     let rows = controller.settings_panel().rows;
-    assert_eq!(
-        field_ids(&rows, "prepare"),
-        ["equalize", "equalize-max-gain", "equalize-target"]
-    );
+    assert_eq!(field_ids(&rows, "prepare"), PREPARE_IDS);
     assert_eq!(field_ids(&rows, "finish"), ["auto-crop"]);
     assert_eq!(
         rows[row_index(&rows, "prepare", "equalize")].selected,
@@ -2209,8 +2345,8 @@ fn prepare_and_finish_sections_hold_the_project_settings() {
             headings,
             [
                 ("prepare", "PREPARE"),
-                ("fuse", "FUSE"),
                 ("align", "ALIGN"),
+                ("fuse", "FUSE"),
                 ("finish", "FINISH"),
             ],
             "{method}"
@@ -2230,11 +2366,7 @@ fn prepare_and_finish_sections_hold_the_project_settings() {
 
         controller.toggle_section_more("prepare");
         let rows = controller.settings_panel().rows;
-        assert_eq!(
-            field_ids(&rows, "prepare"),
-            ["equalize", "equalize-max-gain", "equalize-target"],
-            "{method}"
-        );
+        assert_eq!(field_ids(&rows, "prepare"), PREPARE_IDS, "{method}");
         assert_eq!(
             rows[row_index(&rows, "prepare", "equalize")].selected,
             "false",
@@ -2440,6 +2572,31 @@ impl MountedPanel {
         }
     }
 
+    /// A press at `from`, two moves and a release at `to`.
+    fn drag(&self, from: slint::LogicalPosition, to: slint::LogicalPosition) {
+        use slint::ComponentHandle;
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        let button = PointerEventButton::Left;
+        let middle = slint::LogicalPosition::new((from.x + to.x) / 2.0, from.y);
+        for event in [
+            WindowEvent::PointerMoved { position: from },
+            WindowEvent::PointerPressed {
+                position: from,
+                button,
+            },
+            WindowEvent::PointerMoved { position: middle },
+            WindowEvent::PointerMoved { position: to },
+            WindowEvent::PointerReleased {
+                position: to,
+                button,
+            },
+        ] {
+            self.app.window().dispatch_event(event);
+            self.perform();
+        }
+    }
+
     fn elements(&self, id: &str) -> Vec<i_slint_backend_testing::ElementHandle> {
         i_slint_backend_testing::ElementQuery::from_root(&self.app)
             .match_id(id)
@@ -2505,7 +2662,13 @@ fn more_strip_closes_after_opening_in_every_section() {
     assert_toggles("fresh panel");
 
     // Open Fuse's picker and pick a method from its list, as a user does.
-    panel.click(element_center(&panel.elements("FFMenu::area")[0]));
+    let rows = panel.rows();
+    let fuse_menu = rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Picker)
+        .position(|r| r.section == "fuse")
+        .expect("Fuse has a picker");
+    panel.click(element_center(&panel.elements("FFMenu::area")[fuse_menu]));
     let rows = panel.rows();
     let wanted = rows
         .iter()
@@ -2710,28 +2873,28 @@ fn equalize_off_disables_target_and_max_gain_and_keeps_their_values() {
     controller.toggle_section_more("prepare");
     controller.set_param_value("prepare", "equalize-target", ParamValue::Float(0.3));
     controller.set_param_value("prepare", "equalize-max-gain", ParamValue::Float(1.5));
-    let disabled_prepare_rows = |controller: &AppController| -> Vec<String> {
+    let disabled_equalize_rows = |controller: &AppController| -> Vec<String> {
         controller
             .settings_panel()
             .rows
             .iter()
-            .filter(|r| r.section == "prepare" && r.disabled)
+            .filter(|r| r.section == "prepare" && r.id.starts_with("equalize") && r.disabled)
             .map(|r| r.id.clone())
             .collect()
     };
 
     assert_eq!(
-        disabled_prepare_rows(&controller),
+        disabled_equalize_rows(&controller),
         ["equalize-max-gain", "equalize-target"],
         "off by default: the two dependent rows are grey"
     );
 
     controller.set_param_value("prepare", "equalize", ParamValue::Bool(true));
-    assert!(disabled_prepare_rows(&controller).is_empty());
+    assert!(disabled_equalize_rows(&controller).is_empty());
 
     controller.set_param_value("prepare", "equalize", ParamValue::Bool(false));
     assert_eq!(
-        disabled_prepare_rows(&controller),
+        disabled_equalize_rows(&controller),
         ["equalize-max-gain", "equalize-target"],
         "exactly the two dependent rows grey; the switch stays enabled"
     );
@@ -2746,7 +2909,7 @@ fn equalize_off_disables_target_and_max_gain_and_keeps_their_values() {
     );
 
     controller.set_param_value("prepare", "equalize", ParamValue::Bool(true));
-    assert!(disabled_prepare_rows(&controller).is_empty());
+    assert!(disabled_equalize_rows(&controller).is_empty());
     assert_eq!(
         prepare_row(&controller, "equalize-target").value_text,
         "+0.3"
@@ -2887,6 +3050,172 @@ fn keyboard_step_moves_the_target_by_one_step_and_clamps() {
     );
 }
 
+/// A slider focused by a pointer press steps on Left and Right; Tab moves the
+/// focus to the next slider, which then steps while the first keeps its value.
+#[test]
+fn focused_slider_keeps_arrows_and_tab() {
+    use slint::ComponentHandle;
+    use slint::platform::{Key, WindowEvent};
+
+    let panel = MountedPanel::open();
+    panel.click_strip("prepare");
+    panel
+        .controller
+        .lock()
+        .unwrap()
+        .set_param_value("prepare", "equalize", ParamValue::Bool(true));
+    panel.perform();
+    let sliders: Vec<(usize, SettingsRow)> = panel
+        .rows()
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                RowKind::LinearFloat | RowKind::LogFloat | RowKind::Int
+            )
+        })
+        .enumerate()
+        .filter(|(_, r)| r.section == "prepare")
+        .collect();
+    assert!(sliders.len() >= 2, "Prepare shows two sliders");
+    let ((first_at, first), (second_at, second)) = (sliders[0].clone(), sliders[1].clone());
+    assert_eq!(second_at, first_at + 1, "the two sliders are neighbours");
+    let value = |row: &SettingsRow| {
+        panel
+            .rows()
+            .into_iter()
+            .find(|r| r.section == row.section && r.id == row.id && r.kind == row.kind)
+            .expect("the row stays in the panel")
+            .value_text
+    };
+    let press = |key: Key| {
+        for event in [
+            WindowEvent::KeyPressed { text: key.into() },
+            WindowEvent::KeyReleased { text: key.into() },
+        ] {
+            panel.app.window().dispatch_event(event);
+            panel.perform();
+        }
+    };
+
+    let track = panel.elements("FFSlider::drag-area").remove(first_at);
+    let (origin, size) = (track.absolute_position(), track.size());
+    panel.click(slint::LogicalPosition::new(
+        origin.x + size.width / 2.0,
+        origin.y + size.height / 2.0,
+    ));
+    let (pressed, other) = (value(&first), value(&second));
+
+    press(Key::RightArrow);
+    let stepped = value(&first);
+    assert_ne!(stepped, pressed, "Right steps the pressed slider");
+    press(Key::LeftArrow);
+    assert_eq!(value(&first), pressed, "Left steps it back");
+    assert_eq!(value(&second), other, "the neighbour is untouched");
+
+    press(Key::Tab);
+    press(Key::RightArrow);
+    assert_ne!(
+        value(&second),
+        other,
+        "after Tab, Right steps the next slider"
+    );
+    assert_eq!(value(&first), pressed, "and the first keeps its value");
+}
+
+/// After a press-drag-release on a linear slider (Prepare) and on a
+/// logarithmic one (Align, ECC), the keys a slider does not use reach the
+/// window as after a click on the image, each exactly once.
+#[test]
+fn settings_slider_press_leaves_window_keys_working() {
+    use slint::ComponentHandle;
+    use slint::platform::{Key, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for (section, kind) in [
+        ("prepare", RowKind::LinearFloat),
+        ("align", RowKind::LogFloat),
+    ] {
+        let case = format!("{section} {kind:?}");
+        let panel = MountedPanel::open();
+        {
+            let mut controller = panel.controller.lock().unwrap();
+            if section == "prepare" {
+                controller.set_param_value("prepare", "equalize", ParamValue::Bool(true));
+            } else {
+                controller.set_align_algorithm("pyramidal-ecc");
+            }
+        }
+        panel.perform();
+        panel.click_strip(section);
+        let at = panel
+            .rows()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    RowKind::LinearFloat | RowKind::LogFloat | RowKind::Int
+                )
+            })
+            .position(|r| r.section == section && r.kind == kind)
+            .unwrap_or_else(|| panic!("{case}: the section shows such a slider"));
+        let drag = || {
+            let track = panel.elements("FFSlider::drag-area").remove(at);
+            let (origin, size) = (track.absolute_position(), track.size());
+            let y = origin.y + size.height / 2.0;
+            panel.drag(
+                slint::LogicalPosition::new(origin.x + size.width * 0.25, y),
+                slint::LogicalPosition::new(origin.x + size.width * 0.75, y),
+            );
+        };
+        let tap = |text: slint::SharedString| {
+            for event in [
+                WindowEvent::KeyPressed { text: text.clone() },
+                WindowEvent::KeyReleased { text: text.clone() },
+            ] {
+                panel.app.window().dispatch_event(event);
+                panel.perform();
+            }
+        };
+
+        drag();
+        panel.controller.lock().unwrap().toggle_projects_overlay();
+        tap(Key::Escape.into());
+        assert!(
+            !panel.controller.lock().unwrap().projects_overlay_open(),
+            "{case}: Escape after the drag closes the projects overlay"
+        );
+
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let released = Rc::new(RefCell::new(Vec::new()));
+        panel.app.on_canvas_key_pressed({
+            let pressed = pressed.clone();
+            move |text, _, _, _| pressed.borrow_mut().push(text.to_string())
+        });
+        panel.app.on_canvas_key_released({
+            let released = released.clone();
+            move |text, _, _, _| released.borrow_mut().push(text.to_string())
+        });
+        let keys: Vec<slint::SharedString> = vec!["1".into(), "x".into(), Key::Escape.into()];
+        let expected: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        drag();
+        for key in &keys {
+            tap(key.clone());
+        }
+        assert_eq!(
+            *pressed.borrow(),
+            expected,
+            "{case}: each key press reaches the window once"
+        );
+        assert_eq!(
+            *released.borrow(),
+            expected,
+            "{case}: each key release reaches the window once"
+        );
+    }
+}
+
 #[test]
 fn the_panel_is_disabled_without_a_project() {
     common::init_window_backend();
@@ -2908,4 +3237,122 @@ fn settings_opens_from_the_icon_bar() {
     // The bar's lower control, 8 px above the window's bottom edge.
     panel.click(slint::LogicalPosition::new(24.0, 1200.0 - 24.0));
     assert!(panel.app.get_settings_open());
+}
+
+/// After a value edit, a menu open, a section expand, a tab switch and a job
+/// start, a wheel step and a scrollbar drag push the content height, scroll
+/// offset and sticky heading of a freshly built panel, at two viewport
+/// heights, and build no panel themselves.
+#[test]
+fn settings_scroll_after_each_edit_matches_a_fresh_build() {
+    // Timing accounting is process-global, so this runs alone in a child.
+    if common::ran_in_child("settings_scroll_after_each_edit_matches_a_fresh_build") {
+        return;
+    }
+    use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
+    use focusforge_gui::ShellEvent;
+    use focusforge_gui::input_map::PointerKind;
+    use slint::ComponentHandle;
+    use std::sync::{Arc, Mutex};
+
+    enable_trace_accounting();
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let mut controller = AppController::new();
+    open_mantis_512(&mut controller);
+    let controller = Arc::new(Mutex::new(controller));
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    controller.lock().unwrap().set_sink(Arc::new({
+        let events = events.clone();
+        move |event| events.lock().unwrap().push(event)
+    }));
+    app.set_project_loaded(true);
+    app.set_dock_tab("settings".into());
+
+    // What the event loop does with each settings event.
+    let perform = || {
+        let drained: Vec<ShellEvent> = events.lock().unwrap().drain(..).collect();
+        let controller = controller.lock().unwrap();
+        for event in drained {
+            match event {
+                ShellEvent::SettingsScrolled => focusforge_gui::bridge::push_settings_scroll(
+                    &app,
+                    &controller.scrolled_settings_panel(),
+                ),
+                ShellEvent::SettingsChanged
+                | ShellEvent::ProjectsChanged
+                | ShellEvent::JobChanged => {
+                    focusforge_gui::bridge::push_settings_panel(&app, &controller)
+                }
+                _ => {}
+            }
+        }
+    };
+    let spans = || {
+        let snapshot = timing_snapshot().expect("trace accounting is enabled");
+        snapshot.gui_admitted + snapshot.gui_exhausted
+    };
+    let scrolled = |label: &str, scroll: &dyn Fn(&mut AppController)| {
+        perform();
+        let before = spans();
+        scroll(&mut controller.lock().unwrap());
+        perform();
+        assert_eq!(spans() - before, 0, "{label}: the scroll built no panel");
+        let fresh = controller.lock().unwrap().settings_panel();
+        assert_eq!(
+            app.get_settings_content_height(),
+            fresh.content_height,
+            "{label}"
+        );
+        assert_eq!(app.get_settings_scroll_y(), fresh.scroll_y, "{label}");
+        let sticky = app.get_settings_sticky();
+        assert_eq!(sticky.visible, fresh.sticky.is_some(), "{label}");
+        let label_of = fresh.sticky.map_or("", |i| fresh.rows[i].label.as_str());
+        assert_eq!(sticky.label.as_str(), label_of, "{label}");
+        assert_eq!(sticky.push, fresh.sticky_push, "{label}");
+    };
+    let mantis_64 = common::workspace_root().join("fixtures").join("mantis-64");
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut AppController));
+    let edits: [Edit<'_>; 5] = [
+        ("value edit", &|c| c.set_align_algorithm("pyramidal-ecc")),
+        ("menu open", &|c| {
+            c.toggle_param_menu_for("fuse", "algorithm")
+        }),
+        ("section expand", &|c| c.toggle_section_more("align")),
+        ("tab switch", &|c| {
+            let outcome = common::open_and_settle(c, std::slice::from_ref(&mantis_64));
+            assert!(matches!(outcome, OpenOutcome::Opened(_)));
+        }),
+        ("job start", &|c| assert!(c.start_fuse(), "the fuse starts")),
+    ];
+    for viewport in [200.0, 420.0] {
+        controller
+            .lock()
+            .unwrap()
+            .set_settings_viewport_height(viewport);
+        perform();
+        for (edit, apply) in &edits {
+            if *edit == "job start" && viewport != 200.0 {
+                continue;
+            }
+            apply(&mut controller.lock().unwrap());
+            let label = format!("{edit} at {viewport}");
+            scrolled(&format!("{label}, wheel"), &|c| {
+                c.scroll_settings_panel(30.0)
+            });
+            scrolled(&format!("{label}, drag"), &|c| {
+                c.scrollbar_pointer(PointerKind::Down, viewport - 4.0);
+                c.scrollbar_dragged(viewport / 2.0);
+                c.scrollbar_pointer(PointerKind::Up, viewport / 2.0);
+            });
+        }
+    }
+    common::settle_all(&mut controller.lock().unwrap());
 }

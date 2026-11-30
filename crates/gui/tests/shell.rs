@@ -15,7 +15,7 @@ use slint::ComponentHandle;
 
 /// A headless `AppWindow`, sized explicitly -- `TestingWindow::size()`
 /// otherwise reports 800 x 600 until set (`i-slint-backend-testing`
-/// 1.17.1's `TestingWindow`).
+/// 1.19.1's `TestingWindow`).
 fn app_at(width: u32, height: u32) -> AppWindow {
     common::init_window_backend();
     let app = AppWindow::new().unwrap();
@@ -26,7 +26,7 @@ fn app_at(width: u32, height: u32) -> AppWindow {
 
 /// `(x, y, width, height)` of the element `id` matches, in logical pixels.
 /// `id` is `"<Component>::<local-id>"`, mapping `_` to `-` (`i-slint-
-/// backend-testing` 1.17.1's `ElementQuery::match_id`).
+/// backend-testing` 1.19.1's `ElementQuery::match_id`).
 fn rect(app: &AppWindow, id: &str) -> (f32, f32, f32, f32) {
     let handle = ElementQuery::from_root(app)
         .match_id(id)
@@ -175,7 +175,10 @@ fn checkpoint_panel_touches_no_storage() {
     // panel lists, beside `job.rs`, which reads its planes, and `brush.rs`,
     // which builds the stored stroke's path in core's own point type.
     // `performance_settings.rs` parses its cap strings with core's size
-    // syntax. `calculator.rs` plans through core's step calculator.
+    // syntax and hands `main` core's allocator arena cap. `calculator.rs`
+    // plans through core's step calculator.
+    // `sheet_specimens.rs` reads fixture frames for the theme sheet and is not
+    // compiled without that feature.
     // Excluded by name: this test's own subject is the checkpoint
     // panel, not the whole crate. Source preview reductions also read frames.
     let canvas_files = [
@@ -196,6 +199,7 @@ fn checkpoint_panel_touches_no_storage() {
         "analytics.rs",
         "recent.rs",
         "settings.rs",
+        "sheet_specimens.rs",
     ];
     for path in common::find_rust_files(&common::src_dir()) {
         if path
@@ -1003,15 +1007,17 @@ fn settings_modal_reads_the_header_and_inset_tokens() {
 }
 
 /// Every section's content host sits right of the rail and under the
-/// header, and its first section starts at the content inset.
+/// header, and its first section starts at the content inset. The Input map
+/// opens on its source line instead, and each of its group sections keeps
+/// the inset column.
 #[test]
 fn settings_tabs_keep_their_content_inset() {
     for (width, height) in [(1440u32, 900u32), (1100, 700)] {
         let px = (width as f32 - 680.0) / 2.0;
         let py = (height as f32 - 520.0) / 2.0;
+        let expected = (px + 210.0, py + 76.0, 446.0);
         for (slug, _) in SETTINGS_TABS {
-            let app = app_at(width, height);
-            app.set_settings_open(true);
+            let app = input_map_window(width, height, &AppController::new());
             app.set_settings_section(slug.into());
 
             assert_rect(
@@ -1019,17 +1025,34 @@ fn settings_tabs_keep_their_content_inset() {
                 "FFSettingsModal::content",
                 (px + 190.0, py + 60.0, 490.0, 460.0),
             );
-            let first = by_position(
-                ElementQuery::from_root(&app)
-                    .match_descendants()
-                    .match_type_name("FFSettingsSection"),
-            )
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| panic!("{slug}: no FFSettingsSection"));
+            let first = if slug == "input-map" {
+                let tab = input_map_tab(&app);
+                let groups =
+                    by_position(tab.query_descendants().match_type_name("FFSettingsSection"));
+                assert!(!groups.is_empty(), "input-map: no group section");
+                for group in &groups {
+                    let (x, w) = (group.absolute_position().x, group.size().width);
+                    assert!(
+                        (x - expected.0).abs() < EPS && (w - expected.2).abs() < EPS,
+                        "input-map at {width}x{height}: group section at x {x}, width {w}, expected {expected:?}"
+                    );
+                }
+                by_position(tab.query_descendants().match_type_name("FFStatusText"))
+                    .into_iter()
+                    .next()
+                    .expect("input-map: no source line")
+            } else {
+                by_position(
+                    ElementQuery::from_root(&app)
+                        .match_descendants()
+                        .match_type_name("FFSettingsSection"),
+                )
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{slug}: no FFSettingsSection"))
+            };
             let (pos, size) = (first.absolute_position(), first.size());
             let got = (pos.x, pos.y, size.width);
-            let expected = (px + 210.0, py + 76.0, 446.0);
             assert!(
                 (got.0 - expected.0).abs() < EPS
                     && (got.1 - expected.1).abs() < EPS
@@ -1163,70 +1186,347 @@ fn by_position(query: ElementQuery) -> Vec<ElementHandle> {
     found
 }
 
-/// The header row, then one row per binding, as `[input, stacking, editor]`
-/// cell texts.
-fn input_map_cells(tab: &ElementHandle) -> Vec<[String; 3]> {
-    let column = |id: &str| -> Vec<String> {
-        by_position(tab.query_descendants().match_id(id))
-            .iter()
-            .map(|cell| cell.accessible_label().unwrap().to_string())
-            .collect()
-    };
+/// One line of the Input map tab as drawn: a group heading or a table row
+/// (the column header included) as `[input, stacking, editor]`.
+#[derive(Debug, Clone, PartialEq)]
+enum MapLine {
+    Heading(String),
+    Row([String; 3]),
+}
+
+/// The lines visible in the tab's viewport, top to bottom, each with its y.
+fn input_map_visible(tab: &ElementHandle) -> Vec<(f32, MapLine)> {
+    let column = |id: &str| by_position(tab.query_descendants().match_id(id));
+    let label = |e: &ElementHandle| e.accessible_label().unwrap().to_string();
     let input = column("FFInputTableRow::input-cell");
     let stacking = column("FFInputTableRow::stacking-cell");
     let editor = column("FFInputTableRow::editor-cell");
     assert_eq!(input.len(), stacking.len());
     assert_eq!(input.len(), editor.len());
-    input
-        .into_iter()
-        .zip(stacking)
-        .zip(editor)
-        .map(|((input, stacking), editor)| [input, stacking, editor])
-        .collect()
-}
-
-/// With the section open, the tab shows its heading, the column header and
-/// then exactly the controller's rows in order, cell for cell. Run on the
-/// shipped table and on one with a binding changed, so a table written into
-/// the tab fails.
-#[test]
-fn input_map_tab_shows_the_controller_rows() {
-    let shipped = AppController::new();
-    let mut changed = AppController::new();
-    let mut table = focusforge_gui::input_map::InputTable::default();
-    table.bindings[0].stacking = Some(focusforge_gui::input_map::Action::PanHorizontal);
-    changed.install_input_table(table);
-    assert_ne!(
-        shipped.input_rows(),
-        changed.input_rows(),
-        "the changed binding must show in the rows"
-    );
-
-    for controller in [&shipped, &changed] {
-        let app = input_map_window(1440, 900, controller);
-        let tab = input_map_tab(&app);
-
-        let headings: Vec<String> = tab
-            .query_descendants()
-            .match_type_name("FFSectionHeading")
-            .find_first()
-            .expect("the tab has no section heading")
+    let mut lines: Vec<(f32, MapLine)> = input
+        .iter()
+        .zip(&stacking)
+        .zip(&editor)
+        .map(|((i, s), e)| {
+            (
+                i.absolute_position().y,
+                MapLine::Row([label(i), label(s), label(e)]),
+            )
+        })
+        .collect();
+    for heading in by_position(tab.query_descendants().match_type_name("FFSectionHeading")) {
+        // A heading cut by the viewport's top edge can have its label wholly
+        // clipped; the walk reads it at another scroll step.
+        if let Some(text) = heading
             .query_descendants()
             .match_accessible_role(AccessibleRole::Text)
-            .find_all()
-            .iter()
-            .map(|text| text.accessible_label().unwrap().to_string())
-            .collect();
-        assert_eq!(headings, ["BINDINGS"]);
+            .find_first()
+        {
+            lines.push((
+                heading.absolute_position().y,
+                MapLine::Heading(label(&text)),
+            ));
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines
+}
 
-        let mut expected = vec![["INPUT".to_string(), "STACKING".into(), "EDITOR".into()]];
-        expected.extend(
-            controller
-                .input_rows()
+/// Scrolls the Input map tab to the end of its table.
+fn scroll_input_map_to_end(app: &AppWindow, tab: &ElementHandle) {
+    let (pos, size) = (tab.absolute_position(), tab.size());
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(
+                pos.x + size.width / 2.0,
+                pos.y + size.height / 2.0,
+            ),
+            delta_x: 0.0,
+            delta_y: -10_000.0,
+        });
+}
+
+/// Scrolls the tab to its top, calls `visit` there and after every scroll
+/// by half its height until the view stops moving. A query skips elements
+/// wholly clipped by the viewport, so a table taller than the tab is read
+/// this way.
+fn walk_input_map(app: &AppWindow, tab: &ElementHandle, mut visit: impl FnMut()) {
+    let (pos, size) = (tab.absolute_position(), tab.size());
+    let scroll = |delta_y: f32| {
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(
+                    pos.x + size.width / 2.0,
+                    pos.y + size.height / 2.0,
+                ),
+                delta_x: 0.0,
+                delta_y,
+            });
+    };
+    scroll(10_000.0);
+    let mut last = input_map_visible(tab);
+    visit();
+    loop {
+        scroll(-size.height / 2.0);
+        let now = input_map_visible(tab);
+        if now == last {
+            return;
+        }
+        visit();
+        last = now;
+    }
+}
+
+/// Every line of the tab, top to bottom, read with `walk_input_map`;
+/// headings and row inputs are unique, so a line already read is skipped.
+fn input_map_lines(app: &AppWindow, tab: &ElementHandle) -> Vec<MapLine> {
+    let mut lines: Vec<MapLine> = Vec::new();
+    walk_input_map(app, tab, || {
+        for (_, line) in input_map_visible(tab) {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    });
+    lines
+}
+
+/// The lines the tab should draw for `controller`: the column header, then
+/// each group's heading over its rows.
+fn expected_input_map_lines(controller: &AppController) -> Vec<MapLine> {
+    let mut lines = vec![MapLine::Row([
+        "INPUT".to_string(),
+        "STACKING".into(),
+        "EDITOR".into(),
+    ])];
+    for group in controller.input_groups() {
+        lines.push(MapLine::Heading(group.heading.to_string()));
+        lines.extend(
+            group
+                .rows
                 .into_iter()
-                .map(|row| [row.input, row.stacking, row.editor]),
+                .map(|row| MapLine::Row([row.input, row.stacking, row.editor])),
         );
-        assert_eq!(input_map_cells(&tab), expected);
+    }
+    lines
+}
+
+/// With the section open, the tab shows the column header and then the
+/// controller's groups in order, heading over rows, cell for cell. Run on
+/// the shipped table, on one whose `wheel` row moved group, and with the
+/// search available, so a table written into the tab fails.
+#[test]
+fn input_map_tab_shows_grouped_rows() {
+    let shipped = AppController::new();
+    let groups: Vec<(&str, Vec<String>)> = shipped
+        .input_groups()
+        .into_iter()
+        .map(|g| (g.heading, g.rows.into_iter().map(|r| r.input).collect()))
+        .collect();
+    let expected: Vec<(&str, Vec<String>)> = [
+        ("PROJECT", &["ctrl+n", "ctrl+o", "ctrl+s", "ctrl+w"][..]),
+        (
+            "VIEW",
+            &["wheel", "shift+wheel", "middle-drag / space+left-drag"],
+        ),
+        ("FRAMES", &["ctrl+wheel", "alt+left-click"]),
+        ("BRUSH", &["1", "2", "3", "4", "p"]),
+        ("HISTORY", &["ctrl+z / ctrl+shift+z"]),
+        ("WINDOW", &["esc"]),
+    ]
+    .into_iter()
+    .map(|(h, rows)| (h, rows.iter().map(|r| r.to_string()).collect()))
+    .collect();
+    assert_eq!(groups, expected);
+
+    let mut changed = AppController::new();
+    let mut table = focusforge_gui::input_map::InputTable::default();
+    table.bindings[0].stacking = Some(focusforge_gui::input_map::Action::Undo);
+    changed.install_input_table(table);
+    let history = changed
+        .input_groups()
+        .into_iter()
+        .find(|g| g.heading == "HISTORY")
+        .expect("a HISTORY group");
+    assert_eq!(
+        history.rows[0].input, "wheel",
+        "the rebound row moves group"
+    );
+
+    let mut searchable = AppController::new();
+    searchable.set_function_bar_capacity(1);
+
+    for controller in [&shipped, &changed, &searchable] {
+        let app = input_map_window(1440, 900, controller);
+        let tab = input_map_tab(&app);
+        let lines = input_map_lines(&app, &tab);
+        assert!(!lines.contains(&MapLine::Heading("BINDINGS".into())));
+        assert_eq!(lines, expected_input_map_lines(controller));
+    }
+}
+
+/// A window filled while the bar held every function shows no SEARCH group;
+/// raising the capacity and pushing the editor state adds its heading and
+/// its one row.
+#[test]
+fn input_map_tab_gains_the_search_row_when_the_search_appears() {
+    let rig = bar_rig(AppController::new(), 1440);
+    focusforge_gui::bridge::push_input_map_view(&rig.app, &rig.controller.lock().unwrap());
+    rig.app.set_settings_open(true);
+    rig.app.set_settings_section("input-map".into());
+    let lines = || input_map_lines(&rig.app, &input_map_tab(&rig.app));
+    let before = lines();
+    let search = MapLine::Heading("SEARCH".into());
+    assert!(!before.contains(&search));
+
+    rig.controller.lock().unwrap().set_function_bar_capacity(1);
+    rig.push();
+    slint::platform::update_timers_and_animations();
+    let after = lines();
+    assert_eq!(
+        after.len(),
+        before.len() + 2,
+        "the heading and the row follow the bridge push"
+    );
+    assert_eq!(
+        after,
+        expected_input_map_lines(&rig.controller.lock().unwrap())
+    );
+    let at = after
+        .iter()
+        .position(|l| *l == search)
+        .expect("a SEARCH heading");
+    assert_eq!(
+        after[at + 1],
+        MapLine::Row(["ctrl+k".into(), "—".into(), "open-function-search".into()])
+    );
+}
+
+/// Pressing and dragging the drawn Input map scrollbar scrolls the table to
+/// its end, on the shipped table and on the taller one with the SEARCH group;
+/// after a wheel scroll a press on the thumb where it is drawn does not jump,
+/// and a section switch and back opens the table at its top again.
+#[test]
+fn input_map_scrollbar_drag_scrolls_the_table() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    for search in [false, true] {
+        let mut controller = AppController::new();
+        if search {
+            controller.set_function_bar_capacity(1);
+        }
+        let rig = bar_rig(controller, 1440);
+        let app = &rig.app;
+        focusforge_gui::bridge::push_input_map_view(app, &rig.controller.lock().unwrap());
+        app.set_settings_open(true);
+        app.set_settings_section("input-map".into());
+        let tab = input_map_tab(app);
+        let (tab_pos, tab_size) = (tab.absolute_position(), tab.size());
+        let wheel = |delta_y: f32| {
+            app.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(
+                    tab_pos.x + tab_size.width / 2.0,
+                    tab_pos.y + tab_size.height / 2.0,
+                ),
+                delta_x: 0.0,
+                delta_y,
+            });
+        };
+        let gesture = |from: LogicalPosition, to: LogicalPosition| {
+            let button = PointerEventButton::Left;
+            for event in [
+                WindowEvent::PointerMoved { position: from },
+                WindowEvent::PointerPressed {
+                    position: from,
+                    button,
+                },
+                WindowEvent::PointerMoved { position: to },
+                WindowEvent::PointerReleased {
+                    position: to,
+                    button,
+                },
+            ] {
+                app.window().dispatch_event(event);
+            }
+        };
+        let thumb_centre = || {
+            let thumb = tab
+                .query_descendants()
+                .match_id("FFScrollbar::thumb")
+                .find_first()
+                .expect("the Input map scrollbar draws a thumb");
+            let (pos, size) = (thumb.absolute_position(), thumb.size());
+            LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0)
+        };
+        let visible = |tab: &ElementHandle| -> Vec<MapLine> {
+            input_map_visible(tab).into_iter().map(|(_, l)| l).collect()
+        };
+
+        // The wheel's own end of the table: content height minus viewport.
+        scroll_input_map_to_end(app, &tab);
+        let end = -app.get_input_map_viewport_y();
+        assert!(
+            end > 0.0,
+            "search {search}: the table is taller than the tab"
+        );
+        wheel(10_000.0);
+        assert_eq!(app.get_input_map_viewport_y(), 0.0);
+
+        let bar = tab
+            .query_descendants()
+            .match_id("FFScrollbar::track-area")
+            .find_first()
+            .expect("the Input map scrollbar");
+        let (bar_pos, bar_size) = (bar.absolute_position(), bar.size());
+        let from = thumb_centre();
+        gesture(
+            from,
+            LogicalPosition::new(from.x, bar_pos.y + bar_size.height + 50.0),
+        );
+        let dragged = -app.get_input_map_viewport_y();
+        assert!(
+            (dragged - end).abs() < 0.01,
+            "search {search}: a drag past the track's end stops at {end}, got {dragged}"
+        );
+        let lines = visible(&tab);
+        assert!(
+            lines.contains(&MapLine::Heading("WINDOW".into())),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, MapLine::Row(r) if r[0] == "esc")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.contains(&MapLine::Heading("SEARCH".into())),
+            search,
+            "{lines:?}"
+        );
+
+        wheel(10_000.0);
+        wheel(-150.0);
+        let scrolled = app.get_input_map_viewport_y();
+        assert!(scrolled < 0.0, "the wheel scrolled the table");
+        let at = thumb_centre();
+        gesture(at, at);
+        assert_eq!(
+            app.get_input_map_viewport_y(),
+            scrolled,
+            "a press on the thumb where the wheel left it must not jump"
+        );
+
+        app.invoke_settings_section_selected("about".into());
+        app.invoke_settings_section_selected("input-map".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(app.get_input_map_viewport_y(), 0.0);
+        let lines = visible(&input_map_tab(app));
+        assert!(
+            lines.contains(&MapLine::Heading("PROJECT".into())),
+            "a section switch and back reads the top again: {lines:?}"
+        );
     }
 }
 
@@ -1339,22 +1639,22 @@ fn input_map_tab_names_a_refused_table() {
         let tab = input_map_tab(&app);
         assert_eq!(input_map_status_lines(&tab), expected, "{label}");
 
-        let rows: Vec<[String; 3]> = AppController::new()
-            .input_rows()
-            .into_iter()
-            .map(|row| [row.input, row.stacking, row.editor])
-            .collect();
-        assert_eq!(&input_map_cells(&tab)[1..], rows, "{label}: built-in rows");
+        assert_eq!(
+            input_map_lines(&app, &tab),
+            expected_input_map_lines(&AppController::new()),
+            "{label}: built-in rows, grouped"
+        );
     }
 }
 
-/// A 1 px rule sits directly under the header and under every row, the last
-/// one included.
+/// A 1 px rule sits directly under every row the table shows with the tab
+/// scrolled to its end, the last one included.
 #[test]
 fn input_map_table_draws_a_rule_under_every_row() {
     let controller = AppController::new();
     let app = input_map_window(1440, 900, &controller);
     let tab = input_map_tab(&app);
+    scroll_input_map_to_end(&app, &tab);
     let cells = by_position(
         tab.query_descendants()
             .match_id("FFInputTableRow::input-cell"),
@@ -1376,31 +1676,56 @@ fn input_map_table_draws_a_rule_under_every_row() {
     }
 }
 
-/// Every table row stays inside the settings content area, horizontally and
-/// above its bottom edge.
+/// Every table row stays inside the settings content area horizontally, and
+/// above its bottom edge, at every scroll position down to the end.
 #[test]
 fn input_map_rows_stay_inside_the_content_area() {
     let controller = AppController::new();
     for (width, height) in [(1440u32, 900u32), (1100, 700)] {
         let app = input_map_window(width, height, &controller);
         let (cx, cy, cw, ch) = rect(&app, "FFSettingsModal::content");
-        let rows = by_position(
-            input_map_tab(&app)
-                .query_descendants()
+        let tab = input_map_tab(&app);
+        let mut seen: Vec<String> = Vec::new();
+        walk_input_map(&app, &tab, || {
+            let cells = by_position(
+                tab.query_descendants()
+                    .match_id("FFInputTableRow::input-cell"),
+            );
+            for cell in cells {
+                let label = cell.accessible_label().unwrap().to_string();
+                let pos = cell.absolute_position();
+                let size = cell.size();
+                assert!(
+                    pos.x >= cx - EPS && pos.x + size.width <= cx + cw + EPS,
+                    "row {label} at {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
+                    (cx, cy, cw, ch)
+                );
+                if !seen.contains(&label) {
+                    seen.push(label);
+                }
+            }
+        });
+        // The walk ends scrolled to the end: the last rows sit above the
+        // content's bottom edge.
+        let cells = by_position(
+            tab.query_descendants()
                 .match_id("FFInputTableRow::input-cell"),
         );
-        assert_eq!(rows.len(), controller.input_rows().len() + 1);
-        for (i, cell) in rows.iter().enumerate() {
-            let pos = cell.absolute_position();
-            let size = cell.size();
+        assert!(!cells.is_empty());
+        for cell in cells {
+            let (pos, size) = (cell.absolute_position(), cell.size());
             assert!(
-                pos.x >= cx - EPS
-                    && pos.x + size.width <= cx + cw + EPS
-                    && pos.y + size.height <= cy + ch + EPS,
-                "row {i} at {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
+                pos.y + size.height <= cy + ch + EPS,
+                "at the end, {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
                 (cx, cy, cw, ch)
             );
         }
+        let rows: usize = controller.input_groups().iter().map(|g| g.rows.len()).sum();
+        assert_eq!(
+            seen.len(),
+            rows + 1,
+            "every row and the header were reached"
+        );
     }
 }
 
@@ -2014,68 +2339,103 @@ fn stacking_toolbar_has_no_save_checkpoint_caption() {
     );
 }
 
-/// The bottom bar's progress track, in reading order (stage -> step -> bar
-/// -> ETA), at the base width and at the 1200px minimum: the bar's width is
-/// dynamic, always ending `Theme.space-4` before the ETA.
-#[test]
-fn bottom_bar_progress() {
-    let app = app_at(1440, 900);
-    app.set_project_loaded(true);
-    app.set_stage_word("Aligning".into());
-    app.set_step_text("42 of 61".into());
-    app.set_bar_fraction(0.5);
-    app.set_eta_text("ETA 1:12".into());
-
-    let (step_x, step_y, _, _) = rect(&app, "FFBottomBar::step-text");
-    assert_eq!((step_x, step_y), (166.0, 856.0));
-    assert_rect(
-        &app,
-        "FFBottomBar::progress-bar",
-        (250.0, 876.0, 562.0, 4.0),
-    );
-    let (eta_x, eta_y, _, _) = rect(&app, "FFBottomBar::eta-text");
-    assert_eq!((eta_x, eta_y), (828.0, 856.0));
-
-    let app_min = app_at(1200, 760);
-    app_min.set_project_loaded(true);
-    app_min.set_stage_word("Aligning".into());
-    app_min.set_step_text("42 of 61".into());
-    app_min.set_bar_fraction(0.5);
-    app_min.set_eta_text("ETA 1:12".into());
-
-    let (step_x, step_y, _, _) = rect(&app_min, "FFBottomBar::step-text");
-    assert_eq!((step_x, step_y), (166.0, 716.0));
-    assert_rect(
-        &app_min,
-        "FFBottomBar::progress-bar",
-        (250.0, 736.0, 322.0, 4.0),
-    );
-    let (eta_x, eta_y, _, _) = rect(&app_min, "FFBottomBar::eta-text");
-    assert_eq!((eta_x, eta_y), (588.0, 716.0));
+/// Right edge of `id`'s element.
+fn right_edge(app: &AppWindow, id: &str) -> f32 {
+    let (x, _, w, _) = rect(app, id);
+    x + w
 }
 
-/// The ETA readout never reaches the overlay caption to its right, at the
-/// minimum width and wider, even for an hours-long estimate.
+/// The bottom bar's progress track, in reading order (stage -> step -> bar),
+/// at the base width and at the 1200px minimum: the step text follows the
+/// stage word, the bar starts after the room the longest count needs, and
+/// its width is dynamic, always ending `Theme.space-4` before the overlay
+/// caption.
 #[test]
-fn bottom_bar_eta_clears_the_overlay_caption() {
-    for width in [1200, 1280, 1440] {
+fn bottom_bar_progress() {
+    const GAP: f32 = 16.0;
+    for (width, height, step_row, bar_row) in [(1440, 900, 856.0, 876.0), (1200, 760, 716.0, 736.0)]
+    {
+        let app = app_at(width, height);
+        app.set_project_loaded(true);
+        app.set_stage_word("Aligning".into());
+        app.set_step_text("42 of 61".into());
+        app.set_bar_fraction(0.5);
+
+        let stage_end = right_edge(&app, "FFBottomBar::status-text");
+        let (step_x, step_y, _, _) = rect(&app, "FFBottomBar::step-text");
+        assert_eq!(
+            (step_x, step_y),
+            (stage_end + GAP, step_row),
+            "{width}px wide: step text"
+        );
+
+        // The room is the width of the longest count, which the step text
+        // takes when it shows that count.
+        app.set_step_text("9999 of 9999 tiles".into());
+        let (_, _, room_w, _) = rect(&app, "FFBottomBar::step-text");
+        app.set_step_text("42 of 61".into());
+        let (bar_x, bar_y, bar_w, bar_h) = rect(&app, "FFBottomBar::progress-bar");
+        assert_eq!(
+            (bar_x, bar_y, bar_h),
+            (stage_end + GAP + room_w + GAP, bar_row, 4.0),
+            "{width}px wide: bar"
+        );
+        assert!(bar_w > 0.0, "{width}px wide: bar width {bar_w}");
+    }
+}
+
+/// The step text keeps `Theme.space-4` clear of the bar for the longest count
+/// the room is sized for, and the bar's start holds still while the count
+/// gains digits.
+#[test]
+fn bottom_bar_step_text_clears_the_bar() {
+    const GAP: f32 = 16.0;
+    for width in [1200, 1440] {
+        let app = app_at(width, 900);
+        app.set_project_loaded(true);
+        app.set_stage_word("Fusing".into());
+        app.set_bar_fraction(0.5);
+
+        let mut bar_starts = Vec::new();
+        for text in [
+            "9 of 9999 tiles",
+            "10 of 9999 tiles",
+            "100 of 9999 tiles",
+            "1000 of 9999 tiles",
+            "12 of 64 tiles",
+            "444 of 444 tiles",
+            "9999 of 9999 tiles",
+        ] {
+            app.set_step_text(text.into());
+            let step_end = right_edge(&app, "FFBottomBar::step-text");
+            let (bar_x, _, _, _) = rect(&app, "FFBottomBar::progress-bar");
+            assert!(
+                step_end + GAP <= bar_x + EPS,
+                "{width}px wide: {text:?} ends at {step_end}, bar starts at {bar_x}"
+            );
+            bar_starts.push(bar_x);
+        }
+        assert!(
+            bar_starts.windows(2).all(|w| w[0] == w[1]),
+            "{width}px wide: the bar start moved with the count: {bar_starts:?}"
+        );
+    }
+}
+
+/// The progress track ends exactly `Theme.space-4` before the overlay caption
+/// at every window width from the minimum up.
+#[test]
+fn bottom_bar_progress_ends_before_the_overlay_caption() {
+    for width in [1200, 1280, 1440, 1920] {
         let app = app_at(width, 900);
         app.set_project_loaded(true);
         app.set_bar_fraction(0.5);
-        app.set_eta_text("ETA 12:34:56".into());
 
-        let (eta_x, _, eta_w, _) = rect(&app, "FFBottomBar::eta-text");
         let (caption_x, _, _, _) = rect(&app, "FFBottomBar::overlay-caption");
-        assert!(
-            eta_x + eta_w <= caption_x,
-            "{width}px wide: ETA spans {eta_x}..{}, overlay caption starts at {caption_x}",
-            eta_x + eta_w
-        );
-        let (bar_x, _, bar_w, _) = rect(&app, "FFBottomBar::progress-bar");
-        assert!(
-            bar_x + bar_w <= eta_x,
-            "{width}px wide: track ends at {}, ETA starts at {eta_x}",
-            bar_x + bar_w
+        assert_eq!(
+            caption_x - right_edge(&app, "FFBottomBar::progress-bar"),
+            16.0,
+            "{width}px wide: gap between track and overlay caption"
         );
     }
 }
@@ -2606,6 +2966,11 @@ fn performance_controls_report_to_their_callbacks() {
     app.window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
     let tab = performance_tab(&app);
+    // A field is 112 px wide and grows 4 px while focused; the text sits 8 px
+    // in from each edge. Replacing a field's shown text reports its cursor
+    // again, so idle-width reports appear besides the typed ones.
+    let idle_width = 112.0 - 2.0 * 8.0;
+    let focused_width = idle_width + 4.0;
 
     let toggled = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
     app.on_performance_gpu_toggled({
@@ -2659,6 +3024,14 @@ fn performance_controls_report_to_their_callbacks() {
         [format!("{shown}2"), format!("{shown}25")],
         "the letter is not accepted into the number"
     );
+    assert!(
+        cursors
+            .borrow()
+            .last()
+            .is_some_and(|c| c.0 == 'h' && c.1 > 0.0 && (c.2 - focused_width).abs() < EPS),
+        "typing moves the host cursor right: {:?}",
+        cursors.borrow()
+    );
     slint::platform::update_timers_and_animations();
     assert_eq!(commits.get(), 0, "typing commits nothing");
 
@@ -2667,6 +3040,14 @@ fn performance_controls_report_to_their_callbacks() {
     assert_eq!(commits.get(), 1, "leaving the host number commits once");
     type_into(&app, "5");
     assert_eq!(*vram_edits.borrow(), ["5"]);
+    assert!(
+        cursors
+            .borrow()
+            .last()
+            .is_some_and(|c| c.0 == 'v' && c.1 > 0.0 && (c.2 - focused_width).abs() < EPS),
+        "typing moves the VRAM cursor right: {:?}",
+        cursors.borrow()
+    );
     assert_eq!(commits.get(), 1, "typing commits nothing");
     press_key(&app, Key::Return);
     assert_eq!(commits.get(), 2, "Enter commits once");
@@ -2679,19 +3060,10 @@ fn performance_controls_report_to_their_callbacks() {
     assert_eq!(*host_units.borrow(), ["GiB"]);
 
     let cursors = cursors.borrow();
-    let host: Vec<_> = cursors.iter().filter(|c| c.0 == 'h').collect();
-    let vram: Vec<_> = cursors.iter().filter(|c| c.0 == 'v').collect();
     assert!(
-        host.last().is_some_and(|c| c.1 > 0.0),
-        "typing moves the host cursor right: {host:?}"
-    );
-    assert!(
-        vram.last().is_some_and(|c| c.1 > 0.0),
-        "typing moves the VRAM cursor right: {vram:?}"
-    );
-    let visible = 112.0 - 2.0 * 6.0;
-    assert!(
-        cursors.iter().all(|c| (c.2 - visible).abs() < EPS),
+        cursors.iter().all(|c| [idle_width, focused_width]
+            .iter()
+            .any(|w| (c.2 - w).abs() < EPS)),
         "the visible width is the field less its two insets: {cursors:?}"
     );
 }
@@ -3222,8 +3594,9 @@ fn zoom_and_settings_close_are_labelled_buttons() {
     }
 }
 
-/// The toolbar's pipette, undo and redo are addressed by their own ids; undo
-/// and redo follow the history, the pipette follows picking.
+/// The toolbar's undo and redo are addressed by their own ids and follow the
+/// history; the pipette is a chip found by its label and follows the chip's
+/// active state.
 #[test]
 fn editor_undo_redo_are_labelled_buttons() {
     let app = app_at(1440, 900);
@@ -3238,23 +3611,27 @@ fn editor_undo_redo_are_labelled_buttons() {
             button.accessible_checked(),
         )
     };
+    let pipette = |app: &AppWindow| chip_body(app, "Pipette").accessible_checked();
+    let chips = |picking: bool| {
+        vec![
+            chip_view("Brush", "Normal", true, !picking),
+            chip_view("Pipette", "", false, picking),
+        ]
+    };
 
     app.set_can_undo(false);
     app.set_can_redo(true);
-    app.set_brush_picking(false);
+    set_chips(&app, chips(false));
     assert_eq!(state("undo"), ("Undo".into(), Some(false), Some(false)));
     assert_eq!(state("redo"), ("Redo".into(), Some(true), Some(false)));
-    assert_eq!(
-        state("pipette"),
-        ("Pipette".into(), Some(true), Some(false))
-    );
+    assert_eq!(pipette(&app), Some(false));
 
     app.set_can_undo(true);
     app.set_can_redo(false);
-    app.set_brush_picking(true);
+    set_chips(&app, chips(true));
     assert_eq!(state("undo").1, Some(true));
     assert_eq!(state("redo").1, Some(false));
-    assert_eq!(state("pipette").2, Some(true));
+    assert_eq!(pipette(&app), Some(true));
 }
 
 fn move_pointer(app: &AppWindow, position: slint::LogicalPosition) {
@@ -3331,6 +3708,7 @@ fn hover_only_controls_appear_with_id_only_under_the_pointer() {
     };
     app.set_gallery_content_height(300.0);
     app.set_project_cards(std::rc::Rc::new(slint::VecModel::from(vec![card(true)])).into());
+    common::settle_slide();
     assert!(all(&app, "FFProjectCard::close").is_empty());
     hover(&app, "FFProjectCard::card-area", 0);
     let close = all(&app, "FFProjectCard::close");
@@ -3384,6 +3762,1322 @@ fn switches_carry_their_row_name() {
     assert_eq!(
         switch(&app, "GPU processing").accessible_checked(),
         Some(true)
+    );
+}
+
+/// One editor-bar chip view as `push_editor_toolbar` would push it.
+fn chip_view(
+    label: &str,
+    value_text: &str,
+    show_dot: bool,
+    active: bool,
+) -> focusforge_gui::FunctionChipView {
+    focusforge_gui::FunctionChipView {
+        id: label.to_lowercase().into(),
+        label: label.into(),
+        show_dot,
+        dot_diameter: 8.0,
+        value_text: value_text.into(),
+        active,
+        ..Default::default()
+    }
+}
+
+fn set_chips(app: &AppWindow, views: Vec<focusforge_gui::FunctionChipView>) {
+    app.set_function_chips(std::rc::Rc::new(slint::VecModel::from(views)).into());
+}
+
+/// The body of the one chip labelled `label`.
+fn chip_body(app: &AppWindow, label: &str) -> ElementHandle {
+    let mut found: Vec<_> = all(app, "FFFunctionChip::body-area")
+        .into_iter()
+        .filter(|body| body.accessible_label().as_deref() == Some(label))
+        .collect();
+    assert_eq!(found.len(), 1, "exactly one chip labelled {label:?}");
+    let body = found.remove(0);
+    assert_eq!(body.accessible_role(), Some(AccessibleRole::Button));
+    body
+}
+
+/// The chevron of the chip labelled `label`.
+fn chip_chevron(app: &AppWindow, label: &str) -> ElementHandle {
+    let name = format!("{label} settings");
+    let mut found: Vec<_> = ElementHandle::find_by_accessible_label(app, &name).collect();
+    assert_eq!(found.len(), 1, "exactly one chevron named {name:?}");
+    found.remove(0)
+}
+
+fn left_click(element: &ElementHandle) {
+    element.mock_single_click(slint::platform::PointerEventButton::Left);
+}
+
+/// A window in editor mode over `controller`, wired the way the application
+/// runs it, with the bar pushed from the controller's own state.
+struct BarRig {
+    app: AppWindow,
+    controller: SharedController,
+    _installed: focusforge_gui::bridge::Installed,
+}
+
+fn bar_rig(controller: AppController, window_width: u32) -> BarRig {
+    let controller: SharedController = std::sync::Arc::new(std::sync::Mutex::new(controller));
+    let app = app_at(window_width, 900);
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_show_empty_state(false);
+    app.set_mode("editor".into());
+    let rig = BarRig {
+        app,
+        controller,
+        _installed: installed,
+    };
+    rig.push();
+    rig
+}
+
+impl BarRig {
+    fn push(&self) {
+        focusforge_gui::bridge::push_editor_toolbar(&self.app, &self.controller.lock().unwrap());
+    }
+
+    /// Clicks `element`, then pushes the state the click changed.
+    fn click(&self, element: &ElementHandle) {
+        left_click(element);
+        self.push();
+    }
+
+    fn picking(&self) -> bool {
+        self.controller.lock().unwrap().brush_toolbar_view().picking
+    }
+
+    fn open_flyout_title(&self) -> Option<String> {
+        self.controller
+            .lock()
+            .unwrap()
+            .open_flyout()
+            .map(|flyout| flyout.title.to_string())
+    }
+}
+
+/// The bar holds one chip per registered function, in registry order, and
+/// no per-setting controls; stacking mode shows no chip.
+#[test]
+fn editor_bar_shows_one_chip_per_registered_function() {
+    use focusforge_gui::function_registry::FUNCTIONS;
+
+    let registry: Vec<&str> = FUNCTIONS.iter().map(|f| f.label).collect();
+    for width in [1440, 1200] {
+        let rig = bar_rig(
+            common::scratch_controller(&format!("bar_chips_{width}")),
+            width,
+        );
+        let app = &rig.app;
+        let case = format!("window {width}");
+
+        assert_eq!(
+            all(app, "FFEditorToolbar::chip").len(),
+            registry.len(),
+            "{case}"
+        );
+        let labels: Vec<String> = all(app, "FFFunctionChip::body-area")
+            .iter()
+            .inspect(|body| assert_eq!(body.accessible_role(), Some(AccessibleRole::Button)))
+            .map(|body| body.accessible_label().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, registry, "{case}: chips follow registry order");
+
+        let bar = one(app, "AppWindow::editor-toolbar");
+        for old in [
+            "FFSlider",
+            "FFMenu",
+            "FFToggle",
+            "FFSegmented",
+            "FFFunctionFlyout",
+        ] {
+            assert!(
+                bar.query_descendants()
+                    .match_type_name(old)
+                    .find_all()
+                    .is_empty(),
+                "{case}: no {old} on the bar while no flyout is open"
+            );
+        }
+        assert!(
+            all(app, "FFEditorToolbar::pipette").is_empty(),
+            "{case}: the standalone pipette button is gone"
+        );
+        for (id, label) in [("undo", "Undo"), ("redo", "Redo")] {
+            let button = one(app, &format!("FFEditorToolbar::{id}"));
+            assert_eq!(button.accessible_role(), Some(AccessibleRole::Button));
+            assert_eq!(button.accessible_label().as_deref(), Some(label));
+        }
+
+        app.set_mode("stacking".into());
+        assert!(
+            all(app, "FFEditorToolbar::chip").is_empty(),
+            "{case}: stacking mode shows no chip"
+        );
+    }
+}
+
+/// Clicking a chip's body raises `function-selected` with its id, and with a
+/// controller behind the window the chips' checked state follows `picking`.
+#[test]
+fn pipette_chip_toggles_picking() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let app = app_at(1440, 900);
+    app.set_show_empty_state(false);
+    app.set_mode("editor".into());
+    set_chips(
+        &app,
+        vec![
+            chip_view("Brush", "Normal", true, true),
+            chip_view("Pipette", "", false, false),
+        ],
+    );
+    let raised = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_function_selected({
+        let raised = raised.clone();
+        move |id| raised.borrow_mut().push(id.to_string())
+    });
+    left_click(&chip_body(&app, "Pipette"));
+    left_click(&chip_body(&app, "Brush"));
+    assert_eq!(*raised.borrow(), ["pipette", "brush"]);
+
+    let rig = bar_rig(common::editor_controller("pipette_chip_picking"), 1440);
+    let checked = |label: &str| chip_body(&rig.app, label).accessible_checked();
+    let state = |picking: bool| {
+        assert_eq!(rig.picking(), picking);
+        assert_eq!(
+            checked("Pipette"),
+            Some(picking),
+            "Pipette, picking {picking}"
+        );
+        assert_eq!(checked("Brush"), Some(!picking), "Brush, picking {picking}");
+    };
+
+    state(false);
+    rig.click(&chip_body(&rig.app, "Pipette"));
+    state(true);
+    rig.click(&chip_body(&rig.app, "Brush"));
+    state(false);
+    rig.click(&chip_body(&rig.app, "Pipette"));
+    state(true);
+}
+
+/// With the chip's tool selected, a click anywhere on it, the chevron
+/// included, opens its flyout and the next click at the same point closes it;
+/// a click on an unselected chip only selects it.
+#[test]
+fn selected_chip_click_toggles_flyout_anywhere() {
+    use slint::LogicalPosition;
+
+    let centre = |element: &ElementHandle| {
+        let (at, size) = (element.absolute_position(), element.size());
+        LogicalPosition::new(at.x + size.width * 0.5, at.y + size.height * 0.5)
+    };
+    // glyph centre, label start, the body's last 2 px
+    let body_points = |body: &ElementHandle| {
+        let (at, size) = (body.absolute_position(), body.size());
+        let y = at.y + size.height * 0.5;
+        [17.0, 33.0, size.width - 1.0].map(|dx| LogicalPosition::new(at.x + dx, y))
+    };
+
+    for width in [1200, 1440] {
+        let rig = bar_rig(common::editor_controller("chip_click_anywhere"), width);
+        let mut brush_points = body_points(&chip_body(&rig.app, "Brush")).to_vec();
+        brush_points.push(centre(&chip_chevron(&rig.app, "Brush")));
+        for (n, point) in brush_points.into_iter().enumerate() {
+            let case = format!("window {width}, Brush point {n}");
+            assert_eq!(rig.open_flyout_title(), None, "{case}: starts closed");
+            click_canvas(&rig, point);
+            assert_eq!(
+                rig.open_flyout_title().as_deref(),
+                Some("Brush"),
+                "{case}: opens"
+            );
+            click_canvas(&rig, point);
+            assert_eq!(rig.open_flyout_title(), None, "{case}: closes");
+            assert!(!rig.picking(), "{case}: Brush stays the tool");
+        }
+
+        click_canvas(&rig, centre(&chip_body(&rig.app, "Pipette")));
+        assert!(
+            rig.picking(),
+            "window {width}: first click arms the pipette"
+        );
+        assert_eq!(
+            rig.open_flyout_title(),
+            None,
+            "window {width}: and opens nothing"
+        );
+        let pipette_points = [
+            centre(&chip_body(&rig.app, "Pipette")),
+            centre(&chip_chevron(&rig.app, "Pipette")),
+        ];
+        for (n, point) in pipette_points.into_iter().enumerate() {
+            let case = format!("window {width}, Pipette point {n}");
+            click_canvas(&rig, point);
+            assert_eq!(
+                rig.open_flyout_title().as_deref(),
+                Some("Pipette"),
+                "{case}: opens"
+            );
+            click_canvas(&rig, point);
+            assert_eq!(rig.open_flyout_title(), None, "{case}: closes");
+            assert!(rig.picking(), "{case}: stays armed");
+        }
+    }
+}
+
+/// The Brush flyout's `Preview` switch reads the window-wide preview state,
+/// and a switch click and a `p` press flip the same state in both directions.
+#[test]
+fn brush_flyout_preview_switch_follows_the_preview_state() {
+    let rig = bar_rig(common::editor_controller("flyout_preview_switch"), 1440);
+    rig.click(&chip_chevron(&rig.app, "Brush"));
+    assert_eq!(rig.open_flyout_title().as_deref(), Some("Brush"));
+
+    let mut expected = false;
+    for by_key in [true, false, false, true] {
+        assert_eq!(
+            switch(&rig.app, "Preview").accessible_checked(),
+            Some(expected)
+        );
+        if by_key {
+            let mut controller = rig.controller.lock().unwrap();
+            controller.key(true, "p", focusforge_gui::input_map::Modifiers::default());
+            drop(controller);
+            rig.push();
+        } else {
+            rig.click(&switch(&rig.app, "Preview"));
+        }
+        expected = !expected;
+        assert_eq!(
+            rig.controller.lock().unwrap().brush_preview(),
+            expected,
+            "the state flips once per input (by key: {by_key})"
+        );
+        assert_eq!(
+            switch(&rig.app, "Preview").accessible_checked(),
+            Some(expected),
+            "the switch reads the state (by key: {by_key})"
+        );
+    }
+}
+
+/// A controller with nothing fused leaves both chips muted: a chip click
+/// selects nothing, and the opened flyout shows its reason with the
+/// settings locked.
+#[test]
+fn muted_function_chip_cannot_be_selected() {
+    use slint::Model;
+
+    let rig = bar_rig(common::scratch_controller("muted_chip"), 1440);
+    let app = &rig.app;
+
+    let chips = app.get_function_chips();
+    assert_eq!(chips.row_count(), 2);
+    for i in 0..chips.row_count() {
+        let chip = chips.row_data(i).unwrap();
+        assert!(
+            chip.muted && !chip.active,
+            "{} is muted and unchecked",
+            chip.label
+        );
+    }
+
+    for label in ["Pipette", "Brush"] {
+        rig.click(&chip_body(app, label));
+        assert!(!rig.picking(), "a click on {label} arms nothing");
+        assert_eq!(chip_body(app, label).accessible_checked(), Some(false));
+    }
+
+    rig.click(&chip_chevron(app, "Brush"));
+    assert_eq!(rig.open_flyout_title().as_deref(), Some("Brush"));
+    assert!(
+        ElementHandle::find_by_accessible_label(app, "Needs a finished stack")
+            .next()
+            .is_some(),
+        "the flyout names why Brush is muted"
+    );
+    assert!(app.get_flyout_locked());
+    assert_eq!(switch(app, "Preview").accessible_enabled(), Some(false));
+    let before = rig.controller.lock().unwrap().brush_preview();
+    rig.click(&switch(app, "Preview"));
+    assert_eq!(rig.controller.lock().unwrap().brush_preview(), before);
+}
+
+/// The chevron opens and closes its flyout, another chip's chevron switches
+/// flyouts, and a press outside a flyout closes it without reaching what lies
+/// beneath, while a press on the flyout's padding leaves it open.
+#[test]
+fn flyout_chevron_toggles_and_a_press_outside_is_swallowed() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let rig = bar_rig(common::editor_controller("flyout_dismiss"), 1440);
+    let app = &rig.app;
+    app.set_project_loaded(true);
+    let zooms = Rc::new(Cell::new(0));
+    app.on_zoom_in_requested({
+        let zooms = zooms.clone();
+        move || zooms.set(zooms.get() + 1)
+    });
+
+    assert_eq!(rig.open_flyout_title(), None);
+    rig.click(&chip_chevron(app, "Brush"));
+    assert_eq!(rig.open_flyout_title().as_deref(), Some("Brush"));
+    rig.click(&chip_chevron(app, "Brush"));
+    assert_eq!(rig.open_flyout_title(), None, "the chevron again closes it");
+    rig.click(&chip_chevron(app, "Brush"));
+    rig.click(&chip_chevron(app, "Pipette"));
+    assert_eq!(
+        rig.open_flyout_title().as_deref(),
+        Some("Pipette"),
+        "another chip's chevron switches flyouts"
+    );
+    rig.click(&chip_chevron(app, "Brush"));
+
+    let flyout = ElementQuery::from_root(app)
+        .match_type_name("FFFunctionFlyout")
+        .find_first()
+        .expect("the open flyout is drawn");
+    let corner = flyout.absolute_position();
+    let inside = slint::LogicalPosition::new(corner.x + 3.0, corner.y + 3.0);
+    for event in [
+        slint::platform::WindowEvent::PointerPressed {
+            position: inside,
+            button: slint::platform::PointerEventButton::Left,
+        },
+        slint::platform::WindowEvent::PointerReleased {
+            position: inside,
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        app.window().dispatch_event(event);
+    }
+    rig.push();
+    assert_eq!(
+        rig.open_flyout_title().as_deref(),
+        Some("Brush"),
+        "a press on the flyout's padding leaves it open"
+    );
+
+    rig.click(&one(app, "FFZoomCluster::zoom-in"));
+    assert_eq!(rig.open_flyout_title(), None, "a press outside closes it");
+    assert_eq!(zooms.get(), 0, "the press that closed it went no further");
+    rig.click(&one(app, "FFZoomCluster::zoom-in"));
+    assert_eq!(zooms.get(), 1, "with no flyout open the button answers");
+}
+
+/// Where the bar puts its chips and the Undo, Redo and `Save checkpoint`
+/// group at the minimum window width and around the width at which the
+/// button gains its full width. Offsets are from the toolbar's left edge.
+#[test]
+fn editor_bar_fits_the_minimum_window() {
+    const INSET: f32 = 12.0;
+    const CHIP_GAP: f32 = 8.0;
+    const UNDO_TO_REDO: f32 = 5.0;
+    const REDO_TO_SAVE: f32 = 8.0;
+    const SAVE_INSET: f32 = 13.0;
+
+    // The toolbar is the window less the dock (260) and icon bar (48); Save
+    // is 132 wide below a toolbar width of 984 and 163 from it up.
+    for (window, save_width) in [(1200, 132.0), (1291, 132.0), (1292, 163.0), (1440, 163.0)] {
+        let app = app_at(window, 900);
+        app.set_show_empty_state(false);
+        app.set_mode("editor".into());
+        // `Lighten` is the longest mode name, so the Brush chip is widest.
+        set_chips(
+            &app,
+            vec![
+                chip_view("Brush", "Lighten", true, true),
+                chip_view("Pipette", "", false, false),
+            ],
+        );
+        let case = format!("window {window}");
+        let (bar_x, _, bar_width, _) = rect(&app, "AppWindow::editor-toolbar");
+        assert_eq!(bar_width, window as f32 - 308.0, "{case}: toolbar width");
+
+        let chips: Vec<_> = all(&app, "FFEditorToolbar::chip")
+            .iter()
+            .map(|chip| (chip.absolute_position().x - bar_x, chip.size().width))
+            .collect();
+        assert_eq!(chips.len(), 2, "{case}");
+        assert!(
+            (chips[0].0 - INSET).abs() < EPS,
+            "{case}: first chip at {}",
+            chips[0].0
+        );
+        let gap = chips[1].0 - (chips[0].0 + chips[0].1);
+        assert!(
+            (gap - CHIP_GAP).abs() < EPS,
+            "{case}: {gap} px between chips"
+        );
+
+        let (undo_x, _, undo_width, _) = rect(&app, "FFEditorToolbar::undo");
+        let (redo_x, _, redo_width, _) = rect(&app, "FFEditorToolbar::redo");
+        let saves: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Save checkpoint")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .collect();
+        assert_eq!(saves.len(), 1, "{case}: Save checkpoint keeps its label");
+        let save_x = saves[0].absolute_position().x;
+        let save_w = saves[0].size().width;
+
+        assert!(
+            (save_w - save_width).abs() < EPS,
+            "{case}: Save is {save_w} wide"
+        );
+        assert!(
+            (bar_x + bar_width - (save_x + save_w) - SAVE_INSET).abs() < EPS,
+            "{case}: Save checkpoint's right inset"
+        );
+        assert!(
+            (save_x - (redo_x + redo_width) - REDO_TO_SAVE).abs() < EPS,
+            "{case}: Redo sits {} px before Save checkpoint",
+            save_x - (redo_x + redo_width)
+        );
+        assert!(
+            (redo_x - (undo_x + undo_width) - UNDO_TO_REDO).abs() < EPS,
+            "{case}: Undo sits {} px before Redo",
+            redo_x - (undo_x + undo_width)
+        );
+        assert!(
+            bar_x + chips[1].0 + chips[1].1 <= undo_x,
+            "{case}: no chip overlaps the Undo group"
+        );
+    }
+}
+
+/// Opens the function search on the rig's controller and pushes it.
+fn open_search(rig: &BarRig) {
+    rig.controller.lock().unwrap().open_function_search();
+    rig.push();
+}
+
+/// A bar window over `controller` with the canvas laid out, and the centre
+/// of its right pane.
+fn canvas_rig(controller: AppController, window_width: u32) -> (BarRig, slint::LogicalPosition) {
+    let rig = bar_rig(controller, window_width);
+    rig.app.set_project_loaded(true);
+    slint::platform::update_timers_and_animations();
+    rig.app.invoke_canvas_resized();
+    let (x, y, w, h) = rect(&rig.app, "FFCanvas::pane-right");
+    (rig, slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5))
+}
+
+/// Dispatches `event`, runs the queued property changes and pushes the state
+/// the event changed.
+fn dispatch_and_push(rig: &BarRig, event: slint::platform::WindowEvent) {
+    rig.app.window().dispatch_event(event);
+    slint::platform::update_timers_and_animations();
+    rig.push();
+}
+
+fn click_canvas(rig: &BarRig, position: slint::LogicalPosition) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let button = PointerEventButton::Left;
+    dispatch_and_push(rig, WindowEvent::PointerMoved { position });
+    dispatch_and_push(rig, WindowEvent::PointerPressed { position, button });
+    dispatch_and_push(rig, WindowEvent::PointerReleased { position, button });
+    common::settle_region_renders(&mut rig.controller.lock().unwrap());
+    rig.push();
+}
+
+/// A real pointer press at `from`, two moves and a release at `to`, as a drag
+/// along a slider track.
+fn drag_track(rig: &BarRig, from: slint::LogicalPosition, to: slint::LogicalPosition) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let button = PointerEventButton::Left;
+    let middle = slint::LogicalPosition::new((from.x + to.x) / 2.0, from.y);
+    dispatch_and_push(rig, WindowEvent::PointerMoved { position: from });
+    dispatch_and_push(
+        rig,
+        WindowEvent::PointerPressed {
+            position: from,
+            button,
+        },
+    );
+    dispatch_and_push(rig, WindowEvent::PointerMoved { position: middle });
+    dispatch_and_push(rig, WindowEvent::PointerMoved { position: to });
+    dispatch_and_push(
+        rig,
+        WindowEvent::PointerReleased {
+            position: to,
+            button,
+        },
+    );
+}
+
+/// A key press and release.
+fn tap(rig: &BarRig, text: impl Into<slint::SharedString>) {
+    use slint::platform::WindowEvent;
+    let text = text.into();
+    dispatch_and_push(rig, WindowEvent::KeyPressed { text: text.clone() });
+    dispatch_and_push(rig, WindowEvent::KeyReleased { text });
+}
+
+/// `text` pressed with Control held, as the window reports a chord.
+fn tap_ctrl(rig: &BarRig, text: &str) {
+    use slint::platform::{Key, WindowEvent};
+    let control: slint::SharedString = Key::Control.into();
+    dispatch_and_push(
+        rig,
+        WindowEvent::KeyPressed {
+            text: control.clone(),
+        },
+    );
+    tap(rig, text);
+    dispatch_and_push(rig, WindowEvent::KeyReleased { text: control });
+}
+
+/// The caps the closed search field draws.
+fn search_field_caps(app: &AppWindow) -> Vec<String> {
+    one(app, "FFSearchField::caps")
+        .query_descendants()
+        .match_type_name("FFKeyCap")
+        .find_all()
+        .iter()
+        .map(|cap| {
+            cap.query_descendants()
+                .match_accessible_role(AccessibleRole::Text)
+                .find_first()
+                .and_then(|text| text.accessible_label())
+                .expect("a key cap draws its text")
+                .to_string()
+        })
+        .collect()
+}
+
+/// Ctrl+K from the canvas opens the palette with typing going to its query;
+/// Up, Down and Return choose a row; Escape typed in the query row closes the
+/// palette and leaves the canvas holding the keyboard.
+#[test]
+fn function_search_ctrl_k_focuses_query_and_escape_returns_focus() {
+    use slint::platform::Key;
+
+    for width in [1200, 1440] {
+        let case = format!("window {width}");
+
+        let (plain, point) = canvas_rig(common::editor_controller("ctrl_k_plain"), width);
+        click_canvas(&plain, point);
+        tap_ctrl(&plain, "k");
+        assert!(
+            !plain.controller.lock().unwrap().function_search_open(),
+            "{case}: the default capacity has no search"
+        );
+
+        let (rig, point) = canvas_rig(common::searchable_editor_controller("ctrl_k"), width);
+        let ops = || {
+            let controller = rig.controller.lock().unwrap();
+            controller.edit_session().map_or(0, |s| s.op_count())
+        };
+        let state = || {
+            let controller = rig.controller.lock().unwrap();
+            (
+                controller.function_search_open(),
+                controller.function_search_query().to_string(),
+                controller.open_flyout().map(|f| f.title.to_string()),
+            )
+        };
+        let undo_state = || {
+            let controller = rig.controller.lock().unwrap();
+            let session = controller.edit_session().unwrap();
+            (session.can_undo(), session.can_redo())
+        };
+        click_canvas(&rig, point);
+        assert_eq!(ops(), 1, "{case}: a stroke to undo later");
+
+        tap_ctrl(&rig, "k");
+        assert_eq!(state(), (true, String::new(), None), "{case}: opened");
+        tap(&rig, "x");
+        assert_eq!(state().1, "x", "{case}: typing lands in the query");
+        tap(&rig, Key::Backspace);
+        assert_eq!(state().1, "", "{case}: the query is empty again");
+
+        tap(&rig, Key::DownArrow);
+        tap(&rig, Key::DownArrow);
+        tap(&rig, Key::Return);
+        assert_eq!(
+            state(),
+            (false, String::new(), Some("Pipette".to_string())),
+            "{case}: Down, Down, Return opens the second row's flyout"
+        );
+        tap(&rig, Key::Escape);
+        assert_eq!(state().2, None, "{case}: Escape closes the flyout");
+
+        tap_ctrl(&rig, "k");
+        assert!(state().0, "{case}: opens again");
+        tap(&rig, Key::Escape);
+        assert_eq!(
+            state(),
+            (false, String::new(), None),
+            "{case}: Escape in the query row closes the palette"
+        );
+        tap(&rig, "2");
+        assert_eq!(
+            rig.controller.lock().unwrap().brush_toolbar_view().mode,
+            focusforge_gui::job::BrushMode::Lighten,
+            "{case}: the canvas holds the keyboard"
+        );
+        tap_ctrl(&rig, "z");
+        assert_eq!(
+            undo_state(),
+            (false, true),
+            "{case}: Ctrl+Z undid the stroke"
+        );
+    }
+}
+
+/// The drag areas of the sliders in the open flyout, top to bottom.
+fn flyout_tracks(rig: &BarRig) -> Vec<ElementHandle> {
+    one(&rig.app, "AppWindow::editor-toolbar")
+        .query_descendants()
+        .match_id("FFSlider::drag-area")
+        .find_all()
+}
+
+/// Drags the `index`th flyout slider (Size, Softness, Opacity) from a quarter
+/// to three quarters of its track.
+fn drag_flyout_slider(rig: &BarRig, index: usize) {
+    drag_across(rig, &flyout_tracks(rig).remove(index));
+}
+
+/// Drags along `track` from a quarter to three quarters of its width.
+fn drag_across(rig: &BarRig, track: &ElementHandle) {
+    let (origin, size) = (track.absolute_position(), track.size());
+    let y = origin.y + size.height / 2.0;
+    drag_track(
+        rig,
+        slint::LogicalPosition::new(origin.x + size.width * 0.25, y),
+        slint::LogicalPosition::new(origin.x + size.width * 0.75, y),
+    );
+}
+
+/// After a real press-drag-release on any Brush flyout slider, the editor's
+/// keys still reach the controller: the mode keys, `p`, Space and Escape.
+#[test]
+fn flyout_slider_drag_leaves_editor_keys_working() {
+    use focusforge_gui::job::BrushMode;
+    use slint::platform::{Key, WindowEvent};
+
+    for width in [1200, 1440] {
+        for (index, slider) in ["Size", "Softness", "Opacity"].into_iter().enumerate() {
+            let case = format!("window {width}, {slider} slider");
+            let (rig, _) = canvas_rig(common::editor_controller("flyout_slider_keys"), width);
+            let mode = || rig.controller.lock().unwrap().brush_toolbar_view().mode;
+            let preview = || rig.controller.lock().unwrap().brush_preview();
+            let space_held = || rig.controller.lock().unwrap().space_held();
+
+            rig.click(&chip_chevron(&rig.app, "Brush"));
+            assert_eq!(rig.open_flyout_title().as_deref(), Some("Brush"), "{case}");
+            assert_eq!(flyout_tracks(&rig).len(), 3, "{case}");
+            drag_flyout_slider(&rig, index);
+
+            for (key, expected) in [
+                ("4", BrushMode::Detail),
+                ("1", BrushMode::Normal),
+                ("3", BrushMode::Darken),
+                ("2", BrushMode::Lighten),
+            ] {
+                tap(&rig, key);
+                assert_eq!(mode(), expected, "{case}: {key} sets the brush mode");
+                assert_eq!(
+                    rig.open_flyout_title().as_deref(),
+                    Some("Brush"),
+                    "{case}: the flyout stays open"
+                );
+            }
+
+            assert!(!preview(), "{case}: Preview starts off");
+            tap(&rig, "p");
+            assert!(preview(), "{case}: p turns Preview on");
+            tap(&rig, "p");
+            assert!(!preview(), "{case}: p turns Preview off");
+
+            dispatch_and_push(&rig, WindowEvent::KeyPressed { text: " ".into() });
+            assert!(space_held(), "{case}: a Space press is held");
+            dispatch_and_push(&rig, WindowEvent::KeyReleased { text: " ".into() });
+            assert!(!space_held(), "{case}: its release clears it");
+
+            tap(&rig, Key::Escape);
+            assert_eq!(rig.open_flyout_title(), None, "{case}: Escape closes");
+            assert_eq!(mode(), BrushMode::Lighten, "{case}: the mode is kept");
+        }
+    }
+}
+
+/// After a real press-drag-release on the bottom bar's Overlay slider, the
+/// window keys still arrive, each once: the mode keys, Space and Escape.
+#[test]
+fn overlay_slider_drag_leaves_window_keys_working() {
+    use focusforge_gui::job::BrushMode;
+    use slint::platform::{Key, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for width in [1200, 1440] {
+        let case = format!("window {width}");
+        let (rig, _) = canvas_rig(common::editor_controller("overlay_slider_keys"), width);
+        rig.controller.lock().unwrap().set_overlay_on(true);
+        rig.push();
+        assert!(
+            rig.app.get_overlay_available() && rig.app.get_overlay_on(),
+            "{case}: the Overlay slider is enabled"
+        );
+        let drag = || {
+            let track = one(&rig.app, "FFBottomBar::overlay-slider")
+                .query_descendants()
+                .match_id("FFSlider::drag-area")
+                .find_first()
+                .expect("the Overlay slider has a track");
+            drag_across(&rig, &track);
+        };
+        let mode = || rig.controller.lock().unwrap().brush_toolbar_view().mode;
+        let space_held = || rig.controller.lock().unwrap().space_held();
+
+        let before = rig.app.get_overlay_fraction();
+        drag();
+        assert_ne!(
+            rig.app.get_overlay_fraction(),
+            before,
+            "{case}: the drag moved the slider"
+        );
+        for (key, expected) in [
+            ("4", BrushMode::Detail),
+            ("1", BrushMode::Normal),
+            ("3", BrushMode::Darken),
+            ("2", BrushMode::Lighten),
+        ] {
+            tap(&rig, key);
+            assert_eq!(mode(), expected, "{case}: {key} sets the brush mode");
+        }
+        dispatch_and_push(&rig, WindowEvent::KeyPressed { text: " ".into() });
+        assert!(space_held(), "{case}: a Space press is held");
+        dispatch_and_push(&rig, WindowEvent::KeyReleased { text: " ".into() });
+        assert!(!space_held(), "{case}: its release clears it");
+        rig.controller.lock().unwrap().toggle_projects_overlay();
+        tap(&rig, Key::Escape);
+        assert!(
+            !rig.controller.lock().unwrap().projects_overlay_open(),
+            "{case}: Escape closes the projects overlay"
+        );
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        rig.app.on_canvas_key_pressed({
+            let seen = seen.clone();
+            move |text, _, _, _| seen.borrow_mut().push(text.to_string())
+        });
+        drag();
+        tap(&rig, "2");
+        tap(&rig, Key::Escape);
+        let escape: slint::SharedString = Key::Escape.into();
+        assert_eq!(
+            *seen.borrow(),
+            ["2".to_string(), escape.to_string()],
+            "{case}: each key reaches the window once"
+        );
+    }
+}
+
+/// Closing the Brush flyout after a slider drag puts the keyboard back on the
+/// canvas, unless Settings is open and keeps it.
+#[test]
+fn flyout_close_returns_focus_to_the_canvas() {
+    use focusforge_gui::job::BrushMode;
+    use slint::platform::Key;
+
+    for width in [1200, 1440] {
+        for outside in [false, true] {
+            let by = if outside {
+                "a press outside"
+            } else {
+                "the chevron"
+            };
+            let case = format!("window {width}, closed by {by}");
+            let (rig, point) = canvas_rig(common::editor_controller("flyout_close_focus"), width);
+            let ops = || {
+                let controller = rig.controller.lock().unwrap();
+                controller.edit_session().map_or(0, |s| s.op_count())
+            };
+            let undo_state = || {
+                let controller = rig.controller.lock().unwrap();
+                let session = controller.edit_session().unwrap();
+                (session.can_undo(), session.can_redo())
+            };
+            click_canvas(&rig, point);
+            assert_eq!(ops(), 1, "{case}: a stroke to undo later");
+
+            rig.click(&chip_chevron(&rig.app, "Brush"));
+            drag_flyout_slider(&rig, 2);
+            if outside {
+                click_canvas(&rig, point);
+            } else {
+                rig.click(&chip_chevron(&rig.app, "Brush"));
+            }
+            assert_eq!(rig.open_flyout_title(), None, "{case}: the flyout closed");
+            assert_eq!(ops(), 1, "{case}: closing paints nothing");
+
+            tap(&rig, "3");
+            assert_eq!(
+                rig.controller.lock().unwrap().brush_toolbar_view().mode,
+                BrushMode::Darken,
+                "{case}: the canvas holds the keyboard"
+            );
+            tap_ctrl(&rig, "z");
+            assert_eq!(
+                undo_state(),
+                (false, true),
+                "{case}: Ctrl+Z undid the stroke"
+            );
+        }
+
+        let (rig, _) = canvas_rig(common::editor_controller("flyout_close_settings"), width);
+        rig.click(&chip_chevron(&rig.app, "Brush"));
+        drag_flyout_slider(&rig, 2);
+        rig.app.set_settings_open(true);
+        slint::platform::update_timers_and_animations();
+        rig.controller.lock().unwrap().close_function_flyout();
+        rig.push();
+        tap(&rig, Key::Escape);
+        assert!(
+            !rig.app.get_settings_open(),
+            "window {width}: a flyout close leaves the keyboard in Settings, Escape closes it"
+        );
+    }
+}
+
+/// The closed field draws the caps of the trigger the controller reports,
+/// and follows a rebinding.
+#[test]
+fn function_search_field_caps_follow_the_binding() {
+    let rig = bar_rig(common::searchable_editor_controller("field_caps"), 1440);
+    assert_eq!(search_field_caps(&rig.app), ["Ctrl", "K"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        "[input]\n\n[[input.bindings]]\ntrigger = \"p\"\neditor = \"open-function-search\"\n\n[[input.bindings]]\ntrigger = \"ctrl+k\"\n",
+    )
+    .unwrap();
+    rig.controller
+        .lock()
+        .unwrap()
+        .install_input_table(focusforge_gui::input_config::load(dir.path()).table);
+    rig.push();
+    slint::platform::update_timers_and_animations();
+    assert_eq!(search_field_caps(&rig.app), ["P"]);
+}
+
+/// Only the row the keyboard selection is on draws the selected edge.
+#[test]
+fn function_search_selected_row_follows_the_highlight() {
+    let rig = bar_rig(common::searchable_editor_controller("selected_row"), 1440);
+    let edges = || all(&rig.app, "FFFunctionSearchRow::selected-edge");
+    open_search(&rig);
+    assert!(edges().is_empty(), "no edge before an arrow key");
+
+    let rows: Vec<f32> = all(&rig.app, "FFFunctionSearchRow::area")
+        .iter()
+        .map(|area| area.absolute_position().y)
+        .collect();
+    for (marked, row_y) in rows.iter().enumerate() {
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            controller.function_search_move_highlight(1);
+        }
+        rig.push();
+        let found = edges();
+        assert_eq!(found.len(), 1, "row {marked}: one edge");
+        let y = found[0].absolute_position().y;
+        assert!(
+            (y - row_y).abs() < EPS,
+            "row {marked}: the edge is at {y}, the row at {row_y}"
+        );
+    }
+
+    search_edited(&rig, "pi");
+    assert!(edges().is_empty(), "typing clears the edge");
+}
+
+/// Types `query` into the open search as the query row reports it.
+fn search_edited(rig: &BarRig, query: &str) {
+    rig.controller.lock().unwrap().function_search_edited(query);
+    rig.push();
+}
+
+/// The label of every row the open palette draws, in order.
+fn search_row_labels(app: &AppWindow) -> Vec<String> {
+    all(app, "FFFunctionSearchRow::area")
+        .iter()
+        .map(|area| area.accessible_label().unwrap().to_string())
+        .collect()
+}
+
+/// How many group headings the open palette draws.
+fn search_heading_count(app: &AppWindow) -> usize {
+    all(app, "FFFunctionSearch::palette")
+        .iter()
+        .flat_map(|palette| {
+            palette
+                .query_descendants()
+                .match_type_name("FFSectionHeading")
+                .find_all()
+        })
+        .count()
+}
+
+/// The text of every no-match line the open palette draws.
+fn search_empty_lines(app: &AppWindow) -> Vec<String> {
+    all(app, "FFSearchPalette::empty-line")
+        .iter()
+        .map(|line| line.accessible_label().unwrap().to_string())
+        .collect()
+}
+
+fn search_row(app: &AppWindow, label: &str) -> ElementHandle {
+    let mut found: Vec<_> = all(app, "FFFunctionSearchRow::area")
+        .into_iter()
+        .filter(|area| area.accessible_label().as_deref() == Some(label))
+        .collect();
+    assert_eq!(found.len(), 1, "exactly one search row labelled {label:?}");
+    found.remove(0)
+}
+
+/// The palette lists exactly the registered functions under one heading:
+/// Brush with no key caps, Pipette with its two, nothing for a query that
+/// matches no label, and nothing at all while the search is closed.
+#[test]
+fn function_search_palette_lists_the_registry() {
+    use focusforge_gui::function_registry::FUNCTIONS;
+
+    let rig = bar_rig(
+        common::searchable_editor_controller("search_palette_lists"),
+        1440,
+    );
+    let app = &rig.app;
+    assert!(
+        all(app, "FFFunctionSearch::palette").is_empty(),
+        "a closed search draws no palette"
+    );
+
+    open_search(&rig);
+    let registry: Vec<&str> = FUNCTIONS.iter().map(|f| f.label).collect();
+    assert_eq!(search_row_labels(app), registry, "registry order");
+    assert_eq!(search_heading_count(app), 1, "one group heading");
+    let caps: Vec<usize> = ElementQuery::from_root(app)
+        .match_type_name("FFFunctionSearchRow")
+        .find_all()
+        .iter()
+        .map(|row| {
+            row.query_descendants()
+                .match_type_name("FFKeyCap")
+                .find_all()
+                .len()
+        })
+        .collect();
+    assert_eq!(caps, [0, 2], "Brush has no key, Pipette has Alt and Click");
+
+    for query in ["preview", "fuse"] {
+        search_edited(&rig, query);
+        assert!(search_row_labels(app).is_empty(), "{query:?} lists no row");
+        assert_eq!(search_heading_count(app), 0, "{query:?} lists no group");
+    }
+}
+
+/// A non-blank query that matches nothing replaces the list with one line
+/// quoting the trimmed query; any query that matches shows no such line.
+#[test]
+fn function_search_no_match_line() {
+    let rig = bar_rig(
+        common::searchable_editor_controller("search_no_match"),
+        1440,
+    );
+    let app = &rig.app;
+    open_search(&rig);
+    assert!(search_empty_lines(app).is_empty(), "an empty query matches");
+
+    for query in ["xyz", "  xyz  "] {
+        search_edited(&rig, query);
+        assert_eq!(
+            search_empty_lines(app),
+            ["No functions match \u{201c}xyz\u{201d}"],
+            "query {query:?}"
+        );
+        assert!(search_row_labels(app).is_empty(), "no row beside the line");
+        assert_eq!(search_heading_count(app), 0, "no heading beside the line");
+    }
+    for query in ["pi", " ", ""] {
+        search_edited(&rig, query);
+        assert!(search_empty_lines(app).is_empty(), "query {query:?}");
+        assert_eq!(search_heading_count(app), 1, "query {query:?}");
+    }
+    search_edited(&rig, "pi");
+    assert_eq!(search_row_labels(app), ["Pipette"]);
+}
+
+/// With only Brush pinned, choosing Pipette from the search closes the
+/// palette and puts a temporary Pipette chip after Brush, its flyout open;
+/// the chip draws its dashed edge once that flyout is closed.
+#[test]
+fn function_search_temporary_chip_is_dashed_once_closed() {
+    use focusforge_gui::function_registry::FunctionId;
+
+    let mut controller = common::searchable_editor_controller("search_temporary_chip");
+    controller.set_pinned_functions(&[FunctionId::BRUSH]);
+    let rig = bar_rig(controller, 1440);
+    let app = &rig.app;
+    let dashed = || {
+        ElementQuery::from_root(app)
+            .match_type_name("ChipDashedEdge")
+            .find_all()
+            .len()
+    };
+    let chip_labels = || -> Vec<String> {
+        all(app, "FFFunctionChip::body-area")
+            .iter()
+            .map(|body| body.accessible_label().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(chip_labels(), ["Brush"]);
+    assert_eq!(dashed(), 0);
+
+    open_search(&rig);
+    rig.click(&search_row(app, "Pipette"));
+    assert!(
+        all(app, "FFFunctionSearch::palette").is_empty(),
+        "choosing closes the palette"
+    );
+    assert_eq!(chip_labels(), ["Brush", "Pipette"]);
+    assert_eq!(rig.open_flyout_title().as_deref(), Some("Pipette"));
+    assert!(!rig.picking(), "choosing does not select");
+
+    rig.controller.lock().unwrap().close_function_flyout();
+    rig.push();
+    assert_eq!(
+        chip_labels(),
+        ["Brush", "Pipette"],
+        "closing keeps the chip"
+    );
+    assert_eq!(dashed(), 1, "only the temporary chip is dashed");
+}
+
+/// At the minimum window and at 1440 the search field is 210 wide, ends 17 px
+/// before Undo with the 1 px separator 8 px from each, and its glyph, hint and
+/// caps sit in that order inside it without overlap; the chips end before it.
+#[test]
+fn function_search_field_fits_at_minimum_width() {
+    for window in [1200, 1440] {
+        let app = app_at(window, 900);
+        app.set_show_empty_state(false);
+        app.set_mode("editor".into());
+        app.set_function_search_available(true);
+        // `Lighten` is the longest mode name, so the Brush chip is widest.
+        set_chips(
+            &app,
+            vec![
+                chip_view("Brush", "Lighten", true, true),
+                chip_view("Pipette", "", false, false),
+            ],
+        );
+        let case = format!("window {window}");
+        let bar = one(&app, "AppWindow::editor-toolbar");
+        let (fx, _, fw, fh) = rect(&app, "FFSearchField::root");
+        let dividers = bar
+            .query_descendants()
+            .match_type_name("FFDivider")
+            .find_all();
+        assert_eq!(dividers.len(), 1, "{case}: one separator on the bar");
+        let divider_x = dividers[0].absolute_position().x;
+        let (undo_x, ..) = rect(&app, "FFEditorToolbar::undo");
+
+        assert!((fw - 210.0).abs() < EPS, "{case}: field is {fw} wide");
+        assert!((fh - 26.0).abs() < EPS, "{case}: field is {fh} high");
+        assert!(
+            (dividers[0].size().width - 1.0).abs() < EPS,
+            "{case}: the separator is 1 px"
+        );
+        assert!(
+            (divider_x - (fx + fw) - 8.0).abs() < EPS,
+            "{case}: separator {} px after the field",
+            divider_x - (fx + fw)
+        );
+        assert!(
+            (undo_x - (divider_x + 1.0) - 8.0).abs() < EPS,
+            "{case}: Undo {} px after the separator",
+            undo_x - (divider_x + 1.0)
+        );
+        assert!(
+            (undo_x - (fx + fw) - 17.0).abs() < EPS,
+            "{case}: field ends {} px before Undo",
+            undo_x - (fx + fw)
+        );
+        let chips: Vec<_> = all(&app, "FFEditorToolbar::chip")
+            .iter()
+            .map(|chip| chip.absolute_position().x + chip.size().width)
+            .collect();
+        assert!(
+            chips.iter().all(|end| *end <= fx),
+            "{case}: chips end at {chips:?}, before the field at {fx}"
+        );
+
+        let (gx, _, gw, _) = rect(&app, "FFSearchField::glyph");
+        let (hx, _, hw, _) = rect(&app, "FFSearchField::hint");
+        let caps = one(&app, "FFSearchField::caps")
+            .query_descendants()
+            .match_type_name("FFKeyCap")
+            .find_all();
+        assert_eq!(caps.len(), 2, "{case}: Ctrl and K");
+        let caps_left = caps[0].absolute_position().x;
+        let caps_right = caps[1].absolute_position().x + caps[1].size().width;
+        assert!(gx >= fx, "{case}: glyph inside the field");
+        assert!(hx >= gx + gw, "{case}: hint clears the glyph");
+        assert!(hx + hw <= caps_left, "{case}: hint ends before the caps");
+        assert!(caps_right <= fx + fw, "{case}: caps inside the field");
+    }
+}
+
+/// A click anywhere outside the open palette closes it and goes no further:
+/// no stroke on the canvas, no undo, no chip selected or opened; a click on
+/// the panel keeps it open; the wheel is swallowed; with the palette open a
+/// typed key goes to its query, and once closed to the canvas.
+#[test]
+fn function_search_click_outside_closes_search() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let rig = bar_rig(
+        common::searchable_editor_controller("search_click_outside"),
+        1440,
+    );
+    let app = &rig.app;
+    app.set_project_loaded(true);
+    slint::platform::update_timers_and_animations();
+    app.invoke_canvas_resized();
+    let wheels = Rc::new(Cell::new(0));
+    app.on_canvas_scrolled({
+        let wheels = wheels.clone();
+        move |_, _, _, _, _, _, _| wheels.set(wheels.get() + 1)
+    });
+
+    let event = |event: WindowEvent| {
+        app.window().dispatch_event(event);
+        slint::platform::update_timers_and_animations();
+    };
+    let click_at = |position: slint::LogicalPosition| {
+        event(WindowEvent::PointerMoved { position });
+        event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        common::settle_region_renders(&mut rig.controller.lock().unwrap());
+        rig.push();
+    };
+    let type_key = |key: &str| {
+        let text = slint::SharedString::from(key);
+        event(WindowEvent::KeyPressed { text: text.clone() });
+        event(WindowEvent::KeyReleased { text });
+        rig.push();
+    };
+    let centre = |e: &ElementHandle| {
+        let p = e.absolute_position();
+        let s = e.size();
+        slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0)
+    };
+    let (pane_x, pane_y, pane_w, pane_h) = rect(app, "FFCanvas::pane-right");
+    let canvas_point = slint::LogicalPosition::new(pane_x + pane_w * 0.5, pane_y + pane_h * 0.5);
+    let wheel = || {
+        event(WindowEvent::PointerScrolled {
+            position: canvas_point,
+            delta_x: 0.0,
+            delta_y: 10.0,
+        });
+    };
+    let ops = || {
+        rig.controller
+            .lock()
+            .unwrap()
+            .edit_session()
+            .map_or(0, |s| s.op_count())
+    };
+    let searching = || rig.controller.lock().unwrap().function_search_open();
+    let undo_state = || {
+        let controller = rig.controller.lock().unwrap();
+        let session = controller.edit_session().unwrap();
+        (session.can_undo(), session.can_redo())
+    };
+    let brush_mode = || rig.controller.lock().unwrap().brush_toolbar_view().mode;
+
+    click_at(canvas_point);
+    assert_eq!(ops(), 1, "with the search closed the click paints");
+    wheel();
+    assert_eq!(wheels.get(), 1, "with the search closed the wheel arrives");
+    wheels.set(0);
+
+    open_search(&rig);
+    assert!(searching());
+    click_at(canvas_point);
+    assert!(!searching(), "a click on the canvas closes the search");
+    assert_eq!(ops(), 1, "and paints nothing");
+
+    open_search(&rig);
+    click_at(centre(&one(app, "FFEditorToolbar::undo")));
+    assert!(!searching(), "a click on Undo closes the search");
+    assert_eq!(ops(), 1, "the edit log is unchanged");
+    assert_eq!(undo_state(), (true, false), "and no undo ran");
+
+    for target in [chip_body(app, "Pipette"), chip_chevron(app, "Brush")] {
+        open_search(&rig);
+        click_at(centre(&target));
+        assert!(!searching(), "a click on a chip closes the search");
+        assert_eq!(rig.open_flyout_title(), None, "and opens no flyout");
+        assert!(!rig.picking(), "and selects nothing");
+    }
+
+    open_search(&rig);
+    let (panel_x, panel_y, ..) = rect(app, "FFSearchPalette::panel");
+    click_at(slint::LogicalPosition::new(panel_x + 4.0, panel_y + 4.0));
+    assert!(searching(), "a click on the panel keeps the search open");
+    wheel();
+    assert_eq!(wheels.get(), 0, "the open search swallows the wheel");
+
+    type_key("2");
+    assert_eq!(
+        rig.controller.lock().unwrap().function_search_query(),
+        "2",
+        "an open search takes the typed key into its query"
+    );
+    assert_eq!(brush_mode(), focusforge_gui::job::BrushMode::Normal);
+
+    click_at(canvas_point);
+    assert!(!searching());
+    type_key("2");
+    assert_eq!(
+        brush_mode(),
+        focusforge_gui::job::BrushMode::Lighten,
+        "after closing, the typed key reaches the canvas"
+    );
+
+    click_at(canvas_point);
+    assert_eq!(ops(), 2, "after closing, a click on the canvas paints");
+    click_at(centre(&one(app, "FFEditorToolbar::undo")));
+    assert!(!searching());
+    assert_eq!(
+        undo_state(),
+        (true, true),
+        "after closing, Undo steps the stroke back"
     );
 }
 
@@ -3527,16 +5221,16 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
         .match_type_name("FFErrorRow")
         .find_first()
         .expect("the Appearance save failure is visible");
-    let source_note = ElementQuery::from_root(&app)
+    let previews_note = ElementQuery::from_root(&app)
         .match_descendants()
         .match_accessible_role(AccessibleRole::Text)
         .match_predicate(|element| {
             element
                 .accessible_label()
-                .is_some_and(|label| label == "Editor source rows stay read-only.")
+                .is_some_and(|label| label == "Previews show original source images.")
         })
         .find_first()
-        .expect("the source-rows note precedes the save failure");
+        .expect("the previews note precedes the save failure");
     let tab = ElementQuery::from_root(&app)
         .match_descendants()
         .match_type_name("FFAppearanceTab")
@@ -3575,8 +5269,8 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
         "the long native path error reserves its wrapped text height"
     );
     assert!(
-        source_note.absolute_position().y + source_note.size().height <= error_pos.y,
-        "the failure begins after the preceding source-rows note"
+        previews_note.absolute_position().y + previews_note.size().height <= error_pos.y,
+        "the failure begins after the preceding previews note"
     );
     assert!(
         error_pos.y + error_size.height <= session_note.absolute_position().y,
@@ -4093,6 +5787,7 @@ mod notification {
         controller.scan_crash_notice();
         let rig = rig(controller, 1440, 900);
         let id = rig.ids()[0];
+        rig.app.invoke_bell_activated();
         let row = || slint::Model::row_data(&rig.app.get_notification_rows(), 0).unwrap();
         assert_eq!(row().crash_state, "unacknowledged");
 
@@ -4500,6 +6195,82 @@ mod dialog_close {
         }
     }
 
+    /// The refused export stage's rows as `(top, bottom)`, top to bottom,
+    /// and the footer's top (the bottom of the 184 px content area).
+    fn refusal_rows(lines: Vec<String>) -> (Vec<(f32, f32)>, f32) {
+        let app = app_at(1440, 900);
+        app.set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(
+            lines.into_iter().map(Into::into).collect::<Vec<_>>(),
+        )));
+        (INCLUDED[6].open)(&app);
+        let root = dialog_root(&app, "FFExportDialog");
+        let rows = by_position(root.query_descendants().match_type_name("FFErrorRow"))
+            .iter()
+            .map(|row| {
+                let top = row.absolute_position().y;
+                (top, top + row.size().height)
+            })
+            .collect();
+        let footer = dialog_root(&app, "FFDialogFooter").absolute_position().y;
+        (rows, footer)
+    }
+
+    #[test]
+    fn export_refusal_lines_wrap_and_stack_by_height() {
+        use focusforge_core::project::ProjectError;
+        use focusforge_gui::job::{ExportError, export_refusal_lines};
+
+        let dng = export_refusal_lines(&ExportError::Project(ProjectError::ExportDngNeedsRaw {
+            path: "mantis.ffp".into(),
+        }));
+        assert_eq!(dng.len(), 1, "the DNG refusal is one line");
+        let short = "mantis_014.tif — missing".to_string();
+
+        let (rows, footer) = refusal_rows(dng.clone());
+        assert_eq!(rows.len(), 1, "one row for the DNG line");
+        let (top, bottom) = rows[0];
+        assert!(
+            bottom - top > 16.0 + EPS,
+            "the long DNG line wraps: row is {} px tall, one row is 16",
+            bottom - top
+        );
+        assert!(
+            bottom <= footer,
+            "the wrapped row ends at {bottom}, inside the content area above the footer at {footer}"
+        );
+
+        let mut lines = dng;
+        lines.push(short.clone());
+        let (rows, footer) = refusal_rows(lines);
+        assert_eq!(rows.len(), 2, "one row per line");
+        assert!(
+            rows[1].0 >= rows[0].1 - EPS,
+            "the second row starts at {}, below the wrapped first row's bottom {}",
+            rows[1].0,
+            rows[0].1
+        );
+        assert!(
+            rows[1].1 <= footer,
+            "the second row ends at {}, above the footer at {footer}",
+            rows[1].1
+        );
+
+        let (rows, footer) = refusal_rows(vec![short]);
+        assert_eq!(rows.len(), 1, "one row for the short line");
+        let (top, bottom) = rows[0];
+        assert!(
+            (bottom - top - 16.0).abs() < EPS,
+            "a short line keeps its 16 px row, got {}",
+            bottom - top
+        );
+        // Heading (18 px) plus 8 px of space below the content area's top.
+        let expected_top = footer - 184.0 + 18.0 + 8.0;
+        assert!(
+            (top - expected_top).abs() < EPS,
+            "the short row sits at {top}, directly under the heading at {expected_top}"
+        );
+    }
+
     #[test]
     fn dialog_close_button_acts_as_cancel_leaves_excluded_dialogs_bare() {
         let app = app_at(1440, 900);
@@ -4558,6 +6329,36 @@ mod dialog_close {
         assert!(
             controller.lock().unwrap().export_view().is_none(),
             "the click reaches AppController::cancel_export"
+        );
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn export_footer_buttons_dim_to_half_opacity_while_writing() {
+        let app = app_at(1440, 900);
+        let export = &INCLUDED[5];
+        (export.open)(&app);
+        // A button's computed opacity includes the footer's own dimming.
+        let opacities = |stage: &str| {
+            app.set_export_stage(stage.into());
+            let footer = dialog_root(&app, export.type_name)
+                .query_descendants()
+                .match_type_name("FFDialogFooter")
+                .find_first()
+                .expect("the export dialog shows its footer");
+            footer
+                .query_descendants()
+                .match_type_name("FFButton")
+                .find_all()
+                .iter()
+                .map(|button| button.computed_opacity())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(opacities("ready"), [1.0, 1.0], "cancel and export at ready");
+        assert_eq!(
+            opacities("writing"),
+            [0.5, 0.5],
+            "cancel and export at writing"
         );
     }
 
@@ -4882,6 +6683,68 @@ mod dialog_escape {
         }
     }
 
+    /// A press-drag-release on the JPEG Quality slider leaves Escape working:
+    /// it raises the export's cancel once and closes the modal.
+    #[test]
+    fn export_slider_drag_leaves_escape_working() {
+        let rig = fused_export_rig("export_slider_escape");
+        rig.controller.lock().unwrap().export_select_format("JPEG");
+        push_export(&rig);
+        let counts = count_dialog_callbacks(&rig.app);
+        // Counting replaced the bridge's cancel; count it and still cancel.
+        let cancels = counts
+            .iter()
+            .find(|(name, _)| *name == "export-cancelled")
+            .expect("the export cancel is counted")
+            .1
+            .clone();
+        rig.app.on_export_cancelled({
+            let controller = rig.controller.clone();
+            move || {
+                cancels.set(cancels.get() + 1);
+                controller.lock().unwrap().cancel_export();
+            }
+        });
+        let view = || rig.controller.lock().unwrap().export_view();
+        let quality = || {
+            view().expect("the modal is open").rows[0]
+                .value_text
+                .clone()
+        };
+        assert_eq!(quality(), "95", "JPEG opens at its default quality");
+
+        let track = one(&rig.app, "AppWindow::export-dialog")
+            .query_descendants()
+            .match_id("FFSlider::drag-area")
+            .find_first()
+            .expect("the JPEG group has a Quality slider");
+        let (origin, size) = (track.absolute_position(), track.size());
+        let y = origin.y + size.height / 2.0;
+        let button = slint::platform::PointerEventButton::Left;
+        let at = |fraction: f32| slint::LogicalPosition::new(origin.x + size.width * fraction, y);
+        for pointer in [
+            WindowEvent::PointerMoved { position: at(0.25) },
+            WindowEvent::PointerPressed {
+                position: at(0.25),
+                button,
+            },
+            WindowEvent::PointerMoved { position: at(0.5) },
+            WindowEvent::PointerMoved { position: at(0.75) },
+            WindowEvent::PointerReleased {
+                position: at(0.75),
+                button,
+            },
+        ] {
+            event(&rig.app, pointer);
+        }
+        push_export(&rig);
+        assert_ne!(quality(), "95", "the drag moved the quality");
+
+        escape(&rig.app);
+        assert_eq!(fired(&counts), [("export-cancelled", 1)]);
+        assert!(view().is_none(), "Escape closed the modal");
+    }
+
     #[test]
     fn escape_during_an_export_write() {
         let rig = fused_export_rig("escape_during_write");
@@ -4988,7 +6851,11 @@ mod fading_overlays {
     }
 
     fn click(app: &AppWindow, element: &ElementHandle) {
-        let (at, size) = (element.absolute_position(), element.size());
+        click_at(app, element.absolute_position(), element.size());
+    }
+
+    /// Clicks the centre of a `size` box at `at`.
+    fn click_at(app: &AppWindow, at: slint::LogicalPosition, size: slint::LogicalSize) {
         let position =
             slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
         for event in [
@@ -5006,13 +6873,17 @@ mod fading_overlays {
     }
 
     /// One overlay under test: how it opens, the elements a click would
-    /// trigger, the count of callbacks those clicks fire and the fade length.
+    /// trigger, the count of callbacks those clicks fire, the fade length,
+    /// the element id of a panel that slides in from the icon bar and where
+    /// the first target sits once the overlay is open and settled.
     struct Overlay {
         name: &'static str,
         set_open: Box<dyn Fn(bool)>,
         targets: Vec<ElementHandle>,
         fired: Rc<Cell<u32>>,
         fade_ms: u64,
+        slides: Option<&'static str>,
+        settled: slint::LogicalPosition,
     }
 
     impl Overlay {
@@ -5022,18 +6893,40 @@ mod fading_overlays {
             self.targets[0].computed_opacity()
         }
 
-        /// Opens or closes, then reads the opacity once so the fade starts
-        /// at the current tick.
+        fn position(&self) -> slint::LogicalPosition {
+            self.targets[0].absolute_position()
+        }
+
+        /// Opens or closes. The position and the opacity are read before
+        /// the change and at it, as drawn frames read them, so the fade and
+        /// the slide start at the current tick from where the last one
+        /// ended: an animated property this headless window never reads
+        /// keeps its last read value.
         fn set(&self, open: bool) -> f32 {
+            self.position();
+            self.opacity();
             (self.set_open)(open);
+            self.position();
             self.opacity()
         }
 
-        /// Clicks every target and returns how many callbacks fired.
+        /// The panel's own element, found only while it is drawn.
+        fn panel(&self, app: &AppWindow) -> Option<ElementHandle> {
+            let id = self.slides.expect("a panel that slides");
+            ElementQuery::from_root(app).match_id(id).find_first()
+        }
+
+        /// Clicks every target and returns how many callbacks fired. A
+        /// sliding panel's target is clicked at its settled place: once the
+        /// panel has slid out, the target itself sits over the icon bar.
         fn click_all(&self, app: &AppWindow) -> u32 {
             let before = self.fired.get();
             for target in &self.targets {
-                click(app, target);
+                if self.slides.is_some() {
+                    click_at(app, self.settled, target.size());
+                } else {
+                    click(app, target);
+                }
             }
             self.fired.get() - before
         }
@@ -5049,6 +6942,7 @@ mod fading_overlays {
         let confirm = ElementHandle::find_by_accessible_label(app, "Delete")
             .next()
             .expect("the checkpoint delete dialog has a Delete button");
+        let settled = confirm.absolute_position();
         app.set_checkpoint_delete_open(false);
         advance(1000);
         let weak = app.as_weak();
@@ -5058,6 +6952,8 @@ mod fading_overlays {
             targets: vec![confirm],
             fired,
             fade_ms: 150,
+            slides: None,
+            settled,
         }
     }
 
@@ -5076,6 +6972,7 @@ mod fading_overlays {
             .match_id("FFToast::card")
             .find_first()
             .expect("the toast has a card");
+        let settled = link.absolute_position();
         let close = ElementHandle::find_by_accessible_label(app, "Dismiss notification")
             .next()
             .expect("the toast has a close control");
@@ -5088,6 +6985,8 @@ mod fading_overlays {
             targets: vec![link, close],
             fired,
             fade_ms: 400,
+            slides: None,
+            settled,
         }
     }
 
@@ -5118,10 +7017,12 @@ mod fading_overlays {
             move |_| fired.set(fired.get() + 1)
         });
         app.set_projects_overlay_open(true);
+        super::common::settle_slide();
         let card = ElementQuery::from_root(app)
             .match_inherits("FFProjectCard")
             .find_first()
             .expect("the gallery draws the card");
+        let settled = card.absolute_position();
         app.set_projects_overlay_open(false);
         advance(1000);
         let weak = app.as_weak();
@@ -5131,6 +7032,8 @@ mod fading_overlays {
             targets: vec![card],
             fired,
             fade_ms: 150,
+            slides: Some("AppWindow::projects-overlay"),
+            settled,
         }
     }
 
@@ -5144,6 +7047,7 @@ mod fading_overlays {
         let close = ElementHandle::find_by_accessible_label(app, "Close settings")
             .next()
             .expect("the settings modal has a close control");
+        let settled = close.absolute_position();
         app.set_settings_open(false);
         advance(1000);
         let weak = app.as_weak();
@@ -5153,6 +7057,310 @@ mod fading_overlays {
             targets: vec![close],
             fired,
             fade_ms: 150,
+            slides: None,
+            settled,
+        }
+    }
+
+    /// An icon-bar panel whose **Close** button fires the toggle callback
+    /// `on_toggled` installs.
+    fn icon_bar_panel(
+        app: &AppWindow,
+        name: &'static str,
+        id: &'static str,
+        set_open: fn(&AppWindow, bool),
+        on_toggled: fn(&AppWindow, Box<dyn Fn()>),
+    ) -> Overlay {
+        let fired = Rc::new(Cell::new(0));
+        on_toggled(app, {
+            let fired = fired.clone();
+            Box::new(move || fired.set(fired.get() + 1))
+        });
+        set_open(app, true);
+        super::common::settle_slide();
+        let close = ElementHandle::find_by_element_id(app, id)
+            .next()
+            .unwrap_or_else(|| panic!("the window draws the open {name}"))
+            .query_descendants()
+            .match_accessible_label("Close")
+            .find_first()
+            .unwrap_or_else(|| panic!("the {name} has a Close button"));
+        let settled = close.absolute_position();
+        let weak = app.as_weak();
+        let overlay = Overlay {
+            name,
+            set_open: Box::new(move |open| set_open(&weak.unwrap(), open)),
+            targets: vec![close],
+            fired,
+            fade_ms: 150,
+            slides: Some(id),
+            settled,
+        };
+        overlay.set(false);
+        advance(1000);
+        overlay
+    }
+
+    fn calculator(app: &AppWindow) -> Overlay {
+        icon_bar_panel(
+            app,
+            "step calculator",
+            "AppWindow::calculator-overlay",
+            |app, open| app.set_calculator_open(open),
+            |app, fire| app.on_calculator_toggled(fire),
+        )
+    }
+
+    fn analytics(app: &AppWindow) -> Overlay {
+        icon_bar_panel(
+            app,
+            "analytics",
+            "AppWindow::analytics-overlay",
+            |app, open| app.set_analytics_open(open),
+            |app, fire| app.on_analytics_toggled(fire),
+        )
+    }
+
+    /// The three panels that slide in from the icon bar.
+    fn panels(app: &AppWindow) -> [Overlay; 3] {
+        [overview(app), calculator(app), analytics(app)]
+    }
+
+    fn icon_bar_edge(app: &AppWindow) -> f32 {
+        let (x, _, width, _) = super::rect(app, "AppWindow::icon-bar");
+        x + width
+    }
+
+    /// A panel mid-slide is drawn with its own element at the icon bar's
+    /// edge, its target left of the settled place by less than the panel's
+    /// width, and part of its opacity.
+    fn assert_mid_slide(app: &AppWindow, overlay: &Overlay, when: &str) {
+        let name = overlay.name;
+        let panel = overlay
+            .panel(app)
+            .unwrap_or_else(|| panic!("{name} {when}: drawn"));
+        assert_eq!(
+            panel.absolute_position().x,
+            icon_bar_edge(app),
+            "{name} {when}: the panel itself stays at the icon bar's edge"
+        );
+        let (x, settled, width) = (overlay.position().x, overlay.settled.x, panel.size().width);
+        assert!(
+            x < settled && x > settled - width,
+            "{name} {when}: target at {x}, resting place {settled}, panel {width} wide"
+        );
+        let opacity = overlay.opacity();
+        assert!(
+            opacity > 0.0 && opacity < 1.0,
+            "{name} {when}: opacity {opacity}"
+        );
+    }
+
+    fn assert_settled(overlay: &Overlay, when: &str) {
+        let name = overlay.name;
+        assert_eq!(
+            overlay.position(),
+            overlay.settled,
+            "{name} {when}: settled"
+        );
+        assert_eq!(overlay.opacity(), 1.0, "{name} {when}: fully shown");
+    }
+
+    /// Each panel opens one width left of its settled place, fully
+    /// transparent, and is settled and opaque when the fade ends.
+    #[test]
+    fn overlays_slide_in_from_the_icon_bar() {
+        let app = app_at(1440, 900);
+        app.set_show_empty_state(false);
+        for overlay in &panels(&app) {
+            let name = overlay.name;
+            assert_eq!(overlay.set(true), 0.0, "{name}: transparent at 0 ms");
+            let width = overlay
+                .panel(&app)
+                .unwrap_or_else(|| panic!("{name}: drawn once opened"))
+                .size()
+                .width;
+            let x = overlay.position().x;
+            assert!(
+                (x - (overlay.settled.x - width)).abs() < 0.01,
+                "{name}: one width left at 0 ms, at {x}"
+            );
+            advance(overlay.fade_ms / 3);
+            assert_mid_slide(&app, overlay, "a third into the entry");
+            advance(overlay.fade_ms - overlay.fade_ms / 3);
+            assert_settled(overlay, "at the end of the entry");
+            overlay.set(false);
+            advance(1000);
+        }
+    }
+
+    /// Each panel slides back out drawn and faded part-way a third into
+    /// the exit, takes no click on the way, and is gone when the fade ends.
+    #[test]
+    fn overlays_slide_out_to_the_icon_bar() {
+        let app = app_at(1440, 900);
+        app.set_show_empty_state(false);
+        for overlay in &panels(&app) {
+            let name = overlay.name;
+            overlay.set(true);
+            advance(overlay.fade_ms);
+            assert_settled(overlay, "before the close");
+
+            assert_eq!(overlay.set(false), 1.0, "{name}: opaque at 0 ms");
+            assert_eq!(
+                overlay.position(),
+                overlay.settled,
+                "{name}: in place at 0 ms"
+            );
+            assert_eq!(overlay.click_all(&app), 0, "{name}: no click at 0 ms");
+            advance(overlay.fade_ms / 3);
+            assert_mid_slide(&app, overlay, "a third into the exit");
+            assert_eq!(
+                overlay.click_all(&app),
+                0,
+                "{name}: no click a third into the exit"
+            );
+            advance(overlay.fade_ms - overlay.fade_ms / 3);
+            assert_eq!(
+                overlay.opacity(),
+                0.0,
+                "{name}: gone at the end of the exit"
+            );
+            assert_eq!(overlay.click_all(&app), 0, "{name}: no click once gone");
+        }
+    }
+
+    /// The panels clip at the icon bar's edge, so their content, sliding
+    /// over the icon bar's place, never takes the icon bar's clicks.
+    #[test]
+    fn a_sliding_overlay_leaves_the_icon_bar_clickable() {
+        for (width, height) in [(1440, 900), (1280, 800)] {
+            let app = app_at(width, height);
+            app.set_show_empty_state(false);
+            let panels = panels(&app);
+            let icon_bar = ElementHandle::find_by_element_id(&app, "AppWindow::icon-bar")
+                .next()
+                .expect("the window has the icon bar");
+            let button = |label: &str| {
+                icon_bar
+                    .query_descendants()
+                    .match_accessible_label(label)
+                    .find_first()
+                    .unwrap_or_else(|| panic!("the icon bar has a {label} button"))
+            };
+            let buttons = [
+                (
+                    "Step calculator",
+                    button("Step calculator"),
+                    &panels[1].fired,
+                ),
+                ("Analytics", button("Analytics"), &panels[2].fired),
+            ];
+            for overlay in &panels {
+                for open in [true, false] {
+                    let when = format!(
+                        "{width}x{height}, {} sliding {}",
+                        overlay.name,
+                        if open { "in" } else { "out" }
+                    );
+                    overlay.set(!open);
+                    advance(overlay.fade_ms);
+                    overlay.set(open);
+                    advance(overlay.fade_ms / 3);
+                    assert_mid_slide(&app, overlay, &when);
+                    for (label, button, fired) in &buttons {
+                        let before = fired.get();
+                        click(&app, button);
+                        assert_eq!(fired.get(), before + 1, "{when}: {label} fires");
+                    }
+                }
+                advance(1000);
+            }
+        }
+    }
+
+    /// Opening and closing within one fade ends in the last request: shown,
+    /// settled and taking clicks, or gone and taking none. Switching between
+    /// the step calculator and Analytics leaves only the last one shown.
+    #[test]
+    fn rapid_toggles_end_in_the_last_requested_state() {
+        let app = app_at(1440, 900);
+        app.set_show_empty_state(false);
+        let panels = panels(&app);
+        for overlay in &panels {
+            let name = overlay.name;
+            let third = || advance(overlay.fade_ms / 3);
+            overlay.set(true);
+            third();
+            overlay.set(false);
+            third();
+            overlay.set(true);
+            advance(overlay.fade_ms);
+            assert_settled(overlay, "after open, close, open");
+            assert_eq!(
+                overlay.click_all(&app),
+                overlay.targets.len() as u32,
+                "{name}: open, close, open takes clicks"
+            );
+
+            overlay.set(false);
+            third();
+            overlay.set(true);
+            third();
+            overlay.set(false);
+            advance(overlay.fade_ms);
+            assert_eq!(overlay.opacity(), 0.0, "{name}: close, open, close is gone");
+            assert_eq!(overlay.click_all(&app), 0, "{name}: gone takes no click");
+        }
+
+        let [_, calculator, analytics] = &panels;
+        for (first, last) in [(calculator, analytics), (analytics, calculator)] {
+            let third = || advance(first.fade_ms / 3);
+            first.set(true);
+            third();
+            first.set(false);
+            last.set(true);
+            third();
+            last.set(false);
+            first.set(true);
+            third();
+            first.set(false);
+            last.set(true);
+            advance(last.fade_ms);
+            let at = format!("{} then {}", first.name, last.name);
+            assert_settled(last, &at);
+            assert_eq!(last.click_all(&app), 1, "{at}: the last one takes clicks");
+            assert_eq!(first.opacity(), 0.0, "{at}: the first one is gone");
+            assert_eq!(first.click_all(&app), 0, "{at}: the first one takes none");
+            last.set(false);
+            advance(1000);
+        }
+    }
+
+    /// A modal panel, the toast and the settings modal fade in place: their
+    /// targets do not move through the fade in or out.
+    #[test]
+    fn a_plain_fade_does_not_move() {
+        let app = app_at(1440, 900);
+        app.set_show_empty_state(false);
+        for overlay in &[dialog(&app), toast(&app), settings(&app)] {
+            let name = overlay.name;
+            assert!(overlay.slides.is_none(), "{name} does not slide");
+            for open in [true, false] {
+                overlay.set(open);
+                for step in [
+                    0,
+                    overlay.fade_ms / 3,
+                    overlay.fade_ms - overlay.fade_ms / 3,
+                ] {
+                    advance(step);
+                    assert_eq!(
+                        overlay.position(),
+                        overlay.settled,
+                        "{name}: in place {step} ms into the fade (open: {open})"
+                    );
+                }
+            }
         }
     }
 
@@ -5234,7 +7442,14 @@ mod fading_overlays {
         app.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         app.set_show_empty_state(false);
-        let overlays = [dialog(&app), toast(&app), overview(&app), settings(&app)];
+        let overlays = [
+            dialog(&app),
+            toast(&app),
+            overview(&app),
+            settings(&app),
+            calculator(&app),
+            analytics(&app),
+        ];
         let keys = record_canvas_keys(&app);
 
         for overlay in &overlays {
@@ -5266,14 +7481,21 @@ mod fading_overlays {
         }
     }
 
-    /// A dialog, the toast and the projects overview fade in taking clicks
-    /// at once, fade out taking none from the first frame, and are gone at
-    /// 0 ms under reduced motion.
+    /// A dialog and the toast fade in taking clicks at once, the sliding
+    /// panels once settled; every one fades out taking none from the first
+    /// frame, and under reduced motion each is settled on the open and gone
+    /// on the close, at 0 ms.
     #[test]
     fn closing_overlays_take_no_input_while_they_fade() {
         let app = app_at(1440, 900);
         app.set_show_empty_state(false);
-        let overlays = [dialog(&app), toast(&app), overview(&app)];
+        let overlays = [
+            dialog(&app),
+            toast(&app),
+            overview(&app),
+            calculator(&app),
+            analytics(&app),
+        ];
 
         for overlay in &overlays {
             let name = overlay.name;
@@ -5287,13 +7509,20 @@ mod fading_overlays {
                 opening > 0.0 && opening < 1.0,
                 "{name} fading in: {opening}"
             );
+            if overlay.slides.is_none() {
+                assert_eq!(
+                    overlay.click_all(&app),
+                    overlay.targets.len() as u32,
+                    "{name}: a click mid-fade-in fires"
+                );
+            }
+            advance(overlay.fade_ms);
+            assert_eq!(overlay.opacity(), 1.0, "{name} fully shown");
             assert_eq!(
                 overlay.click_all(&app),
                 overlay.targets.len() as u32,
-                "{name}: a click mid-fade-in fires"
+                "{name}: a click once shown fires"
             );
-            advance(overlay.fade_ms);
-            assert_eq!(overlay.opacity(), 1.0, "{name} fully shown");
 
             overlay.set(false);
             advance(overlay.fade_ms / 3);
@@ -5315,6 +7544,11 @@ mod fading_overlays {
                 overlay.set(true),
                 1.0,
                 "{name}: instant in under reduced motion"
+            );
+            assert_eq!(
+                overlay.position(),
+                overlay.settled,
+                "{name}: in place at once under reduced motion"
             );
             assert_eq!(
                 overlay.set(false),
@@ -5413,4 +7647,512 @@ fn diagnostics_destination_field_follows_the_controller_after_an_edit() {
         destination(&rig),
         "typing after a push still edits the field"
     );
+}
+
+/// A keystroke or a cursor move in the "Save to" field pushes the
+/// destination fields only: the manifest rows model is the one pushed
+/// before, while the field's text and scroll offset follow the controller.
+#[test]
+fn diagnostics_keystroke_keeps_the_manifest_rows_model() {
+    use focusforge_gui::SettingsSection;
+
+    let data = tempfile::tempdir().unwrap();
+    let rig = settings_escape::rig();
+    rig.controller
+        .lock()
+        .unwrap()
+        .set_diagnostics_dirs(Some(data.path().to_path_buf()));
+    rig.open_settings(SettingsSection::Diagnostics);
+    focusforge_gui::bridge::push_diagnostics_view(&rig.app, &rig.controller);
+    let rows = rig.app.get_diagnostics_rows();
+
+    rig.click_element("FFDiagnosticsPanel::dest-field");
+    type_into(&rig.app, "-typed");
+    let typed = rig
+        .controller
+        .lock()
+        .unwrap()
+        .diagnostics_view()
+        .destination;
+    assert!(typed.contains("-typed"), "{typed}");
+    assert_eq!(rig.app.get_diagnostics_destination(), typed.as_str());
+    assert!(
+        rig.app.get_diagnostics_rows() == rows,
+        "a keystroke keeps the manifest rows model"
+    );
+
+    rig.app
+        .invoke_diagnostics_destination_cursor_moved(4000.0, 120.0);
+    let offset = rig
+        .controller
+        .lock()
+        .unwrap()
+        .diagnostics_destination_scroll_offset();
+    assert!(offset < 0.0, "a cursor past the field's width scrolls it");
+    assert_eq!(rig.app.get_diagnostics_destination_scroll_offset(), offset);
+    assert!(
+        rig.app.get_diagnostics_rows() == rows,
+        "a cursor move keeps the manifest rows model"
+    );
+}
+
+/// What `push_editor_toolbar` shows of the bar's right end: the toolbar's
+/// left edge and width, the search field and separator when drawn, and the
+/// x extents of Undo, Redo and Save checkpoint.
+struct BarTail {
+    bar_x: f32,
+    bar_width: f32,
+    field: Option<(f32, f32)>,
+    dividers: Vec<f32>,
+    undo: (f32, f32),
+    redo: (f32, f32),
+    save: (f32, f32),
+}
+
+fn bar_tail(app: &AppWindow) -> BarTail {
+    let (bar_x, _, bar_width, _) = rect(app, "AppWindow::editor-toolbar");
+    let bar = one(app, "AppWindow::editor-toolbar");
+    let field = ElementQuery::from_root(app)
+        .match_id("FFSearchField::root")
+        .find_first()
+        .map(|f| (f.absolute_position().x, f.size().width));
+    let dividers = bar
+        .query_descendants()
+        .match_type_name("FFDivider")
+        .find_all()
+        .iter()
+        .map(|d| d.absolute_position().x)
+        .collect();
+    let span = |id: &str| {
+        let (x, _, w, _) = rect(app, id);
+        (x, w)
+    };
+    let saves: Vec<_> = ElementHandle::find_by_accessible_label(app, "Save checkpoint")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .collect();
+    assert_eq!(saves.len(), 1, "Save checkpoint keeps its label");
+    BarTail {
+        bar_x,
+        bar_width,
+        field,
+        dividers,
+        undo: span("FFEditorToolbar::undo"),
+        redo: span("FFEditorToolbar::redo"),
+        save: (saves[0].absolute_position().x, saves[0].size().width),
+    }
+}
+
+/// While every registered function fits the bar the field and the separator
+/// are not drawn and the chips reclaim their width; Undo, Redo and Save keep
+/// their places. Lowering the capacity brings the field and separator back
+/// where they stood, ending 17 px before Undo.
+#[test]
+fn function_bar_hides_search_while_every_function_fits() {
+    for (window, save_width) in [(1200, 132.0), (1440, 163.0)] {
+        let rig = bar_rig(common::editor_controller("bar_hides_search"), window);
+        let case = format!("window {window}");
+        let labels = || -> Vec<String> {
+            all(&rig.app, "FFFunctionChip::body-area")
+                .iter()
+                .map(|body| body.accessible_label().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(labels(), ["Brush", "Pipette"], "{case}");
+        let tail = bar_tail(&rig.app);
+        assert!(tail.field.is_none(), "{case}: no search field");
+        assert!(tail.dividers.is_empty(), "{case}: no separator");
+        assert!((tail.save.1 - save_width).abs() < EPS, "{case}: Save width");
+        assert!(
+            (tail.bar_x + tail.bar_width - (tail.save.0 + tail.save.1) - 13.0).abs() < EPS,
+            "{case}: Save's right inset"
+        );
+        assert!((tail.save.0 - (tail.redo.0 + tail.redo.1) - 8.0).abs() < EPS);
+        assert!((tail.redo.0 - (tail.undo.0 + tail.undo.1) - 5.0).abs() < EPS);
+
+        rig.controller.lock().unwrap().set_function_bar_capacity(1);
+        rig.push();
+        let shown = bar_tail(&rig.app);
+        let (field_x, field_w) = shown.field.expect("the field is drawn");
+        assert_eq!(shown.dividers.len(), 1, "{case}: one separator");
+        assert!(
+            (shown.undo.0 - (field_x + field_w) - 17.0).abs() < EPS,
+            "{case}: field ends {} px before Undo",
+            shown.undo.0 - (field_x + field_w)
+        );
+        assert_eq!(shown.undo, tail.undo, "{case}: Undo stays put");
+        assert_eq!(shown.save, tail.save, "{case}: Save stays put");
+    }
+}
+
+/// Chip rows as the bar's model would carry them: label, value text and
+/// whether the chip is the temporary one.
+fn pinned_chip_views(rows: &[(&str, &str, bool)]) -> Vec<focusforge_gui::FunctionChipView> {
+    rows.iter()
+        .enumerate()
+        .map(
+            |(i, (label, value, temporary))| focusforge_gui::FunctionChipView {
+                temporary: *temporary,
+                ..chip_view(label, value, i == 0, i == 0)
+            },
+        )
+        .collect()
+}
+
+/// The chips, the field, the separator, Undo, Redo and Save follow each
+/// other left to right without overlap, and Save keeps its right inset.
+/// Returns where the chips end and where the field starts, from the bar's
+/// left edge.
+fn assert_bar_does_not_overlap(app: &AppWindow, case: &str) -> (f32, f32) {
+    let tail = bar_tail(app);
+    let (field_x, field_w) = tail.field.expect("the field is drawn");
+    let chips_end = all(app, "FFEditorToolbar::chip")
+        .iter()
+        .map(|chip| chip.absolute_position().x + chip.size().width)
+        .fold(f32::MIN, f32::max);
+    assert!(
+        chips_end <= field_x,
+        "{case}: chips end {chips_end}, field at {field_x}"
+    );
+    assert_eq!(tail.dividers.len(), 1, "{case}");
+    assert!(
+        field_x + field_w <= tail.dividers[0],
+        "{case}: field before separator"
+    );
+    assert!(
+        tail.dividers[0] + 1.0 <= tail.undo.0,
+        "{case}: separator before Undo"
+    );
+    assert!(
+        tail.undo.0 + tail.undo.1 <= tail.redo.0,
+        "{case}: Undo before Redo"
+    );
+    assert!(
+        tail.redo.0 + tail.redo.1 <= tail.save.0,
+        "{case}: Redo before Save"
+    );
+    assert!(
+        (tail.bar_x + tail.bar_width - (tail.save.0 + tail.save.1) - 13.0).abs() < EPS,
+        "{case}: Save keeps its 13 px right inset"
+    );
+    (chips_end - tail.bar_x, field_x - tail.bar_x)
+}
+
+/// Three pinned chips with their value text, the search field, Undo, Redo
+/// and Save checkpoint fit the minimum window side by side.
+#[test]
+fn function_bar_fits_min_window_with_three_pins() {
+    let app = app_at(1200, 760);
+    app.set_show_empty_state(false);
+    app.set_mode("editor".into());
+    app.set_function_search_available(true);
+    set_chips(
+        &app,
+        pinned_chip_views(&[
+            ("Brush", "Lighten", false),
+            ("Pipette", "", false),
+            ("Function", "Detail", false),
+        ]),
+    );
+    let (chips_end, field_x) = assert_bar_does_not_overlap(&app, "three pins");
+    assert!(
+        chips_end < field_x,
+        "chips end at {chips_end}, field at {field_x}"
+    );
+}
+
+/// Beside a temporary chip, three pinned chips drop their value text: the
+/// four chips end at or before x 446 of the bar, 7 px before the field at
+/// 453, and a full palette's footer text and note sit inside its panel
+/// without touching.
+#[test]
+fn function_bar_drops_value_text_beside_temporary_chip() {
+    let app = app_at(1200, 760);
+    app.set_show_empty_state(false);
+    app.set_mode("editor".into());
+    app.set_function_search_available(true);
+    set_chips(
+        &app,
+        pinned_chip_views(&[
+            ("Brush", "", false),
+            ("Pipette", "", false),
+            ("Function", "", false),
+            ("Function 2", "", true),
+        ]),
+    );
+    let (chips_end, field_x) = assert_bar_does_not_overlap(&app, "four chips");
+    assert!((field_x - 453.0).abs() < EPS, "field at {field_x}");
+    assert!(chips_end <= 446.0 + EPS, "chips end at {chips_end}");
+    assert!(
+        field_x - chips_end >= 7.0 - EPS,
+        "{} px before the field",
+        field_x - chips_end
+    );
+
+    app.set_function_search_open(true);
+    app.set_function_search_footer_text("3 of 3 pinned".into());
+    app.set_function_search_footer_note("unpin one to pin another".into());
+    let (px, _, pw, _) = rect(&app, "FFSearchPalette::panel");
+    let (tx, _, tw, _) = rect(&app, "FFSearchPalette::footer-line");
+    let (nx, _, nw, _) = rect(&app, "FFSearchPalette::footer-hint");
+    assert!(tx >= px && nx + nw <= px + pw, "footer inside the panel");
+    assert!(tx + tw <= nx, "the note starts after the text");
+    assert_eq!(
+        one(&app, "FFSearchPalette::footer-line")
+            .accessible_label()
+            .as_deref(),
+        Some("3 of 3 pinned")
+    );
+}
+
+/// Every row of the open palette carries one pin button, and nothing else in
+/// the window does. A click on a pin button toggles that pin, keeps the
+/// palette open and neither chooses the row nor opens a flyout.
+#[test]
+fn pin_controls_live_only_in_search_list() {
+    let pins = |app: &AppWindow| {
+        ElementQuery::from_root(app)
+            .match_type_name("FFPinButton")
+            .find_all()
+    };
+
+    let hidden = bar_rig(common::editor_controller("pins_hidden"), 1440);
+    open_search(&hidden);
+    assert!(
+        pins(&hidden.app).is_empty(),
+        "no pin button while the search is hidden"
+    );
+
+    let rig = bar_rig(common::searchable_editor_controller("pins_in_list"), 1440);
+    let app = &rig.app;
+    assert!(pins(app).is_empty(), "the bar has no pin control");
+    open_search(&rig);
+    let rows = ElementQuery::from_root(app)
+        .match_type_name("FFFunctionSearchRow")
+        .find_all();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        let own = row
+            .query_descendants()
+            .match_type_name("FFPinButton")
+            .find_all();
+        assert_eq!(own.len(), 1, "one pin button per row");
+    }
+    assert_eq!(pins(app).len(), 2, "no pin button outside the rows");
+    let footer = || {
+        one(app, "FFSearchPalette::footer-line")
+            .accessible_label()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(footer(), "2 of 3 pinned");
+
+    // Pipette's key caps end 10 px before its pin button.
+    let pipette_pin = pins(app).remove(1);
+    let caps = rows[1]
+        .query_descendants()
+        .match_type_name("FFKeyCap")
+        .find_all();
+    let last = caps.last().unwrap();
+    let caps_end = last.absolute_position().x + last.size().width;
+    assert!((pipette_pin.absolute_position().x - caps_end - 10.0).abs() < EPS);
+    assert_eq!(
+        pipette_pin.accessible_label().as_deref(),
+        Some("Unpin from bar")
+    );
+
+    rig.click(&pipette_pin);
+    assert_eq!(footer(), "1 of 3 pinned");
+    assert_eq!(
+        pins(app).remove(1).accessible_label().as_deref(),
+        Some("Pin to bar")
+    );
+    assert_eq!(
+        search_row_labels(app),
+        ["Brush", "Pipette"],
+        "the palette stays open"
+    );
+    let chips: Vec<_> = all(app, "FFFunctionChip::body-area")
+        .iter()
+        .map(|body| body.accessible_label().unwrap().to_string())
+        .collect();
+    assert_eq!(chips, ["Brush"], "Pipette left the bar");
+    assert!(rig.open_flyout_title().is_none(), "no flyout opened");
+    assert!(!rig.picking(), "Pipette was not chosen");
+
+    rig.click(&pins(app).remove(1));
+    assert_eq!(footer(), "2 of 3 pinned");
+}
+
+/// The bridge maps each row's pinned and enabled flags and the pin footer
+/// into the window's search properties.
+#[test]
+fn function_search_pushes_pins_and_footer() {
+    use focusforge_gui::function_registry::FunctionId;
+    use slint::Model;
+
+    let rig = bar_rig(common::searchable_editor_controller("pins_pushed"), 1440);
+    let flags = || -> Vec<(bool, bool)> {
+        let group = rig.app.get_function_search_groups().row_data(0).unwrap();
+        group
+            .rows
+            .iter()
+            .map(|row| (row.pinned, row.pin_enabled))
+            .collect()
+    };
+    assert!(rig.app.get_function_search_available());
+    assert_eq!(flags(), [(true, true), (true, true)]);
+    assert_eq!(rig.app.get_function_search_footer_text(), "2 of 3 pinned");
+    assert_eq!(rig.app.get_function_search_footer_note(), "");
+
+    rig.controller
+        .lock()
+        .unwrap()
+        .toggle_function_pin(FunctionId::Pipette);
+    rig.push();
+    assert_eq!(flags(), [(true, true), (false, true)]);
+    assert_eq!(rig.app.get_function_search_footer_text(), "1 of 3 pinned");
+
+    let default_rig = bar_rig(common::editor_controller("pins_not_available"), 1440);
+    assert!(!default_rig.app.get_function_search_available());
+}
+
+// --- Native close request --------------------------------------------------
+
+mod native_close {
+    use super::*;
+    use slint::platform::WindowEvent;
+    use std::sync::{Arc, Mutex};
+
+    /// A shown window over `controller`, wired the way the application runs
+    /// it.
+    fn shown(controller: AppController) -> (AppWindow, SharedController, impl Sized) {
+        let controller: SharedController = Arc::new(Mutex::new(controller));
+        let app = app_at(1440, 900);
+        let installed = focusforge_gui::bridge::install(
+            &app,
+            controller.clone(),
+            common::empty_canvas(),
+            Default::default(),
+        );
+        app.show().unwrap();
+        assert!(app.window().is_visible());
+        (app, controller, installed)
+    }
+
+    /// The close request a native close (Alt+F4, taskbar, `WM_CLOSE`)
+    /// produces; whether the window is still shown afterwards.
+    fn close_natively(app: &AppWindow) -> bool {
+        app.window().dispatch_event(WindowEvent::CloseRequested);
+        app.window().is_visible()
+    }
+
+    #[test]
+    fn native_close_keeps_the_window_only_while_a_guard_is_pending() {
+        let (app, _controller, _installed) = shown(common::scratch_controller("native_close_idle"));
+        assert!(!close_natively(&app), "nothing pending: the window hides");
+
+        let (app, controller, _installed) = shown(common::fused_tab("native_close_held", 1));
+        assert!(close_natively(&app), "a held checkpoint keeps the window");
+        assert!(
+            controller.lock().unwrap().pending_quit_copy().is_some(),
+            "the held checkpoint is asked about"
+        );
+
+        // The export starts after the window is wired: wiring settles whatever
+        // a worker parked before it.
+        let out = common::tree("native_close_export_out");
+        let mut saved = common::fused_tab("native_close_export", 1);
+        common::save_to_proposed(&mut saved);
+        let (app, controller, _installed) = shown(saved);
+        {
+            let mut controller = controller.lock().unwrap();
+            controller.checkpoint_export_requested();
+            controller.export_select_format("PNG");
+            controller.export_confirmed(|_| Some(out.join("waited.png")));
+            assert!(controller.take_export_started(), "the export must start");
+        }
+        assert!(close_natively(&app), "a running export keeps the window");
+        assert!(
+            controller.lock().unwrap().close_waits_for_export(),
+            "the close waits for the export"
+        );
+    }
+}
+
+/// A one-value export edit keeps the row model, the format segments and every
+/// row's choice models and notifies one row; a format switch shows the new
+/// format's rows and its open menu.
+#[test]
+fn export_edit_keeps_unchanged_rows() {
+    use focusforge_gui::export_settings::ExportChoice;
+    use focusforge_gui::job::ExportFormat;
+    use slint::Model;
+    if common::ran_in_child("export_edit_keeps_unchanged_rows") {
+        return;
+    }
+    focusforge_core::timing::enable_trace_accounting();
+    let notified = || {
+        focusforge_core::timing::timing_snapshot()
+            .expect("trace accounting is enabled")
+            .row_updates
+    };
+    let nested = |app: &AppWindow| {
+        app.get_export_rows()
+            .iter()
+            .map(|row| (row.choices, row.choice_ids))
+            .collect::<Vec<_>>()
+    };
+    for format in [ExportFormat::Tiff, ExportFormat::Jpeg] {
+        let at = format!("{format:?}");
+        let app = app_at(1440, 900);
+        let choice = ExportChoice {
+            format,
+            ..ExportChoice::default()
+        };
+        let mut view = choice.view(None);
+        focusforge_gui::bridge::push_export_view(&app, &view);
+        let rows = app.get_export_rows();
+        let segments = app.get_export_format_segments();
+        let kept = nested(&app);
+
+        view.rows[0].value_text.push('0');
+        let start = notified();
+        focusforge_gui::bridge::push_export_view(&app, &view);
+        assert_eq!(notified() - start, 1, "{at}: the edited row alone");
+        assert!(app.get_export_rows() == rows, "{at}: rows model kept");
+        assert!(
+            app.get_export_format_segments() == segments,
+            "{at}: segments kept"
+        );
+        assert!(nested(&app) == kept, "{at}: every row's choices kept");
+
+        let other = ExportChoice {
+            format: ExportFormat::Png,
+            ..ExportChoice::default()
+        };
+        let menu = other
+            .view(None)
+            .rows
+            .iter()
+            .find(|row| !row.choices.is_empty())
+            .map(|row| row.id.clone())
+            .expect("a menu row");
+        let switched = other.view(Some(&menu));
+        focusforge_gui::bridge::push_export_view(&app, &switched);
+        let shown: Vec<(String, Vec<String>)> = app
+            .get_export_rows()
+            .iter()
+            .map(|row| {
+                let choices = row.choices.iter().map(|c| c.to_string()).collect();
+                (row.label.to_string(), choices)
+            })
+            .collect();
+        let expected: Vec<(String, Vec<String>)> = switched
+            .rows
+            .iter()
+            .map(|row| (row.label.clone(), row.choices.clone()))
+            .collect();
+        assert_eq!(shown, expected, "{at}: the switched format's rows");
+        assert_eq!(app.get_export_open_menu(), menu.as_str(), "{at}: menu");
+    }
 }

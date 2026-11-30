@@ -7,13 +7,11 @@
 //! same plane at a different level produces the same entry name, so a later
 //! build may tune compression without orphaning every blob ever written.
 //!
-//! **One decode pass, two files.** [`stage_plane`] reads the staged plane
-//! back in horizontal bands -- never a whole-frame read, `crate::io`'s
-//! standing rule -- feeding each band to a `blake3::Hasher` *and* to a zstd
-//! encoder at the same time. The hash is known when the band loop ends,
-//! which is precisely what makes the zip entry name computable; the
-//! compressed temp file is then copied into the container under
-//! `blobs/<hash>.zst`.
+//! **One decode pass.** A staged plane is read back in bands, never whole,
+//! and each band feeds a `blake3::Hasher` and a zstd encoder together.
+//! `put_plane` streams the encoder into the container and names the record
+//! `blobs/<hash>.zst` once the hash is known; [`stage_plane`] writes the same
+//! bytes to a file.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -22,10 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
+use super::blob_entry;
+use super::container::ContainerWriter;
 use super::error::ProjectError;
 use super::manifest::SourceRef;
 use crate::io::TiffStack;
 use crate::tile::{Rect, SampleFormat};
+use crate::timing::{
+    TimingCounter, record_timing, seal_compress_write_scope, seal_read_hash_scope, timing_enabled,
+};
 use crate::zmap::ZMapReader;
 
 /// Which of a project's two payload planes is meant.
@@ -58,15 +61,37 @@ const BAND_BYTES: usize = 4 << 20;
 /// and within 2 % of level 3's size.
 pub const ZSTD_LEVEL: i32 = 1;
 
-/// A zstd encoder writing to a new file at `path`, one worker per available
-/// core. The worker count never changes the entry name: the hash is over the
-/// uncompressed bytes.
-fn encoder(
-    path: &Path,
+/// A writer that counts the bytes it passes on.
+struct CountingWriter<W> {
+    inner: W,
+    count: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.count += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A zstd encoder writing to `sink`, one worker per available core. The
+/// worker count never changes the entry name: the hash is over the
+/// uncompressed bytes. `path` names the sink in errors.
+fn encoder<W: Write>(
+    sink: W,
     level: i32,
-) -> Result<zstd::stream::write::Encoder<'static, File>, ProjectError> {
-    let file = File::create(path).map_err(|source| ProjectError::io(path, source))?;
-    let mut encoder = zstd::stream::write::Encoder::new(file, level)
+    path: &Path,
+) -> Result<zstd::stream::write::Encoder<'static, CountingWriter<W>>, ProjectError> {
+    let sink = CountingWriter {
+        inner: sink,
+        count: 0,
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(sink, level)
         .map_err(|source| ProjectError::io(path, source))?;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     encoder
@@ -75,10 +100,9 @@ fn encoder(
     Ok(encoder)
 }
 
-/// One compressed plane sitting in a temp file, ready to be copied into a
-/// container under `blobs/<hash>.zst`.
+/// What a compressed plane is: its content hash, sizes and shape.
 #[derive(Debug, Clone)]
-pub struct StagedBlob {
+pub struct PlaneBlob {
     /// blake3 of the **uncompressed** bytes, hex.
     pub hash: String,
     pub uncompressed_len: u64,
@@ -88,12 +112,19 @@ pub struct StagedBlob {
     pub samples_per_pixel: u32,
     /// The sample type the uncompressed bytes hold.
     pub format: SampleFormat,
-    /// The compressed temp file. Removed by [`StagedBlob::remove`].
+}
+
+/// One compressed plane sitting in a file, ready to be copied into a
+/// container under `blobs/<hash>.zst`.
+#[derive(Debug, Clone)]
+pub struct StagedBlob {
+    pub blob: PlaneBlob,
+    /// The compressed file. Removed by [`StagedBlob::remove`].
     pub path: PathBuf,
 }
 
 impl StagedBlob {
-    /// Best-effort removal of the compressed temp file.
+    /// Best-effort removal of the compressed file.
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -214,6 +245,43 @@ fn memoised_hash(
     Ok((stamp, hash))
 }
 
+/// Bytes of `path` that are not in the page cache, to the page: what hashing
+/// the file would fetch from disk. A file that cannot be mapped or queried
+/// counts as wholly absent, one without readable metadata (which the hash
+/// cannot read either) as zero; off Unix nothing is counted.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn non_resident_bytes(path: &Path) -> u64 {
+    // SAFETY: `sysconf` reads a system constant.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return 0;
+    };
+    let whole = len.div_ceil(page) * page;
+    let Ok(map) = crate::io::map_read_only(path) else {
+        return whole;
+    };
+    let mut resident = vec![0u8; map.len().div_ceil(page as usize)];
+    // SAFETY: the mapping spans `map.len()` bytes for the call and `resident`
+    // holds one byte per page of it, as `mincore` requires.
+    let status = unsafe {
+        libc::mincore(
+            map.as_ptr().cast_mut().cast(),
+            map.len(),
+            resident.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return whole;
+    }
+    resident.iter().filter(|status| **status & 1 == 0).count() as u64 * page
+}
+
+#[cfg(not(unix))]
+fn non_resident_bytes(_path: &Path) -> u64 {
+    0
+}
+
 /// blake3 of a whole file, hex.
 ///
 /// `update_mmap_rayon` maps the **whole** file, so this must never run
@@ -222,6 +290,9 @@ fn memoised_hash(
 /// one 268 MB mapping, and the hashing of that one file is already
 /// rayon-parallel internally.
 fn hash_file(path: &Path) -> Result<String, ProjectError> {
+    if timing_enabled() {
+        record_timing(TimingCounter::HashMissBytes, non_resident_bytes(path));
+    }
     let mut hasher = blake3::Hasher::new();
     hasher
         .update_mmap_rayon(path)
@@ -271,17 +342,31 @@ pub fn stage_plane(
     level: i32,
     out_dir: &Path,
 ) -> Result<StagedBlob, ProjectError> {
+    let path = out_dir.join(format!("{}.zst", plane.stem()));
+    let file = File::create(&path).map_err(|source| ProjectError::io(&path, source))?;
+    let blob = stream_plane(source, plane, level, file, &path)?;
+    Ok(StagedBlob { blob, path })
+}
+
+/// Streams the staged plane at `source` into `sink` as one zstd frame. The
+/// sink is never flushed before the frame ends: a flush mid-frame changes the
+/// compressed bytes. `sink_path` names the sink in errors.
+pub(super) fn stream_plane<W: Write>(
+    source: &Path,
+    plane: Plane,
+    level: i32,
+    sink: W,
+    sink_path: &Path,
+) -> Result<PlaneBlob, ProjectError> {
     let reader = PlaneReader::open(source, plane)?;
     let (width, height, spp) = (reader.width, reader.height, reader.samples_per_pixel);
 
     let format = reader.format;
+    let sample_bytes = format.bytes() as usize;
     let row_samples = width as usize * spp as usize;
-    let rows =
-        (BAND_BYTES / (row_samples * format.bytes() as usize)).clamp(1, height as usize) as u32;
+    let rows = (BAND_BYTES / (row_samples * sample_bytes)).clamp(1, height as usize) as u32;
 
-    let temp = out_dir.join(format!("{}.zst", plane.stem()));
-    let mut encoder = encoder(&temp, level)?;
-
+    let mut encoder = encoder(sink, level, sink_path)?;
     let mut hasher = blake3::Hasher::new();
     let mut samples = vec![0u16; row_samples * rows as usize];
     let mut wide = vec![
@@ -292,8 +377,7 @@ pub fn stage_plane(
             0
         }
     ];
-    let mut bytes: Vec<u8> =
-        Vec::with_capacity(row_samples * rows as usize * format.bytes() as usize);
+    let mut bytes = vec![0u8; samples.len() * sample_bytes];
     let mut uncompressed_len = 0u64;
 
     let mut y = 0;
@@ -306,52 +390,80 @@ pub fn stage_plane(
             width,
             height: band_rows,
         };
-        bytes.clear();
+        let band = &mut bytes[..len * sample_bytes];
+        let read_hash = seal_read_hash_scope();
         match format {
             SampleFormat::U16 => {
                 reader.read_band(rect, &mut samples[..len])?;
-                for sample in &samples[..len] {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
+                for (out, sample) in band.chunks_exact_mut(2).zip(&samples[..len]) {
+                    out.copy_from_slice(&sample.to_le_bytes());
                 }
             }
             SampleFormat::F32 => {
                 reader.read_band_f32(rect, &mut wide[..len])?;
-                for sample in &wide[..len] {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
+                for (out, sample) in band.chunks_exact_mut(4).zip(&wide[..len]) {
+                    out.copy_from_slice(&sample.to_le_bytes());
                 }
             }
         }
-        hasher.update(&bytes);
+        hasher.update_rayon(band);
+        drop(read_hash);
+        let _compress = seal_compress_write_scope();
         encoder
-            .write_all(&bytes)
-            .map_err(|source| ProjectError::io(&temp, source))?;
-        uncompressed_len += bytes.len() as u64;
+            .write_all(band)
+            .map_err(|source| ProjectError::io(sink_path, source))?;
+        uncompressed_len += band.len() as u64;
         y += band_rows;
     }
 
-    let file = encoder
+    let _compress = seal_compress_write_scope();
+    let sink = encoder
         .finish()
-        .map_err(|source| ProjectError::io(&temp, source))?;
-    let compressed_len = file
-        .metadata()
-        .map_err(|source| ProjectError::io(&temp, source))?
-        .len();
-    drop(file);
+        .map_err(|source| ProjectError::io(sink_path, source))?;
 
-    Ok(StagedBlob {
+    Ok(PlaneBlob {
         hash: hasher.finalize().to_hex().to_string(),
         uncompressed_len,
-        compressed_len,
+        compressed_len: sink.count,
         width,
         height,
         samples_per_pixel: spp,
         format,
-        path: temp,
     })
 }
 
+/// Streams the staged plane at `source` into `writer` as the record
+/// `blobs/<hash>.zst`, unless the container already holds that hash.
+pub(super) fn put_plane(
+    writer: &mut ContainerWriter,
+    source: &Path,
+    plane: Plane,
+) -> Result<PlaneBlob, ProjectError> {
+    let path = writer.path().to_path_buf();
+    let mut streamed = None;
+    writer.put_streamed(|file| {
+        let blob = stream_plane(source, plane, ZSTD_LEVEL, file, &path)?;
+        let name = blob_entry(&blob.hash);
+        streamed = Some(blob);
+        Ok(name)
+    })?;
+    Ok(streamed.expect("the stream finished before the record was kept or cut back"))
+}
+
+/// Copies the compressed file of `staged` into `writer` as the record
+/// `blobs/<hash>.zst`, unless the container already holds that hash.
+pub(super) fn put_staged(
+    writer: &mut ContainerWriter,
+    staged: &StagedBlob,
+) -> Result<(), ProjectError> {
+    let _copy = seal_compress_write_scope();
+    let mut file =
+        File::open(&staged.path).map_err(|source| ProjectError::io(&staged.path, source))?;
+    writer.put(&blob_entry(&staged.blob.hash), &mut file)
+}
+
 /// A staged plane, whichever of the two it is: the one place the composite's
-/// `TiffStack` and the Z-Map's `ZMapReader` are unified, so [`stage_plane`]
+/// `TiffStack` and the Z-Map's `ZMapReader` are unified, so [`stream_plane`]
 /// has a single band loop rather than two near-copies.
 enum PlaneSource {
     Composite(Box<TiffStack>),
@@ -469,6 +581,49 @@ mod tests {
         // fingerprint is derived from content hashes, so an empty stack and
         // a one-frame stack cannot collide the way a header digest might.
         assert_ne!(stack_fingerprint(&[]), stack_fingerprint(&[source("")]));
+    }
+
+    /// A file on a disk-backed directory: `/tmp` may be a tmpfs, where
+    /// eviction does nothing.
+    #[cfg(target_os = "linux")]
+    fn disk_tempdir() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn hash_miss_counts_the_evicted_pages() {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `sysconf` reads a system constant.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let dir = disk_tempdir();
+        let path = dir.path().join("frame.bin");
+        let len = 5 * page + 123;
+        let file = File::create(&path).unwrap();
+        file.set_len(len).unwrap();
+        (&file).write_all(&vec![3u8; len as usize]).unwrap();
+        assert_eq!(non_resident_bytes(&path), 0, "just written");
+
+        file.sync_all().unwrap();
+        // SAFETY: the descriptor is open for the call and the advice touches no memory.
+        let code =
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(code, 0);
+        assert_eq!(
+            non_resident_bytes(&path),
+            6 * page,
+            "rounded up to the page"
+        );
+
+        // A directory opens but cannot be mapped: its length counts as missing.
+        let unmappable = std::fs::metadata(dir.path()).unwrap().len();
+        assert_eq!(
+            non_resident_bytes(dir.path()),
+            unmappable.div_ceil(page) * page,
+            "a failed map counts the whole length"
+        );
     }
 
     #[cfg(unix)]

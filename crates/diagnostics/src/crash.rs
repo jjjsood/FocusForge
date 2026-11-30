@@ -51,49 +51,107 @@ pub(crate) fn read_dir_sorted(dir: &Path) -> Vec<(PathBuf, String)> {
 /// then runs whatever hook was installed before, so the default panic text
 /// still reaches stderr and a test harness keeps its own behaviour.
 ///
-/// The hook itself never panics and never blocks: every I/O error is
-/// swallowed, and the ring is read without waiting for its lock.
+/// A panic inside a [`focusforge_core::gpu::catch_device_call_panic`] scope is
+/// held back instead: nothing is printed or written until the scope's caller
+/// resumes the panic, and a caller that drops it leaves no trace. The earlier
+/// hook can only run while the panic is raised, so a held panic prints its
+/// own text.
+///
+/// The hook never panics: I/O errors are swallowed and the ring is read
+/// without waiting for its lock. It touches no device, whose locks the
+/// panicking thread may still hold.
 pub(crate) fn install_hook(crash_dir: PathBuf, ring: Ring, binary: String) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let backtrace = Backtrace::force_capture().to_string();
-        if let Some(path) = write_report(&crash_dir, &binary, info, &backtrace, ring.dump()) {
-            *LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        let panic = PanicRecord::capture(info, ring.dump());
+        if focusforge_core::gpu::in_device_call() {
+            let (crash_dir, binary) = (crash_dir.clone(), binary.clone());
+            focusforge_core::gpu::defer_panic_report(Box::new(move || {
+                panic.record(&crash_dir, &binary);
+                panic.print();
+            }));
+            return;
         }
+        panic.record(&crash_dir, &binary);
         previous(info);
     }));
 }
 
-/// Writes one report, returning its path, or `None` when anything about
-/// writing it failed -- a panic that cannot be recorded must still reach
-/// the rest of the hook chain.
-fn write_report(
-    crash_dir: &Path,
-    binary: &str,
-    info: &PanicHookInfo<'_>,
-    backtrace: &str,
+/// A panic as the hook saw it, owned so it can outlive the hook call.
+struct PanicRecord {
+    seconds: i64,
+    /// `panicked at <file>:<line>:<column>:` and the message, if it is text.
+    headline: String,
+    payload: String,
+    location: Option<(String, u32, u32)>,
+    thread: Option<String>,
+    backtrace: Backtrace,
     ring: Vec<String>,
-) -> Option<PathBuf> {
-    let seconds = focusforge_core::project::seal::now_unix();
-    let location = info.location();
-    let report = serde_json::json!({
-        "timestamp": rfc3339(seconds),
-        "payload": crate::panic_payload(info.payload()),
-        // `file!()` carries the build host's separators; a report reads the same everywhere.
-        "file": location.map(|l| l.file().replace('\\', "/")),
-        "line": location.map(|l| l.line()),
-        "column": location.map(|l| l.column()),
-        "thread": std::thread::current().name().unwrap_or("unnamed"),
-        "backtrace": backtrace,
-        "ring": ring,
-    });
-    let body = serde_json::to_vec_pretty(&report).ok()?;
+}
 
-    let stem = report_stem(seconds, binary, std::process::id());
-    let (mut file, path) = create_new_numbered(crash_dir, &stem, "json").ok()?;
-    file.write_all(&body).ok()?;
-    file.flush().ok()?;
-    Some(path)
+impl PanicRecord {
+    fn capture(info: &PanicHookInfo<'_>, ring: Vec<String>) -> Self {
+        Self {
+            seconds: focusforge_core::project::seal::now_unix(),
+            headline: info.to_string(),
+            payload: crate::panic_payload(info.payload()),
+            location: info
+                .location()
+                .map(|l| (l.file().to_string(), l.line(), l.column())),
+            thread: std::thread::current().name().map(str::to_string),
+            backtrace: Backtrace::force_capture(),
+            ring,
+        }
+    }
+
+    /// Writes the crash report and remembers its path.
+    fn record(&self, crash_dir: &Path, binary: &str) {
+        if let Some(path) = self.write_report(crash_dir, binary) {
+            *LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        }
+    }
+
+    /// Prints what the default hook prints: the thread, the location and the
+    /// message, then the backtrace when `RUST_BACKTRACE` asks for one and a
+    /// hint at it otherwise.
+    fn print(&self) {
+        let mut err = io::stderr().lock();
+        let thread = self.thread.as_deref().unwrap_or("<unnamed>");
+        let _ = writeln!(err, "\nthread '{thread}' {}", self.headline);
+        if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {
+            let _ = writeln!(err, "stack backtrace:\n{}", self.backtrace);
+        } else {
+            let _ = writeln!(
+                err,
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+            );
+        }
+    }
+
+    /// Writes one report, returning its path, or `None` when anything about
+    /// writing it failed -- a panic that cannot be recorded must still reach
+    /// the rest of the hook chain.
+    fn write_report(&self, crash_dir: &Path, binary: &str) -> Option<PathBuf> {
+        let location = self.location.as_ref();
+        let report = serde_json::json!({
+            "timestamp": rfc3339(self.seconds),
+            "payload": self.payload,
+            // `file!()` carries the build host's separators; a report reads the same everywhere.
+            "file": location.map(|(file, ..)| file.replace('\\', "/")),
+            "line": location.map(|&(_, line, _)| line),
+            "column": location.map(|&(.., column)| column),
+            "thread": self.thread.as_deref().unwrap_or("unnamed"),
+            "backtrace": self.backtrace.to_string(),
+            "ring": self.ring,
+        });
+        let body = serde_json::to_vec_pretty(&report).ok()?;
+
+        let stem = report_stem(self.seconds, binary, std::process::id());
+        let (mut file, path) = create_new_numbered(crash_dir, &stem, "json").ok()?;
+        file.write_all(&body).ok()?;
+        file.flush().ok()?;
+        Some(path)
+    }
 }
 
 /// The number of stems tried before giving up, which bounds the work done

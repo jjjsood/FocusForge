@@ -431,11 +431,7 @@ fn refused_slow_down_values_are_logged_and_the_window_opens() {
 }
 
 #[test]
-fn refused_save_folder_is_logged_and_the_window_opens() {
-    if !has_display() {
-        println!("SKIP: window tests need DISPLAY or WAYLAND_DISPLAY");
-        return;
-    }
+fn unusable_save_folder_refuses_the_launch() {
     let dir = common::tree("refused_save_folder");
     let file = dir.join("not-a-folder");
     std::fs::write(&file, b"x").expect("write the regular file");
@@ -470,8 +466,8 @@ fn refused_save_folder_is_logged_and_the_window_opens() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.code(),
-            Some(0),
-            "{path:?} must still open the window: {stderr}"
+            Some(2),
+            "{path:?} must refuse the launch: {stderr}"
         );
         assert!(
             stderr.contains("--save-folder expects"),
@@ -482,6 +478,83 @@ fn refused_save_folder_is_logged_and_the_window_opens() {
             "{path:?}: {stderr}"
         );
     }
+}
+
+/// The argv a program launching the window sends: frames as paths, a folder
+/// for the results, one export, a save and a quit.
+#[test]
+fn save_folder_receives_the_export_and_the_process_exits_cleanly() {
+    use focusforge_core::project::export::ExportFormat;
+    use focusforge_gui::export_settings::{self, ExportChoice};
+
+    if !has_display() {
+        println!("SKIP: window tests need DISPLAY or WAYLAND_DISPLAY");
+        return;
+    }
+    let root = common::tree("save_folder_host_launch");
+    let frames_dir = root.join("stack");
+    // Three copies of one frame align trivially. Distinct mantis-64 frames
+    // park the run at its Keep question, which no argument answers.
+    let names = ["a.tif", "b.tif", "c.tif"];
+    for name in names {
+        common::copy_frame(&frames_dir, name, 0);
+    }
+    let results = root.join("results");
+    std::fs::create_dir(&results).expect("create the result folder");
+    // The export format is the remembered one, so PNG is seeded rather than
+    // asked for; the update check stays off.
+    let config = root.join("config");
+    let settings_dir = config.join("focusforge");
+    std::fs::create_dir_all(&settings_dir).expect("create the settings folder");
+    std::fs::write(
+        settings_dir.join("settings.toml"),
+        "[updates]\ncheck_on_start = false\n",
+    )
+    .expect("write the settings file");
+    export_settings::save(
+        &settings_dir,
+        &ExportChoice {
+            format: ExportFormat::Png,
+            ..ExportChoice::default()
+        },
+    )
+    .expect("seed the export format");
+
+    let output = common::gui_bin("save_folder_host_launch")
+        .args(names.map(|name| frames_dir.join(name)))
+        .arg("--save-folder")
+        .arg(&results)
+        .arg("--config-dir")
+        .arg(&config)
+        // A hang ends the run; the assertions below then report what is missing.
+        .args(["--exit-after", "120000"])
+        .args(["--fuse-tabs", "0", "--export-active-row"])
+        .args(["--save-active-project", "--request-quit"])
+        .output()
+        .expect("launch focusforge-gui");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+
+    let mut listed: Vec<String> = std::fs::read_dir(&results)
+        .expect("read the result folder")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["stack.ffp", "stack.png"],
+        "only finished files remain: {stderr}"
+    );
+    let decoder = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(results.join("stack.png")).expect("open the export"),
+    ));
+    let reader = decoder.read_info().expect("the export decodes as PNG");
+    // The aligner crops the border, so the export is a little smaller than a frame.
+    let (width, height) = (reader.info().width, reader.info().height);
+    assert!(
+        width == height && (32..=64).contains(&width),
+        "the export is the frames' square, cropped at most to half: {width}x{height}"
+    );
 }
 
 #[test]
@@ -1029,4 +1102,485 @@ fn mcp_feature_exposes_the_running_window() {
         response.contains("list_windows"),
         "tools absent: {response}"
     );
+}
+
+/// How many brush-preview images sit below the element `id` of `root`, or in
+/// the whole of `root` when `id` is `None`.
+fn previews_below(root: &impl i_slint_backend_testing::ElementRoot, id: Option<&str>) -> usize {
+    use i_slint_backend_testing::ElementQuery;
+
+    match id {
+        Some(id) => ElementQuery::from_root(root)
+            .match_id(id)
+            .find_first()
+            .unwrap_or_else(|| panic!("no element {id}"))
+            .query_descendants()
+            .match_id("FFBrushCursor::preview")
+            .find_all()
+            .len(),
+        None => ElementQuery::from_root(root)
+            .match_id("FFBrushCursor::preview")
+            .find_all()
+            .len(),
+    }
+}
+
+#[test]
+fn brush_preview_lands_only_on_the_composite_cursor() {
+    use focusforge_gui::bridge::show_brush_preview;
+    use focusforge_gui::canvas::PaneSource;
+    use focusforge_gui::{AppWindow, ComparisonWindow};
+    use slint::ComponentHandle;
+
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.set_project_loaded(true);
+    app.set_mode("editor".into());
+    app.set_cursor_visible(true);
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let side = ComparisonWindow::new().unwrap();
+    side.set_editor_mode(true);
+    side.set_cursor_visible(true);
+    let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(8, 8);
+    pixels.make_mut_slice().fill(slint::Rgba8Pixel {
+        r: 200,
+        g: 120,
+        b: 40,
+        a: 200,
+    });
+    let layer = || {
+        Some((
+            slint::Image::from_rgba8(pixels.clone()),
+            (1.0, 2.0, 30.0, 40.0),
+        ))
+    };
+    let seen = |label: &str, main_left: usize, main_right: usize, detached: usize| {
+        assert_eq!(
+            previews_below(&app, Some("FFCanvas::brush-cursor-left")),
+            main_left,
+            "{label}: the main frame cursor"
+        );
+        assert_eq!(
+            previews_below(&app, Some("FFCanvas::brush-cursor-right")),
+            main_right,
+            "{label}: the main composite cursor"
+        );
+        assert_eq!(
+            previews_below(&side, None),
+            detached,
+            "{label}: the detached window's cursor"
+        );
+    };
+
+    seen("nothing shown", 0, 0, 0);
+    show_brush_preview(&app, Some(&side), None, layer());
+    seen("nothing detached", 0, 1, 0);
+    show_brush_preview(&app, Some(&side), Some(PaneSource::Composite), layer());
+    seen("the composite detached", 0, 0, 1);
+    show_brush_preview(&app, Some(&side), Some(PaneSource::Frame), layer());
+    seen("the frame pane detached", 0, 1, 0);
+    show_brush_preview(&app, Some(&side), Some(PaneSource::Composite), None);
+    seen("cleared", 0, 0, 0);
+    show_brush_preview(&app, None, None, layer());
+    seen("no second window", 0, 1, 0);
+}
+
+/// Windows delivers a close from outside the process (`taskkill` without
+/// `/F`, a driver's `CloseMainWindow`) as `WM_CLOSE` to top-level windows,
+/// and one of them belongs to the windowing library rather than to the app.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod native_close {
+    use super::*;
+    use std::process::{Child, Stdio};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+        WM_CLOSE,
+    };
+
+    const EVENT_TARGET_CLASS: &str = "Winit Thread Event Target";
+
+    struct TopLevel {
+        hwnd: HWND,
+        class: String,
+        visible: bool,
+    }
+
+    struct Collect {
+        pid: u32,
+        found: Vec<TopLevel>,
+    }
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: `lparam` is the `Collect` that `top_level_windows` lent for
+        // the duration of this `EnumWindows` call.
+        let collect = unsafe { &mut *(lparam as *mut Collect) };
+        let mut pid = 0u32;
+        let mut class = [0u16; 256];
+        // SAFETY: `hwnd` is the handle `EnumWindows` passes, and the buffers
+        // are as long as the lengths given.
+        let (visible, len) = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (
+                IsWindowVisible(hwnd) != 0,
+                GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32),
+            )
+        };
+        if pid == collect.pid {
+            collect.found.push(TopLevel {
+                hwnd,
+                class: String::from_utf16_lossy(&class[..len.max(0) as usize]),
+                visible,
+            });
+        }
+        1
+    }
+
+    fn top_level_windows(pid: u32) -> Vec<TopLevel> {
+        let mut collect_into = Collect {
+            pid,
+            found: Vec::new(),
+        };
+        // SAFETY: `collect_into` outlives the call, and the callback is the
+        // only one using it through the pointer while `EnumWindows` runs.
+        unsafe { EnumWindows(Some(collect), &mut collect_into as *mut Collect as LPARAM) };
+        collect_into.found
+    }
+
+    fn post_close(window: &TopLevel) {
+        // SAFETY: a stale or foreign handle makes the call fail, nothing more.
+        unsafe { PostMessageW(window.hwnd, WM_CLOSE, 0, 0) };
+    }
+
+    /// Launches the app and waits until winit's event target window and a
+    /// visible window of the app itself both exist.
+    fn launch(test_name: &str) -> Child {
+        let mut child = common::gui_bin(test_name)
+            .args(["--exit-after", "60000"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("launch focusforge-gui");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let windows = top_level_windows(child.id());
+            let target = windows.iter().any(|w| w.class == EVENT_TARGET_CLASS);
+            let main = windows
+                .iter()
+                .any(|w| w.visible && w.class != EVENT_TARGET_CLASS);
+            if target && main {
+                return child;
+            }
+            if let Some(status) = child.try_wait().expect("poll focusforge-gui") {
+                panic!("focusforge-gui ended with {status} before its windows came up");
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let classes: Vec<_> = windows.iter().map(|w| w.class.as_str()).collect();
+                panic!(
+                    "no `{EVENT_TARGET_CLASS}` window and visible app window in 60 s; \
+                     the process has {classes:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Whether `child` exits with status 0 within 20 s; it is killed otherwise.
+    fn exits_cleanly(mut child: Child) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("poll focusforge-gui") {
+                return status.success();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+
+    #[test]
+    fn close_sent_to_the_event_target_window_closes_the_app() {
+        let child = launch("close_event_target");
+        let windows = top_level_windows(child.id());
+        let target = windows
+            .iter()
+            .find(|w| w.class == EVENT_TARGET_CLASS)
+            .expect("the event target window exists");
+        post_close(target);
+        assert!(
+            exits_cleanly(child),
+            "WM_CLOSE to the event target window must end the app with status 0"
+        );
+
+        let child = launch("close_every_window");
+        for window in &top_level_windows(child.id()) {
+            post_close(window);
+        }
+        assert!(
+            exits_cleanly(child),
+            "WM_CLOSE to every top-level window (as taskkill sends it) must end the app with status 0"
+        );
+    }
+}
+
+type SharedController = std::sync::Arc<std::sync::Mutex<focusforge_gui::AppController>>;
+
+/// An installed window, focused, over a controller `prepare` opened tabs on.
+fn job_tick_rig(
+    name: &str,
+    prepare: impl FnOnce(&mut focusforge_gui::AppController),
+) -> (
+    focusforge_gui::AppWindow,
+    SharedController,
+    focusforge_gui::bridge::Installed,
+) {
+    use slint::ComponentHandle;
+
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    let mut controller = focusforge_gui::AppController::new();
+    controller.set_scratch_root_for_test(common::tree(&format!("{name}_scratch")));
+    prepare(&mut controller);
+    let controller: SharedController = std::sync::Arc::new(std::sync::Mutex::new(controller));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.set_project_loaded(true);
+    (app, controller, installed)
+}
+
+/// One tick of the job poll timer on the mocked clock, and what it did.
+fn job_tick() -> focusforge_gui::bridge::JobTickCounts {
+    focusforge_gui::bridge::take_job_tick_counts();
+    i_slint_backend_testing::mock_elapsed_time(focusforge_gui::job::POLL);
+    focusforge_gui::bridge::take_job_tick_counts()
+}
+
+/// Ticks until no work is pending, returning every tick's counts in order.
+fn ticks_until_settled(
+    controller: &SharedController,
+) -> Vec<focusforge_gui::bridge::JobTickCounts> {
+    let start = Instant::now();
+    let mut ticks = Vec::new();
+    loop {
+        ticks.push(job_tick());
+        if !controller.lock().unwrap().work_pending() {
+            return ticks;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the run did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The landing pushes over every tick until the queue drains, then five more.
+fn landing_pushes_until_landed(controller: &SharedController) -> u64 {
+    let settling: u64 = ticks_until_settled(controller)
+        .iter()
+        .map(|tick| tick.landing_pushes)
+        .sum();
+    settling + (0..5).map(|_| job_tick().landing_pushes).sum::<u64>()
+}
+
+/// An add refused because a run is live, which publishes one failure record.
+fn refuse_an_add(controller: &SharedController) {
+    controller
+        .lock()
+        .unwrap()
+        .add_frames(&[common::fixture_frame("mantis-64", 0)])
+        .expect_err("a live run refuses an add");
+}
+
+/// A steady tick takes the controller lock 8 times, for a 2-frame and a
+/// 3-frame stack; the tick the run settles on takes it at most 11 times.
+#[test]
+fn job_tick_takes_eight_locks_on_a_steady_tick() {
+    for count in [2, 3] {
+        let name = format!("job_tick_locks_{count}");
+        let (app, controller, _installed) = job_tick_rig(&name, |c| {
+            common::open_mantis64_tab(c, &name, count);
+            c.set_slow_run(1, Duration::from_secs(2));
+        });
+        app.invoke_fuse_requested();
+        job_tick();
+        let steady = job_tick();
+        assert!(
+            controller.lock().unwrap().work_pending(),
+            "{count} frames: the run is still live"
+        );
+        assert_eq!(steady.locks, 8, "{count} frames: locks on a steady tick");
+        let settling = *ticks_until_settled(&controller).last().unwrap();
+        assert!(
+            settling.locks <= 11,
+            "{count} frames: locks on the settling tick: {}",
+            settling.locks
+        );
+    }
+}
+
+/// Steady ticks refresh no toast and build no notification row, with 0 and
+/// with 50 retained records; a publish during the run refreshes it on the next
+/// tick, and opening the center shows every record, newest first.
+#[test]
+fn job_tick_refreshes_the_toast_only_on_change() {
+    for retained in [0usize, 50] {
+        let name = format!("job_tick_toast_{retained}");
+        let (app, controller, _installed) = job_tick_rig(&name, |c| {
+            common::open_mantis64_tab(c, &name, 2);
+            c.set_slow_run(1, Duration::from_secs(5));
+        });
+        app.invoke_fuse_requested();
+        for _ in 0..retained {
+            refuse_an_add(&controller);
+        }
+        job_tick();
+        for _ in 0..3 {
+            assert_eq!(
+                job_tick().toast_refreshes,
+                0,
+                "{retained} retained: a steady tick refreshes no toast"
+            );
+        }
+        assert_eq!(
+            slint::Model::row_count(&app.get_notification_rows()),
+            0,
+            "{retained} retained: the closed center builds no row"
+        );
+
+        refuse_an_add(&controller);
+        assert_eq!(
+            job_tick().toast_refreshes,
+            1,
+            "{retained} retained: the publish refreshes the toast"
+        );
+        assert!(app.get_toast_open(), "{retained} retained: the toast shows");
+        assert_eq!(job_tick().toast_refreshes, 0);
+
+        app.invoke_bell_activated();
+        let rows = app.get_notification_rows();
+        let ids: Vec<i32> = (0..slint::Model::row_count(&rows))
+            .map(|row| slint::Model::row_data(&rows, row).unwrap().id)
+            .collect();
+        let newest = i32::try_from(retained).unwrap() + 1;
+        assert_eq!(
+            ids,
+            (1..=newest).rev().collect::<Vec<_>>(),
+            "{retained} retained: the center's rows"
+        );
+        let plural = if retained == 0 { "" } else { "s" };
+        assert_eq!(
+            app.get_notification_count_text().as_str(),
+            format!("{newest} notification{plural} · this session")
+        );
+        controller.lock().unwrap().cancel_fuse();
+        ticks_until_settled(&controller);
+    }
+}
+
+/// A landed run pushes the settings, images and open Storage or Performance
+/// views once over all its landing ticks; two runs queued back to back push
+/// them once, when the second lands.
+#[test]
+fn job_tick_pushes_the_landed_panels_once() {
+    for section in ["storage", "performance"] {
+        let name = format!("job_tick_landing_{section}");
+        let (app, controller, _installed) = job_tick_rig(&name, |c| {
+            common::open_mantis64_tab(c, &format!("{name}_a"), 2);
+            common::open_mantis64_tab(c, &format!("{name}_b"), 2);
+            c.select_project(0);
+        });
+        app.set_settings_open(true);
+        app.set_settings_section(section.into());
+
+        app.invoke_fuse_requested();
+        assert_eq!(
+            landing_pushes_until_landed(&controller),
+            1,
+            "{section}: one landed run"
+        );
+        assert!(app.get_settings_enabled(), "{section}: settings enabled");
+        if section == "storage" {
+            assert!(app.get_storage().clear_enabled, "the clear refusal lifts");
+        }
+
+        controller
+            .lock()
+            .unwrap()
+            .set_slow_run(1, Duration::from_secs(1));
+        app.invoke_fuse_requested();
+        controller.lock().unwrap().select_project(1);
+        app.invoke_fuse_requested();
+        assert!(
+            matches!(
+                controller.lock().unwrap().job_view().state,
+                focusforge_gui::job::RunState::Queued { .. }
+            ),
+            "{section}: the second run queues"
+        );
+        assert_eq!(
+            landing_pushes_until_landed(&controller),
+            1,
+            "{section}: two queued runs land once"
+        );
+        assert!(app.get_settings_enabled(), "{section}: settings enabled");
+    }
+}
+
+/// A failing run opens its toast on the tick it settles, lifts the panels'
+/// disable, and stops the timer with no inset to fade; a tab closed and a
+/// window dropped mid-run neither panic nor deadlock.
+#[test]
+fn job_tick_settles_a_failure_and_survives_a_close_or_drop() {
+    let (app, controller, _installed) = job_tick_rig("job_tick_fails", |c| {
+        common::open_unreadable_frames(c, "job_tick_fails");
+    });
+    app.invoke_fuse_requested();
+    ticks_until_settled(&controller);
+    assert!(
+        app.get_toast_open(),
+        "the failure toast opens on the settling tick"
+    );
+    assert!(matches!(
+        controller.lock().unwrap().job_view().state,
+        focusforge_gui::job::RunState::Failed(_)
+    ));
+    assert!(app.get_settings_enabled(), "the settings panel re-enables");
+    assert_eq!(job_tick(), Default::default(), "the timer has stopped");
+
+    let (app, controller, _installed) = job_tick_rig("job_tick_closed", |c| {
+        common::open_mantis64_tab(c, "job_tick_closed_a", 2);
+        common::open_mantis64_tab(c, "job_tick_closed_b", 2);
+        c.select_project(0);
+        c.set_slow_run(1, Duration::from_secs(2));
+    });
+    app.invoke_fuse_requested();
+    job_tick();
+    controller.lock().unwrap().close_project(0);
+    ticks_until_settled(&controller);
+    job_tick();
+
+    let (app, controller, installed) = job_tick_rig("job_tick_dropped", |c| {
+        common::open_mantis64_tab(c, "job_tick_dropped", 2);
+        c.set_slow_run(1, Duration::from_secs(1));
+    });
+    app.invoke_fuse_requested();
+    job_tick();
+    drop(installed);
+    drop(app);
+    for _ in 0..3 {
+        job_tick();
+    }
+    common::settle_all(&mut controller.lock().unwrap());
+    job_tick();
 }

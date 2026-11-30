@@ -138,8 +138,9 @@ use std::sync::{Arc, LazyLock};
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
+use crate::fuse::pyramid::build_reusing;
 use crate::fuse::sharpness::eligible;
-use crate::fuse::{Plane, Pyramid, build, collapse, max_levels};
+use crate::fuse::{Plane, Pyramid, max_levels};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues, StackContext};
 use crate::registry::StackRegistration;
 use crate::tile::plan::{
@@ -259,39 +260,80 @@ fn quantize_magnitude(v: f32) -> i64 {
 /// three algorithms comparable on the same fixture and measure -- and so `crates/gpu`'s parity
 /// tests can call the identical CPU twin their WGSL kernel is compared against.
 pub fn score_plane(level: &Plane, radius: u32) -> Vec<f32> {
+    let mut scores = Vec::new();
+    score_plane_into(level, radius, &mut ScoreScratch::default(), &mut scores);
+    scores
+}
+
+/// The `i64` sweep buffers of [`score_plane_into`], kept between calls.
+#[derive(Default)]
+pub(crate) struct ScoreScratch {
+    rows: Vec<i64>,
+    magnitude: Vec<i64>,
+    column: Vec<i64>,
+}
+
+/// [`score_plane`] writing into `out` (its previous contents are replaced)
+/// with the sweep buffers of `scratch`; nothing is allocated once both have
+/// held a plane of this size.
+pub(crate) fn score_plane_into(
+    level: &Plane,
+    radius: u32,
+    scratch: &mut ScoreScratch,
+    out: &mut Vec<f32>,
+) {
     let width = level.width() as usize;
     let height = level.height() as usize;
     let spp = level.samples_per_pixel() as usize;
     let data = level.data();
     let r = radius as usize;
+    out.clear();
     if width == 0 || height == 0 {
-        return Vec::new();
+        return;
     }
+    let ScoreScratch {
+        rows,
+        magnitude,
+        column,
+    } = scratch;
 
-    // Row sweep: window sums along x of the per-pixel channel sums.
-    let mut rows = vec![0i64; width * height];
-    let mut magnitude = vec![0i64; width];
-    for (src, out) in data
-        .chunks_exact(width * spp)
-        .zip(rows.chunks_exact_mut(width))
-    {
-        for (m, pixel) in magnitude.iter_mut().zip(src.chunks_exact(spp)) {
-            *m = pixel.iter().map(|&v| quantize_magnitude(v)).sum();
-        }
+    // Row sweep: window sums along x of the per-pixel channel sums. Output
+    // `x` reads `x - r - 1` and `x + r`: both inside the row for `lo <= x < hi`.
+    let (lo, hi) = (
+        (r + 1).min(width),
+        width.saturating_sub(r).max((r + 1).min(width)),
+    );
+    rows.clear();
+    rows.reserve(width * height);
+    for src in data.chunks_exact(width * spp) {
+        magnitude.clear();
+        magnitude.extend(
+            src.chunks_exact(spp)
+                .map(|pixel| pixel.iter().map(|&v| quantize_magnitude(v)).sum::<i64>()),
+        );
         let mut sum: i64 = (0..=2 * r)
             .map(|i| magnitude[i.saturating_sub(r).min(width - 1)])
             .sum();
-        out[0] = sum;
-        for x in 1..width {
+        rows.push(sum);
+        for x in 1..lo {
             sum += magnitude[(x + r).min(width - 1)] - magnitude[(x - 1).saturating_sub(r)];
-            out[x] = sum;
+            rows.push(sum);
+        }
+        for x in lo..hi {
+            sum += magnitude[x + r] - magnitude[x - r - 1];
+            rows.push(sum);
+        }
+        for x in hi..width {
+            sum += magnitude[(x + r).min(width - 1)] - magnitude[(x - 1).saturating_sub(r)];
+            rows.push(sum);
         }
     }
 
     // Column sweep: window sums along y of the row sums, one accumulator per column.
     let row = |y: usize| &rows[y * width..(y + 1) * width];
-    let mut column = vec![0i64; width];
-    for i in 0..=2 * r {
+    column.clear();
+    column.extend_from_slice(row(0));
+    for i in 1..=2 * r {
         for (c, &v) in column
             .iter_mut()
             .zip(row(i.saturating_sub(r).min(height - 1)))
@@ -300,16 +342,15 @@ pub fn score_plane(level: &Plane, radius: u32) -> Vec<f32> {
         }
     }
     let scale = 1.0 / (1u32 << SCORE_FRACTION_BITS) as f32;
-    let mut scores = Vec::with_capacity(width * height);
-    scores.extend(column.iter().map(|&c| c as f32 * scale));
+    out.reserve(width * height);
+    out.extend(column.iter().map(|&c| c as f32 * scale));
     for y in 1..height {
         let (add, sub) = (row((y + r).min(height - 1)), row((y - 1).saturating_sub(r)));
         for ((c, &a), &s) in column.iter_mut().zip(add).zip(sub) {
             *c += a - s;
         }
-        scores.extend(column.iter().map(|&c| c as f32 * scale));
+        out.extend(column.iter().map(|&c| c as f32 * scale));
     }
-    scores
 }
 
 /// The level-0 distance within which level `k`'s selection of a `levels`-deep
@@ -423,18 +464,19 @@ impl StackAlgorithm for Laplacian {
         }
     }
 
-    /// Two `f32` pyramids (the running best and the current frame's, `4/3`
-    /// for the levels), the collapsed plane and `u16` output, then per level
-    /// a score, a winner, the current score and an eligibility byte, plus the
-    /// Z-Map; an `f32` output adds 2 B per sample.
+    /// Per sample: two `f32` pyramids (the running best and the current
+    /// frame's, `4/3` for the levels), a half-plane scratch, the collapse's
+    /// scratch or the `u16` output, and the residual's `f64` sum and `u32`
+    /// count. Per pixel: the `i64` score rows, a best score and a winner per
+    /// level, and the current score. An `f32` output adds 2 B per sample.
     fn working_bytes_per_pixel(
         &self,
         _cfg: &ParamValues,
         samples_per_pixel: u32,
         format: SampleFormat,
     ) -> u64 {
-        let per_sample = if format == SampleFormat::F32 { 19 } else { 17 };
-        per_sample * u64::from(samples_per_pixel) + 17
+        let per_sample = if format == SampleFormat::F32 { 17 } else { 15 };
+        per_sample * u64::from(samples_per_pixel) + 20
     }
 
     /// The composite's dependency cone (`composite_reach`) on the `levels`
@@ -499,9 +541,23 @@ impl Laplacian {
         // Frame 0's pyramid seeds the running best -- streaming, never
         // `frame_count` pyramids at once.
         let mut running: Option<Running> = None;
+        // One set of buffers per tile: the pyramid of the previous frame is
+        // rebuilt in place, and the score sweeps share their scratch.
+        let mut spare: Option<Pyramid> = None;
+        let mut scratch: Vec<f32> = Vec::new();
+        let mut score_scratch = ScoreScratch::default();
+        let mut current_score: Vec<f32> = Vec::new();
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let current =
-                build(samples, width, height, spp, levels).map_err(algorithm_error("laplacian"))?;
+            let current = build_reusing(
+                samples,
+                width,
+                height,
+                spp,
+                levels,
+                spare.take(),
+                &mut scratch,
+            )
+            .map_err(algorithm_error("laplacian"))?;
             let masks = covered.map(|covered| EligibleMasks::new(covered, width, height, levels));
 
             let Some(run) = running.as_mut() else {
@@ -510,7 +566,16 @@ impl Laplacian {
                     .levels()
                     .iter()
                     .enumerate()
-                    .map(|(k, plane)| score_plane(plane, score_radius(levels, k as u32)))
+                    .map(|(k, plane)| {
+                        let mut scores = Vec::new();
+                        score_plane_into(
+                            plane,
+                            score_radius(levels, k as u32),
+                            &mut score_scratch,
+                            &mut scores,
+                        );
+                        scores
+                    })
                     .collect();
                 let mut winner: Vec<Vec<u16>> = best_scores
                     .iter()
@@ -572,7 +637,12 @@ impl Laplacian {
 
             for k in 0..levels as usize {
                 let current_level = &current.levels()[k];
-                let current_score = score_plane(current_level, score_radius(levels, k as u32));
+                score_plane_into(
+                    current_level,
+                    score_radius(levels, k as u32),
+                    &mut score_scratch,
+                    &mut current_score,
+                );
                 for (p, &score) in current_score.iter().enumerate() {
                     if masks.as_ref().is_some_and(|m| !m.levels[k][p]) {
                         continue;
@@ -589,6 +659,7 @@ impl Laplacian {
                     }
                 }
             }
+            spare = Some(current);
             Ok(())
         })?;
         let Running {
@@ -613,7 +684,7 @@ impl Laplacian {
             };
         }
 
-        let collapsed = collapse(&best);
+        let collapsed = best.into_collapsed();
         let samples: Vec<O> = collapsed.data().iter().map(|&v| O::narrow(v)).collect();
 
         // Level-0 winner is the Z-Map; `levels >= 1` is enforced by the
@@ -644,6 +715,7 @@ inventory::submit! { StackRegistration::new(&Laplacian) }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::build;
     use crate::tile::plan::TilePlan;
 
     fn cfg_with_levels(levels: i64) -> ParamValues {
@@ -947,11 +1019,11 @@ mod tests {
         let cfg = cfg_with_levels(5);
         assert_eq!(
             Laplacian.working_bytes_per_pixel(&cfg, 3, SampleFormat::U16),
-            68
+            65
         );
         assert_eq!(
             Laplacian.working_bytes_per_pixel(&cfg, 1, SampleFormat::U16),
-            34
+            35
         );
     }
 
@@ -1395,5 +1467,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reference `score_plane`: clamped window indices on every element, a
+    /// fresh buffer per sweep.
+    fn clamping_score_plane(level: &Plane, radius: u32) -> Vec<f32> {
+        let width = level.width() as usize;
+        let height = level.height() as usize;
+        let spp = level.samples_per_pixel() as usize;
+        let data = level.data();
+        let r = radius as usize;
+
+        let mut rows = vec![0i64; width * height];
+        let mut magnitude = vec![0i64; width];
+        for (src, out) in data
+            .chunks_exact(width * spp)
+            .zip(rows.chunks_exact_mut(width))
+        {
+            for (m, pixel) in magnitude.iter_mut().zip(src.chunks_exact(spp)) {
+                *m = pixel.iter().map(|&v| quantize_magnitude(v)).sum();
+            }
+            let mut sum: i64 = (0..=2 * r)
+                .map(|i| magnitude[i.saturating_sub(r).min(width - 1)])
+                .sum();
+            out[0] = sum;
+            for x in 1..width {
+                sum += magnitude[(x + r).min(width - 1)] - magnitude[(x - 1).saturating_sub(r)];
+                out[x] = sum;
+            }
+        }
+
+        let row = |y: usize| &rows[y * width..(y + 1) * width];
+        let mut column = vec![0i64; width];
+        for i in 0..=2 * r {
+            for (c, &v) in column
+                .iter_mut()
+                .zip(row(i.saturating_sub(r).min(height - 1)))
+            {
+                *c += v;
+            }
+        }
+        let scale = 1.0 / (1u32 << SCORE_FRACTION_BITS) as f32;
+        let mut scores = Vec::with_capacity(width * height);
+        scores.extend(column.iter().map(|&c| c as f32 * scale));
+        for y in 1..height {
+            let (add, sub) = (row((y + r).min(height - 1)), row((y - 1).saturating_sub(r)));
+            for ((c, &a), &s) in column.iter_mut().zip(add).zip(sub) {
+                *c += a - s;
+            }
+            scores.extend(column.iter().map(|&c| c as f32 * scale));
+        }
+        scores
+    }
+
+    fn score_bits(scores: &[f32]) -> Vec<u32> {
+        scores.iter().map(|s| s.to_bits()).collect()
+    }
+
+    #[test]
+    fn score_plane_matches_the_clamping_reference() {
+        let mut scratch = ScoreScratch::default();
+        let mut out = Vec::new();
+        for spp in 1..=4u32 {
+            for w in 1..=40u32 {
+                for h in [1u32, 2, 3, 4, 9, 17, 37] {
+                    let plane = signed_plane(w, h, spp, w + 31 * h);
+                    for radius in 0..=16u32 {
+                        let want = score_bits(&clamping_score_plane(&plane, radius));
+                        let context = format!("{w}x{h} spp {spp} radius {radius}");
+                        assert_eq!(score_bits(&score_plane(&plane, radius)), want, "{context}");
+                        score_plane_into(&plane, radius, &mut scratch, &mut out);
+                        assert_eq!(score_bits(&out), want, "into: {context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn score_plane_into_reuses_its_scratch() {
+        let (w, h, spp, radius) = (40u32, 37u32, 3u32, 5u32);
+        let first = signed_plane(w, h, spp, 1);
+        let second = signed_plane(w, h, spp, 2);
+        let mut scratch = ScoreScratch::default();
+        let mut out = Vec::new();
+        score_plane_into(&first, radius, &mut scratch, &mut out);
+        let held = |s: &ScoreScratch, out: &Vec<f32>| {
+            (
+                (s.rows.as_ptr(), s.rows.capacity()),
+                (s.magnitude.as_ptr(), s.magnitude.capacity()),
+                (s.column.as_ptr(), s.column.capacity()),
+                (out.as_ptr(), out.capacity()),
+            )
+        };
+        let before = held(&scratch, &out);
+
+        score_plane_into(&second, radius, &mut scratch, &mut out);
+
+        assert_eq!(held(&scratch, &out), before);
+        assert_eq!(
+            score_bits(&out),
+            score_bits(&score_plane(&second, radius)),
+            "second frame"
+        );
+        assert_ne!(score_bits(&out), score_bits(&score_plane(&first, radius)));
     }
 }

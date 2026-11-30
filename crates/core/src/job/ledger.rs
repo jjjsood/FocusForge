@@ -489,6 +489,18 @@ impl ResumeStore {
             );
             check_identity!(
                 candidate.composite_output,
+                "defects",
+                candidate.defects,
+                record.defects
+            );
+            check_identity!(
+                candidate.composite_output,
+                "raw_precision",
+                candidate.raw_precision,
+                record.raw_precision
+            );
+            check_identity!(
+                candidate.composite_output,
                 "align",
                 candidate.align,
                 record.align
@@ -574,7 +586,9 @@ impl TileConsumer for TimingConsumer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::RawPrecision;
     use crate::job::fingerprint::StackFingerprint;
+    use crate::job::record::AlignIdentity;
     use std::path::PathBuf as StdPathBuf;
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -600,6 +614,8 @@ mod tests {
             align: None,
             crop: None,
             equalization: None,
+            defects: None,
+            raw_precision: RawPrecision::F16,
             composite_output: output,
             zmap_output: None,
         }
@@ -667,6 +683,80 @@ mod tests {
     }
 
     #[test]
+    fn raw_precision_enters_resume_and_cache_keys() {
+        use crate::align::FailurePolicy;
+        use crate::equalize::EqualizeSettings;
+        use crate::job::stage_cache::{EqualizeKey, StageKey};
+
+        // A resume refuses a ledger of the other precision, naming the field.
+        let scratch = tmp_dir("changed-raw-precision");
+        let store = ResumeStore::open(&scratch).unwrap();
+        let record = sample_record(&scratch, "out.tif");
+        let ledger = store.begin(&record).unwrap();
+        ledger.record_unit(0).unwrap();
+        drop(ledger);
+        let mut full = record.clone();
+        full.raw_precision = RawPrecision::F32;
+        match store.find(&full).unwrap() {
+            Resumable::Mismatch(mismatch) => {
+                let text = mismatch.to_string();
+                assert!(text.contains("raw_precision changed"), "{text}");
+                assert!(text.contains("F32") && text.contains("F16"), "{text}");
+            }
+            other => panic!("expected a raw_precision mismatch, got {other:?}"),
+        }
+        assert!(matches!(store.find(&record).unwrap(), Resumable::Ledger(_)));
+        let _ = fs::remove_dir_all(&scratch);
+
+        // Half-precision records serialise without the field; full precision is named.
+        let json = |record: &JobRecord| serde_json::to_string(record).unwrap();
+        assert!(!json(&record).contains("raw_precision"));
+        assert!(json(&full).contains(r#""raw_precision":"f32""#));
+        assert_eq!(
+            serde_json::from_str::<JobRecord>(&json(&record))
+                .unwrap()
+                .raw_precision,
+            RawPrecision::F16
+        );
+
+        // The alignment and equalization keys differ per precision, and the
+        // half-precision canonical bytes do not mention it.
+        let fingerprint = StackFingerprint { frames: Vec::new() };
+        let identity = |precision| {
+            let mut identity = AlignIdentity::new(
+                "ecc",
+                crate::params::ParamValues::new(),
+                FailurePolicy::Strict,
+                Vec::new(),
+            );
+            identity.raw_precision = precision;
+            StageKey::align(&fingerprint, &identity)
+        };
+        let (half, wide) = (identity(RawPrecision::F16), identity(RawPrecision::F32));
+        assert_ne!(half.digest(), wide.digest());
+        assert!(
+            !String::from_utf8(half.canonical_bytes())
+                .unwrap()
+                .contains("raw_precision")
+        );
+
+        let settings = EqualizeSettings {
+            max_gain: 4.0,
+            target_stops: 0.0,
+        };
+        let equalize = |precision| {
+            EqualizeKey::new(&fingerprint, settings, None).with_raw_precision(precision)
+        };
+        let (half, wide) = (equalize(RawPrecision::F16), equalize(RawPrecision::F32));
+        assert_ne!(half.digest(), wide.digest());
+        assert!(
+            !String::from_utf8(half.canonical_bytes())
+                .unwrap()
+                .contains("raw_precision")
+        );
+    }
+
+    #[test]
     fn a_changed_backend_is_refused() {
         let scratch = tmp_dir("changed-backend");
         let store = ResumeStore::open(&scratch).unwrap();
@@ -687,6 +777,54 @@ mod tests {
             other => panic!("expected a backend mismatch, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn resume_refuses_another_defect_digest() {
+        let identity = |defects: Option<&str>| {
+            let mut identity = AlignIdentity::new(
+                "ecc",
+                crate::params::ParamValues::new(),
+                crate::align::FailurePolicy::Strict,
+                Vec::new(),
+            );
+            identity.defects = defects.map(str::to_string);
+            identity
+        };
+        for with_align in [false, true] {
+            for (begun, found) in [
+                (None, Some("aa")),
+                (Some("aa"), None),
+                (Some("aa"), Some("bb")),
+            ] {
+                // `find` reports the first stored record that disagrees, so
+                // each pair gets a store of its own.
+                let scratch = tmp_dir("changed-defects");
+                let store = ResumeStore::open(&scratch).unwrap();
+                let mut record = sample_record(&scratch, "out.tif");
+                record.defects = begun.map(str::to_string);
+                record.align = with_align.then(|| identity(begun));
+                let ledger = store.begin(&record).unwrap();
+                ledger.record_unit(0).unwrap();
+                drop(ledger);
+
+                let mut moved = record.clone();
+                moved.defects = found.map(str::to_string);
+                moved.align = with_align.then(|| identity(found));
+                match store.find(&moved).unwrap() {
+                    Resumable::Mismatch(mismatch) => {
+                        let text = mismatch.to_string();
+                        assert!(
+                            text.contains("defects changed"),
+                            "{begun:?} to {found:?}, align {with_align}: {text}"
+                        );
+                    }
+                    other => panic!("expected a defects mismatch, got {other:?}"),
+                }
+                assert!(matches!(store.find(&record).unwrap(), Resumable::Ledger(_)));
+                let _ = fs::remove_dir_all(&scratch);
+            }
+        }
     }
 
     #[test]

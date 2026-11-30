@@ -977,12 +977,12 @@ fn a_one_group_run_writes_a_manifest_too() {
     assert_eq!(groups[0]["outcome"], "completed");
 }
 
-/// Every group document in the `groups` wrapper carries its own `run_plan` and
-/// the process-wide counters as they stand at the end of that group; a failed
-/// run prints no document.
+/// Every group document in the `groups` wrapper carries its own frame count
+/// and the process-wide counters as they stand at the end of that group; a
+/// failed run prints no document.
 #[test]
-fn groups_json_carries_run_plan_and_trace_accounting() {
-    let dump = common::tmp_dir("groups_cli_run_plan");
+fn groups_json_carries_trace_accounting_per_group() {
+    let dump = common::tmp_dir("groups_cli_trace_accounting");
     for (file, when) in [
         ("IMG_9801.tif", "2026:08:29 18:42:41"),
         ("IMG_9802.tif", "2026:08:29 18:42:42"),
@@ -992,8 +992,8 @@ fn groups_json_carries_run_plan_and_trace_accounting() {
     ] {
         frame(&dump, file, Some(when));
     }
-    let out_dir = common::tmp_dir("groups_cli_run_plan_out");
-    let cwd = common::tmp_dir("groups_cli_run_plan_cwd");
+    let out_dir = common::tmp_dir("groups_cli_trace_accounting_out");
+    let cwd = common::tmp_dir("groups_cli_trace_accounting_cwd");
     let out = run_cli_in(
         &cwd,
         &[
@@ -1014,9 +1014,9 @@ fn groups_json_carries_run_plan_and_trace_accounting() {
     let groups = wrapped["groups"].as_array().expect("a groups array");
     let counts: Vec<u64> = groups
         .iter()
-        .map(|g| g["run_plan"]["frame_count"].as_u64().expect("frame_count"))
+        .map(|g| g["frame_count"].as_u64().expect("frame_count"))
         .collect();
-    assert_eq!(counts, [2, 3], "each group's run_plan is its own");
+    assert_eq!(counts, [2, 3], "each group reports its own frame count");
     let decoded: Vec<u64> = groups
         .iter()
         .map(|g| {
@@ -1049,4 +1049,124 @@ fn groups_json_carries_run_plan_and_trace_accounting() {
         "a failed run prints no document: {}",
         missing.stdout
     );
+}
+
+/// Every group's records carry its own identity and its position among the
+/// groups the run processes, and the file is emptied once, at the start.
+#[test]
+fn progress_file_spans_every_group() {
+    let dump = card_dump("groups_cli_progress_file");
+    let out_dir = common::tmp_dir("groups_cli_progress_file_out");
+    let cwd = common::tmp_dir("groups_cli_progress_file_cwd");
+    let status = out_dir.join("status.ndjson");
+    let progress = out_dir.join("progress.ndjson");
+    std::fs::write(&progress, "left over from an earlier run\n").unwrap();
+    let result = run_cli_in(
+        &cwd,
+        &[
+            "stack",
+            dump.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "dummy-stack",
+            "--no-align",
+            "--no-crop",
+            "--status",
+            status.to_str().unwrap(),
+            "--progress-file",
+            progress.to_str().unwrap(),
+        ],
+    );
+    assert!(result.success, "stderr: {}", result.stderr);
+
+    let read = |path: &Path| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("every line must be one JSON object"))
+            .collect()
+    };
+    let verdicts = read(&status);
+    let records = read(&progress);
+    let per_group: Vec<(&str, u64)> = records
+        .iter()
+        .map(|r| {
+            (
+                r["identity"].as_str().unwrap(),
+                r["group"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        records.iter().all(|r| r["groups"] == 2),
+        "groups is the run's group count: {records:?}"
+    );
+    assert_eq!(verdicts.len(), 2);
+    let first = per_group
+        .iter()
+        .position(|(_, group)| *group == 2)
+        .expect("the second group writes records");
+    assert!(first > 0, "the first group's records come first");
+    for (i, (identity, group)) in per_group.iter().enumerate() {
+        let expected = usize::from(i >= first);
+        assert_eq!(
+            (*identity, *group),
+            (
+                verdicts[expected]["identity"].as_str().unwrap(),
+                expected as u64 + 1
+            ),
+            "record {i} in group order: {records:?}"
+        );
+    }
+    assert_eq!(
+        records[0]["stage"], "fuse",
+        "the first record is the first group's first stage, with nothing left over"
+    );
+}
+
+/// Under `--only`, `group` counts the groups the run processes, not the
+/// proposal's, so the one selected group is group 1 of 1.
+#[test]
+fn progress_file_numbers_only_the_selected_groups() {
+    let dump = card_dump("groups_cli_progress_only");
+    let out_dir = common::tmp_dir("groups_cli_progress_only_out");
+    let cwd = common::tmp_dir("groups_cli_progress_only_cwd");
+    let progress = out_dir.join("progress.ndjson");
+    let result = run_cli_in(
+        &cwd,
+        &[
+            "stack",
+            dump.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "dummy-stack",
+            "--no-align",
+            "--no-crop",
+            "--only",
+            "IMG_9910-9911",
+            "--progress-file",
+            progress.to_str().unwrap(),
+        ],
+    );
+    assert!(result.success, "stderr: {}", result.stderr);
+
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&progress)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every line must be one JSON object"))
+        .collect();
+    assert!(!records.is_empty(), "the selected group writes records");
+    for record in &records {
+        assert_eq!(
+            (
+                record["identity"].as_str(),
+                &record["group"],
+                &record["groups"]
+            ),
+            (Some("IMG_9910-9911"), &1.into(), &1.into()),
+            "record: {record}"
+        );
+    }
 }

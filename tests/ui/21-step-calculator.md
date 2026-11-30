@@ -19,70 +19,68 @@ A typed value replaces the old one only after the old text is cleared: click the
 4. (human only) Look at the illustration.
    Expect: the lens illustration (camera on a rail, a subject) shows 13 evenly spaced focus planes, leader lines from the boxes to their parts, an inset titled "FIRST TWO PLANES, ENLARGED", dimension marks reading Step 422.4 µm, Depth of field 563.2 µm and "Frames 13 Duration 13 s", and a legend "Entered" and "Calculated". The drawing sits centred in the overlay body, and every entered box is as tall as the Optics switch (28 px).
 ## Must not work: no Apply values
-5. Hover **Close** (`AppWindow::calculator-overlay`), then look for an **Apply values** button.
+5. Hover the overlay (`AppWindow::calculator-overlay`), then look for an **Apply values** button.
    Expect: Must not: an **Apply values** button or the caption "Fills Step and sets End = Start + depth range" exists; `buttons AppWindow::calculator-overlay` lists only **Close**, **Lens (f-stop)** with checked=true and **Objective (NA)** with checked=false.
 ## Close and reopen
 6. Click **Close** (`AppWindow::calculator-overlay`).
-   Expect: the overlay is gone, the canvas shows the frame again, and the calculator button is drawn plain (no accent bar).
+   Expect: the overlay is gone, the canvas shows the frame again, and the calculator button is drawn plain (no accent bar) (within 1 s).
 7. Click **Step calculator** (`AppWindow::icon-bar`).
    Expect: the overlay titled "Step calculator" is open again with the button drawn selected; the CALCULATED row reads Numerical aperture 0.031 and Frames 13.
-8. Click **Step calculator** (`AppWindow::icon-bar`).
-   Expect: the overlay is gone and the button is drawn plain.
-9. Click **Step calculator** (`AppWindow::icon-bar`).
-   Expect: the overlay is open.
-10. Click the Time per frame box (`FFField::input` 0).
-    Expect: the overlay is still open and the box still reads 1.
-11. Press Escape.
-    Expect: the overlay is gone and the button is drawn plain.
-12. Click **Step calculator** (`AppWindow::icon-bar`).
+8. (human only) Click **Step calculator** (`AppWindow::icon-bar`) twice, watching the overlay.
+   Expect: on the first click the overlay slides out toward the icon bar's right edge while it fades out and is gone in about 150 ms; on the second it slides back in from that edge while it fades in. Nothing of it is drawn over the icon bar, and the toolbar and dock do not move. With Settings > Appearance > Reduce motion on, it appears and disappears at once with no slide.
+9. Click the Time per frame box (`FFField::input` 0).
+   Expect: the overlay is still open and the box still reads 1.
+10. Press Escape.
+    Expect: the overlay is gone and the button is drawn plain (within 1 s).
+11. Click **Step calculator** (`AppWindow::icon-bar`).
     Expect: the overlay is open with LENS (F-STOP) highlighted.
 ## Objective optics
-13. Click **Objective (NA)** (`AppWindow::calculator-overlay`).
+12. Click **Objective (NA)** (`AppWindow::calculator-overlay`).
     Expect: the OBJECTIVE (NA) segment is highlighted; the label "Magnification (x)" is gone; the label "Numerical aperture (NA)" shows with a box reading 0.25; the ENTERED row reads Optics NA; the CALCULATED row has no Numerical aperture cell and reads Depth of field 8.8 µm, Step 6.6 µm, Frames 759, Duration 759 s.
-14. Click the Depth range box (`FFField::input` 3).
+13. Click the Depth range box (`FFField::input` 3).
     Expect: the box reads 5 and the CALCULATED row is unchanged.
-15. Press Ctrl+a (lowercase a).
+14. Press Ctrl+a (lowercase a).
     Expect: the text in the Depth range box is drawn selected.
-16. Press Backspace.
+15. Press Backspace.
     Expect: Must not: new calculated values; the Depth range box is empty with a red border, the line "Not a number" shows under it, and the CALCULATED row still reads Depth of field 8.8 µm, Step 6.6 µm, Frames 759, Duration 759 s.
-17. Type "0.1" into the Depth range box (`FFField::input` 3).
+16. Type "0.1" into the Depth range box (`FFField::input` 3).
     Expect: the line under the box is gone; the box reads 0.1; the ENTERED row reads Depth range 0.1 mm; the CALCULATED row reads Depth of field 8.8 µm, Step 6.6 µm, Frames 17, Duration 17 s.
-18. (human only) Look at the illustration.
+17. (human only) Look at the illustration.
     Expect: the objective illustration (an objective in place of the lens) shows 17 evenly spaced focus planes and has no leader line to a Magnification box.
 ## Out-of-range entry and its correction
-19. Click **Lens (f-stop)** (`AppWindow::calculator-overlay`).
+18. Click **Lens (f-stop)** (`AppWindow::calculator-overlay`).
     Expect: the LENS (F-STOP) segment is highlighted; the label "Magnification (x)" and its box are back; the CALCULATED row reads Numerical aperture 0.031, Depth of field 563.2 µm, Step 422.4 µm, Frames 2, Duration 2 s (the range 0.1 mm was kept).
-20. Click the Overlap box (`FFField::input` 3).
+19. Click the Overlap box (`FFField::input` 3).
     Expect: the box reads 0.25.
-21. Press Ctrl+a (lowercase a).
+20. Press Ctrl+a (lowercase a).
     Expect: the text in the Overlap box is drawn selected.
-22. Press Backspace.
+21. Press Backspace.
     Expect: Must not: new calculated values; the Overlap box is empty with a red border, the line "Not a number" shows under it, and the CALCULATED row still reads Step 422.4 µm and Frames 2.
-23. Type "0,95" into the Overlap box (`FFField::input` 3).
+22. Type "0,95" into the Overlap box (`FFField::input` 3).
     Expect: Must not: 0.95 is planned; the box reads 0.95 (point, not comma) with a red border, the line "value 0.95 is outside the allowed range [0, 0.9]" shows under it inside the inset card, the ENTERED row reads Overlap 0.9 (the last valid keystroke), and the CALCULATED row reads Numerical aperture 0.031, Depth of field 563.2 µm, Step 56.32 µm, Frames 3, Duration 3 s.
-24. Click the Overlap box (`FFField::input` 3).
+23. Click the Overlap box (`FFField::input` 3).
     Expect: the box still reads 0.95 and the line is still shown.
-25. Press Ctrl+a (lowercase a).
+24. Press Ctrl+a (lowercase a).
     Expect: the text in the Overlap box is drawn selected.
-26. Press Backspace.
+25. Press Backspace.
     Expect: the box is empty and the line under it reads "Not a number".
-27. Type "0,3" into the Overlap box (`FFField::input` 3).
+26. Type "0,3" into the Overlap box (`FFField::input` 3).
     Expect: the line under the box is gone and the box has no red border; the box reads 0.3; the ENTERED row reads Overlap 0.3; the CALCULATED row reads Depth of field 563.2 µm, Step 394.24 µm, Frames 2.
 ## One overlay at a time
-28. Click **Projects** (`FFTabStrip::projects-button`).
-    Expect: the projects overview (`AppWindow::projects-overlay`) shows the heading "Open projects"; the title "Step calculator" is gone and the calculator button is drawn plain.
-29. Click **Step calculator** (`AppWindow::icon-bar`).
+27. Click **Projects** (`FFTabStrip::projects-button`).
+    Expect: the projects overview (`AppWindow::projects-overlay`) shows the heading "Open projects"; the title "Step calculator" is gone and the calculator button is drawn plain (within 1 s).
+28. Click **Step calculator** (`AppWindow::icon-bar`).
     Expect: the overlay titled "Step calculator" is open and the heading "Open projects" is gone.
-30. Click **Notifications** (`FFIconBar::bell`).
-    Expect: the notification center opens beside the icon bar reading "Notifications"; the title "Step calculator" is gone and the calculator button is drawn plain.
-31. Click **Step calculator** (`AppWindow::icon-bar`).
+29. Click **Notifications** (`FFIconBar::bell`).
+    Expect: the notification center opens beside the icon bar reading "Notifications"; the title "Step calculator" is gone and the calculator button is drawn plain (within 1 s).
+30. Click **Step calculator** (`AppWindow::icon-bar`).
     Expect: the overlay titled "Step calculator" is open and the notification center is gone.
 ## Without a project
-32. Click **Close** (`AppWindow::calculator-overlay`).
-    Expect: the overlay is gone.
-33. Click the "+" after the last tab (`FFTabStrip::plus-button`).
+31. Click **Close** (`AppWindow::calculator-overlay`).
+    Expect: the overlay is gone (within 1 s).
+32. Click the "+" after the last tab (`FFTabStrip::plus-button`).
     Expect: the canvas and the bottom bar read "No project open".
-34. Click **Step calculator** (`AppWindow::icon-bar`).
+33. Click **Step calculator** (`AppWindow::icon-bar`).
     Expect: the overlay titled "Step calculator" is open over the empty window and the calculator button is drawn selected; the Optics switch shows LENS (F-STOP) and OBJECTIVE (NA).
-35. Press Escape.
-    Expect: the overlay is gone and the calculator button is drawn plain.
+34. Press Escape.
+    Expect: the overlay is gone and the calculator button is drawn plain (within 1 s).

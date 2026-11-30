@@ -3,19 +3,30 @@
 // The `Images` panel: a header (count, add, sort) and the scrolling frame
 // list.
 
-import { ListView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFImageRow } from "../../components/ff_image_row.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
 import { FFDragLandingMarker } from "../../components/ff_drag_landing_marker.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
 import { FFMenuList } from "../../components/ff_menu_list.slint";
 import { FFIconButton } from "../../components/ff_icon_button.slint";
 import { FFPanePlaceholder } from "../../components/ff_pane_placeholder.slint";
+import { FFDisabledScrim } from "../../components/ff_disabled_scrim.slint";
 
 /// One row of the panel's flat list -- the `.slint` twin of
-/// `crate::images::ImageRow`.
+/// `crate::images::ImageRow`. `kind` is "frame", "checkpoint", "hidden" or
+/// "heading"; a heading carries its count in `time-text`. `index` is the
+/// row's place in the whole list and `top` its offset from the list's top.
 export struct ImageRowView {
+    kind: string,
+    method: string,
+    strokes: string,
+    badges: [string],
+    collapsed: bool,
+    top: length,
+    height: length,
+    index: int,
     chip: color,
     name: string,
     full-name: string,
@@ -32,13 +43,16 @@ export struct ImageRowView {
 }
 
 export component FFImagesPanel inherits Rectangle {
+    // The rows near the viewport only; each sits at its own `top` inside the
+    // `content-height` the list scrolls over.
     in property <[ImageRowView]> rows: [];
+    in property <length> content-height: 0px;
     in property <string> header-text: "";
     in property <string> presentation: "list";
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
-    // The list's own `viewport-y` (zero or negative), written directly when
+    // The list's own `content-y` (zero or negative), written directly when
     // the scrollbar or a content change moves it.
-    in-out property <length> list-viewport-y <=> list.viewport-y;
+    in-out property <length> list-viewport-y <=> list.content-y;
     // Whether the mutating chrome (add, sort, per-row hover controls) shows
     // at all.
     in property <bool> mutable: true;
@@ -87,22 +101,22 @@ export component FFImagesPanel inherits Rectangle {
     callback frame-drag-pointer(int, int, length);
     // The list's own scroll offset after it moved.
     callback viewport-scrolled(length);
-    // A plain wheel over a list row -- steps the selected/brush-source frame,
-    // the same effect `Ctrl + Wheel` over the canvas has. Raw wheel delta,
-    // unnegated, matching `AppController::wheel`'s own convention.
-    callback frame-wheel(length);
+    // A plain wheel over list row `row`, raw wheel delta (unnegated, as
+    // `AppController::wheel` takes it); `false` leaves the wheel to the
+    // list's own scrolling.
+    callback frame-wheel(int, length) -> bool;
     callback scrollbar-pointer(int, length);
     callback scrollbar-dragged(length);
     callback viewport-height-changed(length);
 
     forward-focus: keyboard;
-    opacity: root.enabled ? 1.0 : 0.5;
 
     VerticalLayout {
-        spacing: Theme.space-2;
+        spacing: root.legend ? 0px : Theme.space-2;
 
         header-row := HorizontalLayout {
-            height: ShellGeometry.image-header-height;
+            visible: !root.legend;
+            height: root.legend ? 0px : ShellGeometry.image-header-height;
             alignment: space-between;
 
             Text {
@@ -132,43 +146,67 @@ export component FFImagesPanel inherits Rectangle {
             }
         }
 
-        list := ListView {
+        list := Flickable {
             width: ShellGeometry.image-row-band-width;
-            vertical-scrollbar-policy: always-off;
-            horizontal-scrollbar-policy: always-off;
+            content-width: self.width;
+            content-height: root.content-height;
+            interactive: false;
 
-            changed visible-height => { root.viewport-height-changed(self.visible-height); }
-            changed viewport-y => { root.viewport-scrolled(-self.viewport-y); }
+            changed height => { root.viewport-height-changed(self.height); }
+            changed content-y => { root.viewport-scrolled(-self.content-y); }
 
-            for row[i] in root.rows: FFImageRow {
-                chip: row.chip;
-                name: row.name;
-                full-name: row.full-name;
-                time-text: row.time-text;
-                capture-stamp: row.capture-stamp;
-                presentation: root.presentation;
-                tooltip-max-width: root.tooltip-max-width;
-                preview: row.preview;
-                preview-state: row.preview-state;
-                excluded: row.excluded;
-                unresolved: row.unresolved;
-                selected: row.selected;
-                hovered: row.hovered;
-                focused: row.focused || (keyboard.has-focus && row.selected);
-                job-disabled: row.job-disabled || root.job-disabled;
-                mutable: root.mutable;
-                legend: root.legend;
-                dragging: root.mutable && !root.job-disabled && i == root.dragging-row;
-                clicked => {
-                    keyboard.focus();
-                    root.frame-selected(i);
+            for row in root.rows: Rectangle {
+                y: row.top;
+                height: row.height;
+
+                if row.kind == "heading": FFSectionHeading {
+                    y: parent.height - ShellGeometry.group-heading-height;
+                    group: true;
+                    label: row.name;
+                    count: row.time-text;
+                    collapsed: row.collapsed;
+                    inset: Theme.space-1;
+                    inset-end: Theme.space-2;
+                    toggled => {
+                        keyboard.focus();
+                        root.frame-selected(row.index);
+                    }
                 }
-                exclude-toggled => { root.frame-excluded-toggled(i); }
-                remove-requested => { root.frame-remove-requested(i); }
-                drag-pointer(kind, local-y) => {
-                    root.frame-drag-pointer(i, kind, i * root.row-height + local-y);
+                if row.kind != "heading": FFImageRow {
+                    height: parent.height;
+                    kind: row.kind;
+                    method: row.method;
+                    strokes: row.strokes;
+                    badges: row.badges;
+                    chip: row.chip;
+                    name: row.name;
+                    full-name: row.full-name;
+                    time-text: row.time-text;
+                    capture-stamp: row.capture-stamp;
+                    presentation: root.presentation;
+                    tooltip-max-width: root.tooltip-max-width;
+                    preview: row.preview;
+                    preview-state: row.preview-state;
+                    excluded: row.excluded;
+                    unresolved: row.unresolved;
+                    selected: row.selected;
+                    hovered: row.hovered;
+                    focused: row.focused || (keyboard.has-focus && row.selected);
+                    job-disabled: row.job-disabled || root.job-disabled;
+                    mutable: root.mutable;
+                    legend: root.legend;
+                    dragging: root.mutable && !root.job-disabled && row.index == root.dragging-row;
+                    clicked => {
+                        keyboard.focus();
+                        root.frame-selected(row.index);
+                    }
+                    exclude-toggled => { root.frame-excluded-toggled(row.index); }
+                    remove-requested => { root.frame-remove-requested(row.index); }
+                    drag-pointer(kind, local-y) => {
+                        root.frame-drag-pointer(row.index, kind, row.top + local-y);
+                    }
+                    wheel(delta) => { return root.frame-wheel(row.index, delta); }
                 }
-                wheel(delta) => { root.frame-wheel(delta); }
             }
         }
     }
@@ -187,45 +225,50 @@ export component FFImagesPanel inherits Rectangle {
         x: parent.width - self.width;
         y: list.y;
         height: list.height;
-        content-height: list.viewport-height;
-        viewport-height: list.visible-height;
-        offset: -list.viewport-y;
+        content-height: root.content-height;
+        viewport-height: list.height;
+        offset: -list.content-y;
         pointer(kind, y) => { root.scrollbar-pointer(kind, y); }
         dragged(y) => { root.scrollbar-dragged(y); }
     }
 
-    // The boundary a release would drop the dragged row on -- above
-    // `drag-target-row`'s own slot when the drag has moved it earlier in
-    // the list, below when later, matching the remove-then-insert
-    // semantics `move_frame` applies on release. Hidden when the target is
-    // the row's own slot, since releasing then moves nothing.
-    if root.dragging-row >= 0 && root.drag-target-row >= 0 && root.drag-target-row != root.dragging-row: landing-line := FFDragLandingMarker {
-        x: 0px;
-        y: list.y + list.viewport-y
-            + (root.drag-target-row > root.dragging-row ? root.drag-target-row + 1 : root.drag-target-row) * root.row-height
-            - ShellGeometry.pane-divider / 2;
-    }
-
     // A moved source gets a floating copy outside the list's clipping so it
     // can pass over adjacent rows. Its origin remains underneath.
-    if root.dragging-row >= 0 && root.drag-offset != 0px && root.dragging-row < root.rows.length: drag-ghost := FFImageRow {
+    for row in root.rows: Rectangle {
         x: 0px;
-        y: list.y + root.dragging-row * root.row-height + list.viewport-y + root.drag-offset;
-        width: ShellGeometry.image-row-band-width;
-        chip: root.rows[root.dragging-row].chip;
-        name: root.rows[root.dragging-row].name;
-        time-text: root.rows[root.dragging-row].time-text;
-        capture-stamp: root.rows[root.dragging-row].capture-stamp;
-        presentation: root.presentation;
-        tooltip-max-width: root.tooltip-max-width;
-        preview: root.rows[root.dragging-row].preview;
-        preview-state: root.rows[root.dragging-row].preview-state;
-        excluded: root.rows[root.dragging-row].excluded;
-        unresolved: root.rows[root.dragging-row].unresolved;
-        job-disabled: root.rows[root.dragging-row].job-disabled || root.job-disabled;
-        mutable: false;
-        dragging: true;
-        floating: true;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+
+        // The drop boundary: above the target slot when earlier, below when
+        // later. Frame rows are contiguous and of one height, so it is
+        // measured from the dragged row, which is always published.
+        if root.dragging-row >= 0 && root.drag-target-row >= 0 && root.drag-target-row != root.dragging-row && row.index == root.dragging-row: landing-line := FFDragLandingMarker {
+            x: 0px;
+            y: list.y + list.content-y + row.top
+                + (root.drag-target-row > root.dragging-row ? root.drag-target-row - root.dragging-row + 1 : root.drag-target-row - root.dragging-row) * root.row-height
+                - ShellGeometry.pane-divider / 2;
+        }
+
+        if root.dragging-row >= 0 && root.drag-offset != 0px && row.index == root.dragging-row: drag-ghost := FFImageRow {
+            x: 0px;
+            y: list.y + row.top + list.content-y + root.drag-offset;
+            width: ShellGeometry.image-row-band-width;
+            chip: row.chip;
+            name: row.name;
+            time-text: row.time-text;
+            capture-stamp: row.capture-stamp;
+            presentation: root.presentation;
+            tooltip-max-width: root.tooltip-max-width;
+            preview: row.preview;
+            preview-state: row.preview-state;
+            excluded: row.excluded;
+            unresolved: row.unresolved;
+            job-disabled: row.job-disabled || root.job-disabled;
+            mutable: false;
+            dragging: true;
+            floating: true;
+        }
     }
 
     if root.dragging-row >= 0 && root.drag-capture-active: drag-capture := TouchArea {
@@ -236,11 +279,11 @@ export component FFImagesPanel inherits Rectangle {
         pointer-event(event) => {
             root.frame-drag-pointer(root.dragging-row,
                 event.kind == PointerEventKind.move ? 2 : 1,
-                self.mouse-y - list.y - list.viewport-y);
+                self.mouse-y - list.y - list.content-y);
         }
         moved => {
             root.frame-drag-pointer(root.dragging-row, 2,
-                self.mouse-y - list.y - list.viewport-y);
+                self.mouse-y - list.y - list.content-y);
         }
     }
 
@@ -277,4 +320,8 @@ export component FFImagesPanel inherits Rectangle {
         option-selected(picked) => { root.sort-selected(picked); }
     }
 
+    if !root.enabled: disabled-scrim := FFDisabledScrim {
+        width: 100%;
+        height: 100%;
+    }
 }

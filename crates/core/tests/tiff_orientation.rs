@@ -9,11 +9,12 @@ mod common;
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 
 use focusforge_core::algorithm::read_tile_step_into;
 use focusforge_core::io::{
-    FrameError, FrameReader, ReaderKind, Rect, StripCompression, StripSpec, StripWriter, TiffError,
-    TiffHeader, frame_paths, open_frame_set,
+    DevelopStore, FrameError, FrameReader, ReaderKind, Rect, StripCompression, StripSpec,
+    StripWriter, TiffError, TiffHeader, frame_paths, open_frame_set,
 };
 use focusforge_core::tile::HostBudget;
 
@@ -276,52 +277,82 @@ fn oriented_tiles_match_upright_frame() {
                 &format!("{name}-{value}.tif"),
                 &with_orientation(&bytes, u32::from(value), 3),
             );
-            let set = open_frame_set(&[tagged], HostBudget::explicit(BIG)).expect("opens");
-            let reader = set.reader.as_ref();
-            let (uw, uh) = reader.dimensions();
-            let spp = reader.frame(0).samples_per_pixel as usize;
-            let whole = expected_upright(&stored, value, w, h, spp);
-            let region = |rect: Rect| -> Vec<u16> {
-                (rect.y..rect.y + rect.height)
-                    .flat_map(|row| {
-                        let start = (row * uw + rect.x) as usize * spp;
-                        whole[start..start + rect.width as usize * spp].to_vec()
-                    })
-                    .collect()
-            };
-            for y in (0..uh).step_by(13) {
-                for x in (0..uw).step_by(17) {
-                    let rect = Rect {
-                        x,
-                        y,
-                        width: 17.min(uw - x),
-                        height: 13.min(uh - y),
-                    };
+            let scratch = tempfile::tempdir().expect("scratch directory");
+            for store in [
+                None,
+                Some(DevelopStore::Memory),
+                Some(DevelopStore::ScratchFile),
+            ] {
+                let set = open_frame_set(std::slice::from_ref(&tagged), HostBudget::explicit(BIG))
+                    .expect("opens");
+                let reader = set.reader.as_ref();
+                if let Some(store) = store {
+                    reader
+                        .develop_once(
+                            scratch.path(),
+                            store,
+                            HostBudget::explicit(BIG),
+                            2,
+                            &|| false,
+                            &AtomicUsize::new(0),
+                        )
+                        .expect("develops");
+                }
+                let (uw, uh) = reader.dimensions();
+                let spp = reader.frame(0).samples_per_pixel as usize;
+                let whole = expected_upright(&stored, value, w, h, spp);
+                let region = |rect: Rect| -> Vec<u16> {
+                    (rect.y..rect.y + rect.height)
+                        .flat_map(|row| {
+                            let start = (row * uw + rect.x) as usize * spp;
+                            whole[start..start + rect.width as usize * spp].to_vec()
+                        })
+                        .collect()
+                };
+                for y in (0..uh).step_by(13) {
+                    for x in (0..uw).step_by(17) {
+                        let rect = Rect {
+                            x,
+                            y,
+                            width: 17.min(uw - x),
+                            height: 13.min(uh - y),
+                        };
+                        assert_eq!(
+                            read(reader, rect),
+                            region(rect),
+                            "{name}, value {value}, {store:?}, tile {x},{y}"
+                        );
+                    }
+                }
+                let rect = Rect {
+                    x: 1,
+                    y: 2,
+                    width: uw - 2,
+                    height: uh - 3,
+                };
+                let (out_w, out_h) = (rect.width.div_ceil(3), rect.height.div_ceil(3));
+                let mut strided = vec![0; (out_w * out_h) as usize * spp];
+                read_tile_step_into(reader, 0, rect, step, spp as u32, &mut strided)
+                    .expect("strided read");
+                let mut expected = Vec::new();
+                for j in 0..out_h {
+                    for i in 0..out_w {
+                        let at = ((rect.y + j * 3) * uw + rect.x + i * 3) as usize * spp;
+                        expected.extend_from_slice(&whole[at..at + spp]);
+                    }
+                }
+                assert_eq!(
+                    strided, expected,
+                    "{name}, value {value}, {store:?}, step 3"
+                );
+                if store.is_some() && set.kind == ReaderKind::Decoded {
                     assert_eq!(
-                        read(reader, rect),
-                        region(rect),
-                        "{name}, value {value}, tile {x},{y}"
+                        reader.develop_counts(),
+                        Some(vec![1]),
+                        "{name}, value {value}"
                     );
                 }
             }
-            let rect = Rect {
-                x: 1,
-                y: 2,
-                width: uw - 2,
-                height: uh - 3,
-            };
-            let (out_w, out_h) = (rect.width.div_ceil(3), rect.height.div_ceil(3));
-            let mut strided = vec![0; (out_w * out_h) as usize * spp];
-            read_tile_step_into(reader, 0, rect, step, spp as u32, &mut strided)
-                .expect("strided read");
-            let mut expected = Vec::new();
-            for j in 0..out_h {
-                for i in 0..out_w {
-                    let at = ((rect.y + j * 3) * uw + rect.x + i * 3) as usize * spp;
-                    expected.extend_from_slice(&whole[at..at + spp]);
-                }
-            }
-            assert_eq!(strided, expected, "{name}, value {value}, step 3");
         }
     }
 }
@@ -433,4 +464,56 @@ fn orientation_edge_cases() {
         )
         .expect_err("outside the upright frame");
     assert!(error.to_string().contains("(23, 37)"), "{error}");
+
+    // The output length is the upright tile's: one sample short is refused.
+    let inside = Rect {
+        x: 3,
+        y: 4,
+        width: 6,
+        height: 5,
+    };
+    let mut short = vec![0; 6 * 5 - 1];
+    let error = set
+        .reader
+        .read_tile_into(0, inside, &mut short)
+        .expect_err("short output");
+    assert!(
+        error
+            .to_string()
+            .contains("expected 30 u16 samples, got 29"),
+        "{error}"
+    );
+}
+
+#[test]
+fn read_scratch_bytes_is_the_same_for_oriented_and_upright() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    for (name, bytes) in untagged_frames(dir.path()) {
+        let plain = write(dir.path(), &format!("{name}-plain.tif"), &bytes);
+        let upright = open_frame_set(&[plain], HostBudget::explicit(BIG)).expect("untagged opens");
+        for value in 2..=8_u16 {
+            let tagged = write(
+                dir.path(),
+                &format!("{name}-{value}.tif"),
+                &with_orientation(&bytes, u32::from(value), 3),
+            );
+            let set = open_frame_set(&[tagged], HostBudget::explicit(BIG)).expect("opens");
+            assert_eq!(set.kind, ReaderKind::Decoded, "{name}, value {value}");
+            let reserve = set.reader.read_scratch_bytes(1, 1);
+            for (width, height) in [(17, 13), (64, 3), (3, 64)] {
+                assert_eq!(
+                    set.reader.read_scratch_bytes(width, height),
+                    reserve,
+                    "{name}, value {value}, tile {width}x{height}"
+                );
+            }
+            if upright.kind == ReaderKind::Decoded {
+                assert_eq!(
+                    reserve,
+                    upright.reader.read_scratch_bytes(17, 13),
+                    "{name}, value {value}"
+                );
+            }
+        }
+    }
 }

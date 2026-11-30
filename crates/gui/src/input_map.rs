@@ -176,7 +176,39 @@ impl fmt::Display for Trigger {
     }
 }
 
-/// The ten actions the table can name.
+/// The caps a trigger is drawn as: modifiers in `Ctrl`, `Shift`, `Alt`,
+/// `Space` order, then the key upper-cased or `Click`, `Drag` or `Wheel`,
+/// with `Middle` or `Right` ahead of a non-left button.
+pub fn key_caps(trigger: &Trigger) -> Vec<String> {
+    let (mods, device) = match trigger {
+        Trigger::Wheel(mods) => (*mods, "Wheel".to_string()),
+        Trigger::Drag { button, mods } => (*mods, button_cap(*button, "Drag")),
+        Trigger::Click { button, mods } => (*mods, button_cap(*button, "Click")),
+        Trigger::Key { key, mods } => (*mods, key.to_uppercase().to_string()),
+    };
+    [
+        (mods.ctrl, "Ctrl"),
+        (mods.shift, "Shift"),
+        (mods.alt, "Alt"),
+        (mods.space, "Space"),
+    ]
+    .into_iter()
+    .filter(|(held, _)| *held)
+    .map(|(_, cap)| cap.to_string())
+    .chain([device])
+    .collect()
+}
+
+fn button_cap(button: Button, gesture: &str) -> String {
+    match button {
+        Button::Left => gesture.to_string(),
+        Button::Middle => format!("Middle {gesture}"),
+        Button::Right => format!("Right {gesture}"),
+        Button::Other => format!("Other {gesture}"),
+    }
+}
+
+/// The sixteen actions the table can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     ZoomAtCursor,
@@ -189,10 +221,16 @@ pub enum Action {
     Redo,
     PickSourceUnderPointer,
     Paint,
+    BrushModeNormal,
+    BrushModeLighten,
+    BrushModeDarken,
+    BrushModeDetail,
+    ToggleBrushPreview,
+    OpenFunctionSearch,
 }
 
 impl Action {
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 16] = [
         Action::ZoomAtCursor,
         Action::StepSourceFrame,
         Action::PanHorizontal,
@@ -203,6 +241,12 @@ impl Action {
         Action::Redo,
         Action::PickSourceUnderPointer,
         Action::Paint,
+        Action::BrushModeNormal,
+        Action::BrushModeLighten,
+        Action::BrushModeDarken,
+        Action::BrushModeDetail,
+        Action::ToggleBrushPreview,
+        Action::OpenFunctionSearch,
     ];
 }
 
@@ -211,7 +255,8 @@ impl Action {
 #[error(
     "unknown action {spelling:?} -- accepted actions: zoom-at-cursor, step-source-frame, \
      pan-horizontal, pan, brush-size, brush-softness, undo, redo, \
-     pick-source-under-pointer, paint"
+     pick-source-under-pointer, paint, brush-mode-normal, brush-mode-lighten, \
+     brush-mode-darken, brush-mode-detail, toggle-brush-preview, open-function-search"
 )]
 pub struct ActionParseError {
     pub spelling: String,
@@ -232,6 +277,12 @@ impl FromStr for Action {
             "redo" => Ok(Action::Redo),
             "pick-source-under-pointer" => Ok(Action::PickSourceUnderPointer),
             "paint" => Ok(Action::Paint),
+            "brush-mode-normal" => Ok(Action::BrushModeNormal),
+            "brush-mode-lighten" => Ok(Action::BrushModeLighten),
+            "brush-mode-darken" => Ok(Action::BrushModeDarken),
+            "brush-mode-detail" => Ok(Action::BrushModeDetail),
+            "toggle-brush-preview" => Ok(Action::ToggleBrushPreview),
+            "open-function-search" => Ok(Action::OpenFunctionSearch),
             _ => Err(ActionParseError {
                 spelling: s.to_string(),
             }),
@@ -252,6 +303,12 @@ impl fmt::Display for Action {
             Action::Redo => "redo",
             Action::PickSourceUnderPointer => "pick-source-under-pointer",
             Action::Paint => "paint",
+            Action::BrushModeNormal => "brush-mode-normal",
+            Action::BrushModeLighten => "brush-mode-lighten",
+            Action::BrushModeDarken => "brush-mode-darken",
+            Action::BrushModeDetail => "brush-mode-detail",
+            Action::ToggleBrushPreview => "toggle-brush-preview",
+            Action::OpenFunctionSearch => "open-function-search",
         };
         write!(f, "{s}")
     }
@@ -267,10 +324,11 @@ pub struct Binding {
 
 const M: Modifiers = Modifiers::NONE;
 
-/// Nine trigger-keyed entries, presented as six display rows -- the ninth
-/// (`Paint`'s drag) is a hidden row, absent from `DISPLAY_GROUPS`.
+/// Fifteen trigger-keyed entries, presented as twelve display rows -- the ninth
+/// (`Paint`'s drag) is a hidden row, absent from `DISPLAY_ROWS`, and the last
+/// is listed only while the function search is available.
 /// `defaults_match_the_settled_table` asserts the mapping row for row.
-pub const DEFAULT_BINDINGS: [Binding; 9] = [
+pub const DEFAULT_BINDINGS: [Binding; 15] = [
     Binding {
         trigger: Trigger::Wheel(M),
         stacking: Some(Action::ZoomAtCursor),
@@ -338,10 +396,42 @@ pub const DEFAULT_BINDINGS: [Binding; 9] = [
         stacking: None,
         editor: Some(Action::Paint),
     },
+    Binding {
+        trigger: Trigger::Key { key: '1', mods: M },
+        stacking: None,
+        editor: Some(Action::BrushModeNormal),
+    },
+    Binding {
+        trigger: Trigger::Key { key: '2', mods: M },
+        stacking: None,
+        editor: Some(Action::BrushModeLighten),
+    },
+    Binding {
+        trigger: Trigger::Key { key: '3', mods: M },
+        stacking: None,
+        editor: Some(Action::BrushModeDarken),
+    },
+    Binding {
+        trigger: Trigger::Key { key: '4', mods: M },
+        stacking: None,
+        editor: Some(Action::BrushModeDetail),
+    },
+    Binding {
+        trigger: Trigger::Key { key: 'p', mods: M },
+        stacking: None,
+        editor: Some(Action::ToggleBrushPreview),
+    },
+    Binding {
+        trigger: Trigger::Key {
+            key: 'k',
+            mods: Modifiers { ctrl: true, ..M },
+        },
+        stacking: None,
+        editor: Some(Action::OpenFunctionSearch),
+    },
 ];
 
-/// The six display rows the settings table shows, `—` where the column is
-/// `None`.
+/// The display rows the settings table shows, `—` where the column is `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputRowView {
     pub input: String,
@@ -349,10 +439,85 @@ pub struct InputRowView {
     pub editor: String,
 }
 
-/// The `DEFAULT_BINDINGS` indices each of the six display rows groups --
+/// One heading of the settings table and its rows, in table order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputGroupView {
+    pub heading: &'static str,
+    pub rows: Vec<InputRowView>,
+}
+
+/// The settings table's groups, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Project,
+    View,
+    Frames,
+    Painting,
+    History,
+    Search,
+    Window,
+    Other,
+}
+
+impl Group {
+    fn of(action: Action) -> Self {
+        match action {
+            Action::ZoomAtCursor | Action::Pan | Action::PanHorizontal => Group::View,
+            Action::StepSourceFrame | Action::PickSourceUnderPointer => Group::Frames,
+            Action::BrushSize
+            | Action::BrushSoftness
+            | Action::Paint
+            | Action::BrushModeNormal
+            | Action::BrushModeLighten
+            | Action::BrushModeDarken
+            | Action::BrushModeDetail
+            | Action::ToggleBrushPreview => Group::Painting,
+            Action::Undo | Action::Redo => Group::History,
+            Action::OpenFunctionSearch => Group::Search,
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Group::Project => "PROJECT",
+            Group::View => "VIEW",
+            Group::Frames => "FRAMES",
+            Group::Painting => "BRUSH",
+            Group::History => "HISTORY",
+            Group::Search => "SEARCH",
+            Group::Window => "WINDOW",
+            Group::Other => "OTHER",
+        }
+    }
+}
+
+/// Shortcuts handled outside `InputTable` that no `[input]` table can rebind:
+/// listed read-only, the same action in both columns.
+const FIXED_ROWS: [(Group, &str, &str); 5] = [
+    (Group::Project, "ctrl+n", "new-project"),
+    (Group::Project, "ctrl+o", "open-project"),
+    (Group::Project, "ctrl+s", "save-project"),
+    (Group::Project, "ctrl+w", "close-project"),
+    (Group::Window, "esc", "close-panel"),
+];
+
+/// The `DEFAULT_BINDINGS` indices each of the twelve display rows merges --
 /// `[5, 6]` (Ctrl+Z / Ctrl+Shift+Z) is the one row whose two triggers name
 /// *different* actions per mode column.
-const DISPLAY_GROUPS: [&[usize]; 6] = [&[0], &[1], &[2], &[3, 4], &[5, 6], &[7]];
+const DISPLAY_ROWS: [&[usize]; 12] = [
+    &[0],
+    &[1],
+    &[2],
+    &[3, 4],
+    &[5, 6],
+    &[7],
+    &[9],
+    &[10],
+    &[11],
+    &[12],
+    &[13],
+    &[14],
+];
 
 fn column(
     bindings: &[Binding],
@@ -402,20 +567,68 @@ impl InputTable {
         }
     }
 
-    /// The six display rows the settings table shows.
-    pub fn display_rows(&self) -> Vec<InputRowView> {
-        DISPLAY_GROUPS
+    /// The trigger of the first row, in table order, whose editor column is
+    /// `action`; the stacking column is never read.
+    pub fn editor_trigger(&self, action: Action) -> Option<Trigger> {
+        self.bindings
             .iter()
-            .map(|group| InputRowView {
-                input: group
-                    .iter()
-                    .map(|&i| self.bindings[i].trigger.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" / "),
-                stacking: column(&self.bindings, group, |b| b.stacking),
-                editor: column(&self.bindings, group, |b| b.editor),
+            .find(|b| b.editor == Some(action))
+            .map(|b| b.trigger)
+    }
+
+    /// The settings table, grouped: eleven rebindable rows (a twelfth for the
+    /// function search while `search_available`) plus the fixed shortcuts.
+    /// A row joins the group of its first stacking action, else of its first
+    /// editor action, else OTHER; empty groups are left out.
+    pub fn display_groups(&self, search_available: bool) -> Vec<InputGroupView> {
+        let rebindable = DISPLAY_ROWS
+            .iter()
+            .filter(|row| {
+                search_available
+                    || row
+                        .iter()
+                        .all(|&i| self.bindings[i].editor != Some(Action::OpenFunctionSearch))
             })
-            .collect()
+            .map(|row| {
+                let first = |select: fn(&Binding) -> Option<Action>| {
+                    row.iter().find_map(|&i| select(&self.bindings[i]))
+                };
+                let group = first(|b| b.stacking)
+                    .or_else(|| first(|b| b.editor))
+                    .map_or(Group::Other, Group::of);
+                let view = InputRowView {
+                    input: row
+                        .iter()
+                        .map(|&i| self.bindings[i].trigger.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" / "),
+                    stacking: column(&self.bindings, row, |b| b.stacking),
+                    editor: column(&self.bindings, row, |b| b.editor),
+                };
+                (group, view)
+            });
+        let fixed = FIXED_ROWS.iter().map(|&(group, input, action)| {
+            let view = InputRowView {
+                input: input.to_string(),
+                stacking: action.to_string(),
+                editor: action.to_string(),
+            };
+            (group, view)
+        });
+        let mut rows: Vec<(Group, InputRowView)> = fixed.chain(rebindable).collect();
+        // Stable: rows keep table order inside a group.
+        rows.sort_by_key(|(group, _)| *group);
+        let mut groups: Vec<InputGroupView> = Vec::new();
+        for (group, view) in rows {
+            match groups.last_mut() {
+                Some(last) if last.heading == group.heading() => last.rows.push(view),
+                _ => groups.push(InputGroupView {
+                    heading: group.heading(),
+                    rows: vec![view],
+                }),
+            }
+        }
+        groups
     }
 }
 
@@ -445,7 +658,7 @@ impl ActionEvent {
 ///
 /// `Move` exists because Slint's `pointer-event` callback fires with
 /// `PointerEventKind::Move` on *every* mouse movement over a `TouchArea`,
-/// before `moved` (`i-slint-core` 1.17.1's `TouchArea` implementation) --
+/// before `moved` (`i-slint-core` 1.19.1's `TouchArea` implementation) --
 /// including the very first movement of a drag. `AppController::pointer`
 /// ignores it entirely: `moved` (`AppController::pointer_moved`) is the real
 /// motion source, and folding `Move` into `Up` would end a live drag after

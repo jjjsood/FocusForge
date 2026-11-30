@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The Slint window and its bindings come from `focusforge-ui`, re-exported
+//! The Slint windows and their bindings come from the UI crates, re-exported
 //! here: `AppWindow`, plus `Theme`, `TypeRole` and `ThemeProbe`, which the
-//! integration tests reach.
+//! integration tests reach, from `focusforge-ui`; `ComparisonWindow` as
+//! `comparison`; and, with the `theme-sheet` feature, `ThemeSheet` as
+//! `theme_sheet`. Each crate generates its own `Theme` and `StageTile`.
 
 pub use focusforge_ui::*;
+
+pub use comparison::ComparisonWindow;
+pub use focusforge_ui_comparison as comparison;
+
+#[cfg(feature = "theme-sheet")]
+pub use focusforge_ui_theme_sheet as theme_sheet;
+#[cfg(feature = "theme-sheet")]
+pub use theme_sheet::ThemeSheet;
+
+/// Specimen images for the theme sheet, read from the fixture frames.
+#[cfg(feature = "theme-sheet")]
+pub mod sheet_specimens;
 
 /// Plain-Rust shell state and the callback-forwarding seam -- no
 /// `use slint::` anywhere in it. Reachable from `cargo test` without a
@@ -35,6 +49,14 @@ pub mod entry;
 /// The native folder/file picker, opened without blocking the event loop.
 /// `pub` so `src/bridge.rs` can call it.
 pub mod picker;
+
+/// The editor's functions with their keys and availability -- no
+/// `use slint::`. `pub` so `tests/controller.rs` reaches its types directly.
+pub mod function_registry;
+
+/// The chip and flyout view models built from a registry entry -- no
+/// `use slint::`. `pub` so `tests/function_chip.rs` reaches them directly.
+pub mod function_bar;
 
 /// The input table as data -- no `use slint::`, no `use wgpu::`. `pub` so
 /// `tests/input_map.rs` reaches its types directly.
@@ -69,7 +91,7 @@ pub mod settings_panel;
 
 /// The wgpu half of the canvas: texture creation and
 /// `slint::Image::try_from`, the only module in the crate naming `wgpu` or
-/// `slint::wgpu_29`. `pub` so `src/main.rs` can drive it
+/// `slint::wgpu_30`. `pub` so `src/main.rs` can drive it
 /// after `bridge::install`.
 pub mod gpu_canvas;
 
@@ -110,6 +132,8 @@ pub mod export_settings;
 pub mod performance_settings;
 
 pub mod appearance_settings;
+pub mod editor_settings;
+pub mod function_bar_settings;
 pub mod source_previews;
 pub mod update_settings;
 

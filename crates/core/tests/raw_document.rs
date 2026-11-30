@@ -12,20 +12,23 @@ use std::path::{Path, PathBuf};
 
 use focusforge_core::algorithm::TileReader;
 use focusforge_core::align::Registration;
+use focusforge_core::equalize::UNIT_GAIN;
+use focusforge_core::io::RawPrecision;
 use focusforge_core::io::RawStack;
 use focusforge_core::io::TiffHeader;
-use focusforge_core::io::raw::{LookTransform, dng_colour};
-use focusforge_core::io::{Rect, TiffSpec, TiffStack, TiffWriter};
+use focusforge_core::io::open_frame_set_at;
+use focusforge_core::io::raw::{HighlightClip, LookTransform, dng_colour, highlight_clip};
+use focusforge_core::io::{FrameError, RawError, Rect, TiffSpec, TiffStack, TiffWriter};
 use focusforge_core::params::ParamValues;
 use focusforge_core::project::export::{
     ExportOptions, IccStatus, JpegSubsampling, MetadataOptions, MetadataStatus, PngBits,
     PngCompression, TiffBits, TiffCompression, to_8bit,
 };
 use focusforge_core::project::{
-    self, BlobKind, CheckpointImage, HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, Metrics, Op,
-    PendingState, Point, Project, ProjectError, SealRequest,
+    self, BlobKind, BrushMode, CheckpointImage, HeldCheckpoint, InMemoryCheckpoint, InMemoryKind,
+    Metrics, Op, PendingState, Point, Project, ProjectError, SealRequest, StrokeSource,
 };
-use focusforge_core::tile::{Sample, SampleFormat};
+use focusforge_core::tile::{HostBudget, Sample};
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 use raw_dng::{DngSpec, write_dng};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
@@ -92,18 +95,6 @@ fn dng_frames_with(
 
 fn paths(frames: &[tempfile::NamedTempFile]) -> Vec<PathBuf> {
     frames.iter().map(|f| f.path().to_path_buf()).collect()
-}
-
-fn read_f32(path: &Path) -> Vec<f32> {
-    let stack = TiffStack::open_staged(path).unwrap();
-    assert_eq!(stack.sample_format(), SampleFormat::F32, "{path:?}");
-    let (width, height) = stack.dimensions();
-    let spp = stack.header(0).samples_per_pixel;
-    let mut samples = vec![0f32; (width * height * spp) as usize];
-    stack
-        .read_tile_f32_into(0, full(width, height), &mut samples)
-        .unwrap();
-    samples
 }
 
 fn bits(samples: &[f32]) -> Vec<u32> {
@@ -184,7 +175,7 @@ fn blob_kind(project: &Project, hash: &str) -> BlobKind {
 /// held result, a pending state with the stroke, and a saved root with the
 /// stroke appended.
 struct StrokedRaw {
-    _frames: Vec<tempfile::NamedTempFile>,
+    frames: Vec<tempfile::NamedTempFile>,
     width: u32,
     height: u32,
     held: HeldCheckpoint,
@@ -199,30 +190,32 @@ fn stroked_raw(name: &str) -> StrokedRaw {
     let frames = dng_frames(3, width, height);
     let dir = tmp_dir(name);
     let held = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
-    let staged = read_f32(&held.composite);
+    let staged = common::read_f32(&held.composite);
     assert!(
         staged.iter().any(|&s| s > 65_535.0),
         "headroom precondition"
     );
     let project_path = dir.join(format!("saved.{}", project::PROJECT_EXTENSION));
     let root = seal_held(&project_path, &held);
-    let stroke = Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
-        radius: 40.0,
-        softness: 0.5,
-    };
+    let stroke = Op::frame_stroke(
+        1,
+        vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
+        40.0,
+        0.5,
+    );
     let edited = project::append_ops_onto(&project_path, &root, vec![stroke.clone()], None, 1)
         .expect("the stroke must append")
         .checkpoint;
     let mut project = Project::open(&project_path).unwrap();
     let pending = PendingState {
+        held: Vec::new(),
         composite: held.composite.clone(),
         ops: vec![stroke],
         sources: held.sources.clone(),
         registration: held.registration.clone(),
         reference: 0,
         description: held.composite_description.clone(),
+        raw_precision: Default::default(),
     };
     let image = CheckpointImage::prepare(&project, &edited).unwrap();
     let edited_f32 = render_f32(&image, Some(&mut project), full(width, height));
@@ -231,7 +224,7 @@ fn stroked_raw(name: &str) -> StrokedRaw {
         "the stroke's samples stay unclamped"
     );
     StrokedRaw {
-        _frames: frames,
+        frames,
         width,
         height,
         held,
@@ -278,15 +271,17 @@ fn read_png(path: &Path) -> (png::BitDepth, Vec<u8>) {
 }
 
 /// Exports through `export` in every format and checks each file against
-/// `wide` clipped once to 16 bits (and once more to 8).
+/// `wide` clipped once to 16 bits by `clip` (and once more to 8).
 fn check_exports(
     dir: &Path,
     label: &str,
+    clip: &HighlightClip,
     wide: &[f32],
     (width, height): (u32, u32),
     export: &mut dyn FnMut(&Path, &ExportOptions),
 ) {
-    let expect16 = narrowed(wide);
+    let mut expect16 = vec![0u16; wide.len()];
+    clip.narrow_band(wide, &mut expect16);
     let expect8: Vec<u8> = expect16.iter().map(|&v| to_8bit(v)).collect();
     assert!(
         expect16.contains(&65_535),
@@ -361,27 +356,30 @@ fn raw_exports_clip_once() {
         iptc: false,
     };
 
-    let staged = read_f32(&raw.held.composite);
+    let clip = highlight_clip(&paths(&raw.frames)[0], &[])
+        .unwrap()
+        .expect("a colour RAW source has a clip");
+    let staged = common::read_f32(&raw.held.composite);
     let held = raw.held.clone();
-    check_exports(&dir, "held", &staged, size, &mut |path, options| {
+    check_exports(&dir, "held", &clip, &staged, size, &mut |path, options| {
         project::export_held(&held, path, options, &meta).unwrap();
     });
 
     let pending = raw.pending.clone();
     let wide = render_f32(
-        &CheckpointImage::prepare_pending(&pending).unwrap(),
+        &CheckpointImage::prepare_pending(&pending, None).unwrap(),
         None,
         full(size.0, size.1),
     );
     assert_eq!(bits(&wide), bits(&raw.edited_f32), "pending equals saved");
-    check_exports(&dir, "pending", &wide, size, &mut |path, options| {
-        project::export_pending(&pending, path, options, &meta).unwrap();
+    check_exports(&dir, "pending", &clip, &wide, size, &mut |path, options| {
+        project::export_pending(&pending, None, path, options, &meta, None).unwrap();
     });
 
     let wide = raw.edited_f32.clone();
     let edited = raw.edited.clone();
-    check_exports(&dir, "saved", &wide, size, &mut |path, options| {
-        project::export_checkpoint(&mut raw.project, &edited, path, options, &meta).unwrap();
+    check_exports(&dir, "saved", &clip, &wide, size, &mut |path, options| {
+        project::export_checkpoint(&mut raw.project, &edited, path, options, &meta, None).unwrap();
     });
 }
 
@@ -390,12 +388,21 @@ fn raw_view_render_keeps_headroom() {
     let mut raw = stroked_raw("raw_document_view");
     let dir = tmp_dir("raw_document_view_out");
     let view = dir.join("view.tif");
-    project::render_checkpoint(&mut raw.project, &raw.edited, &view).unwrap();
+    project::render_checkpoint(&mut raw.project, &raw.edited, &view, None, None).unwrap();
     assert_eq!(
-        bits(&read_f32(&view)),
+        bits(&common::read_f32(&view)),
         bits(&raw.edited_f32),
         "the view render is the f32 render"
     );
+
+    let capped = dir.join("capped.tif");
+    let err = project::render_checkpoint(&mut raw.project, &raw.edited, &capped, Some(1), None)
+        .expect_err("a cap below the decode reservation refuses the render");
+    assert!(
+        err.to_string().contains("memory limit allows"),
+        "the refusal names the cap: {err}"
+    );
+    assert!(!capped.exists(), "a refused render leaves no file");
 }
 
 #[test]
@@ -413,7 +420,7 @@ fn raw_document_keeps_headroom() {
         let dir = tmp_dir(&format!("raw_document_headroom_{method}_{count}_{width}"));
         let held = common::fuse_held(&paths(&frames), method, false, &dir);
 
-        let staged = read_f32(&held.composite);
+        let staged = common::read_f32(&held.composite);
         assert!(
             staged.iter().any(|&s| s > 65_535.0),
             "{label}: a staged sample above white"
@@ -441,10 +448,15 @@ fn raw_document_keeps_headroom() {
         let tile = full(width, height);
         let wide = render_f32(&image, Some(&mut project), tile);
         assert_eq!(bits(&wide), bits(&staged), "{label}: saved f32 render");
+        let clip = highlight_clip(&paths(&frames)[0], &[])
+            .unwrap()
+            .expect("a colour RAW source has a clip");
+        let mut clipped = vec![0u16; staged.len()];
+        clip.narrow_band(&staged, &mut clipped);
         assert_eq!(
             render_u16(&image, Some(&mut project), tile),
-            narrowed(&staged),
-            "{label}: the 16-bit render narrows the f32 one"
+            clipped,
+            "{label}: the 16-bit render clips the f32 one"
         );
     }
 }
@@ -456,7 +468,7 @@ fn one_render_for_held_saved_and_pending() {
     let sources = paths(&frames);
     let dir = tmp_dir("raw_document_one_render");
     let held = common::fuse_held(&sources, "weighted-average", false, &dir);
-    let staged = read_f32(&held.composite);
+    let staged = common::read_f32(&held.composite);
     assert!(
         staged.iter().any(|&s| s > 65_535.0),
         "headroom precondition"
@@ -464,32 +476,35 @@ fn one_render_for_held_saved_and_pending() {
 
     let project_path = dir.join(format!("saved.{}", project::PROJECT_EXTENSION));
     let root = seal_held(&project_path, &held);
-    let stroke = Op::BrushStroke {
-        source_id: 1,
-        path: vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
-        radius: 40.0,
-        softness: 0.5,
-    };
+    let stroke = Op::frame_stroke(
+        1,
+        vec![Point { x: 4, y: 11 }, Point { x: 32, y: 11 }],
+        40.0,
+        0.5,
+    );
     let edited = project::append_ops_onto(&project_path, &root, vec![stroke.clone()], None, 1)
         .expect("the stroke must append")
         .checkpoint;
     let mut project = Project::open(&project_path).unwrap();
 
     let pending = PendingState {
+        held: Vec::new(),
         composite: held.composite.clone(),
         ops: Vec::new(),
         sources: held.sources.clone(),
         registration: held.registration.clone(),
         reference: 0,
         description: held.composite_description.clone(),
+        raw_precision: Default::default(),
     };
     let pending_stroked = PendingState {
+        held: Vec::new(),
         ops: vec![stroke],
         ..pending.clone()
     };
     let held_image = CheckpointImage::prepare_held(&held).unwrap();
-    let pending_image = CheckpointImage::prepare_pending(&pending).unwrap();
-    let pending_stroked_image = CheckpointImage::prepare_pending(&pending_stroked).unwrap();
+    let pending_image = CheckpointImage::prepare_pending(&pending, None).unwrap();
+    let pending_stroked_image = CheckpointImage::prepare_pending(&pending_stroked, None).unwrap();
     let root_image = CheckpointImage::prepare(&project, &root).unwrap();
     let edited_image = CheckpointImage::prepare(&project, &edited).unwrap();
 
@@ -524,6 +539,101 @@ fn one_render_for_held_saved_and_pending() {
         assert_eq!(bits(&saved), bits(&expect), "saved edit: tile {tile:?}");
         assert_eq!(bits(&unsaved), bits(&expect), "pending edit: tile {tile:?}");
     }
+}
+
+/// A stroke from frame 1 that covers the whole frame writes that frame's
+/// develop into the image, so at either precision the pending render, the
+/// saved checkpoint's render and its export hold the develop at the project's
+/// precision, and the two precisions differ.
+#[test]
+fn raw_retouch_reads_the_project_develop_precision() {
+    let (width, height) = (31u32, 19u32);
+    let frames = dng_frames(3, width, height);
+    let sources = paths(&frames);
+    let dir = tempfile::tempdir().unwrap();
+    let fused = common::fuse_held(&sources, "weighted-average", false, dir.path());
+    let stroke = Op::frame_stroke(1, vec![Point { x: 15, y: 9 }], 200.0, 0.0);
+    let meta = MetadataOptions {
+        exif: false,
+        icc: false,
+        xmp: false,
+        iptc: false,
+    };
+    let tiff = ExportOptions::Tiff {
+        bits: TiffBits::Sixteen,
+        compression: TiffCompression::None,
+    };
+
+    let mut stroked = Vec::new();
+    for precision in [RawPrecision::F16, RawPrecision::F32] {
+        let held = HeldCheckpoint {
+            raw_precision: precision,
+            align: None,
+            registration: Registration::default(),
+            ..fused.clone()
+        };
+        let project_path = dir
+            .path()
+            .join(format!("{precision}.{}", project::PROJECT_EXTENSION));
+        let root = seal_held(&project_path, &held);
+        let edited = project::append_ops_onto(&project_path, &root, vec![stroke.clone()], None, 1)
+            .expect("the stroke must append")
+            .checkpoint;
+        let mut project = Project::open(&project_path).unwrap();
+        let pending = PendingState {
+            held: Vec::new(),
+            composite: held.composite.clone(),
+            ops: vec![stroke.clone()],
+            sources: held.sources.clone(),
+            registration: held.registration.clone(),
+            reference: 0,
+            description: held.composite_description.clone(),
+            raw_precision: precision,
+        };
+
+        let develop = {
+            let set = open_frame_set_at(&sources, HostBudget::explicit(1 << 30), precision)
+                .expect("the sources must open");
+            let mut out = vec![0f32; (width * height * 3) as usize];
+            set.reader
+                .read_tile_f32_into(1, full(width, height), &mut out)
+                .expect("frame 1 must develop");
+            out
+        };
+        let saved = render_f32(
+            &CheckpointImage::prepare(&project, &edited).unwrap(),
+            Some(&mut project),
+            full(width, height),
+        );
+        let unsaved = render_f32(
+            &CheckpointImage::prepare_pending(&pending, None).unwrap(),
+            None,
+            full(width, height),
+        );
+        assert_eq!(bits(&saved), bits(&develop), "{precision}: saved render");
+        assert_eq!(
+            bits(&unsaved),
+            bits(&develop),
+            "{precision}: pending render"
+        );
+
+        let saved_export = dir.path().join(format!("{precision}-saved.tif"));
+        project::export_checkpoint(&mut project, &edited, &saved_export, &tiff, &meta, None)
+            .unwrap();
+        let pending_export = dir.path().join(format!("{precision}-pending.tif"));
+        project::export_pending(&pending, None, &pending_export, &tiff, &meta, None).unwrap();
+        assert_eq!(
+            read_u16(&saved_export),
+            read_u16(&pending_export),
+            "{precision}: the export reads the same develop as the render"
+        );
+        stroked.push((bits(&saved), read_u16(&saved_export)));
+    }
+    assert_ne!(
+        stroked[0].0, stroked[1].0,
+        "the two precisions develop differently"
+    );
+    assert_ne!(stroked[0].1, stroked[1].1, "and export differently");
 }
 
 /// Seals a project over `sources` whose composite is a `width` x `height` RGB
@@ -1018,19 +1128,27 @@ fn dng_same_document_as_render() {
     let mut raw = stroked_raw("raw_document_dng_same");
     let dir = tmp_dir("raw_document_dng_same_out");
     let size = full(raw.width, raw.height);
-    let look = dng_colour(raw._frames[0].path()).unwrap().look;
+    let look = dng_colour(raw.frames[0].path()).unwrap().look;
     let meta = dng_meta(true);
 
     let held_path = dir.join("held.dng");
     project::export_held(&raw.held, &held_path, &ExportOptions::Dng, &meta).unwrap();
     let held = read_dng(&held_path).samples();
-    let staged = read_f32(&raw.held.composite);
+    let staged = common::read_f32(&raw.held.composite);
     assert_within(&held, &camera_16bit(&look, &staged), 1, "held");
 
     let pending_path = dir.join("pending.dng");
-    project::export_pending(&raw.pending, &pending_path, &ExportOptions::Dng, &meta).unwrap();
+    project::export_pending(
+        &raw.pending,
+        None,
+        &pending_path,
+        &ExportOptions::Dng,
+        &meta,
+        None,
+    )
+    .unwrap();
     let pending_wide = render_f32(
-        &CheckpointImage::prepare_pending(&raw.pending).unwrap(),
+        &CheckpointImage::prepare_pending(&raw.pending, None).unwrap(),
         None,
         size,
     );
@@ -1048,6 +1166,7 @@ fn dng_same_document_as_render() {
         &saved_path,
         &ExportOptions::Dng,
         &meta,
+        None,
     )
     .unwrap();
     let saved = read_dng(&saved_path).samples();
@@ -1064,11 +1183,11 @@ fn dng_same_document_as_render() {
 fn dng_keeps_highlights() {
     let raw = stroked_raw("raw_document_dng_highlights");
     let dir = tmp_dir("raw_document_dng_highlights_out");
-    let look = dng_colour(raw._frames[0].path()).unwrap().look;
+    let look = dng_colour(raw.frames[0].path()).unwrap().look;
     let path = dir.join("held.dng");
     project::export_held(&raw.held, &path, &ExportOptions::Dng, &dng_meta(true)).unwrap();
     let dng = read_dng(&path).samples();
-    let tiff = narrowed(&read_f32(&raw.held.composite));
+    let tiff = narrowed(&common::read_f32(&raw.held.composite));
 
     let kept = (0..tiff.len()).any(|i| {
         let pixel = &dng[i / 3 * 3..i / 3 * 3 + 3];
@@ -1093,6 +1212,7 @@ fn dng_streams_in_bands() {
         &out,
         &ExportOptions::Dng,
         &dng_meta(true),
+        None,
     )
     .unwrap();
 
@@ -1145,6 +1265,7 @@ fn dng_refused() {
         &out,
         &ExportOptions::Dng,
         &dng_meta(true),
+        None,
     )
     .expect_err("a TIFF project has no camera space");
     assert!(
@@ -1180,6 +1301,7 @@ fn dng_refused() {
             &out,
             &ExportOptions::Dng,
             &dng_meta(true),
+            None,
         )
         .expect_err(label);
         assert!(
@@ -1206,4 +1328,796 @@ fn dng_refused() {
         error.to_string().contains(unwritable.to_str().unwrap()),
         "{error}"
     );
+}
+
+/// Columns and rows of the 8x8 patch at sensor white in [`patch_frames`].
+const PATCH_X: std::ops::Range<u32> = 5..13;
+const PATCH_Y: std::ops::Range<u32> = 4..12;
+
+/// Writes `[red, green, blue]` sensor values into the RGGB mosaic over
+/// `xs` by `ys`.
+fn fill_patch(
+    spec: &mut DngSpec,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+    [red, green, blue]: [u16; 3],
+) {
+    for y in ys {
+        for x in xs.clone() {
+            spec.samples[(y * spec.width + x) as usize] =
+                [red, green, blue][(x % 2 + y % 2) as usize];
+        }
+    }
+}
+
+fn white_patch(spec: &mut DngSpec) {
+    fill_patch(spec, PATCH_X, PATCH_Y, [4095; 3]);
+}
+
+/// `count` textured 37x23 frames with the white patch at sensor saturation.
+fn patch_frames(count: usize) -> Vec<tempfile::NamedTempFile> {
+    dng_frames_with(count, 37, 23, white_patch)
+}
+
+/// Pixels two or more pixels inside the patch.
+fn deep_in_patch(x: u32, y: u32) -> bool {
+    deep_in(PATCH_X, PATCH_Y, x, y)
+}
+
+/// Pixels two or more pixels inside the patch spanning `xs` by `ys`.
+fn deep_in(xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, x: u32, y: u32) -> bool {
+    (xs.start + 2..xs.end - 2).contains(&x) && (ys.start + 2..ys.end - 2).contains(&y)
+}
+
+/// The one-pixel ring outside the patch and the patch's outermost row and
+/// column.
+fn on_patch_edge(x: u32, y: u32) -> bool {
+    let ring = |range: &std::ops::Range<u32>, v: u32| (range.start - 1..range.end + 1).contains(&v);
+    ring(&PATCH_X, x)
+        && ring(&PATCH_Y, y)
+        && !deep_in(
+            PATCH_X.start + 1..PATCH_X.end - 1,
+            PATCH_Y.start + 1..PATCH_Y.end - 1,
+            x,
+            y,
+        )
+}
+
+/// Checks `got` against `plain` on the patch edge of a 37x23 document built
+/// from `staged` look samples: a pixel with a camera channel at or above 0.95
+/// of saturation is neutral, one with every channel under 0.85 narrows plain.
+fn assert_patch_edge(look: &LookTransform, staged: &[f32], got: &[u16], label: &str) {
+    let plain = narrowed(staged);
+    let (mut neutral, mut untouched) = (0, 0);
+    for y in 0..23u32 {
+        for x in (0..37u32).filter(|&x| on_patch_edge(x, y)) {
+            let at = ((y * 37 + x) * 3) as usize..((y * 37 + x) * 3 + 3) as usize;
+            let camera = look.inverse(std::array::from_fn(|c| {
+                f64::from(staged[at.start + c]) / 65535.0
+            }));
+            let top = camera.into_iter().fold(f64::MIN, f64::max);
+            if top >= 0.95 {
+                neutral += 1;
+                assert!(
+                    is_neutral(&got[at.clone()]),
+                    "{label} ({x}, {y}) at {top:.3}: {:?}",
+                    &got[at]
+                );
+            } else if top < 0.85 {
+                untouched += 1;
+                assert_eq!(
+                    &got[at.clone()],
+                    &plain[at],
+                    "{label} ({x}, {y}) at {top:.3}"
+                );
+            }
+        }
+    }
+    assert!(
+        neutral > 0 && untouched > 0,
+        "{label}: {neutral} neutral, {untouched} plain"
+    );
+}
+
+/// Pixels two or more pixels outside the patch and clear of the last two rows
+/// and columns, where the demosaic of an odd-sized frame extrapolates samples
+/// thousands of times above white.
+fn far_from_patch(x: u32, y: u32, (width, height): (u32, u32)) -> bool {
+    !((PATCH_X.start - 1..PATCH_X.end + 1).contains(&x)
+        && (PATCH_Y.start - 1..PATCH_Y.end + 1).contains(&y))
+        && x < width - 2
+        && y < height - 2
+}
+
+fn is_neutral(rgb: &[u16]) -> bool {
+    rgb[0].abs_diff(rgb[1]) <= 1 && rgb[1].abs_diff(rgb[2]) <= 1
+}
+
+#[test]
+fn raw_highlight_clip_document() {
+    let (width, height) = (37u32, 23u32);
+    let frames = patch_frames(3);
+    let dir = tmp_dir("raw_highlight_clip_document");
+    let held = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
+    let samples = common::read_f32(&held.composite);
+    let clip = highlight_clip(&paths(&frames)[0], &[])
+        .unwrap()
+        .expect("a colour RAW source has a clip");
+    let mut clipped = vec![0u16; samples.len()];
+    clip.narrow_band(&samples, &mut clipped);
+    let plain = narrowed(&samples);
+
+    let (mut inside, mut outside, mut above_white) = (0, 0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 3) as usize..((y * width + x) * 3 + 3) as usize;
+            if deep_in_patch(x, y) {
+                inside += 1;
+                assert!(
+                    is_neutral(&clipped[at.clone()]),
+                    "({x}, {y}): {:?}",
+                    &clipped[at]
+                );
+            } else if far_from_patch(x, y, (width, height)) {
+                outside += 1;
+                above_white += samples[at.clone()]
+                    .iter()
+                    .filter(|&&s| s > 65_535.0)
+                    .count();
+                assert_eq!(&clipped[at.clone()], &plain[at], "({x}, {y})");
+            }
+        }
+    }
+    assert!(inside > 0 && outside > 0);
+    let look = dng_colour(&paths(&frames)[0]).unwrap().look;
+    assert_patch_edge(&look, &samples, &clipped, "fused document");
+    assert!(
+        above_white > 0,
+        "the texture must carry samples above white"
+    );
+}
+
+/// A patch whose green stops at 99 % of the white level (4055 = 64 + 0.99 *
+/// 4031) is clipped; a patch with green at 80 % (3289), under the 85 % where
+/// the pull toward white starts, and red well below it, and the texture, stay
+/// as `u16::narrow` leaves them. A mixed-value mosaic
+/// demosaics to camera values that differ with pixel parity, so neutrality of
+/// the first patch is shown at the look level.
+#[test]
+fn raw_highlight_clip_below_white_level() {
+    let (width, height) = (37u32, 23u32);
+    let second_x = 20..28;
+    let frames = dng_frames_with(3, width, height, |spec| {
+        fill_patch(spec, PATCH_X, PATCH_Y, [4055, 4055, 4000]);
+        fill_patch(spec, second_x.clone(), PATCH_Y, [2000, 3289, 3289]);
+    });
+    let dir = tmp_dir("raw_highlight_clip_below_white_level");
+    let held = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
+    let samples = common::read_f32(&held.composite);
+    let clip = highlight_clip(&paths(&frames)[0], &[])
+        .unwrap()
+        .expect("a colour RAW source has a clip");
+    let mut clipped = vec![0u16; samples.len()];
+    clip.narrow_band(&samples, &mut clipped);
+    let plain = narrowed(&samples);
+
+    let near_second = |x: u32, y: u32| {
+        (second_x.start - 1..second_x.end + 1).contains(&x)
+            && (PATCH_Y.start - 1..PATCH_Y.end + 1).contains(&y)
+    };
+    let (mut at_99, mut at_80, mut texture) = (0, 0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 3) as usize..((y * width + x) * 3 + 3) as usize;
+            if deep_in_patch(x, y) {
+                at_99 += 1;
+                assert_ne!(&clipped[at.clone()], &plain[at], "({x}, {y})");
+            } else if deep_in(second_x.clone(), PATCH_Y, x, y) {
+                at_80 += 1;
+                assert_eq!(&clipped[at.clone()], &plain[at], "({x}, {y})");
+            } else if far_from_patch(x, y, (width, height)) && !near_second(x, y) {
+                texture += 1;
+                assert_eq!(&clipped[at.clone()], &plain[at], "({x}, {y})");
+            }
+        }
+    }
+    assert!(at_99 > 0 && at_80 > 0 && texture > 0);
+}
+
+#[test]
+fn raw_highlight_clip_equalized() {
+    let (width, height) = (37u32, 23u32);
+    let frames = patch_frames(3);
+    let sources = paths(&frames);
+    let stack = RawStack::open_files(&sources).unwrap();
+    let gains = [
+        (0.82 * f64::from(UNIT_GAIN)) as u32,
+        UNIT_GAIN,
+        (1.2 * f64::from(UNIT_GAIN)) as u32,
+    ];
+    let frame_samples: Vec<Vec<f32>> = gains
+        .iter()
+        .enumerate()
+        .map(|(frame, &gain)| {
+            let mut out = vec![0f32; (width * height * 3) as usize];
+            stack
+                .read_tile_gained_f32_into(frame, full(width, height), gain, &mut out)
+                .unwrap();
+            out
+        })
+        .collect();
+
+    let patch_of = |clip: &focusforge_core::io::raw::HighlightClip, frame: usize| {
+        let samples = &frame_samples[frame];
+        let mut clipped = vec![0u16; samples.len()];
+        clip.narrow_band(samples, &mut clipped);
+        let plain = narrowed(samples);
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                if deep_in_patch(x, y) {
+                    let at = ((y * width + x) * 3) as usize;
+                    pixels.push((clipped[at..at + 3].to_vec(), plain[at..at + 3].to_vec()));
+                }
+            }
+        }
+        assert!(!pixels.is_empty());
+        pixels
+    };
+
+    let recorded = highlight_clip(&sources[0], &gains).unwrap().unwrap();
+    for frame in 0..3 {
+        for (clipped, _) in patch_of(&recorded, frame) {
+            assert!(is_neutral(&clipped), "frame {frame}: {clipped:?}");
+        }
+    }
+
+    let unity = highlight_clip(&sources[0], &[]).unwrap().unwrap();
+    for frame in [1, 2] {
+        for (clipped, _) in patch_of(&unity, frame) {
+            assert!(is_neutral(&clipped), "frame {frame}: {clipped:?}");
+        }
+    }
+    for (clipped, plain) in patch_of(&unity, 0) {
+        assert_eq!(
+            clipped, plain,
+            "the 0.82 frame stays below a saturation point of 1"
+        );
+        assert!(
+            !is_neutral(&plain),
+            "the unclipped patch is tinted: {plain:?}"
+        );
+    }
+}
+
+#[test]
+fn raw_highlight_clip_context() {
+    let dir = tmp_dir("raw_highlight_clip_context");
+    let tiff = dir.join("frame.tif");
+    let mut writer = TiffWriter::create(
+        &tiff,
+        TiffSpec {
+            width: 4,
+            height: 4,
+            samples_per_pixel: 3,
+            description: None,
+        },
+    )
+    .unwrap();
+    writer.write_tile(full(4, 4), &[1_000u16; 48]).unwrap();
+    writer.finish().unwrap();
+    assert!(highlight_clip(&tiff, &[]).unwrap().is_none(), "TIFF");
+    assert!(
+        highlight_clip(&dir.join("absent.jpg"), &[])
+            .unwrap()
+            .is_none(),
+        "a JPEG path is classified without reading it"
+    );
+
+    let monochrome = dng_frames_with(1, 8, 8, |spec| spec.monochrome = true);
+    assert!(
+        highlight_clip(monochrome[0].path(), &[]).unwrap().is_none(),
+        "monochrome"
+    );
+
+    let tagless = dng_frames_with(1, 8, 8, |spec| {
+        spec.as_shot_neutral = None;
+        spec.omit_color_matrix = true;
+    });
+    let clip = highlight_clip(tagless[0].path(), &[])
+        .unwrap()
+        .expect("a colour DNG with no colour tags still clips");
+    let saturated = [90_000.0, 80_000.0, 70_000.0];
+    let clipped = clip.narrow(saturated);
+    assert!(is_neutral(&clipped), "{clipped:?}");
+
+    let missing = dir.join("absent.dng");
+    assert!(highlight_clip(&missing, &[]).is_err(), "a missing RAW file");
+}
+
+fn tiff16() -> ExportOptions {
+    ExportOptions::Tiff {
+        bits: TiffBits::Sixteen,
+        compression: TiffCompression::None,
+    }
+}
+
+const NO_METADATA: MetadataOptions = MetadataOptions {
+    exif: false,
+    icc: false,
+    xmp: false,
+    iptc: false,
+};
+
+#[test]
+fn raw_exports_clip_highlight() {
+    let (width, height) = (37u32, 23u32);
+    let frames = patch_frames(3);
+    let dir = tmp_dir("raw_exports_clip_highlight");
+    let held = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
+    let staged = common::read_f32(&held.composite);
+    let plain = narrowed(&staged);
+    let out = dir.join("held.tif");
+    project::export_held(&held, &out, &tiff16(), &NO_METADATA).unwrap();
+    let exported = read_u16(&out);
+
+    let (mut inside, mut outside, mut tinted_by_clamp) = (0, 0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 3) as usize..((y * width + x) * 3 + 3) as usize;
+            if deep_in_patch(x, y) {
+                inside += 1;
+                assert!(is_neutral(&exported[at.clone()]), "({x}, {y})");
+                tinted_by_clamp += usize::from(!is_neutral(&plain[at]));
+            } else if far_from_patch(x, y, (width, height)) {
+                outside += 1;
+                assert_eq!(&exported[at.clone()], &plain[at], "({x}, {y})");
+            }
+        }
+    }
+    assert!(inside > 0 && outside > 0);
+    let look = dng_colour(&paths(&frames)[0]).unwrap().look;
+    assert_patch_edge(&look, &staged, &exported, "export");
+    assert!(
+        tinted_by_clamp > 0,
+        "the per-channel clamp must leave a cast the clip removes"
+    );
+}
+
+/// What the observer keeps of a run: the last composite preview delivered.
+struct CompositePreviews(std::sync::Mutex<Option<focusforge_core::display::StagePreview>>);
+
+impl focusforge_core::pipeline::StageObserver for CompositePreviews {
+    fn preview_kinds(&self) -> focusforge_core::display::PreviewKinds {
+        focusforge_core::display::PreviewKinds {
+            composite: true,
+            ..Default::default()
+        }
+    }
+
+    fn preview(&self, preview: &focusforge_core::display::StagePreview) {
+        *self.0.lock().unwrap() = Some(preview.clone());
+    }
+}
+
+fn read_composite(project: &mut Project) -> Vec<u16> {
+    let mut samples = Vec::new();
+    project
+        .read_plane_into(project::Plane::Composite, &mut |band, _| {
+            samples.extend_from_slice(band);
+        })
+        .unwrap();
+    samples
+}
+
+#[test]
+fn raw_display_matches_export() {
+    let (width, height) = (37u32, 23u32);
+    let frames = patch_frames(3);
+    let dir = tmp_dir("raw_display_matches_export");
+    let observer = CompositePreviews(Default::default());
+    let held =
+        common::fuse_held_observed(&paths(&frames), "weighted-average", false, &dir, &observer);
+    let out = dir.join("held.tif");
+    project::export_held(&held, &out, &tiff16(), &NO_METADATA).unwrap();
+    let export16 = read_u16(&out);
+
+    let project_path = dir.join(format!("saved.{}", project::PROJECT_EXTENSION));
+    seal_held(&project_path, &held);
+    let mut project = Project::open(&project_path).unwrap();
+    assert_eq!(read_composite(&mut project), export16, "plane read");
+
+    let preview = observer
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the run delivers a composite preview");
+    assert_eq!((preview.width, preview.height), (width, height), "1:1");
+    let mut neutral = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let cell = (y * width + x) as usize;
+            let shown = &preview.rgba[cell * 4..cell * 4 + 3];
+            let expected: Vec<u8> = export16[cell * 3..cell * 3 + 3]
+                .iter()
+                .map(|&v| focusforge_core::display::reduce16to8(v, x, y))
+                .collect();
+            assert_eq!(shown, expected, "({x}, {y})");
+            if deep_in_patch(x, y) {
+                neutral += 1;
+                assert!(
+                    shown[0].abs_diff(shown[1]) <= 1 && shown[1].abs_diff(shown[2]) <= 1,
+                    "({x}, {y}): {shown:?}"
+                );
+            }
+        }
+    }
+    assert!(neutral > 0);
+}
+
+#[test]
+fn raw_reopened_project_clips_like_held() {
+    let frames = patch_frames(3);
+    let dir = tmp_dir("raw_reopened_project_clips_like_held");
+    let held = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
+    let plain = narrowed(&common::read_f32(&held.composite));
+    let out = dir.join("held.tif");
+    project::export_held(&held, &out, &tiff16(), &NO_METADATA).unwrap();
+    let clipped = read_u16(&out);
+    assert_ne!(clipped, plain, "the clip changes this document");
+
+    let project_path = dir.join(format!("saved.{}", project::PROJECT_EXTENSION));
+    let root = seal_held(&project_path, &held);
+    let check = |expected: &[u16], label: &str| {
+        let mut project = Project::open(&project_path).unwrap();
+        assert_eq!(
+            read_composite(&mut project),
+            expected,
+            "{label}: plane read"
+        );
+        let out = dir.join(format!("{label}.tif"));
+        project::export_checkpoint(&mut project, &root, &out, &tiff16(), &NO_METADATA, None)
+            .unwrap();
+        assert_eq!(read_u16(&out), expected, "{label}: export");
+    };
+    check(&clipped, "reopened");
+
+    drop(frames);
+    check(&plain, "sources gone");
+}
+
+/// Four RAW frames fused into a project at one develop precision, with a
+/// stroke log that alternates over frames 0, 1 and 2 and never paints from
+/// frame 3: as a saved checkpoint, as a saved checkpoint that also paints from
+/// an op-bearing checkpoint, and as a pending state.
+struct Alternating {
+    frames: Vec<tempfile::NamedTempFile>,
+    dir: PathBuf,
+    project: Project,
+    edited: String,
+    sourced: String,
+    pending: PendingState,
+}
+
+impl Alternating {
+    fn new(name: &str, (width, height): (u32, u32), precision: RawPrecision) -> Self {
+        let frames = dng_frames(4, width, height);
+        let dir = tmp_dir(name);
+        let fused = common::fuse_held(&paths(&frames), "weighted-average", false, &dir);
+        let held = HeldCheckpoint {
+            raw_precision: precision,
+            ..fused
+        };
+        let project_path = dir.join(format!("alternating.{}", project::PROJECT_EXTENSION));
+        let root = seal_held(&project_path, &held);
+        let (w, h) = (width as i32, height as i32);
+        let strokes: Vec<Op> = (0..6)
+            .map(|k| {
+                let x = w * (2 * k + 1) / 12;
+                let path = vec![Point { x, y: 0 }, Point { x, y: h - 1 }];
+                Op::frame_stroke((k % 3) as u16, path, 6.0, 0.5)
+            })
+            .collect();
+        let append = |parent: &str, ops: Vec<Op>| {
+            project::append_ops_onto(&project_path, parent, ops, None, 1)
+                .expect("the strokes must append")
+                .checkpoint
+        };
+        let edited = append(&root, strokes.clone());
+        let across = vec![Point { x: 0, y: h / 2 }, Point { x: w - 1, y: h / 2 }];
+        let inner = append(&root, vec![Op::frame_stroke(2, across.clone(), 6.0, 0.5)]);
+        let sourced = append(
+            &edited,
+            vec![Op::BrushStroke {
+                source: StrokeSource::Checkpoint(inner),
+                path: across,
+                radius: 6.0,
+                softness: 0.5,
+                mode: BrushMode::Normal,
+                opacity: 1.0,
+            }],
+        );
+        let pending = PendingState {
+            held: Vec::new(),
+            composite: held.composite.clone(),
+            ops: strokes,
+            sources: held.sources.clone(),
+            registration: held.registration.clone(),
+            reference: 0,
+            description: held.composite_description.clone(),
+            raw_precision: precision,
+        };
+        Alternating {
+            frames,
+            project: Project::open(&project_path).unwrap(),
+            dir,
+            edited,
+            sourced,
+            pending,
+        }
+    }
+
+    /// The image `label` names: `saved`, `checkpoint-sourced` or `pending`.
+    fn image(&self, label: &str) -> CheckpointImage {
+        match label {
+            "saved" => CheckpointImage::prepare(&self.project, &self.edited),
+            "checkpoint-sourced" => CheckpointImage::prepare(&self.project, &self.sourced),
+            "pending" => CheckpointImage::prepare_pending(&self.pending, None),
+            other => panic!("no image is labelled {other}"),
+        }
+        .expect("the image must prepare")
+    }
+
+    /// The project for a saved image's render, `None` for the pending state.
+    fn project_for(&mut self, label: &str) -> Option<&mut Project> {
+        (label != "pending").then_some(&mut self.project)
+    }
+
+    /// The path a failed render of `label` names.
+    fn context(&self, label: &str) -> PathBuf {
+        if label == "pending" {
+            self.pending.composite.clone()
+        } else {
+            self.project.path().to_path_buf()
+        }
+    }
+}
+
+const LABELS: [&str; 3] = ["saved", "checkpoint-sourced", "pending"];
+
+/// Runs `render` over `tile` into the tile's own rows of `spp` samples a
+/// pixel; `first_band` runs once, when the first band arrives.
+fn collect_tile<S: Copy + Default>(
+    tile: Rect,
+    spp: usize,
+    mut first_band: impl FnMut(),
+    render: impl FnOnce(
+        &mut dyn FnMut(&[S], Rect) -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError>,
+) -> (Vec<S>, Result<(), ProjectError>) {
+    let row = tile.width as usize * spp;
+    let mut out = vec![S::default(); row * tile.height as usize];
+    let mut arrived = false;
+    let result = render(&mut |band, rect| {
+        if !arrived {
+            arrived = true;
+            first_band();
+        }
+        let len = rect.width as usize * spp;
+        for r in 0..rect.height as usize {
+            let dst = ((rect.y - tile.y) as usize + r) * row + (rect.x - tile.x) as usize * spp;
+            out[dst..dst + len].copy_from_slice(&band[r * len..(r + 1) * len]);
+        }
+        Ok(())
+    });
+    (out, result)
+}
+
+/// The names of the files in the directories under `root`, sorted.
+fn stored_frames(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .unwrap()
+        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The decode reservation of the largest of `sources`: the smallest budget
+/// they open under, which leaves the developed-frame cache one frame.
+fn one_frame_budget(sources: &[PathBuf], precision: RawPrecision) -> u64 {
+    match open_frame_set_at(sources, HostBudget::explicit(1), precision) {
+        Err(FrameError::Raw(RawError::CacheTooSmall { required, .. })) => required,
+        Err(other) => panic!("a one-byte budget must refuse the cache, got {other}"),
+        Ok(_) => panic!("a one-byte budget must refuse the cache"),
+    }
+}
+
+/// With strokes alternating over three frames and a cache of one frame, a
+/// render with a develop root has stored exactly the stroke frames when its
+/// first band arrives, and completes with every source frame moved away from
+/// that band on: no frame develops twice, and frame 3 never.
+#[test]
+fn render_develops_each_stroke_frame_once() {
+    // f32 RGB rows of 1024 px make 1400 rows two 16 MiB blend passes.
+    let (width, height) = (1024u32, 1400u32);
+    let precision = RawPrecision::F16;
+    let mut raw = Alternating::new("develops_once", (width, height), precision);
+    let sources = paths(&raw.frames);
+    let cap = one_frame_budget(&sources, precision);
+    let root = raw.dir.join("develop");
+    std::fs::create_dir_all(&root).unwrap();
+    let expect: Vec<String> = (0..3).map(|i| format!("{i}.{precision}")).collect();
+    for label in LABELS {
+        let image = raw
+            .image(label)
+            .with_develop_root(Some(root.clone()))
+            .with_memory_cap(Some(cap));
+        let mut stored = Vec::new();
+        let (_, result) = collect_tile::<f32>(
+            full(width, height),
+            3,
+            || {
+                stored = stored_frames(&root);
+                for source in &sources {
+                    std::fs::rename(source, source.with_extension("away")).unwrap();
+                }
+            },
+            |sink| image.render_f32(raw.project_for(label), full(width, height), sink),
+        );
+        for source in &sources {
+            let _ = std::fs::rename(source.with_extension("away"), source);
+        }
+        result.unwrap_or_else(|err| panic!("{label}: the render must read stored frames: {err}"));
+        assert_eq!(
+            stored, expect,
+            "{label}: the frames stored at the first band"
+        );
+    }
+}
+
+/// A render with a develop root reads the stored frames and equals the same
+/// render through the developed-frame cache bit for bit, in `f32` and
+/// narrowed, at either develop precision, over the whole image and a part.
+#[test]
+fn render_with_frames_developed_once_matches_cached_reads() {
+    let (width, height) = (48u32, 36u32);
+    let part = Rect {
+        x: 5,
+        y: 7,
+        width: 30,
+        height: 20,
+    };
+    for precision in [RawPrecision::F16, RawPrecision::F32] {
+        let mut raw = Alternating::new(
+            &format!("developed_once_{precision}"),
+            (width, height),
+            precision,
+        );
+        let root = raw.dir.join("develop");
+        std::fs::create_dir_all(&root).unwrap();
+        for label in LABELS {
+            let cached = raw.image(label);
+            let rooted = raw.image(label).with_develop_root(Some(root.clone()));
+            for tile in [full(width, height), part] {
+                let at = format!("{label}, {precision}, {tile:?}");
+                let mut stored = Vec::new();
+                let (want, result) = collect_tile::<f32>(
+                    tile,
+                    3,
+                    || {},
+                    |sink| cached.render_f32(raw.project_for(label), tile, sink),
+                );
+                result.unwrap();
+                let (got, result) = collect_tile::<f32>(
+                    tile,
+                    3,
+                    || stored = stored_frames(&root),
+                    |sink| rooted.render_f32(raw.project_for(label), tile, sink),
+                );
+                result.unwrap();
+                assert!(!stored.is_empty(), "{at}: the render reads stored frames");
+                assert_eq!(bits(&got), bits(&want), "{at}: f32");
+
+                let (want, result) = collect_tile::<u16>(
+                    tile,
+                    3,
+                    || {},
+                    |sink| cached.render(raw.project_for(label), tile, sink),
+                );
+                result.unwrap();
+                let (got, result) = collect_tile::<u16>(
+                    tile,
+                    3,
+                    || {},
+                    |sink| rooted.render(raw.project_for(label), tile, sink),
+                );
+                result.unwrap();
+                assert_eq!(got, want, "{at}: narrowed");
+            }
+        }
+    }
+}
+
+/// Rewrites the DNG at `path` in place with its strip offset past the end of
+/// the file, keeping its size and modification time: it still opens and
+/// matches its recorded stamp, but fails to develop.
+fn point_strip_past_end(path: &Path) {
+    use std::io::Write;
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes([bytes[ifd], bytes[ifd + 1]]) as usize;
+    let entry = (0..count)
+        .map(|k| ifd + 2 + 12 * k)
+        .find(|&at| u16::from_le_bytes([bytes[at], bytes[at + 1]]) == 273)
+        .expect("the DNG records a strip offset");
+    let past_end = bytes.len() as u32;
+    bytes[entry + 8..entry + 12].copy_from_slice(&past_end.to_le_bytes());
+    let mut file = std::fs::File::options().write(true).open(path).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+/// A develop root that is a regular file, and a stroke frame that opens but
+/// fails to develop, each refuse the render with a container error naming the
+/// project (saved) or the composite (pending), before any row reaches the
+/// sink and leaving no directory under the root.
+#[test]
+fn a_failed_frame_develop_fails_the_render_cleanly() {
+    let (width, height) = (48u32, 36u32);
+    let mut raw = Alternating::new("failed_develop", (width, height), RawPrecision::F16);
+    let root = raw.dir.join("develop");
+    std::fs::create_dir_all(&root).unwrap();
+    let not_a_directory = raw.dir.join("not-a-directory");
+    std::fs::write(&not_a_directory, b"").unwrap();
+
+    let check =
+        |raw: &mut Alternating, (case, fragment): (&str, &str), label: &str, root: &Path| {
+            let image = raw.image(label).with_develop_root(Some(root.to_path_buf()));
+            let mut sunk = false;
+            let (_, result) = collect_tile::<f32>(
+                full(width, height),
+                3,
+                || sunk = true,
+                |sink| image.render_f32(raw.project_for(label), full(width, height), sink),
+            );
+            match result {
+                Err(ProjectError::Container { path, message }) => {
+                    assert_eq!(
+                        path,
+                        raw.context(label),
+                        "{case}, {label}: the error's path"
+                    );
+                    assert!(message.contains(fragment), "{case}, {label}: {message}");
+                }
+                other => panic!("{case}, {label}: expected a container error, got {other:?}"),
+            }
+            assert!(!sunk, "{case}, {label}: no row reaches the sink");
+            if root.is_dir() {
+                assert!(
+                    std::fs::read_dir(root).unwrap().next().is_none(),
+                    "{case}, {label}: the root holds nothing after the render"
+                );
+            }
+        };
+    for label in ["saved", "pending"] {
+        check(
+            &mut raw,
+            ("root is a file", "scratch"),
+            label,
+            &not_a_directory,
+        );
+    }
+    point_strip_past_end(raw.frames[2].path());
+    for label in ["saved", "pending"] {
+        check(
+            &mut raw,
+            ("frame 2 fails to develop", "decode"),
+            label,
+            &root,
+        );
+    }
 }

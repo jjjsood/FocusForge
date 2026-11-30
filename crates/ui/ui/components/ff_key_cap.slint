@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// One key of a key combination (`Alt`, `Click`): a small outlined label.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+export component FFKeyCap inherits Rectangle {
+    in property <string> text;
+
+    height: ShellGeometry.key-cap-height;
+    width: label.preferred-width + 2 * (ShellGeometry.key-cap-padding + self.border-width);
+    border-width: 1px;
+    border-color: Theme.key-cap-edge;
+
+    label := Text {
+        text: root.text;
+        color: Theme.text-secondary;
+        font-size: Theme.text-key-cap.size;
+        font-weight: Theme.text-key-cap.weight;
+        letter-spacing: Theme.text-key-cap.letter-spacing;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+}

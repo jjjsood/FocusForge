@@ -8,6 +8,8 @@
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -16,11 +18,16 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::frame_cache::{CacheFault, DecodedFrame, FrameCache, TileFault, check_tile};
 use super::orientation::Orientation;
+use super::raw::{
+    DecodedStore, FrameBytes, HeldFile, RawError, RawPrecision, SCRATCH_BLOCK, StoredFrame,
+    develop_threads, for_each_frame, write_blocks,
+};
 use super::tiff::header::exif_orientation;
 use super::tiff::segment::widen_8bit;
-use super::{FrameDesc, FrameError, FrameReader, cache_refusal_message};
+use super::{DevelopStore, FrameDesc, FrameError, FrameReader, cache_refusal_message};
 use crate::algorithm::{AlgorithmError, TileReader};
-use crate::tile::{MemoryBound, Rect};
+use crate::tile::{HostBudget, MemoryBound, Rect, ScratchDir, TileError};
+use crate::timing::measurement_scope;
 
 /// Default bound for decoded JPEG frames and one decode reservation.
 const DEFAULT_JPEG_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -135,18 +142,29 @@ struct JpegFrame {
     /// Peak bytes of one decode: the file, the 8-bit samples and the widened
     /// frame.
     required: u64,
+    /// Whole-file decodes since the stack opened.
+    decodes: AtomicU64,
 }
 
-/// A JPEG frame set decoded on demand into a bounded cache.
+/// A JPEG frame set decoded on demand into a bounded cache, or read from the
+/// store [`FrameReader::develop_once`] decodes every frame into.
 #[derive(Debug)]
 pub struct JpegStack {
     frames: Vec<JpegFrame>,
     cache: FrameCache,
     /// What limited the cache capacity.
     cache_bound: MemoryBound,
+    /// Every frame's 8-bit samples as stored, one byte per sample.
+    store: OnceLock<DecodedStore>,
 }
 
 impl JpegStack {
+    /// The indices of the decoded frames the cache currently retains,
+    /// ascending.
+    pub fn resident_frames(&self) -> Vec<usize> {
+        self.cache.resident()
+    }
+
     /// Opens one or more JPEG files, reading their headers only.
     pub fn open_files(paths: &[PathBuf]) -> Result<Self, JpegError> {
         Self::open_files_with_budget(paths, DEFAULT_JPEG_CACHE_BYTES)
@@ -160,7 +178,7 @@ impl JpegStack {
 
     /// Opens one or more JPEG files; `cache_bound` says what limited
     /// `cache_bytes`, for the refusal text.
-    pub(crate) fn open_files_bounded(
+    pub fn open_files_bounded(
         paths: &[PathBuf],
         cache_bytes: u64,
         cache_bound: MemoryBound,
@@ -202,6 +220,7 @@ impl JpegStack {
             frames,
             cache: FrameCache::new(cache_bytes),
             cache_bound,
+            store: OnceLock::new(),
         })
     }
 }
@@ -219,6 +238,102 @@ impl FrameReader for JpegStack {
     fn frame(&self, index: usize) -> &FrameDesc {
         &self.frames[index].desc
     }
+
+    fn develop_counts(&self) -> Option<Vec<u64>> {
+        Some(
+            self.frames
+                .iter()
+                .map(|frame| frame.decodes.load(Ordering::Relaxed))
+                .collect(),
+        )
+    }
+
+    fn develop_scratch_bytes(&self) -> Result<u64, AlgorithmError> {
+        Ok(self.store_bytes().map_err(FrameError::from)?)
+    }
+
+    fn develop_store(
+        &self,
+        budget: HostBudget,
+        workers: usize,
+        tile_share: u64,
+    ) -> Result<Option<DevelopStore>, AlgorithmError> {
+        let required = self.largest_reservation().required;
+        let threads = develop_threads(workers, budget.bytes(), required, self.frames.len());
+        let frames = self.store_bytes().map_err(FrameError::from)?;
+        let peak = (threads as u64).saturating_mul(required).max(tile_share);
+        Ok(Some(
+            if frames
+                .checked_add(peak)
+                .is_some_and(|needed| needed <= budget.bytes())
+            {
+                DevelopStore::Memory
+            } else {
+                DevelopStore::ScratchFile
+            },
+        ))
+    }
+
+    /// Decodes every frame once, in parallel, into `store`: scratch files in
+    /// a directory under `scratch_root` that lives as long as this reader, or
+    /// buffers owned by it. At most `workers` decodes overlap, and no more
+    /// than `budget` holds decode reservations for. `developed` gains one as
+    /// each frame lands in its store. The frames are published together, and
+    /// a reader that already has a store keeps it.
+    fn develop_once(
+        &self,
+        scratch_root: &Path,
+        store: DevelopStore,
+        budget: HostBudget,
+        workers: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        developed: &AtomicUsize,
+    ) -> Result<usize, AlgorithmError> {
+        if self.store.get().is_some() {
+            return Ok(0);
+        }
+        let largest = self.largest_reservation();
+        let budget_bytes = budget.bytes();
+        if budget_bytes < largest.required {
+            return Err(FrameError::from(JpegError::CacheTooSmall {
+                path: largest.desc.path.clone(),
+                bound: budget_bytes,
+                required: largest.required,
+                bounded_by: budget.memory_bound(),
+            })
+            .into());
+        }
+        let threads = develop_threads(workers, budget_bytes, largest.required, self.frames.len());
+        let dir = match store {
+            DevelopStore::Memory => None,
+            DevelopStore::ScratchFile => Some(
+                ScratchDir::create_in(scratch_root)
+                    .map_err(|error| FrameError::from(scratch_error(scratch_root, error)))?,
+            ),
+        };
+        let dir_path = dir.as_ref().map(ScratchDir::path);
+        let slots: Vec<OnceLock<StoredFrame>> =
+            self.frames.iter().map(|_| OnceLock::new()).collect();
+        for_each_frame(slots.len(), threads, cancelled, |index| {
+            let stored = self
+                .store_frame(index, dir_path)
+                .map_err(FrameError::from)?;
+            slots[index]
+                .set(stored)
+                .expect("each frame is taken by one worker");
+            developed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        let frames = slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("a pass that succeeded stored every frame")
+            })
+            .collect();
+        let _ = self.store.set(DecodedStore { frames, _dir: dir });
+        Ok(threads)
+    }
 }
 
 impl TileReader for JpegStack {
@@ -229,19 +344,6 @@ impl TileReader for JpegStack {
         out: &mut [u16],
     ) -> Result<(), AlgorithmError> {
         Ok(self.read_tile(frame, rect, out).map_err(FrameError::from)?)
-    }
-
-    fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
-        let oriented = self
-            .frames
-            .iter()
-            .any(|frame| frame.orientation != Orientation::Upright);
-        let samples_per_pixel = u64::from(self.frames[0].desc.samples_per_pixel);
-        if oriented {
-            u64::from(width) * u64::from(height) * samples_per_pixel * 2
-        } else {
-            0
-        }
     }
 }
 
@@ -256,6 +358,9 @@ impl JpegStack {
         let tile_fault = |fault| tile_error(path, fault);
         check_tile(rect, (frame.desc.width, frame.desc.height), spp, out.len())
             .map_err(tile_fault)?;
+        if let Some(store) = self.store.get() {
+            return read_stored(frame, &store.frames[index], rect, out);
+        }
         let decoded = self
             .cache
             .get_or_decode(index, frame.required, || decode(frame))
@@ -272,14 +377,146 @@ impl JpegStack {
         if frame.orientation == Orientation::Upright {
             return decoded.copy_tile(rect, out).map_err(tile_fault);
         }
-        let (stored_w, stored_h) = frame.stored;
-        let source = frame.orientation.stored_rect(rect, stored_w, stored_h);
-        let mut stored = vec![0; source.width as usize * source.height as usize * spp];
-        decoded.copy_tile(source, &mut stored).map_err(tile_fault)?;
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: decoded.width,
+            height: decoded.height,
+        };
         frame
             .orientation
-            .fill_upright(&stored, rect, frame.stored, spp, out);
+            .fill_upright(&decoded.samples, whole, rect, frame.stored, spp, out);
         Ok(())
+    }
+}
+
+impl JpegStack {
+    /// The frame with the largest decode reservation.
+    fn largest_reservation(&self) -> &JpegFrame {
+        self.frames
+            .iter()
+            .max_by_key(|frame| frame.required)
+            .expect("a JPEG stack holds at least one frame")
+    }
+
+    /// Bytes every frame's 8-bit samples occupy in the store.
+    fn store_bytes(&self) -> Result<u64, JpegError> {
+        self.frames.iter().try_fold(0u64, |total, frame| {
+            let (width, height) = frame.stored;
+            u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|pixels| pixels.checked_mul(u64::from(frame.desc.samples_per_pixel)))
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| JpegError::BudgetOverflow {
+                    path: frame.desc.path.clone(),
+                })
+        })
+    }
+
+    /// Decodes frame `index` and writes its samples to `<dir>/<index>.u8`,
+    /// or to an owned buffer when `dir` is `None`.
+    fn store_frame(&self, index: usize, dir: Option<&Path>) -> Result<StoredFrame, JpegError> {
+        let frame = &self.frames[index];
+        let samples = decode_samples(frame)?;
+        let spp = frame.desc.samples_per_pixel as usize;
+        let (width, height) = (frame.stored.0 as usize, frame.stored.1 as usize);
+        let bytes = match dir {
+            Some(dir) => {
+                let path = dir.join(format!("{index}.u8"));
+                let fault = |source| JpegError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                let mut file = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(fault)?;
+                write_blocks(&mut file, &samples, width, spp).map_err(fault)?;
+                FrameBytes::File {
+                    file: HeldFile::hold(file),
+                    path,
+                }
+            }
+            None => {
+                let mut buffer = Vec::with_capacity(samples.len());
+                write_blocks(&mut buffer, &samples, width, spp)
+                    .expect("writing to a vector cannot fail");
+                FrameBytes::Memory(buffer.into_boxed_slice())
+            }
+        };
+        Ok(StoredFrame {
+            bytes,
+            precision: RawPrecision::default(),
+            pixel_bytes: spp,
+            width,
+            height,
+            means: [0.0; 3],
+            monochrome: false,
+        })
+    }
+}
+
+/// Reads `rect` of `frame`, upright, from its `stored` samples into `out`,
+/// widened as a decode widens them.
+fn read_stored(
+    frame: &JpegFrame,
+    stored: &StoredFrame,
+    rect: Rect,
+    out: &mut [u16],
+) -> Result<(), JpegError> {
+    let spp = frame.desc.samples_per_pixel as usize;
+    let read_fault = |error| match error {
+        RawError::Scratch { path, source } => JpegError::Io { path, source },
+        other => JpegError::Io {
+            path: frame.desc.path.clone(),
+            source: std::io::Error::other(other),
+        },
+    };
+    if frame.orientation == Orientation::Upright {
+        let line = rect.width as usize * spp;
+        return stored
+            .read_runs(rect, |row, column, bytes| {
+                let start = row * line + column * spp;
+                for (sample, &code) in out[start..start + bytes.len()].iter_mut().zip(bytes) {
+                    *sample = widen_8bit(code);
+                }
+            })
+            .map_err(read_fault);
+    }
+    let source = frame
+        .orientation
+        .stored_rect(rect, frame.stored.0, frame.stored.1);
+    let mut widened = [0u16; SCRATCH_BLOCK * 3];
+    stored
+        .read_runs(source, |row, column, bytes| {
+            let run = &mut widened[..bytes.len()];
+            for (sample, &code) in run.iter_mut().zip(bytes) {
+                *sample = widen_8bit(code);
+            }
+            let run_rect = Rect {
+                x: source.x + column as u32,
+                y: source.y + row as u32,
+                width: (bytes.len() / spp) as u32,
+                height: 1,
+            };
+            frame
+                .orientation
+                .fill_upright(run, run_rect, rect, frame.stored, spp, out);
+        })
+        .map_err(read_fault)
+}
+
+/// A scratch directory `root` could not hold, as a JPEG I/O failure.
+fn scratch_error(root: &Path, error: TileError) -> JpegError {
+    match error {
+        TileError::Scratch { path, source } => JpegError::Io { path, source },
+        other => JpegError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::other(other),
+        },
     }
 }
 
@@ -344,6 +581,7 @@ fn open_frame(path: &Path) -> Result<JpegFrame, JpegError> {
         stored: (header.width, header.height),
         orientation: header.orientation,
         required,
+        decodes: AtomicU64::new(0),
     })
 }
 
@@ -463,6 +701,20 @@ pub(crate) fn read_exif(path: &Path) -> Result<Option<Vec<u8>>, JpegError> {
 }
 
 fn decode(frame: &JpegFrame) -> Result<DecodedFrame, JpegError> {
+    let (width, height) = frame.stored;
+    Ok(DecodedFrame {
+        width,
+        height,
+        samples_per_pixel: frame.desc.samples_per_pixel as usize,
+        samples: decode_samples(frame)?.into_iter().map(widen_8bit).collect(),
+    })
+}
+
+/// `frame`'s 8-bit samples as stored, row-major and interleaved; counted in
+/// the frame's decodes.
+fn decode_samples(frame: &JpegFrame) -> Result<Vec<u8>, JpegError> {
+    let _scope = measurement_scope("jpeg_decode");
+    frame.decodes.fetch_add(1, Ordering::Relaxed);
     let path = &frame.desc.path;
     let decode_error = |detail: String| JpegError::Decode {
         path: path.clone(),
@@ -498,10 +750,5 @@ fn decode(frame: &JpegFrame) -> Result<DecodedFrame, JpegError> {
             "decoded geometry differs from the file header".to_string(),
         ));
     }
-    Ok(DecodedFrame {
-        width,
-        height,
-        samples_per_pixel: components,
-        samples: pixels.into_iter().map(widen_8bit).collect(),
-    })
+    Ok(pixels)
 }

@@ -12,25 +12,39 @@
 //!
 //! The one exception to that rule is `format_version`: a manifest without it
 //! (or with `null`) is read as format 1, and 0 opens too. A version above
-//! `FORMAT_VERSION` (1) is refused before the rest of the manifest is decoded,
+//! `FORMAT_VERSION` (3) is refused before the rest of the manifest is decoded,
 //! so a newer manifest whose other fields changed still gets the version
-//! message. Nothing in this build writes the field.
+//! message. The field is written as 2 when the history holds a stroke
+//! painted from a checkpoint or with a non-default mode or opacity
+//! ([`required_format_version`]), and as 3 when the sources are RAW frames
+//! developed at half precision; a project without one carries no field, and
+//! a stored version is never lowered.
+//!
+//! `raw_precision` records the sample width a RAW project's sources are
+//! developed at; a manifest without it reads as full precision. Half
+//! precision comes with format 3, so a build that reads every RAW source at
+//! full precision refuses the project rather than render it off by a few
+//! levels. A full-precision project keeps the version its history needs.
 
 use serde::{Deserialize, Serialize};
 
 use super::blob::FileStamp;
+use super::checkpoint::{BrushMode, History, Op, StrokeSource};
 use crate::align::Registration;
+use crate::io::RawPrecision;
 use crate::params::ParamValues;
 use crate::tile::{Rect, SampleFormat};
 
 /// The highest project format version this build reads.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 /// Only the version of a `manifest.json`, read before the full decode.
 #[derive(Deserialize)]
 pub(super) struct FormatProbe {
     #[serde(default)]
     pub format_version: Option<u32>,
+    #[serde(default)]
+    pub raw_precision: Option<serde_json::Value>,
 }
 
 /// A project's `manifest.json`.
@@ -64,6 +78,43 @@ pub struct Manifest {
     /// the chain, if any, is reached by walking
     /// [`super::checkpoint::Checkpoint::parent`] from there.
     pub checkpoint: String,
+    /// The project format this manifest's project needs a reader to know, set
+    /// only when it is above 1 (a checkpoint-sourced stroke, a non-default
+    /// stroke mode or opacity); see [`required_format_version`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<u32>,
+    /// The sample width the RAW sources are developed at; absent for a
+    /// project not made from RAW frames and for one saved without it. Read it
+    /// through [`Self::raw_precision`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_precision: Option<RawPrecision>,
+}
+
+impl Manifest {
+    /// The precision this project's RAW sources are developed at: the
+    /// recorded one, full precision when none is recorded.
+    pub fn raw_precision(&self) -> RawPrecision {
+        self.raw_precision.unwrap_or(RawPrecision::F32)
+    }
+}
+
+/// The project format version `history` needs: 2 when any listed checkpoint
+/// holds a stroke painted from a checkpoint, or with a mode other than normal
+/// or an opacity other than `1.0` (the strokes whose serialized form an older
+/// reader cannot take), else 1.
+pub fn required_format_version(history: &History) -> u32 {
+    let needs_two = history.all().into_iter().flat_map(|c| &c.ops).any(|op| {
+        let Op::BrushStroke {
+            source,
+            mode,
+            opacity,
+            ..
+        } = op;
+        matches!(source, StrokeSource::Checkpoint(_))
+            || *mode != BrushMode::Normal
+            || *opacity != 1.0
+    });
+    if needs_two { 2 } else { 1 }
 }
 
 /// The alignment half of a run, recorded so a project says how its frames

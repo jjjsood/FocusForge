@@ -9,8 +9,8 @@
 //! [`focusforge_core::gpu::TileBackend`], never the other way around
 //! (`crates/core` has no `wgpu` dependency).
 //!
-//! **wgpu major pin.** `wgpu` is pinned to `29.0.4` because Slint 1.17.1's
-//! `unstable-wgpu-29` feature provides its zero-copy `wgpu::Texture` import:
+//! **wgpu major pin.** `wgpu` is pinned to the 30 series because Slint 1.19.1's
+//! `unstable-wgpu-30` feature provides its zero-copy `wgpu::Texture` import:
 //! the GUI hands Slint the device from \[device\], so the composite never
 //! round-trips through the CPU. The major moves only with Slint's;
 //! `deny.toml` bans a second `wgpu` major in the lockfile by name.

@@ -42,6 +42,11 @@ pub struct DngSpec {
     pub monochrome: bool,
     /// EXIF Orientation of the frame.
     pub orientation: Option<u16>,
+    /// PhotometricInterpretation 34892 (LinearRaw) with this many 16-bit
+    /// samples per pixel, `black` for each sample and no CFA tags.
+    pub linear: Option<u16>,
+    /// Write no BlackLevel and no BlackLevelRepeatDim.
+    pub omit_black_level: bool,
 }
 
 impl DngSpec {
@@ -71,6 +76,19 @@ impl DngSpec {
             omit_color_matrix: false,
             monochrome: false,
             orientation: None,
+            linear: None,
+            omit_black_level: false,
+        }
+    }
+
+    /// A LinearRaw frame of 16-bit samples, `samples_per_pixel` interleaved
+    /// values per pixel.
+    #[allow(dead_code)]
+    pub fn linear(samples_per_pixel: u16, black: u16, white: u32, samples: Vec<u16>) -> Self {
+        Self {
+            model: "Synthetic Linear".to_string(),
+            linear: Some(samples_per_pixel),
+            ..Self::new(16, black, white, [0, 1, 1, 2], samples)
         }
     }
 }
@@ -93,9 +111,24 @@ pub fn copy_padded(source: &std::path::Path, dest: &std::path::Path, extra: usiz
 }
 
 pub fn write_dng(spec: &DngSpec, truncate_payload: bool) -> NamedTempFile {
-    assert_eq!(spec.samples.len(), (spec.width * spec.height) as usize);
-    assert!(matches!(spec.bits, 12 | 14));
-    let payload = packed_samples(&spec.samples, spec.bits);
+    let samples_per_pixel = spec.linear.unwrap_or(1);
+    assert_eq!(
+        spec.samples.len(),
+        (spec.width * spec.height) as usize * usize::from(samples_per_pixel)
+    );
+    let payload = match spec.linear {
+        Some(_) => {
+            assert_eq!(spec.bits, 16);
+            spec.samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect()
+        }
+        None => {
+            assert!(matches!(spec.bits, 12 | 14));
+            packed_samples(&spec.samples, spec.bits)
+        }
+    };
     let matrix = spec
         .color_matrix
         .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
@@ -104,24 +137,43 @@ pub fn write_dng(spec: &DngSpec, truncate_payload: bool) -> NamedTempFile {
     let has_exif = spec.capture_time.is_some() || spec.serial_number.is_some();
     let mut entries = vec![
         Entry::long(257, &[spec.height]),
-        Entry::short(258, &[spec.bits]),
+        Entry::short(258, &vec![spec.bits; usize::from(samples_per_pixel)]),
         Entry::short(259, &[1]),
-        Entry::short(262, &[if spec.monochrome { 1 } else { 32803 }]),
+        Entry::short(
+            262,
+            &[match (spec.linear, spec.monochrome) {
+                (Some(_), _) => 34892,
+                (None, true) => 1,
+                (None, false) => 32803,
+            }],
+        ),
         Entry::ascii(271, &spec.make),
         Entry::ascii(272, &spec.model),
         Entry::long(273, &[0]),
-        Entry::short(277, &[1]),
+        Entry::short(277, &[samples_per_pixel]),
         Entry::long(278, &[spec.height]),
         Entry::long(279, &[payload.len() as u32]),
         Entry::short(284, &[1]),
         Entry::byte(50706, &[1, 4, 0, 0]),
         Entry::ascii(50708, &spec.model),
-        Entry::byte(50710, &[0, 1, 2]),
-        Entry::short(50711, &[1]),
-        Entry::short(50713, &[2, 2]),
-        Entry::short(50714, &[spec.black; 4]),
         Entry::long(50717, &[spec.white]),
     ];
+    if spec.omit_black_level {
+        assert!(spec.linear.is_some());
+    } else if spec.linear.is_some() {
+        entries.push(Entry::short(50713, &[1, 1]));
+        entries.push(Entry::short(
+            50714,
+            &vec![spec.black; usize::from(samples_per_pixel)],
+        ));
+    } else {
+        entries.push(Entry::byte(50710, &[0, 1, 2]));
+        entries.push(Entry::short(50711, &[1]));
+        entries.push(Entry::short(50713, &[2, 2]));
+        entries.push(Entry::short(50714, &[spec.black; 4]));
+        entries.push(Entry::short(33421, &[2, 2]));
+        entries.push(Entry::byte(33422, &spec.cfa));
+    }
     if !spec.omit_color_matrix {
         entries.push(Entry::srational(50721, &matrix));
         entries.push(Entry::short(50778, &[21]));
@@ -147,8 +199,6 @@ pub fn write_dng(spec: &DngSpec, truncate_payload: bool) -> NamedTempFile {
             &balance.map(|value| ((value * 10_000.0).round() as u32, 10_000_u32)),
         ));
     }
-    entries.push(Entry::short(33421, &[2, 2]));
-    entries.push(Entry::byte(33422, &spec.cfa));
     if let Some(orientation) = spec.orientation {
         entries.push(Entry::short(274, &[orientation]));
     }

@@ -6,7 +6,7 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
 2. Click **Keep** (`AppWindow::divergence-warning`).
    Expect: the second run starts on its own and a dialog titled "Keep this fused result?" is shown again; the CHECKPOINTS list shows 1 row (within 60 s).
 3. Click **Keep** (`AppWindow::divergence-warning`).
-   Expect: the dialog is gone; the bottom bar reads "fused" followed by a time; the CHECKPOINTS list shows 2 rows, each with an algorithm name above a HH:MM:SS time; the toolbar row shows "Size" and "Soft" (within 60 s).
+   Expect: the dialog is gone; the bottom bar reads "fused" followed by a time; the CHECKPOINTS list shows 2 rows, each with an algorithm name above a HH:MM:SS time; the toolbar row shows the Brush chip and the Pipette chip (within 60 s).
 ## Select a checkpoint
 4. Click the second row of the CHECKPOINTS list (`FFCheckpointRow::area` 1).
    Expect: the second row has a raised background and a vertical accent bar at its left edge; the first row has neither; the right pane (`FFCanvas::pane-right`) shows a filled composite; no dialog is shown.
@@ -16,15 +16,15 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
 6. Drag across the Composite pane from its centre to window point 1000,400 (`FFCanvas::pane-right`).
    Expect: (within 60 s) `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true; the first row of the CHECKPOINTS list still has the raised background and the accent bar.
 7. Click **STACKING** (`FFModeSwitch::stacking-half`).
-   Expect: the toolbar row shows the **Fuse stack** button at its left and no longer shows "Size" or "Soft".
+   Expect: the toolbar row shows the **Fuse stack** button at its left and no longer shows the Brush or Pipette chip.
 8. Click **Fuse stack** (`FFToolbar::fuse-button`).
    Expect: a dialog titled "Save your edits first?" appears with the line "Fusing frames" and the text "1 unsaved brush stroke will be lost."; its buttons read "Cancel", "Save and fuse" and "Fuse anyway", beside a **Close dialog** icon button at its top-right corner.
 9. Click **Cancel** (`AppWindow::close-guard`).
    Expect: Must not: the stack is fused again; the dialog is gone, the bottom bar still reads "fused" followed by a time, no "Keep this fused result?" dialog is shown and the CHECKPOINTS list still shows 2 rows.
 10. Click **EDITOR** (`FFModeSwitch::editor-half`).
-    Expect: the toolbar row shows "Size", "Soft" and **Save checkpoint**; `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true (the stroke is still there).
+    Expect: the toolbar row shows the Brush chip, the Pipette chip and **Save checkpoint**; `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true (the stroke is still there).
 11. Click **STACKING** (`FFModeSwitch::stacking-half`).
-    Expect: the toolbar row shows the **Fuse stack** button and no longer shows "Size" or "Soft".
+    Expect: the toolbar row shows the **Fuse stack** button and no longer shows the Brush or Pipette chip.
 12. Click **Fuse stack** (`FFToolbar::fuse-button`).
     Expect: the dialog titled "Save your edits first?" appears again with the buttons "Cancel", "Save and fuse" and "Fuse anyway" and the **Close dialog** icon button at its top-right corner.
 13. Click **Fuse anyway** (`AppWindow::close-guard`).
@@ -32,7 +32,7 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
 14. Click **Discard** (`AppWindow::divergence-warning`).
     Expect: Must not: a third row is added; the dialog is gone and the CHECKPOINTS list still shows 2 rows.
 15. Click **EDITOR** (`FFModeSwitch::editor-half`).
-    Expect: the toolbar row shows "Size", "Soft" and **Save checkpoint**; `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true (a discarded run keeps the stroke).
+    Expect: the toolbar row shows the Brush chip, the Pipette chip and **Save checkpoint**; `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true (a discarded run keeps the stroke).
 ## Restore over a stroke
 16. Click the second row of the CHECKPOINTS list (`FFCheckpointRow::area` 1).
     Expect: a dialog titled "Save this state first?" appears with a line starting "Restoring" and ending in a HH:MM:SS time, and the text "1 brush stroke has happened since the last checkpoint."; its buttons read "Cancel", "Save first, then restore" and "Discard and restore", beside a **Close dialog** icon button at its top-right corner.

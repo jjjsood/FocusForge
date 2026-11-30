@@ -3,7 +3,8 @@
 //! `install`: wires SIGINT (cancel, two-stage) and, on Unix, SIGUSR1 (pause
 //! toggle) into a pair of plain `Arc<AtomicBool>` flags a caller polls --
 //! `core` never links a signal crate, so this module is the entire seam
-//! between a real terminal and the run's poll loop.
+//! between a real terminal and the run's poll loop. A named file appearing
+//! is the second way to set `cancel`, for callers that cannot send a signal.
 //!
 //! # The double-Ctrl-C pattern
 //!
@@ -21,8 +22,9 @@
 //! **read** `cancel`, never reset it -- resetting it would disarm the
 //! second-Ctrl-C kill.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use signal_hook::consts::signal::SIGINT;
 use signal_hook::flag;
@@ -40,12 +42,30 @@ pub struct Signals {
 /// `signal_hook::flag::*` function -- the workspace denies `unsafe_code`,
 /// which is exactly why `low_level::register` (unsafe) is never used
 /// directly.
-pub fn install(pause: bool) -> Result<Signals, String> {
+///
+/// When `cancel_file` is given, a detached thread sets `cancel` as soon as
+/// that path exists. It is set exactly like the first SIGINT, so a later
+/// Ctrl-C kills the process. The thread ends once `cancel` is set and never
+/// holds the process open.
+pub fn install(pause: bool, cancel_file: Option<&Path>) -> Result<Signals, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     flag::register_conditional_default(SIGINT, Arc::clone(&cancel))
         .map_err(|err| format!("installing the SIGINT handler: {err}"))?;
     flag::register(SIGINT, Arc::clone(&cancel))
         .map_err(|err| format!("installing the SIGINT handler: {err}"))?;
+    if let Some(path) = cancel_file {
+        let path = path.to_path_buf();
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            while !cancel.load(Ordering::Relaxed) {
+                if path.exists() {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(crate::job::POLL);
+            }
+        });
+    }
 
     let pause_flag = Arc::new(AtomicBool::new(false));
     install_pause(pause, &pause_flag)?;

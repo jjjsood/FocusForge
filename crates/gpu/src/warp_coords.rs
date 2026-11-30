@@ -10,78 +10,46 @@ use focusforge_core::align::warp::clamp_tap;
 use focusforge_core::align::{AlignError, Transform};
 use focusforge_core::tile::Rect;
 
-/// One destination pixel's mapped source coordinate, laid out to match the
-/// WGSL `Coord` struct (`warp_bicubic.wgsl`) exactly: 24 bytes, every member
-/// 4-byte aligned. `ix`/`iy` are `floor(sx)`/`floor(sy)` in *absolute frame*
-/// pixel coordinates (not relative to the source tile -- the kernel
-/// subtracts the source tile's own origin); `tx`/`ty` are the `f32`
-/// fractional part, the single `f64 -> f32` cast the coordinate decision
-/// rests on; `covered` is `1` for a covered pixel and `0` otherwise (an
-/// uncovered `Coord`'s other fields are `0`, never read by the kernel).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Coord {
-    pub ix: i32,
-    pub iy: i32,
-    pub tx: f32,
-    pub ty: f32,
-    pub covered: u32,
-    pub _pad: u32,
+/// Bytes of one pixel's record, matching WGSL `Coord` (`warp_bicubic.wgsl`):
+/// little-endian `offset: u32` (the floored source pixel's linear index in the
+/// source rect, or [`UNCOVERED_OFFSET`]), then the `f32` fractions `tx`, `ty`.
+pub const COORD_BYTES: usize = 12;
+
+/// The `offset` of a pixel the source does not cover.
+pub const UNCOVERED_OFFSET: u32 = u32::MAX;
+
+fn encode(offset: u32, tx: f32, ty: f32, out: &mut [u8]) {
+    out[0..4].copy_from_slice(&offset.to_le_bytes());
+    out[4..8].copy_from_slice(&tx.to_le_bytes());
+    out[8..12].copy_from_slice(&ty.to_le_bytes());
 }
 
-const UNCOVERED: Coord = Coord {
-    ix: 0,
-    iy: 0,
-    tx: 0.0,
-    ty: 0.0,
-    covered: 0,
-    _pad: 0,
-};
-
-/// The host-computed coordinate pass for one destination tile: the
-/// destination's [`Coord`]s already encoded as the kernel reads them, 24
-/// bytes per pixel, plus the same coverage the caller returns as
-/// [`focusforge_core::align::warp::WarpedTile`]'s own `covered` vector --
-/// `covered` here is never re-derived from a GPU readback, it is the host's
-/// own decision.
-#[derive(Debug)]
-pub struct WarpCoords {
-    pub bytes: Vec<u8>,
-    pub covered: Vec<bool>,
-}
-
-impl Coord {
-    /// Explicit `to_le_bytes` per field, never a `bytemuck` transmute -- the
-    /// workspace denies `unsafe_code`, the same reason `crate::pack` gives.
-    fn to_bytes(self) -> [u8; 24] {
-        let mut out = [0u8; 24];
-        out[0..4].copy_from_slice(&self.ix.to_le_bytes());
-        out[4..8].copy_from_slice(&self.iy.to_le_bytes());
-        out[8..12].copy_from_slice(&self.tx.to_le_bytes());
-        out[12..16].copy_from_slice(&self.ty.to_le_bytes());
-        out[16..20].copy_from_slice(&self.covered.to_le_bytes());
-        out[20..24].copy_from_slice(&self._pad.to_le_bytes());
-        out
-    }
-}
-
-/// `warp_from_tile_into`'s per-pixel head, stopping short of sampling: per
-/// destination pixel in raster order, decides coverage via `t.map_point`,
-/// floors the source coordinate, forms the `f32` fraction once, encodes the
-/// [`Coord`] into the output buffer, and returns the CPU twin's [`AlignError::SourceTileTooSmall`] (same `needed`, same
-/// `have`) on the first covered pixel whose taps do not fit `src_rect`.
+/// `warp_from_tile_into`'s per-pixel head without sampling: encodes each
+/// destination row of [`COORD_BYTES`] records and hands it to
+/// `write_row(row_index, bytes)`, returning the coverage, or the CPU twin's
+/// [`AlignError::SourceTileTooSmall`] at the first covered pixel that misses.
 pub fn map_coords(
     src_rect: Rect,
     frame: (u32, u32),
     dst: Rect,
     t: &Transform,
-) -> Result<WarpCoords, AlignError> {
+    mut write_row: impl FnMut(usize, &[u8]),
+) -> Result<Vec<bool>, AlignError> {
     let (frame_w, frame_h) = frame;
+    if u64::from(src_rect.width) * u64::from(src_rect.height) >= u64::from(UNCOVERED_OFFSET) {
+        return Err(AlignError::Backend {
+            detail: format!(
+                "a {}x{} source rect has more pixels than a warp coordinate offset addresses",
+                src_rect.width, src_rect.height
+            ),
+        });
+    }
     let pixel_count = dst.width as usize * dst.height as usize;
-    let mut bytes = Vec::with_capacity(pixel_count * 24);
+    let mut row = vec![0u8; dst.width as usize * COORD_BYTES];
     let mut covered = Vec::with_capacity(pixel_count);
 
     for dy in 0..dst.height {
-        for dx in 0..dst.width {
+        for (dx, record) in (0..dst.width).zip(row.chunks_exact_mut(COORD_BYTES)) {
             let ddx = (dst.x + dx) as f64;
             let ddy = (dst.y + dy) as f64;
 
@@ -91,7 +59,7 @@ pub fn map_coords(
             });
 
             if !covered_centre {
-                bytes.extend_from_slice(&UNCOVERED.to_bytes());
+                encode(UNCOVERED_OFFSET, 0.0, 0.0, record);
                 covered.push(false);
                 continue;
             }
@@ -123,116 +91,191 @@ pub fn map_coords(
                 });
             }
 
-            bytes.extend_from_slice(
-                &Coord {
-                    ix: ix as i32,
-                    iy: iy as i32,
-                    tx,
-                    ty,
-                    covered: 1,
-                    _pad: 0,
-                }
-                .to_bytes(),
-            );
+            let offset = (iy - i64::from(src_rect.y)) * i64::from(src_rect.width)
+                + (ix - i64::from(src_rect.x));
+            let offset = u32::try_from(offset)
+                .expect("a covered pixel's floored position lies inside the source rect");
+            encode(offset, tx, ty, record);
             covered.push(true);
         }
+        write_row(dy as usize, &row);
     }
 
-    Ok(WarpCoords { bytes, covered })
-}
-
-#[cfg(test)]
-impl WarpCoords {
-    /// Decodes pixel `index`'s coordinate from the encoded buffer.
-    fn coord(&self, index: usize) -> Coord {
-        let word = |at: usize| -> [u8; 4] {
-            self.bytes[index * 24 + at..index * 24 + at + 4]
-                .try_into()
-                .expect("4 bytes")
-        };
-        Coord {
-            ix: i32::from_le_bytes(word(0)),
-            iy: i32::from_le_bytes(word(4)),
-            tx: f32::from_le_bytes(word(8)),
-            ty: f32::from_le_bytes(word(12)),
-            covered: u32::from_le_bytes(word(16)),
-            _pad: u32::from_le_bytes(word(20)),
-        }
-    }
+    Ok(covered)
 }
 
 #[cfg(test)]
 mod tests {
-    use focusforge_core::align::{AlignError, Transform};
+    use focusforge_core::align::{AlignError, SourceFootprint, Transform};
     use focusforge_core::tile::{Rect, Tile};
 
-    use super::{Coord, map_coords};
+    use super::{COORD_BYTES, UNCOVERED_OFFSET, map_coords};
 
-    #[test]
-    fn identity_transform_gives_t_zero_and_covered() {
-        let t = Transform::identity();
-        let src_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
-        let dst = Rect {
-            x: 5,
-            y: 5,
-            width: 1,
-            height: 1,
-        };
-        let frame = (10, 10);
+    /// The encoded rows and coverage of one `map_coords` call.
+    fn run(
+        src: Rect,
+        frame: (u32, u32),
+        dst: Rect,
+        t: &Transform,
+    ) -> Result<(Vec<u8>, Vec<bool>), AlignError> {
+        let mut bytes = Vec::new();
+        let covered = map_coords(src, frame, dst, t, |row, record| {
+            assert_eq!(row, bytes.len() / record.len(), "rows arrive in order");
+            assert_eq!(record.len(), dst.width as usize * COORD_BYTES);
+            bytes.extend_from_slice(record);
+        })?;
+        Ok((bytes, covered))
+    }
 
-        let result = map_coords(src_rect, frame, dst, &t).expect("identity always fits");
+    fn word(bytes: &[u8], at: usize) -> [u8; 4] {
+        bytes[at..at + 4].try_into().expect("4 bytes")
+    }
 
-        assert_eq!(result.bytes.len(), 24);
-        assert_eq!(result.covered, vec![true]);
-        let c = result.coord(0);
-        assert_eq!(c.ix, 5);
-        assert_eq!(c.iy, 5);
-        assert_eq!(c.tx, 0.0);
-        assert_eq!(c.ty, 0.0);
-        assert_eq!(c.covered, 1);
+    /// What the CPU twin decides for one destination pixel, from `map_point`
+    /// in `f64`: the floored source pixel and the `f32` fractions.
+    fn expected(t: &Transform, frame: (u32, u32), x: u32, y: u32) -> Option<(i64, i64, f32, f32)> {
+        let (sx, sy) = t.map_point(f64::from(x), f64::from(y))?;
+        let inside =
+            sx >= 0.0 && sx <= f64::from(frame.0 - 1) && sy >= 0.0 && sy <= f64::from(frame.1 - 1);
+        inside.then(|| {
+            let (ix, iy) = (sx.floor(), sy.floor());
+            (ix as i64, iy as i64, (sx - ix) as f32, (sy - iy) as f32)
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum Coverage {
+        All,
+        Some,
+        FirstColumn,
     }
 
     #[test]
-    fn w_vanishing_coordinate_is_reported_uncovered() {
-        // w = 1 - x: column dx=0 (x=0) has w=1 (covered), dx>=1 crosses the
-        // horizon (w <= 0), matching `crates/core`'s vanishing-w test.
-        let t = Transform::projective([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 1.0]]);
-        let src_rect = Rect {
+    fn rows_decode_to_the_cpu_twins_tap_origin_fractions_and_coverage() {
+        let whole = |w, h| Rect {
             x: 0,
             y: 0,
-            width: 10,
-            height: 10,
+            width: w,
+            height: h,
         };
-        let dst = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
         };
-        let frame = (100, 100);
+        // (name, transform, frame, destination, source rect or its footprint, coverage)
+        let cases = [
+            (
+                "identity",
+                Transform::identity(),
+                (100, 80),
+                rect(30, 20, 16, 8),
+                None,
+                Coverage::All,
+            ),
+            (
+                "affine",
+                Transform::similarity(1.02, 0.03, 1.5, -1.0),
+                (200, 160),
+                rect(40, 30, 32, 16),
+                None,
+                Coverage::All,
+            ),
+            (
+                "projective",
+                Transform::projective([[1.0, 0.02, 3.0], [0.01, 1.0, -2.0], [0.0004, 0.0002, 1.0]]),
+                (200, 160),
+                rect(20, 10, 40, 24),
+                None,
+                Coverage::All,
+            ),
+            (
+                "vanishing w",
+                Transform::projective([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 1.0]]),
+                (100, 100),
+                rect(0, 0, 4, 4),
+                Some(whole(10, 10)),
+                Coverage::FirstColumn,
+            ),
+            (
+                "frame edge",
+                Transform::translation(30.5, 0.25),
+                (200, 100),
+                rect(150, 20, 40, 8),
+                None,
+                Coverage::Some,
+            ),
+            (
+                "far origin",
+                Transform::similarity(1.0001, 0.0001, 3.2, 1.7),
+                (50_000, 64),
+                rect(49_920, 5, 64, 16),
+                None,
+                Coverage::All,
+            ),
+        ];
+        for (name, t, frame, dst, src, coverage) in cases {
+            let src = src.unwrap_or_else(|| match t.source_footprint(dst, frame) {
+                Ok(SourceFootprint::Covers { read, .. }) => read,
+                other => panic!("{name}: expected a covering footprint, got {other:?}"),
+            });
+            assert!(
+                src.x > 0 || name == "vanishing w",
+                "{name}: the source rect's origin must not be 0"
+            );
+            let (bytes, covered) =
+                run(src, frame, dst, &t).unwrap_or_else(|e| panic!("{name}: {e}"));
 
-        let result = map_coords(src_rect, frame, dst, &t).expect("no dispatch-blocking error");
-
-        for dy in 0..4usize {
-            for dx in 0..4usize {
-                let idx = dy * 4 + dx;
-                if dx == 0 {
-                    assert!(result.covered[idx], "dx=0 dy={dy} must be covered");
-                    let c = result.coord(idx);
-                    assert_eq!(c.ix, 0);
-                    assert_eq!(c.iy, dy as i32);
-                    assert_eq!(c.covered, 1);
-                } else {
-                    assert!(!result.covered[idx], "dx={dx} dy={dy} must be uncovered");
-                    assert_eq!(result.coord(idx).covered, 0);
+            let pixels = dst.width as usize * dst.height as usize;
+            assert_eq!(bytes.len(), pixels * COORD_BYTES, "{name}: bytes");
+            assert_eq!(covered.len(), pixels, "{name}: coverage length");
+            for (i, &is_covered) in covered.iter().enumerate() {
+                let (x, y) = (dst.x + i as u32 % dst.width, dst.y + i as u32 / dst.width);
+                let at = i * COORD_BYTES;
+                let offset = u32::from_le_bytes(word(&bytes, at));
+                let (tx, ty) = (word(&bytes, at + 4), word(&bytes, at + 8));
+                match expected(&t, frame, x, y) {
+                    Some((ix, iy, ex_tx, ex_ty)) => {
+                        assert!(is_covered, "{name}: pixel {i} covered");
+                        assert_eq!(
+                            i64::from(src.x) + i64::from(offset % src.width),
+                            ix,
+                            "{name}: pixel {i} tap column"
+                        );
+                        assert_eq!(
+                            i64::from(src.y) + i64::from(offset / src.width),
+                            iy,
+                            "{name}: pixel {i} tap row"
+                        );
+                        assert_eq!(tx, ex_tx.to_le_bytes(), "{name}: pixel {i} tx bits");
+                        assert_eq!(ty, ex_ty.to_le_bytes(), "{name}: pixel {i} ty bits");
+                    }
+                    None => {
+                        assert!(!is_covered, "{name}: pixel {i} uncovered");
+                        assert_eq!(offset, UNCOVERED_OFFSET, "{name}: pixel {i} sentinel");
+                        assert_eq!((tx, ty), ([0; 4], [0; 4]), "{name}: pixel {i} fractions");
+                    }
+                }
+            }
+            let covered_count = covered.iter().filter(|&&c| c).count();
+            match coverage {
+                Coverage::All => assert_eq!(covered_count, pixels, "{name}"),
+                Coverage::Some => assert!(0 < covered_count && covered_count < pixels, "{name}"),
+                Coverage::FirstColumn => {
+                    assert_eq!(covered_count, dst.height as usize, "{name}");
+                    assert!(
+                        covered.iter().step_by(dst.width as usize).all(|&c| c),
+                        "{name}"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_coordinate_record_is_12_bytes() {
+        assert_eq!(COORD_BYTES, 12);
     }
 
     #[test]
@@ -257,7 +300,7 @@ mod tests {
         let t = Transform::identity();
         let frame = (100, 100);
 
-        let gpu_err = map_coords(src.rect, frame, dst, &t)
+        let gpu_err = run(src.rect, frame, dst, &t)
             .expect_err("a source tile with no kernel margin must be refused");
         let cpu_err = focusforge_core::align::warp::warp_from_tile(&src, frame, dst, &t)
             .expect_err("the CPU twin must refuse the same geometry");
@@ -278,27 +321,5 @@ mod tests {
             }
             other => panic!("expected SourceTileTooSmall on both sides, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn the_coordinate_buffer_has_a_24_byte_stride() {
-        let t = Transform::identity();
-        let src_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
-        let dst = Rect {
-            x: 5,
-            y: 5,
-            width: 1,
-            height: 1,
-        };
-        let frame = (10, 10);
-        let result = map_coords(src_rect, frame, dst, &t).expect("identity always fits");
-
-        assert_eq!(result.bytes.len(), 24);
-        assert_eq!(std::mem::size_of::<Coord>(), 24);
     }
 }

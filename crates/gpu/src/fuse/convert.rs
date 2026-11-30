@@ -5,7 +5,7 @@
 //! samples) per invocation, so both take `word_count` (the dispatch size)
 //! and `sample_count` (the odd-tail guard) as their only shape parameters.
 
-use crate::fuse::{FusionPipelines, run_pass, upload_params};
+use crate::fuse::{FusionPipelines, TileBatch, run_pass, upload_params};
 use crate::transfer::create_storage_buffer;
 
 fn params(word_count: u32, sample_count: u32) -> [u8; 16] {
@@ -15,24 +15,23 @@ fn params(word_count: u32, sample_count: u32) -> [u8; 16] {
     bytes
 }
 
-/// Unpacks `packed` (a packed-`u32` buffer of `word_count` words) into a
-/// freshly allocated `f32` buffer of `sample_count` samples --
-/// `Plane::from_u16`'s `u16 as f32`, exactly.
+/// Records the unpacking of `packed` (a packed-`u32` buffer of `word_count`
+/// words) into `batch`, into a pooled `f32` buffer of `sample_count` samples
+/// that the kernel overwrites whole -- `Plane::from_u16`'s `u16 as f32`,
+/// exactly. The buffer is valid after `batch`'s next submit.
 pub fn plane_from_u16(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    batch: &mut TileBatch,
     pipelines: &FusionPipelines,
     packed: &wgpu::Buffer,
     word_count: u32,
     sample_count: u32,
 ) -> wgpu::Buffer {
-    let dst = create_storage_buffer(
-        device,
+    let dst = batch.scratch(
         (sample_count as u64) * 4,
         "focusforge-gpu-fuse-plane-from-u16-dst",
     );
-    let pipeline = pipelines.plane_from_u16(device);
-    let params_buffer = upload_params(device, queue, &params(word_count, sample_count));
+    let pipeline = pipelines.plane_from_u16(batch.device());
+    let params_buffer = batch.params(&params(word_count, sample_count));
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
@@ -47,9 +46,7 @@ pub fn plane_from_u16(
             resource: params_buffer.as_entire_binding(),
         },
     ];
-    run_pass(
-        device,
-        queue,
+    batch.record(
         pipeline,
         &entries,
         word_count,

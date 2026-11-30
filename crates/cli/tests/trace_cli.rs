@@ -45,19 +45,6 @@ fn timing_value(event: &Value) -> Option<u64> {
     timing_value_of(&event["args"]["value"])
 }
 
-fn timing_counter_total(events: &[Value], counter: &str) -> u64 {
-    events
-        .iter()
-        .filter(|event| event["ph"] == "B" && event["name"] == "timing_count")
-        .filter(|event| {
-            event["args"]["counter"]
-                .as_str()
-                .is_some_and(|name| name.trim_matches('"') == counter)
-        })
-        .filter_map(timing_value)
-        .sum()
-}
-
 fn summary_u64(summary: &Value, field: &str) -> u64 {
     summary["args"][field]
         .as_u64()
@@ -131,6 +118,7 @@ fn chrome_trace_nesting() {
         "equalize=true",
         "--no-cache",
         "--quiet",
+        "--json",
         // Not the default tile, which covers this fixture whole: the
         // smallest the pyramidal aligner's margin admits, four tiles
         // across the pool.
@@ -149,6 +137,8 @@ fn chrome_trace_nesting() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    let report: Value =
+        serde_json::from_slice(&output.stdout).expect("--json prints one JSON report");
     let body = std::fs::read_to_string(&trace_path)
         .unwrap_or_else(|e| panic!("no trace at {}: {e}", trace_path.display()));
     let events: Vec<Value> =
@@ -229,26 +219,25 @@ fn chrome_trace_nesting() {
         "alignment preparation must close before solving starts: {prepare_end} > {first_solve}"
     );
 
+    assert!(
+        begins(&events, "timing_count").is_empty(),
+        "a recorded count adds to its counter and opens no span"
+    );
+    let summary = begins(&events, "timing_summary");
+    assert_eq!(
+        summary.len(),
+        1,
+        "one fixed accounting packet closes the trace"
+    );
     for counter in [
         "converted_bytes",
         "warp_bytes",
         "allocation_bytes",
         "allocation_operations",
-        "copy_bytes",
-        "copy_operations",
     ] {
-        let counts: Vec<&Value> = events
-            .iter()
-            .filter(|event| event["ph"] == "B" && event["name"] == "timing_count")
-            .collect();
         assert!(
-            counts.iter().any(|event| {
-                event["args"]["counter"]
-                    .as_str()
-                    .is_some_and(|name| name.trim_matches('"') == counter)
-                    && timing_value(event).is_some_and(|value| value > 0)
-            }),
-            "the trace must report a nonzero actual {counter} count, got {counts:?}"
+            summary_u64(summary[0], counter) > 0,
+            "the summary must report a nonzero actual {counter} count: {summary:?}"
         );
     }
     for counter in ["worker_limit", "peak_workers"] {
@@ -265,12 +254,6 @@ fn chrome_trace_nesting() {
         );
     }
 
-    let summary = begins(&events, "timing_summary");
-    assert_eq!(
-        summary.len(),
-        1,
-        "one fixed accounting packet closes the trace"
-    );
     let budget = summary_u64(summary[0], "admission_budget");
     assert_eq!(budget, 262_144, "the detailed admission budget is fixed");
     assert!(
@@ -314,6 +297,8 @@ fn chrome_trace_nesting() {
         "buffer_creations",
         "readback_bytes",
         "prepare_equalize_ns",
+        "seal_read_hash_ns",
+        "seal_compress_write_ns",
     ] {
         let _ = summary_u64(summary[0], field);
     }
@@ -352,6 +337,31 @@ fn chrome_trace_nesting() {
         );
     }
 
+    // Every counter of the `--json` snapshot is the summary's value.
+    let snapshot = report["trace_accounting"]
+        .as_object()
+        .unwrap_or_else(|| panic!("--json reports trace_accounting: {report}"));
+    let mut compared = 0;
+    for (name, value) in snapshot {
+        if let Some(value) = value.as_u64()
+            && !matches!(
+                name.as_str(),
+                "admitted" | "exhausted" | "gui_admitted" | "gui_exhausted"
+            )
+        {
+            assert_eq!(
+                summary_u64(summary[0], name),
+                value,
+                "the summary and the --json snapshot disagree on {name}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(
+        compared >= 40,
+        "every counter is compared, got {compared}: {report}"
+    );
+
     let varied_trace_path = dir.join("trace-varied.json");
     let varied_out = dir.join("out-varied");
     std::fs::create_dir_all(&varied_out).expect("failed to create varied output directory");
@@ -384,8 +394,10 @@ fn chrome_trace_nesting() {
         &std::fs::read(&varied_trace_path).expect("the varied trace exists"),
     )
     .expect("the varied trace is one closed JSON array");
-    let converted = timing_counter_total(&events, "converted_bytes");
-    let varied_converted = timing_counter_total(&varied_events, "converted_bytes");
+    let converted = summary_u64(summary[0], "converted_bytes");
+    let varied_summary = begins(&varied_events, "timing_summary");
+    assert_eq!(varied_summary.len(), 1, "the varied trace has one summary");
+    let varied_converted = summary_u64(varied_summary[0], "converted_bytes");
     assert!(
         converted > 0 && varied_converted > 0 && converted != varied_converted,
         "converted payload totals must follow actual tile geometry: {converted} vs {varied_converted}"
@@ -501,6 +513,66 @@ fn level_iterations() {
             "frame {frame}: level iterations {levels:?} must sum to the reported {reported}"
         );
     }
+}
+
+/// How many frame-set opens a traced `stack` run over `mantis-64` records.
+fn frame_set_opens(name: &str, extra: &[&str]) -> usize {
+    let dir = common::tmp_dir(name);
+    let trace_path = dir.join("trace.json");
+    let fixture = common::fixtures_dir().join("mantis-64");
+    let fixture = fixture.to_string_lossy().into_owned();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("failed to create the output directory");
+    let out = out.to_string_lossy().into_owned();
+
+    let mut args = vec![
+        "stack",
+        &fixture,
+        "-o",
+        &out,
+        "--algorithm",
+        "laplacian",
+        "--align-algorithm",
+        "dummy-align",
+        "--no-cache",
+        "--quiet",
+        "--json",
+        "--trace-accounting",
+    ];
+    args.extend_from_slice(extra);
+    let output = common::cli_bin(name)
+        .args(common::push_no_gpu(args))
+        .env("FOCUSFORGE_TRACE_FILE", &trace_path)
+        .output()
+        .expect("failed to run focusforge-cli");
+    assert!(
+        output.status.success(),
+        "the run must succeed, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body = std::fs::read_to_string(&trace_path)
+        .unwrap_or_else(|e| panic!("no trace at {}: {e}", trace_path.display()));
+    let events: Vec<Value> =
+        serde_json::from_str(&body).expect("the trace is one closed JSON array");
+    begins(&events, "timing")
+        .iter()
+        .filter(|span| {
+            span["args"]["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.trim_matches('"') == "frame_set_open")
+        })
+        .count()
+}
+
+#[test]
+fn stack_opens_the_frame_set_once() {
+    assert_eq!(frame_set_opens("trace_open_run", &[]), 1, "a full run");
+    assert_eq!(
+        frame_set_opens("trace_open_dry", &["--dry-run"]),
+        1,
+        "a dry run"
+    );
 }
 
 #[test]

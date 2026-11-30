@@ -1,20 +1,20 @@
 # Stacking settings
 
 The dock's **Settings** tab holds everything the next fuse of a [project](../glossary.md#project) uses:
-how the frames are evened out in brightness, which
-[fusion method](../glossary.md#fusion-method) combines them, how they are
-lined up, and how the result is trimmed. The defaults suit most [stacks](../glossary.md#stack), so you
+how the frames are repaired and evened out in brightness, how they are
+lined up, which [fusion method](../glossary.md#fusion-method) combines them
+and how the result is trimmed. The defaults suit most [stacks](../glossary.md#stack), so you
 can fuse without ever opening this tab. When a result disappoints, this page
 tells you which setting to try and why.
 
-![The dock in stacking mode with the Settings tab selected: the sections PREPARE, FUSE, ALIGN and FINISH, each with an orange DEFAULT badge, the FUSE Algorithm menu reading Details, the ALIGN Enabled switch on, the Auto-crop switch on and a greyed Reset All to Default button at the bottom.](../assets/manual/stacking/stacking-tab-launch.png)
+![The dock in stacking mode with the Settings tab selected: the sections PREPARE, ALIGN, FUSE and FINISH, each with an orange DEFAULT badge, the ALIGN Enabled switch on, the FUSE Algorithm menu reading Details, the Auto-crop switch on and a greyed Reset All to Default button at the bottom.](../assets/manual/stacking/stacking-tab-launch.png)
 
 *The Settings tab of a freshly opened stack: every section at its defaults.*
 
 ## Open the Settings tab
 
 1. Open a folder of frames or a saved project (see
-   [Your first stack](first-stack.md)).
+   [Ways to open a stack](open-and-fuse.md#ways-to-open-a-stack)).
 2. Make sure the dock's mode switch at the top right reads **STACKING**. In
    the editor the tab is not shown.
 3. Click **Settings** next to **Images** in the dock.
@@ -28,9 +28,9 @@ The tab has four sections, in the order a fuse uses them:
 
 | Section | What it does | What it holds |
 |---|---|---|
-| **PREPARE** | Evens out the brightness of the frames before anything else | [Brightness equalization](#brightness-equalization) |
-| **FUSE** | Combines the frames into one sharp image | The fusion method and its settings |
+| **PREPARE** | Repairs sensor defects and evens out the brightness of the frames before anything else | [Brightness equalization](#brightness-equalization) and [sensor defect removal](#remove-sensor-defects) |
 | **ALIGN** | Lines the frames up so that the same detail sits at the same place in every frame | The alignment switch, method and settings |
+| **FUSE** | Combines the frames into one sharp image | The fusion method and its settings |
 | **FINISH** | Trims the result | **Auto-crop** |
 
 A change applies to the **next** fuse of this project tab. Results you have
@@ -58,7 +58,7 @@ Click it again to fold it away. An open **More...** stays open when you choose
 another method and when you reset.
 
 At first, **PREPARE** shows nothing but its **More...** bar, because all
-three brightness settings live there.
+its settings live there.
 
 ### Sliders, switches and menus
 
@@ -78,11 +78,11 @@ The tab scrolls when it does not fit: use the mouse wheel over it or drag the
 scrollbar at its right edge. The heading of the section you are in stays at
 the top while you scroll.
 
-## PREPARE: even out brightness
+## PREPARE: repair defects and even out brightness
 
-![The PREPARE section with More... open: the Equalize brightness switch off, with the Max brightness gain and Target brightness (stops) rows greyed, reading 1.25 and 0.0.](../assets/manual/stacking/stacking-prepare.png)
+![The PREPARE section with More... open: the Equalize brightness switch off, with the Max brightness gain and Target brightness (stops) rows greyed, reading 1.25 and 0.0, and below them the Remove sensor defects switch off, the Find hot pixels switch on and the Hot pixel threshold and Grow defect mask rows greyed, reading 7.0 and 0.](../assets/manual/stacking/stacking-prepare.png)
 
-*PREPARE with its More... bar open, at the defaults: equalization is off.*
+*PREPARE with its More... bar open, at the defaults: equalization and defect removal are off.*
 
 ### Brightness equalization
 
@@ -102,8 +102,10 @@ turn it on for a stack whose frames differ in brightness.
 | **Max brightness gain** | 1.01 to 2.00, in steps of 0.01 | 1.25 | Limits how much a frame may be brightened or darkened. 1.25 allows a frame to be made up to 1.25 times brighter or down to 0.8 times as bright (1 ÷ 1.25), about a third of a stop either way. |
 | **Target brightness (stops)** | −0.5 to +0.5, in steps of 0.1 | 0.0 | Moves the shared brightness the frames are brought to. 0.0 keeps the frames' average brightness; each stop doubles (+1) or halves (−1) it, so the range covers half a stop up or down. |
 
-While the gains are measured, the bottom bar reads **Preparing** with the
-number of frames done.
+While the gains are measured, the bottom bar reads **Preparing** with a
+count that rises to its total, frames for camera RAW and steps for TIFF and
+JPEG, for example "3 of 8". Fusing the same TIFF or JPEG frames again with the same two brightness settings reuses
+the measurement and skips this step.
 
 Things to know:
 
@@ -131,7 +133,7 @@ Things to know:
   flash did not fire: leave that frame out with **Exclude** in
   [the Images panel](images-panel.md) instead.
 
-![The PREPARE section with Equalize brightness switched on and the target moved to −0.2: all three rows are active and the PREPARE heading has no DEFAULT badge.](../assets/manual/stacking/stacking-prepare-on.png)
+![The PREPARE section with Equalize brightness switched on and the target moved to −0.2: the three brightness rows are active and the PREPARE heading has no DEFAULT badge.](../assets/manual/stacking/stacking-prepare-on.png)
 
 *Equalization switched on, with the target moved to −0.2.*
 
@@ -165,6 +167,45 @@ appear.
 The result is still usable: only that frame stays a little brighter or darker
 than the rest. If you see blotches where it contributed, raise **Max
 brightness gain** and fuse again, or exclude the frame.
+
+### Remove sensor defects
+
+A sensor can have stuck, hot or dead pixels: points that show the same wrong
+colour in every frame. Because they sit at the same place in each frame, they
+survive fusing as a fixed speck. With **Remove sensor defects** on, FocusForge
+replaces each such pixel with a value worked out from its neighbours, before
+the frames are aligned. Your source files stay as they are.
+
+| Setting | Range | Default | What it does |
+|---|---|---|---|
+| **Remove sensor defects** | on / off | off | Repairs the defective pixels in every frame. |
+| **Find hot pixels** | on / off | on | Looks for pixels that differ from their neighbours at the same position in more than half the frames. Only used with the switch above on. |
+| **Hot pixel threshold** | 2 to 50 | 7 | How far a pixel must stand out to count as hot. A higher value finds fewer. Only used while **Find hot pixels** is on. |
+| **Grow defect mask** | 0 to 16 pixels | 0 | Widens every spot of a defect mask file by this many pixels. Only used with a defect mask file, which you give on the command line (see [Remove sensor defects from the command line](#remove-sensor-defects-from-the-command-line)). |
+
+For colour camera RAW frames FocusForge also repairs the four neighbours of
+each hot pixel, because developing the picture spreads the defect to them.
+
+## ALIGN: line the frames up
+
+**ALIGN** moves every frame so that it lines up with one [reference frame](../glossary.md#reference-frame)
+before fusing, correcting drift and the change in image size as focus moves.
+It is on by default.
+
+| Setting | Range | Default |
+|---|---|---|
+| **Enabled** | on / off | on |
+| **Algorithm** | **Pyramidal ECC** | **Pyramidal ECC** |
+| **Mode** (under **More...**) | **Translation only**, **Rotation + Scale** | **Rotation + Scale** |
+| **Max Iterations** (under **More...**) | 1 to 1000 | 400 |
+| **Epsilon (px)** (under **More...**) | 0.000000001 to 1 | 0.0001 |
+| **Pyramid Depth** (under **More...**) | 0 to 16 | worked out from the frame size |
+| **Reference Policy** (under **More...**) | **Anchor**, **Chain** | **Chain** |
+| **Reference Frame** (under **More...**) | **First**, **Middle**, **Last** | **Middle** |
+
+Switching **Enabled** off greys out the rest of the section. What each
+setting does, and when to change it, is explained in
+[Alignment](alignment.md).
 
 ## FUSE: choose how the frames are combined
 
@@ -266,27 +307,6 @@ A practical approach:
 [Common failure images](../stacking/failure-images.md) shows what halos,
 motion and [focus gaps](../glossary.md#focus-gap) look like and which settings help.
 
-## ALIGN: line the frames up
-
-**ALIGN** moves every frame so that it lines up with one [reference frame](../glossary.md#reference-frame)
-before fusing, correcting drift and the change in image size as focus moves.
-It is on by default.
-
-| Setting | Range | Default |
-|---|---|---|
-| **Enabled** | on / off | on |
-| **Algorithm** | **Pyramidal ECC** | **Pyramidal ECC** |
-| **Mode** (under **More...**) | **Translation only**, **Rotation + Scale** | **Rotation + Scale** |
-| **Max Iterations** (under **More...**) | 1 to 1000 | 400 |
-| **Epsilon (px)** (under **More...**) | 0.000000001 to 1 | 0.0001 |
-| **Pyramid Depth** (under **More...**) | 0 to 16 | worked out from the frame size |
-| **Reference Policy** (under **More...**) | **Anchor**, **Chain** | **Chain** |
-| **Reference Frame** (under **More...**) | **First**, **Middle**, **Last** | **Middle** |
-
-Switching **Enabled** off greys out the rest of the section. What each
-setting does, and when to change it, is explained in
-[Alignment](alignment.md).
-
 ## FINISH: trim the edges
 
 | Setting | Range | Default | What it does |
@@ -354,7 +374,7 @@ tab and you can change its settings while the first one runs.
 
 > **Tip:** To try a different setting, let the run finish (or **Cancel** it),
 > change the setting, and click **Fuse stack** again. See
-> [Your first stack](first-stack.md) for **Pause**, **Cancel** and the
+> [Opening and fusing in detail](open-and-fuse.md) for **Pause**, **Cancel** and the
 > **Keep** or **Discard** question.
 
 ## From the command line
@@ -411,10 +431,16 @@ and RAW frames form separate stacks, and a group that mixes them is refused.
 A RAW file FocusForge cannot read is reported by name.
 
 RAW frames are developed to the camera's own linear colour and fused without
-clipping, so highlights above white survive the blend. The result is clipped
-once, to 16 bits, when it is exported. A RAW project saved by an earlier
+clipping, so highlights above white survive the blend. Saturated highlights
+come out neutral white, never magenta, on the canvas, in thumbnails and in
+TIFF, PNG and JPEG exports. The result is clipped once, to 16 bits, when it is
+exported. A RAW project saved by an earlier
 version is refused on open; stack its source frames again (see
 [A RAW project saved by an earlier version](../troubleshooting.md#a-raw-project-saved-by-an-earlier-version)).
+
+Adding `--raw-precision f32` keeps the developed frames at full precision and
+doubles the temporary disk space they take (see
+[`stack`](../reference/cli.md#stack)).
 
 ### Brightness equalization flags
 
@@ -430,6 +456,28 @@ focusforge-cli stack path/to/frames/ --algorithm laplacian --set equalize-target
 A frame held at the limit makes the run print a notice naming the frame and
 the gain it needed. The gains are recorded in the project, so `export` writes
 the equalized result.
+
+Fusing the same TIFF or JPEG frames again with the same two brightness
+settings reuses the measurement. `--no-cache` measures afresh, and **Clear
+cache** in [the settings window](settings-window.md#free-disk-space-used-by-earlier-runs)
+removes what is stored.
+
+### Remove sensor defects from the command line
+
+```bash
+focusforge-cli stack path/to/frames/ --set defect-removal=true
+focusforge-cli stack path/to/frames/ --set defect-removal=true --defect-mask path/to/mask.tif
+```
+
+The mask is a grey image the size of the frames in which black pixels mark
+the defects. To see which pixels FocusForge would find, without fusing:
+
+```bash
+focusforge-cli hot-pixels path/to/frames/
+```
+
+It prints the number of hot pixels found; the
+[command-line reference](../reference/cli.md#hot-pixels) has its options.
 
 ### Getting an image back
 

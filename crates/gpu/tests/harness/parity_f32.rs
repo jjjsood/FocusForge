@@ -4,13 +4,13 @@
 //! `f32` input that reaches above 65535 and below 0. The tolerance is an
 //! absolute 1.0 on the 16-bit scale (65535.0 is white), above white too.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileOutput, TileReader};
 use focusforge_core::align::warp::warp_tile_samples;
 use focusforge_core::align::{CpuMomentSession, Transform, WarpingReader};
 use focusforge_core::fuse::laplacian::Laplacian;
-use focusforge_core::gpu::{EccSessionRequest, TileBackend};
+use focusforge_core::gpu::{EccRetain, EccSessionRequest, TileBackend};
 use focusforge_core::params::{ParamValue, ParamValues};
 use focusforge_core::tile::{NoopPreprocess, Rect, SampleFormat};
 use focusforge_gpu::budget::device_bytes_per_tile;
@@ -340,7 +340,8 @@ fn parity_f32_plane_round_trip_is_exact() {
     let round_trip = |reader: &dyn TileReader, rect: Rect, spp: u32, what: &str| {
         let mut expected = vec![0f32; rect.width as usize * rect.height as usize * spp as usize];
         reader.read_tile_f32_into(0, rect, &mut expected).unwrap();
-        let buffer = upload_frame_f32(shared, reader, 0, rect, spp).unwrap();
+        let mut host = vec![0f32; expected.len()];
+        let buffer = upload_frame_f32(shared, reader, 0, rect, &mut host).unwrap();
         let got = download_f32(shared.device(), shared.queue(), &buffer, expected.len()).unwrap();
         assert_eq!(
             got, expected,
@@ -590,13 +591,11 @@ struct EccInputs {
     jacobian: Vec<f64>,
     moving: Vec<f32>,
     window: (u32, u32),
+    retain: EccRetain,
 }
 
 const ECC_ORIGIN: (u32, u32) = (10, 7);
 const ECC_PAD: u32 = 40;
-/// Unique per prepared template for the life of the process; this module's
-/// ids start above anything another module uses.
-static NEXT_ECC_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1 << 40);
 
 impl EccInputs {
     fn new(columns: usize, offset: f32) -> Self {
@@ -629,12 +628,13 @@ impl EccInputs {
             jacobian: vec![1.0; (rw * rh) as usize * columns],
             moving,
             window,
+            retain: EccRetain::new(),
         }
     }
 
     fn request(&self) -> EccSessionRequest<'_> {
         EccSessionRequest {
-            template_id: NEXT_ECC_TEMPLATE_ID.fetch_add(1, Ordering::SeqCst),
+            retain: &self.retain,
             region: self.region,
             columns: self.columns,
             template: &self.template,

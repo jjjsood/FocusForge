@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Input map section's content: the read-only three-column table.
+// The Input map section's content: the read-only three-column table, grouped
+// under one heading per task.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
+import { FFScrollbar } from "../../components/ff_scrollbar.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFInputTableRow } from "../../components/ff_input_table_row.slint";
@@ -14,49 +16,77 @@ export struct InputRow {
     editor: string,
 }
 
+export struct InputGroup {
+    heading: string,
+    rows: [InputRow],
+}
+
 export component FFInputMapTab inherits Rectangle {
-    in property <[InputRow]> input-rows: [];
+    in property <[InputGroup]> input-groups: [];
     in property <string> input-source: "";
     in property <[string]> input-problems: [];
+    in-out property <length> viewport-y <=> scroller.content-y;
+    // Pointer kind and y, then the table's content-y, content height and
+    // viewport height at the event.
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback scrollbar-dragged(length, length, length);
 
-    VerticalLayout {
-        padding-left: ShellGeometry.settings-content-inset-left;
-        padding-right: ShellGeometry.settings-content-inset-right;
-        padding-top: ShellGeometry.settings-content-inset-top;
-        padding-bottom: ShellGeometry.settings-content-inset-bottom;
-        alignment: start;
+    scroller := Flickable {
+        width: 100%;
+        height: 100%;
 
-        FFSettingsSection {
-            heading: "BINDINGS";
+        VerticalLayout {
+            padding-left: ShellGeometry.settings-content-inset-left;
+            padding-right: ShellGeometry.settings-content-inset-right;
+            padding-top: ShellGeometry.settings-content-inset-top;
+            padding-bottom: ShellGeometry.settings-content-inset-bottom;
+            spacing: ShellGeometry.settings-section-gap;
+            alignment: start;
 
             VerticalLayout {
-                spacing: ShellGeometry.settings-paragraph-gap;
-                padding-bottom: Theme.space-3;
+                VerticalLayout {
+                    spacing: ShellGeometry.settings-paragraph-gap;
+                    padding-bottom: Theme.space-3;
 
-                FFStatusText {
-                    text: root.input-source;
-                    wrap: word-wrap;
+                    FFStatusText {
+                        text: root.input-source;
+                        wrap: word-wrap;
+                    }
+
+                    for problem in root.input-problems: FFStatusText {
+                        text: problem;
+                        tone: "failure";
+                        wrap: word-wrap;
+                    }
                 }
 
-                for problem in root.input-problems: FFStatusText {
-                    text: problem;
-                    tone: "failure";
-                    wrap: word-wrap;
+                FFInputTableRow {
+                    header: true;
+                    input-label: "INPUT";
+                    stacking-label: "STACKING";
+                    editor-label: "EDITOR";
                 }
             }
 
-            FFInputTableRow {
-                header: true;
-                input-label: "INPUT";
-                stacking-label: "STACKING";
-                editor-label: "EDITOR";
-            }
+            for group in root.input-groups: FFSettingsSection {
+                heading: group.heading;
 
-            for row in root.input-rows: FFInputTableRow {
-                input-label: row.input;
-                stacking-label: row.stacking;
-                editor-label: row.editor;
+                for row in group.rows: FFInputTableRow {
+                    input-label: row.input;
+                    stacking-label: row.stacking;
+                    editor-label: row.editor;
+                }
             }
         }
+    }
+
+    FFScrollbar {
+        x: parent.width - self.width - Theme.space-2;
+        height: parent.height;
+        content-height: scroller.content-height;
+        viewport-height: scroller.height;
+        offset: -scroller.content-y;
+        pointer(kind, y) => { root.scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height); }
+        dragged(y) => { root.scrollbar-dragged(y, scroller.content-height, scroller.height); }
     }
 }

@@ -4,6 +4,7 @@
 //! `#![cfg(feature = "gpu-tests")]` lives on the crate-root `tests/harness.rs`.
 
 use focusforge_gpu::device::{GpuError, adapter_report, shared_device, shared_device_or_skip};
+use focusforge_gpu::errors::with_validation_scope;
 use focusforge_gpu::limits;
 
 #[test]
@@ -41,6 +42,34 @@ fn a_freshly_created_device_is_not_lost() {
     assert!(
         !device.lost(),
         "a device nothing has destroyed must not report itself lost"
+    );
+}
+
+#[test]
+fn an_empty_bind_group_layout_still_allocates() {
+    let Some(device) = shared_device_or_skip() else {
+        return;
+    };
+    let raw = device.device();
+    let allocated = with_validation_scope(raw, || {
+        let layout = raw.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("empty-layout"),
+            entries: &[],
+        });
+        raw.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("empty-group"),
+            layout: &layout,
+            entries: &[],
+        })
+    });
+    assert!(
+        allocated.is_ok(),
+        "a bind group without entries must allocate without a validation error: {:?}",
+        allocated.err()
+    );
+    assert!(
+        !device.lost(),
+        "allocating an empty bind group must not lose the device"
     );
 }
 

@@ -378,7 +378,7 @@ fn mixed_compression_set_is_handled() {
     assert_eq!(samples(&zmap), samples(&reference_zmap));
 }
 
-fn dry_run_plan(cwd: &Path, input: &Path) -> serde_json::Value {
+fn dry_run_report(cwd: &Path, input: &Path, budget: &str) -> serde_json::Value {
     let output = cwd.join("dry-run-output");
     std::fs::create_dir_all(&output).unwrap();
     let mut command = common::cli_bin("compressed_cli_dry_run");
@@ -397,7 +397,7 @@ fn dry_run_plan(cwd: &Path, input: &Path) -> serde_json::Value {
         "--set",
         "levels=1",
         "--max-host-memory",
-        "65536",
+        budget,
         "--json",
     ]);
     if cfg!(feature = "gpu") {
@@ -416,11 +416,18 @@ fn dry_run_plan(cwd: &Path, input: &Path) -> serde_json::Value {
 fn dry_run_uses_decoded_scheduler_share() {
     let cwd = common::tmp_dir("compressed_cli_dry_run");
     let fixtures = common::fixtures_dir();
-    let mmap = dry_run_plan(&cwd, &fixtures.join("mantis-64"));
-    let decoded = dry_run_plan(&cwd, &fixtures.join("mantis-64-deflate-p1-strip-ii"));
+    let mmap = dry_run_report(&cwd, &fixtures.join("mantis-64"), "65536");
+    let compressed = fixtures.join("mantis-64-deflate-p1-strip-ii");
+    // 65536 bytes cannot hold the decoded cache share plus one develop
+    // reservation; 131072 can.
+    let decoded = dry_run_report(&cwd, &compressed, "65536");
+    let developed = dry_run_report(&cwd, &compressed, "131072");
     assert_eq!(mmap["max_bytes_in_flight"], 65_536);
     assert_eq!(decoded["max_bytes_in_flight"], 49_152);
-    for plan in [&mmap, &decoded] {
+    assert_eq!(decoded["developed_store"], serde_json::Value::Null);
+    assert_eq!(developed["max_bytes_in_flight"], 131_072);
+    assert_eq!(developed["developed_store"], "scratch_file");
+    for plan in [&mmap, &decoded, &developed] {
         for output in plan["would_write"].as_array().unwrap() {
             assert!(!cwd.join(output.as_str().unwrap()).exists());
         }

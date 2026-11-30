@@ -101,6 +101,11 @@ pub struct PendingProject {
 }
 
 impl PendingProject {
+    /// The frames the project records, as the manifest lists them.
+    pub fn sources(&self) -> &[SourceRef] {
+        &self.project.manifest.sources
+    }
+
     /// The changed frames' indices and the paths they were found at.
     pub fn changed(&self) -> &[(usize, PathBuf)] {
         &self.check.changed

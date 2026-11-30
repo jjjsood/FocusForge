@@ -10,8 +10,9 @@ use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
 use focusforge_core::align::Transform;
 use focusforge_core::fuse::laplacian::{score_plane, score_radius};
 use focusforge_core::fuse::pyramid;
+use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
-use focusforge_core::tile::{Rect, Sample, SampleFormat};
+use focusforge_core::tile::{HostBudget, Rect, Sample, SampleFormat, TileSchedulerOptions};
 
 /// `crates/gpu/../..` -- the workspace root.
 pub fn workspace_root() -> PathBuf {
@@ -32,6 +33,28 @@ pub fn mantis_512_dir() -> PathBuf {
 /// The `mantis-512` fixture opened through the real `TiffStack` reader.
 pub fn open_stack() -> TiffStack {
     TiffStack::open(mantis_512_dir()).expect("open mantis-512 fixture")
+}
+
+/// `rect`'s samples of `frame`, at `spp` samples a pixel: the fixture's own,
+/// or its first channel alone.
+pub fn frame_samples(
+    stack: &impl TileReader,
+    frame: usize,
+    rect: Rect,
+    spp: usize,
+    native: usize,
+) -> Vec<u16> {
+    let mut all = vec![0u16; rect.width as usize * rect.height as usize * native];
+    stack
+        .read_tile_into(frame, rect, &mut all)
+        .expect("read fixture tile");
+    if spp == native {
+        all
+    } else {
+        all.chunks_exact(native)
+            .flat_map(|px| px[..spp].to_vec())
+            .collect()
+    }
 }
 
 /// Worst absolute delta between two equal-length sample buffers, plus the
@@ -193,4 +216,106 @@ pub fn assert_matches_cpu_outside_near_ties<S: Sample, O: Sample>(
         worst <= 1.0,
         "composite parity exceeded 1 LSB: worst={worst}"
     );
+}
+
+/// Whole frames held in memory, each `width` pixels wide at `spp` samples.
+pub struct InMemoryFrames {
+    pub frames: Vec<Vec<u16>>,
+    pub width: u32,
+    pub spp: u32,
+}
+
+impl InMemoryFrames {
+    /// One `width x height` frame per entry of `sources`, each repeating that
+    /// `mantis-512` frame across the canvas.
+    pub fn repeating_mantis(sources: &[usize], width: u32, height: u32) -> Self {
+        let stack = open_stack();
+        let spp = stack.header(0).samples_per_pixel;
+        let source_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 512,
+        };
+        let frames = sources
+            .iter()
+            .map(|&frame| {
+                let source = frame_samples(&stack, frame, source_rect, spp as usize, spp as usize);
+                let mut samples = Vec::with_capacity((width * height * spp) as usize);
+                for y in 0..height {
+                    for x in 0..width {
+                        let at = (((y % 512) * 512 + x % 512) * spp) as usize;
+                        samples.extend_from_slice(&source[at..at + spp as usize]);
+                    }
+                }
+                samples
+            })
+            .collect();
+        InMemoryFrames { frames, width, spp }
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// `(width, height)` of every frame.
+    pub fn dimensions(&self) -> (u32, u32) {
+        let row = (self.width * self.spp) as usize;
+        (self.width, (self.frames[0].len() / row) as u32)
+    }
+}
+
+impl TileReader for InMemoryFrames {
+    fn read_tile_into(
+        &self,
+        frame: usize,
+        rect: Rect,
+        out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        let row_len = (rect.width * self.spp) as usize;
+        for row in 0..rect.height {
+            let from = (((rect.y + row) * self.width + rect.x) * self.spp) as usize;
+            let to = row as usize * row_len;
+            out[to..to + row_len].copy_from_slice(&self.frames[frame][from..from + row_len]);
+        }
+        Ok(())
+    }
+}
+
+/// The size a run over `reader`'s `frame`-sized frames derives for the
+/// Laplacian at `options`' depth against `backend`: two threads and a
+/// generous host budget, so it exceeds the default on a many-core host too,
+/// and the device checked at the warped cost.
+pub fn derived_tile_size(
+    options: &TileSchedulerOptions,
+    reader: &dyn TileReader,
+    frame: (u32, u32),
+    spp: u32,
+    backend: &dyn TileBackend,
+) -> u32 {
+    let mut options = options.clone();
+    options.budget = HostBudget::explicit(20 << 30);
+    let warped = [Transform::translation(1.0, 0.0)];
+    options.derived_tile_size(
+        frame,
+        2,
+        backend.max_tile_size(spp),
+        |size| {
+            let mut at = options.clone();
+            at.tile_size = size;
+            at.tile_bytes(reader, frame, spp)
+        },
+        |size| {
+            backend
+                .tile_budget_shortfall(
+                    size.min(frame.0),
+                    size.min(frame.1),
+                    spp,
+                    options.levels,
+                    &warped,
+                    SampleFormat::U16,
+                )
+                .is_none()
+        },
+    )
 }

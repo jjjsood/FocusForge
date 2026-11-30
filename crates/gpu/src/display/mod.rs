@@ -8,18 +8,20 @@
 //! constraint (Slint's `Rgba8Unorm`/`Rgba8UnormSrgb` texture-importer
 //! contract) rather than a performance one.
 
+pub mod preview;
 pub mod readback;
 pub use readback::read_display_texture;
 
+use focusforge_core::tile::Rect;
 use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 
-use crate::pack::{pack_samples, pack_samples_into};
+use crate::pack::packed_len;
 use crate::pipeline::{
     Pipeline, build_pipeline, run_pass_2d, storage_entry, storage_texture_entry, uniform_entry,
 };
-use crate::transfer::create_storage_buffer;
+use crate::transfer::{create_staging_buffer, create_storage_buffer, write_samples, write_with};
 
-const WGSL_SRC: &str = include_str!("tonemap.wgsl");
+const WGSL_SRC: &str = concat!(include_str!("dither.wgsl"), include_str!("tonemap.wgsl"));
 
 /// The one format Slint's texture importer accepts that this crate uses.
 /// `Rgba8UnormSrgb` would linearise on sample, a second correction on
@@ -27,14 +29,15 @@ const WGSL_SRC: &str = include_str!("tonemap.wgsl");
 pub const DISPLAY_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// The usage set the display texture is created with: `STORAGE_BINDING` for
-/// the kernel's write, `COPY_SRC` for [`read_display_texture`], and
-/// `TEXTURE_BINDING | RENDER_ATTACHMENT`, the pair
-/// `slint::Image::try_from(wgpu::Texture)` checks.
+/// the kernel's write, `COPY_SRC` for [`read_display_texture`], `COPY_DST` for
+/// [`DisplayRenderer::shift`], and `TEXTURE_BINDING | RENDER_ATTACHMENT`, the
+/// pair `slint::Image::try_from(wgpu::Texture)` checks.
 pub const DISPLAY_TEXTURE_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::from_bits_truncate(
     wgpu::TextureUsages::STORAGE_BINDING.bits()
         | wgpu::TextureUsages::TEXTURE_BINDING.bits()
         | wgpu::TextureUsages::RENDER_ATTACHMENT.bits()
-        | wgpu::TextureUsages::COPY_SRC.bits(),
+        | wgpu::TextureUsages::COPY_SRC.bits()
+        | wgpu::TextureUsages::COPY_DST.bits(),
 );
 
 /// The display surface: allocated once, re-used across frames, and
@@ -85,10 +88,9 @@ impl DisplayTexture {
     }
 }
 
-/// The kernel's uniform: 20 bytes, far under
-/// `max_uniform_buffer_binding_size = 16 KiB`. Explicit `to_le_bytes`,
-/// never a `bytemuck` transmute -- the workspace denies `unsafe_code`,
-/// the same reason `crate::pack` gives.
+/// The kernel's uniform: 28 bytes, far under
+/// `max_uniform_buffer_binding_size = 16 KiB`. Explicit `to_le_bytes`: its
+/// fields are `u32`s of mixed meaning, with no sample slice to view as bytes.
 struct Params {
     width: u32,
     height: u32,
@@ -96,16 +98,20 @@ struct Params {
     index_scale: u32,
     /// Only read by the `overlay` entry point; `render` leaves this at 0.
     alpha: u32,
+    origin_x: u32,
+    origin_y: u32,
 }
 
 impl Params {
-    fn to_bytes(&self) -> [u8; 20] {
-        let mut bytes = [0u8; 20];
+    fn to_bytes(&self) -> [u8; 28] {
+        let mut bytes = [0u8; 28];
         bytes[0..4].copy_from_slice(&self.width.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.height.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.samples_per_pixel.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.index_scale.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.alpha.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.origin_x.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.origin_y.to_le_bytes());
         bytes
     }
 }
@@ -124,10 +130,6 @@ fn tonemap_pipeline(device: &wgpu::Device) -> Pipeline {
     )
 }
 
-fn packed_upload_bytes(packed: &[u8]) -> u64 {
-    packed.len() as u64
-}
-
 fn overlay_pipeline(device: &wgpu::Device) -> Pipeline {
     build_pipeline(
         device,
@@ -143,108 +145,219 @@ fn overlay_pipeline(device: &wgpu::Device) -> Pipeline {
     )
 }
 
-/// Packs `colors` into one little-endian `u32` per colour, `0x00BBGGRR` --
-/// the WGSL kernel's `overlay_colors` layout.
-fn pack_colors(colors: &[[u8; 3]]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(colors.len() * 4);
-    for &[r, g, b] in colors {
-        let word = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bytes
-}
-
-/// Uploads `bytes` into a new [`create_storage_buffer`] via
-/// `queue.write_buffer`. Timed and byte-counted so every caller's upload
-/// cost is attributed, including [`render_overlay`]'s colour buffer.
-fn upload_storage(
+/// Writes `samples` into `buffer`, re-created first if its size no longer
+/// fits (see [`Retained`]; a `whole`-view write may also shrink it), packed as
+/// [`write_samples`] writes them. Timed and byte-counted so every caller's
+/// upload cost is attributed.
+fn upload_samples_retained(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    bytes: &[u8],
+    buffer: &mut Retained,
+    samples: &[u16],
+    whole: bool,
     label: &str,
-) -> wgpu::Buffer {
+) {
+    let byte_len = packed_len(samples.len());
+    buffer.ensure_for(device, byte_len as u64, whole, label);
     let _scope = measurement_scope("gpu_display_upload");
-    let buffer = create_storage_buffer(device, bytes.len() as u64, label);
-    queue.write_buffer(&buffer, 0, bytes);
-    record_timing(TimingCounter::UploadBytes, packed_upload_bytes(bytes));
-    buffer
+    write_samples(queue, buffer.buffer(), samples);
+    record_timing(TimingCounter::UploadBytes, byte_len as u64);
 }
 
-/// [`pack_samples`] plus [`upload_storage`], for the `u16` buffers both
-/// [`DisplayRenderer::render`] and [`render_overlay`] send the kernel.
-/// Packing is timed and byte-counted separately from the upload it feeds.
-fn upload_samples(
+/// Writes `colors` into `buffer`, re-created first if its size no longer
+/// fits (as [`upload_samples_retained`]), one little-endian `u32` per
+/// colour, `0x00BBGGRR` -- the WGSL kernel's `overlay_colors` layout --
+/// straight into the queue's staging view. The 3-to-4-byte expansion is the
+/// pack, timed and byte-counted apart from the upload.
+fn upload_colors_retained(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    data: &[u16],
+    buffer: &mut Retained,
+    colors: &[[u8; 3]],
+    whole: bool,
     label: &str,
-) -> wgpu::Buffer {
-    let packed = {
-        let _scope = measurement_scope("gpu_display_pack");
-        pack_samples(data)
-    };
-    record_timing(TimingCounter::PackedBytes, packed_upload_bytes(&packed));
-    upload_storage(device, queue, &packed, label)
+) {
+    let byte_len = colors.len() * 4;
+    buffer.ensure_for(device, byte_len as u64, whole, label);
+    let _scope = measurement_scope("gpu_display_pack");
+    write_with(queue, buffer.buffer(), byte_len, |view| {
+        let (words, _) = view.into_chunks::<4>();
+        words.write_iter(colors.iter().map(|&[r, g, b]| {
+            (u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)).to_le_bytes()
+        }));
+    });
+    record_timing(TimingCounter::PackedBytes, byte_len as u64);
+    record_timing(TimingCounter::UploadBytes, byte_len as u64);
 }
 
-/// The display kernel's pipeline, params buffer, source buffer and pack
-/// scratch, retained across calls to [`Self::render`] rather than rebuilt
-/// per frame -- one instance per attached device, shared by every pane that
-/// draws through it.
-pub struct DisplayRenderer {
-    pipeline: Pipeline,
-    params_buffer: wgpu::Buffer,
-    source_buffer: Option<wgpu::Buffer>,
-    source_capacity: u64,
-    pack_scratch: Vec<u8>,
+fn params_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    record_timing(TimingCounter::AllocationBytes, 28);
+    record_timing(TimingCounter::AllocationOperations, 1);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 28,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
-impl DisplayRenderer {
-    /// Builds the tonemap pipeline and the fixed-size params buffer once;
-    /// the source buffer is created lazily on the first [`Self::render`],
-    /// once its byte length is known.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let pipeline = tonemap_pipeline(device);
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("focusforge-gpu-display-params"),
-            size: 20,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        record_timing(TimingCounter::AllocationBytes, 20);
-        record_timing(TimingCounter::AllocationOperations, 1);
-        Self {
-            pipeline,
-            params_buffer,
-            source_buffer: None,
-            source_capacity: 0,
-            pack_scratch: Vec::new(),
-        }
+/// A storage buffer kept across calls, re-created at exactly the bytes needed
+/// when `needed` exceeds the capacity. [`Self::ensure`] also re-creates it when
+/// `needed` is under a quarter of the capacity, so the capacity then lies in
+/// `[needed, 4 * needed]`; [`Self::ensure_for`] does so only for a whole-view
+/// draw, so band draws never shrink a buffer a whole view sized.
+#[derive(Default)]
+pub(crate) struct Retained {
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+}
+
+impl Retained {
+    pub(crate) fn ensure(&mut self, device: &wgpu::Device, needed: u64, label: &str) {
+        self.ensure_with(device, needed, true, label, create_storage_buffer);
     }
 
-    /// Keeps the source buffer while `needed <= capacity <= 4 * needed`,
-    /// otherwise re-creates it at exactly `needed` bytes, so after every call
-    /// the retained capacity lies within `[needed, 4 * needed]` of the
-    /// current draw.
-    fn ensure_source_buffer(&mut self, device: &wgpu::Device, needed: u64) {
-        let reuse = self.source_buffer.is_some()
-            && needed <= self.source_capacity
-            && needed * 4 >= self.source_capacity;
+    /// [`Self::ensure`], shrinking only when `whole`.
+    fn ensure_for(&mut self, device: &wgpu::Device, needed: u64, whole: bool, label: &str) {
+        self.ensure_with(device, needed, whole, label, create_storage_buffer);
+    }
+
+    /// [`Self::ensure`] over a `COPY_DST | MAP_READ` readback buffer.
+    pub(crate) fn ensure_staging(&mut self, device: &wgpu::Device, needed: u64, label: &str) {
+        self.ensure_with(device, needed, true, label, create_staging_buffer);
+    }
+
+    fn ensure_with(
+        &mut self,
+        device: &wgpu::Device,
+        needed: u64,
+        shrink: bool,
+        label: &str,
+        create: fn(&wgpu::Device, u64, &str) -> wgpu::Buffer,
+    ) {
+        let reuse = self.buffer.is_some()
+            && needed <= self.capacity
+            && (!shrink || needed * 4 >= self.capacity);
         if reuse {
             return;
         }
-        let buffer = create_storage_buffer(device, needed, "focusforge-gpu-display-src");
+        self.buffer = Some(create(device, needed, label));
         record_timing(TimingCounter::AllocationBytes, needed);
         record_timing(TimingCounter::AllocationOperations, 1);
-        self.source_buffer = Some(buffer);
-        self.source_capacity = needed;
+        self.capacity = needed;
     }
 
-    /// Runs the display kernel: packs `src` (`crate::pack::pack_samples_into`,
-    /// into the retained scratch), uploads it into the retained source
-    /// buffer, and dispatches one invocation per pixel of `target`. Creates
-    /// no `MAP_READ` buffer -- readback exists only in
-    /// [`read_display_texture`]. `src.len()` must equal exactly
+    /// Drops the buffer; the next `ensure` creates one.
+    pub(crate) fn clear(&mut self) {
+        self.buffer = None;
+    }
+
+    pub(crate) fn buffer(&self) -> &wgpu::Buffer {
+        self.buffer
+            .as_ref()
+            .expect("ensure always leaves a buffer set")
+    }
+}
+
+/// The display and overlay kernels' pipelines, params buffers, source
+/// and source buffers, retained across calls to [`Self::render`] and
+/// [`Self::render_overlay`] rather than rebuilt per frame -- one instance per
+/// attached device, shared by every pane that draws through it.
+pub struct DisplayRenderer {
+    pipeline: Pipeline,
+    params_buffer: wgpu::Buffer,
+    source: Retained,
+    overlay_pipeline: Pipeline,
+    overlay_params: wgpu::Buffer,
+    overlay_composite: Retained,
+    overlay_colors: Retained,
+    shift_scratch: Option<DisplayTexture>,
+}
+
+impl DisplayRenderer {
+    /// Builds both pipelines and both fixed-size params buffers once; the
+    /// source buffers are created lazily on the first draw, once their byte
+    /// lengths are known.
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            pipeline: tonemap_pipeline(device),
+            params_buffer: params_buffer(device, "focusforge-gpu-display-params"),
+            source: Retained::default(),
+            overlay_pipeline: overlay_pipeline(device),
+            overlay_params: params_buffer(device, "focusforge-gpu-overlay-params"),
+            overlay_composite: Retained::default(),
+            overlay_colors: Retained::default(),
+            shift_scratch: None,
+        }
+    }
+
+    /// Moves every texel of `target` by `(dx, dy)` whole texels: the texel at
+    /// `(x, y)` lands at `(x + dx, y + dy)`. Texels outside the overlap keep
+    /// their value; a shift of a full extent or more changes nothing. The
+    /// overlap goes through a retained scratch texture, since a copy inside
+    /// one texture may not overlap itself; both copies run in one submission.
+    pub fn shift(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        (dx, dy): (i32, i32),
+    ) {
+        let (width, height) = (target.width(), target.height());
+        if (dx == 0 && dy == 0) || dx.unsigned_abs() >= width || dy.unsigned_abs() >= height {
+            return;
+        }
+        let overlap = wgpu::Extent3d {
+            width: width - dx.unsigned_abs(),
+            height: height - dy.unsigned_abs(),
+            depth_or_array_layers: 1,
+        };
+        if self
+            .shift_scratch
+            .as_ref()
+            .is_none_or(|scratch| scratch.width() < width || scratch.height() < height)
+        {
+            self.shift_scratch = Some(DisplayTexture::new(device, width, height));
+            record_timing(
+                TimingCounter::AllocationBytes,
+                u64::from(width) * u64::from(height) * 4,
+            );
+            record_timing(TimingCounter::AllocationOperations, 1);
+        }
+        let scratch = self
+            .shift_scratch
+            .as_ref()
+            .expect("the scratch texture was just ensured");
+        // The overlap starts where the shift moves texels away from, and lands
+        // where they go.
+        let (from_x, to_x) = (dx.min(0).unsigned_abs(), dx.max(0).unsigned_abs());
+        let (from_y, to_y) = (dy.min(0).unsigned_abs(), dy.max(0).unsigned_abs());
+        fn at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            }
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("focusforge-gpu-display-shift"),
+        });
+        encoder.copy_texture_to_texture(
+            at(target.texture(), from_x, from_y),
+            at(scratch.texture(), 0, 0),
+            overlap,
+        );
+        encoder.copy_texture_to_texture(
+            at(scratch.texture(), 0, 0),
+            at(target.texture(), to_x, to_y),
+            overlap,
+        );
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// Runs the display kernel over the whole of `target`: see
+    /// [`Self::render_rect`]. `src.len()` must equal exactly
     /// `target.width() * target.height() * samples_per_pixel`.
     pub fn render(
         &mut self,
@@ -255,30 +368,52 @@ impl DisplayRenderer {
         samples_per_pixel: u32,
         index_scale: u32,
     ) {
+        self.render_rect(
+            device,
+            queue,
+            target,
+            full_rect(target),
+            src,
+            samples_per_pixel,
+            index_scale,
+        );
+    }
+
+    /// Runs the display kernel over `rect` of `target`; every other texel
+    /// keeps its value. `src` holds the rect's rows only, exactly
+    /// `rect.width * rect.height * samples_per_pixel` samples, and `rect` must
+    /// lie inside `target`. Creates no `MAP_READ` buffer -- readback exists
+    /// only in [`read_display_texture`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        rect: Rect,
+        src: &[u16],
+        samples_per_pixel: u32,
+        index_scale: u32,
+    ) {
         let _scope = measurement_scope("gpu_display_render");
-        let packed_len = {
-            let _scope = measurement_scope("gpu_display_pack");
-            pack_samples_into(src, &mut self.pack_scratch);
-            self.pack_scratch.len() as u64
-        };
-        record_timing(TimingCounter::PackedBytes, packed_len);
-        self.ensure_source_buffer(device, packed_len);
-        {
-            let _scope = measurement_scope("gpu_display_upload");
-            let source_buffer = self
-                .source_buffer
-                .as_ref()
-                .expect("ensure_source_buffer always leaves a buffer set");
-            queue.write_buffer(source_buffer, 0, &self.pack_scratch);
-            record_timing(TimingCounter::UploadBytes, packed_len);
-        }
+        let whole = rect == full_rect(target);
+        upload_samples_retained(
+            device,
+            queue,
+            &mut self.source,
+            src,
+            whole,
+            "focusforge-gpu-display-src",
+        );
 
         let params = Params {
-            width: target.width(),
-            height: target.height(),
+            width: rect.width,
+            height: rect.height,
             samples_per_pixel,
             index_scale,
             alpha: 0,
+            origin_x: rect.x,
+            origin_y: rect.y,
         };
         queue.write_buffer(&self.params_buffer, 0, &params.to_bytes());
 
@@ -293,11 +428,7 @@ impl DisplayRenderer {
             &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self
-                        .source_buffer
-                        .as_ref()
-                        .expect("ensure_source_buffer always leaves a buffer set")
-                        .as_entire_binding(),
+                    resource: self.source.buffer().as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -308,89 +439,120 @@ impl DisplayRenderer {
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
             ],
-            target.width(),
-            target.height(),
+            rect.width,
+            rect.height,
             "focusforge-gpu-display-tonemap",
+        );
+    }
+
+    /// Blends each pixel's colour in `colors` over `composite` at `alpha` (`0`
+    /// transparent, `255` opaque) into `target`: see
+    /// [`Self::render_overlay_rect`]. `composite.len()` must equal
+    /// `target.width() * target.height() * 3`; `colors.len()` must equal
+    /// `target.width() * target.height()`.
+    pub fn render_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        composite: &[u16],
+        colors: &[[u8; 3]],
+        alpha: u8,
+    ) {
+        self.render_overlay_rect(
+            device,
+            queue,
+            target,
+            full_rect(target),
+            composite,
+            colors,
+            alpha,
+        );
+    }
+
+    /// The overlay blend over `rect` of `target`, through the retained
+    /// pipeline and buffers; every other texel keeps its value. `composite`
+    /// (three samples per texel) and `colors` hold the rect's rows only, and
+    /// `rect` must lie inside `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_overlay_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        rect: Rect,
+        composite: &[u16],
+        colors: &[[u8; 3]],
+        alpha: u8,
+    ) {
+        let _scope = measurement_scope("gpu_display_render_overlay");
+        let whole = rect == full_rect(target);
+        upload_samples_retained(
+            device,
+            queue,
+            &mut self.overlay_composite,
+            composite,
+            whole,
+            "focusforge-gpu-overlay-composite",
+        );
+        upload_colors_retained(
+            device,
+            queue,
+            &mut self.overlay_colors,
+            colors,
+            whole,
+            "focusforge-gpu-overlay-colors",
+        );
+
+        let params = Params {
+            width: rect.width,
+            height: rect.height,
+            samples_per_pixel: 3,
+            index_scale: 0,
+            alpha: u32::from(alpha),
+            origin_x: rect.x,
+            origin_y: rect.y,
+        };
+        queue.write_buffer(&self.overlay_params, 0, &params.to_bytes());
+
+        let view = target
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        run_pass_2d(
+            device,
+            queue,
+            &self.overlay_pipeline,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.overlay_composite.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.overlay_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.overlay_colors.buffer().as_entire_binding(),
+                },
+            ],
+            rect.width,
+            rect.height,
+            "focusforge-gpu-display-overlay",
         );
     }
 }
 
-/// Blends each pixel's colour in `colors` over `composite` at `alpha` (`0`
-/// transparent, `255` opaque) into `target`. `composite` is the edited
-/// three-sample-per-pixel image. `composite.len()` must equal
-/// `target.width() * target.height() * 3`; `colors.len()` must equal
-/// `target.width() * target.height()`.
-pub fn render_overlay(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    target: &DisplayTexture,
-    composite: &[u16],
-    colors: &[[u8; 3]],
-    alpha: u8,
-) {
-    let _scope = measurement_scope("gpu_display_render_overlay");
-    let composite_buffer =
-        upload_samples(device, queue, composite, "focusforge-gpu-overlay-composite");
-    let colors_buffer = upload_storage(
-        device,
-        queue,
-        &pack_colors(colors),
-        "focusforge-gpu-overlay-colors",
-    );
-
-    let params = Params {
+fn full_rect(target: &DisplayTexture) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
         width: target.width(),
         height: target.height(),
-        samples_per_pixel: 3,
-        index_scale: 0,
-        alpha: u32::from(alpha),
-    };
-    let params_buffer = crate::pipeline::upload_params(device, queue, &params.to_bytes());
-
-    let view = target
-        .texture()
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let pipeline = overlay_pipeline(device);
-
-    run_pass_2d(
-        device,
-        queue,
-        &pipeline,
-        &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: composite_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: params_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: colors_buffer.as_entire_binding(),
-            },
-        ],
-        target.width(),
-        target.height(),
-        "focusforge-gpu-display-overlay",
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::packed_upload_bytes;
-    use crate::pack::pack_samples;
-
-    #[test]
-    fn packed_source_byte_count_is_the_upload_byte_count_for_even_and_odd_samples() {
-        for (samples, expected) in [(&[1_u16, 2, 3, 4][..], 8), (&[1_u16, 2, 3, 4, 5][..], 12)] {
-            let packed = pack_samples(samples);
-            assert_eq!(packed.len(), expected);
-            assert_eq!(packed_upload_bytes(&packed), expected as u64);
-        }
     }
 }

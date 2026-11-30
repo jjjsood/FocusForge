@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// One editor function on the bar; its body selects it, its chevron opens its
+// flyout.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+// A 1 px edge drawn as straight segments, `dash-on` long with `dash-off`
+// between, on the outline of the box it fills.
+component ChipDashedEdge inherits Rectangle {
+    in property <color> ink;
+
+    property <length> pitch: ShellGeometry.function-chip-dash-on + ShellGeometry.function-chip-dash-off;
+    // The vertical edges run between the horizontal ones.
+    property <length> inner-height: root.height - 2px;
+
+    for i in ceil(root.width / root.pitch): Rectangle {
+        x: i * root.pitch;
+        y: 0px;
+        width: min(ShellGeometry.function-chip-dash-on, root.width - self.x);
+        height: 1px;
+        background: root.ink;
+    }
+    for i in ceil(root.width / root.pitch): Rectangle {
+        x: i * root.pitch;
+        y: root.height - 1px;
+        width: min(ShellGeometry.function-chip-dash-on, root.width - self.x);
+        height: 1px;
+        background: root.ink;
+    }
+    for i in ceil(root.inner-height / root.pitch): Rectangle {
+        x: 0px;
+        y: 1px + i * root.pitch;
+        width: 1px;
+        height: min(ShellGeometry.function-chip-dash-on, root.height - 1px - self.y);
+        background: root.ink;
+    }
+    for i in ceil(root.inner-height / root.pitch): Rectangle {
+        x: root.width - 1px;
+        y: 1px + i * root.pitch;
+        width: 1px;
+        height: min(ShellGeometry.function-chip-dash-on, root.height - 1px - self.y);
+        background: root.ink;
+    }
+}
+
+export component FFFunctionChip inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    // Draws a round dot of `dot-diameter` in the glyph box instead of `icon`.
+    in property <bool> show-dot: false;
+    in property <length> dot-diameter: ShellGeometry.function-chip-dot-min;
+    in property <string> value-text: "";
+    // The selected tool.
+    in property <bool> active: false;
+    // Unavailable: no fill, a border, disabled ink.
+    in property <bool> muted: false;
+    // The flyout is open.
+    in property <bool> open: false;
+    // Keyboard focus.
+    in property <bool> focused: false;
+    // Opened from the search without being pinned.
+    in property <bool> temporary: false;
+    // Draws the hover state without a pointer over the chip.
+    in property <bool> hovered: false;
+    callback selected();
+    callback flyout-toggled();
+
+    property <bool> hot: root.hovered || body-area.has-hover || chevron-area.has-hover;
+    property <bool> accent-edge: root.open || root.focused;
+    property <color> ink: root.muted ? Theme.text-disabled
+        : root.hot ? Theme.text-primary : Theme.text-secondary;
+    property <color> glyph-ink: root.muted ? Theme.text-disabled
+        : root.active ? Theme.accent-default : root.ink;
+
+    height: ShellGeometry.function-chip-height;
+    width: row.preferred-width;
+    background: root.muted ? transparent
+        : root.active ? Theme.accent-subtle : Theme.surface-overlay;
+    border-width: 1px;
+    border-color: root.accent-edge ? Theme.accent-default
+        : root.muted ? Theme.border-default
+        : root.hot ? Theme.border-strong : transparent;
+
+    row := HorizontalLayout {
+        padding-left: ShellGeometry.function-chip-inset-left;
+        padding-right: ShellGeometry.function-chip-inset-right;
+        spacing: ShellGeometry.function-chip-gap;
+
+        Rectangle {
+            width: ShellGeometry.function-chip-glyph-box;
+            if root.show-dot: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: root.dot-diameter;
+                height: root.dot-diameter;
+                border-radius: self.height / 2;
+                background: root.glyph-ink;
+            }
+            if !root.show-dot: Image {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: ShellGeometry.function-chip-glyph-box;
+                height: ShellGeometry.function-chip-glyph-box;
+                source: root.icon;
+                colorize: root.glyph-ink;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.muted ? Theme.text-disabled : Theme.text-primary;
+            font-size: Theme.text-value.size;
+            font-weight: Theme.text-value.weight;
+            vertical-alignment: center;
+        }
+        if root.value-text != "": Text {
+            text: root.value-text;
+            color: root.muted ? Theme.text-disabled : Theme.text-muted;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            vertical-alignment: center;
+        }
+        chevron-cell := Rectangle {
+            width: ShellGeometry.function-chip-chevron;
+            Image {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: ShellGeometry.function-chip-chevron;
+                height: ShellGeometry.function-chip-chevron;
+                source: @image-url("../../../../assets/icons/chevron-down.svg");
+                colorize: root.ink;
+                transform-rotation: root.open ? 180deg : 0deg;
+            }
+        }
+    }
+
+    if root.temporary && !root.accent-edge && !root.hot: ChipDashedEdge {
+        width: 100%;
+        height: 100%;
+        ink: Theme.text-muted;
+    }
+
+    body-area := TouchArea {
+        x: 0px;
+        width: chevron-cell.x - ShellGeometry.function-chip-gap;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-checkable: true;
+        accessible-checked: root.active;
+        clicked => { root.selected(); }
+    }
+    chevron-area := TouchArea {
+        x: body-area.width;
+        width: root.width - self.x;
+        accessible-role: button;
+        accessible-label: root.label + " settings";
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        clicked => { root.flyout-toggled(); }
+    }
+}

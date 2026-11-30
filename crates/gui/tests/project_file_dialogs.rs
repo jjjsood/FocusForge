@@ -553,9 +553,9 @@ fn refusal_titles_name_their_own_cause() {
         );
     }
 
-    let raw = set.join("raw.dng");
+    let raw = set.join("raw.rw2");
     std::fs::copy(
-        common::workspace_root().join("fixtures/blackmagic-micro-dng/frame.dng"),
+        common::workspace_root().join("fixtures/panasonic-lx7-rw2/frame.rw2"),
         &raw,
     )
     .unwrap();

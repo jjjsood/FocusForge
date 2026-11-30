@@ -25,9 +25,15 @@ export struct CheckpointEntryView {
     flash: bool,
     // Whether the row offers its delete control.
     deletable: bool,
-    // A separator's own next separator's `top`; a very large value with no
-    // next one, so it never pushes -- meaningless on a `"row"` entry.
-    next-separator-top: length,
+}
+
+/// The day header pinned over the list's top, placed in Rust: the separator
+/// whose band holds the scroll offset, `y` at or above 0 as the next one
+/// pushes it out.
+export struct CheckpointStickyView {
+    label: string,
+    y: length,
+    shown: bool,
 }
 
 export component FFCheckpointPanel inherits Rectangle {
@@ -45,6 +51,7 @@ export component FFCheckpointPanel inherits Rectangle {
     in property <string> line: "None yet — fuse a stack";
     in property <bool> export-enabled: false;
     in property <[CheckpointEntryView]> rows: [];
+    in property <CheckpointStickyView> sticky;
     // The list's own scroll offset and total row height -- both computed in
     // Rust, the `FFImagesPanel` `scroll-y`/`content-height` twins.
     in property <length> scroll-y: 0px;
@@ -152,18 +159,13 @@ export component FFCheckpointPanel inherits Rectangle {
             }
         }
 
-        // The sticky day header: a separator stays pinned at the list's top
-        // from its own `top` until the next separator's `top` reaches it,
-        // then slides out as that one slides in.
-        for row[i] in root.rows: Rectangle {
-            if row.kind == "separator": FFSectionHeading {
-                x: 0px;
-                width: ShellGeometry.dock-width - 2 * ShellGeometry.dock-content-inset;
-                label: row.label;
-                compact: true;
-                visible: row.top <= root.scroll-y && root.scroll-y < row.next-separator-top;
-                y: min(0px, row.next-separator-top - root.scroll-y - ShellGeometry.day-separator-height);
-            }
+        sticky-heading := FFSectionHeading {
+            x: 0px;
+            y: root.sticky.y;
+            width: ShellGeometry.dock-width - 2 * ShellGeometry.dock-content-inset;
+            label: root.sticky.label;
+            compact: true;
+            visible: root.sticky.shown;
         }
 
         scrollbar := FFScrollbar {

@@ -101,12 +101,19 @@ reads "Unavailable".
 FocusForge decides on its own how much memory a fuse may use: from the RAM
 that is free when the run starts, and from the memory of the graphics card.
 Each row under **LIMITS** shows the amount in effect. You can set a lower one,
-for example to keep working in another program while a large stack fuses, or
-when the graphics card is shared with your display. A limit can only lower
+for example when the graphics card is shared with your display. A limit can only lower
 what FocusForge would use, never raise it. A lower limit can make a fuse
-slower but never changes the result.
+slower but never changes the result. It is not a ceiling: FocusForge can
+still take more memory than the limit while it fuses TIFF frames (see
+[How much free RAM a stack needs](../free-ram.md#the-host-memory-limit)).
 
-- **Host memory** applies from the next fuse you start.
+- **Host memory** applies from the next fuse you start. A retouch or edit
+  session stays within it too, and a limit below what one frame needs refuses
+  the session and names the limit. A changed limit reaches an open session at
+  once: if it is too small for that session's frames, the session keeps the
+  frames it has and a warning names the limit. On camera RAW frames, Lighten and
+  Darken strokes read the session's own developed frames, so they need no extra
+  memory.
 - **VRAM** shows "Not probed yet" until a fuse has used the graphics card, and
   you can enter a number before that. Once the card's memory is known, a
   changed **VRAM** limit counts from the next start of FocusForge, and the
@@ -164,8 +171,8 @@ What each presentation looks like is shown in
 
 **Sharpness heatmap** (on by default) shows the sharpness inset in the
 Composite pane while a run fuses; see [The window](gui.md). **Reduce motion**
-makes every transition instant: the projects overview, the settings window
-and its sections, dialogs, pop-up messages, the mode switch and the Composite pane's
+makes every transition instant: the projects overview, the step calculator,
+Analytics, the settings window and its sections, dialogs, pop-up messages, the mode switch and the Composite pane's
 crossfades.
 
 The choices are saved in the `[appearance]` table of the settings file and
@@ -189,7 +196,7 @@ in [The settings file](#the-settings-file) and
 | **Settings file** | `settings.toml`, everything the settings window and the main window remember (see [The settings file](#the-settings-file)) |
 | **Logs** | the log of every session (see [The log](diagnostics.md#the-log)) |
 | **Crash reports** | the evidence of earlier crashes (see [Crash reports](diagnostics.md#crash-reports)) |
-| **Scratch** | temporary files of a fuse, including the results kept for fusing again |
+| **Scratch** | temporary files of a fuse (including the results kept for fusing again), of the editor and of the earlier results you look at |
 
 Paths inside your home folder start with `~`. A long path is cut off at the
 end with "…". "· not created yet" after a path means that folder does not
@@ -200,9 +207,9 @@ location on this system.
 ### Free disk space used by earlier runs
 
 When FocusForge fuses, it keeps the results of its slowest steps, above all
-the [alignment](../glossary.md#alignment), in the scratch folder. Fusing the
-same frames again, for example with another fusion method, can then skip those
-steps. This stored material is the **Stage cache** row, and it can grow over
+the [alignment](../glossary.md#alignment) and the brightness measurement of
+TIFF and JPEG frames, in the scratch folder. Fusing the same frames again, for
+example with another fusion method, can then skip those steps. This stored material is the **Stage cache** row, and it can grow over
 time. **Clear cache** deletes it to free disk space. Nothing else in the
 scratch folder is touched, and your [projects](../glossary.md#project),
 [checkpoints](../glossary.md#checkpoint) and exported images are not affected.
@@ -218,23 +225,33 @@ The command-line equivalent is `focusforge-cli cache clear`; see
 
 ## Input map
 
-**Input map** shows, under BINDINGS, which mouse and key gestures are in
-effect and what each does in the two modes of the main window: **STACKING**
-and **EDITOR**. The INPUT column names the gesture, the other two columns the
-action; "—" means the gesture does nothing in that mode.
+**Input map** shows which mouse and key gestures are in effect and what each
+does in the two modes of the main window: **STACKING** and **EDITOR**. The
+INPUT column names the gesture, the other two columns the action; "—" means
+the gesture does nothing in that mode.
 
-![The Input map section: a BINDINGS table with the columns INPUT, STACKING and EDITOR and six rows: wheel, ctrl+wheel, shift+wheel, middle-drag / space+left-drag, ctrl+z / ctrl+shift+z and alt+left-click](../assets/manual/settings-window/settings-input-map.png)
+The gestures are grouped by what they are for, each group under its own
+heading: PROJECT (new, open, save and close a project), VIEW (zoom and pan),
+FRAMES (choose the source frame), BRUSH, HISTORY (undo and redo), SEARCH and
+WINDOW (Esc). A gesture sits in the group of what it does in stacking mode, or
+in the editor if it does nothing in stacking mode, so a gesture you rebind
+moves to the group of its new action. A gesture that does nothing in either
+mode is listed last, under OTHER. The SEARCH group shows only while the
+editor's function bar is too narrow to show all its tools.
+
+![The Input map section: the line "Built-in bindings.", the column header INPUT, STACKING and EDITOR, the group PROJECT with the rows ctrl+n, ctrl+o, ctrl+s and ctrl+w, the group VIEW with the rows wheel, shift+wheel and middle-drag / space+left-drag, and the FRAMES heading at the bottom edge, where the list scrolls on](../assets/manual/settings-window/settings-input-map.png)
 
 *The default bindings, as the Input map shows them.*
 
-The line under BINDINGS says where the bindings come from: "Built-in bindings."
+The line at the top says where the bindings come from: "Built-in bindings."
 when FocusForge uses the shipped defaults, or "Read from `<path>`: `<n>` bindings
 differ from the built-in ones." when it read your settings file. If it refused
 your `[input]` table, one red line per problem appears under the line, naming
 the file, the line and the problem (see
 [When FocusForge refuses your bindings](#when-focusforge-refuses-your-bindings)).
 
-The table is read-only: clicking a row changes nothing. To change a binding,
+The list is longer than the window: scroll it with the mouse wheel or drag
+its scrollbar. It is read-only: clicking a row changes nothing. To change a binding,
 edit the settings file as described in
 [Keyboard and mouse bindings](#keyboard-and-mouse-bindings), then restart
 FocusForge. The table always shows the bindings that actually took effect at
@@ -318,39 +335,44 @@ this session."
 
 ### Default bindings
 
-These are the gestures over the canvas that FocusForge ships with. The first
-six rows are what the **Input map** section shows; the last one, painting
-with the left mouse button in the editor, works the same way but is not
-listed in the window.
+These are the keys and mouse gestures FocusForge ships with, in the groups the
+**Input map** section shows. The window lists sixteen rows, one more while the
+SEARCH group shows; painting with the left mouse button in the editor works
+the same way as the other gestures but is not listed in the window.
 
 | Input | In stacking mode | In the editor | Name in the settings file |
 | --- | --- | --- | --- |
+| **PROJECT** | | | |
+| Ctrl + N | choose a folder of frames to open as a new project (see [New project](open-and-fuse.md#choose-a-folder-new-project)) | the same | fixed |
+| Ctrl + O | open a saved project file | the same | fixed |
+| Ctrl + S | save the current project (see [Checkpoints and saving](history.md)) | the same | fixed |
+| Ctrl + W | close the current project (see [Projects, notifications and quitting](batch-runs.md)) | the same | fixed |
+| **VIEW** | | | |
 | Mouse wheel | zoom in or out at the pointer | zoom in or out at the pointer | `wheel` |
-| Ctrl + wheel | step to the previous or next frame in the left pane | the same; the selected frame is also the brush source | `ctrl+wheel` |
 | Shift + wheel | pan left and right | make the brush larger or smaller | `shift+wheel` |
 | Middle-button drag | pan | pan | `middle-drag` |
 | Space + left-button drag | pan | pan | `space+left-drag` |
+| **FRAMES** | | | |
+| Ctrl + wheel | step to the previous or next result or frame in the left pane | the same; what you step to is also the brush source | `ctrl+wheel` |
+| Alt + left-click | select the frame that supplied the sharp detail under the pointer | the same, which also makes it the brush source | `alt+left-click` |
+| **BRUSH** | | | |
+| Left-button drag | — | paint with the brush | `left-drag` |
+| 1, 2, 3, 4 | — | choose the brush mode Normal, Lighten, Darken or Detail | `1`, `2`, `3`, `4` |
+| P | — | switch the brush preview on or off | `p` |
+| **HISTORY** | | | |
 | Ctrl + Z | — | undo the last stroke | `ctrl+z` |
 | Ctrl + Shift + Z | — | redo | `ctrl+shift+z` |
-| Alt + left-click | select the frame that supplied the sharp detail under the pointer | the same, which also makes it the brush source | `alt+left-click` |
-| Left-button drag | — | paint with the brush | `left-drag` |
+| **SEARCH** | | | |
+| Ctrl + K | — | search the editor's tools by name, while the function bar is too narrow to show them all | `ctrl+k` |
+| **WINDOW** | | | |
+| Esc | close the front-most dialog or refusal, the Projects overview, the step calculator or Analytics, or the settings window | the same | fixed |
+
+The rows marked "fixed" are not part of the `[input]` table and cannot be
+changed. Ctrl + N, O, S and W work anywhere in the main window, but not while
+the settings window or another question is open.
 
 How these gestures are used is explained in [The window](gui.md) and
 [Retouching](retouch.md).
-
-### Fixed shortcuts
-
-A few keys are not part of the input map and cannot be changed. They work
-anywhere in the main window, but not while the settings window or another
-question is open:
-
-| Keys | Does |
-| --- | --- |
-| Ctrl + N | choose a folder of frames to open as a new project (see [Your first stack](first-stack.md)) |
-| Ctrl + O | open a saved project file |
-| Ctrl + S | save the current project (see [Checkpoints and saving](history.md)) |
-| Ctrl + W | close the current project (see [Projects, notifications and quitting](batch-runs.md)) |
-| Esc | close the front-most dialog or refusal, the Projects overview, the step calculator or Analytics, or the settings window |
 
 In lists and menus, Up and Down move the selection; on a focused slider, Left
 and Right move it by one step.
@@ -363,8 +385,8 @@ The window has no editor for bindings. You change them by editing the
 1. Quit FocusForge.
 2. Open `settings.toml` (the **Settings file** row in
    [Storage](#storage) shows where it is).
-3. Find the `[input]` table. FocusForge writes it on its first start, with all
-   nine default bindings and a comment that lists the accepted actions.
+3. Find the `[input]` table. FocusForge writes it on its first start, with the
+   default bindings and a comment that lists the accepted actions.
 4. Change the `stacking` or `editor` action of the gesture you want. Delete
    the `stacking` or `editor` line to make the gesture do nothing in that
    mode.
@@ -380,14 +402,14 @@ stacking = "pan-horizontal"
 editor = "brush-softness"
 ```
 
-Each `[[input.bindings]]` entry names one `trigger`, one of the nine names in
+Each `[[input.bindings]]` entry names one `trigger`, one of the names in
 the last column of the table above. Entries you leave out keep their default.
 The accepted actions are:
 
 | Action | What it does |
 | --- | --- |
 | `zoom-at-cursor` | zoom in or out at the pointer |
-| `step-source-frame` | step to the previous or next frame |
+| `step-source-frame` | step to the previous or next result or frame |
 | `pan-horizontal` | pan left and right |
 | `pan` | pan in any direction |
 | `brush-size` | make the brush larger or smaller |
@@ -396,12 +418,14 @@ The accepted actions are:
 | `redo` | redo |
 | `pick-source-under-pointer` | select the frame that supplied the detail under the pointer |
 | `paint` | paint with the brush |
+| `brush-mode-normal`, `brush-mode-lighten`, `brush-mode-darken`, `brush-mode-detail` | choose that brush mode |
+| `toggle-brush-preview` | switch the brush preview on or off |
 
 An action only works with a matching kind of gesture: the zoom, stepping,
-horizontal pan and brush actions need a wheel trigger, `pan` and `paint` a
-drag, and `undo`, `redo` and `pick-source-under-pointer` a key or a click.
+horizontal pan, `brush-size` and `brush-softness` actions need a wheel trigger,
+`pan` and `paint` a drag, and the other actions a key or a click.
 
-You can only give the nine shipped gestures new actions; you cannot add a new
+You can only give the shipped gestures new actions; you cannot add a new
 gesture such as `alt+wheel` or `ctrl+y`. (Alt is not a wheel modifier in
 FocusForge; it only belongs to the pipette, Alt + left-click.)
 
@@ -412,9 +436,9 @@ wrong, it refuses the table as a whole and starts with the default bindings,
 so you never end up with half your changes applied. A table is refused when:
 
 - the file is not valid TOML;
-- a `trigger` is not one FocusForge knows, or is not one of the nine shipped
+- a `trigger` is not one FocusForge knows, or is not one of the shipped
   gestures (`alt+wheel`, for example);
-- an action is not one of the ten listed above;
+- an action is not one of the actions listed above;
 - the same `trigger` appears twice.
 
 The window does not show the problem. It is written as a warning to the log
@@ -451,6 +475,7 @@ file is in TOML format, one table per topic:
 | `[input]` | the key and mouse bindings | editing by hand, see [Rebind a gesture](#rebind-a-gesture) |
 | `[export]` | the export dialog's last format and its settings | [Exporting an image](export.md) |
 | `[updates]` | `check_on_start = true` or `false`, and `skipped_version`, the release version you chose to skip | [Updates](#updates) |
+| `[editor.brush]` | the brush's size, softness, opacity and mode, and the preview switch | the [Brush settings](retouch.md) |
 | `[performance]` | `gpu = true` or `false`, and the optional size strings `max-host-memory` and `max-vram` | [Performance](#performance) |
 
 For example, after switching GPU processing off and typing a host memory limit,

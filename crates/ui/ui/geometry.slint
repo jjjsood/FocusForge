@@ -26,7 +26,10 @@ export global ShellGeometry {
     out property <length> pane-placeholder-width: 220px;
     out property <length> pane-chrome-inset: 10px;
     out property <length> pane-label-width: 120px;
+    out property <length> pane-label-max-width: 300px;
     out property <length> pane-label-height: 22px;
+    // The colour square leading a frame label.
+    out property <length> pane-label-swatch-side: 10px;
     out property <length> undock-control-width: 26px;
     out property <length> undock-control-height: 22px;
 
@@ -102,6 +105,11 @@ export global ShellGeometry {
     out property <length> image-row-action-gap: 4px;
     out property <length> image-row-action-inset: Theme.space-4;
     out property <length> image-row-action-pad: 0px;
+    out property <length> badge-height: 16px;
+    out property <length> group-heading-height: 26px;
+    out property <length> group-gap: Theme.space-3;
+    out property <length> hidden-line-height: 26px;
+    out property <length> hidden-line-wrapped-height: 44px;
     out property <length> tooltip-width: 248px;
 
     // The settings panel. Mirrored one-for-one as `pub const`s in
@@ -182,12 +190,11 @@ export global ShellGeometry {
     out property <length> toolbar-button-height: 26px;
     out property <length> toolbar-button-width: 116px;
     out property <length> toolbar-button-gap: 10px;
-    out property <length> progress-step-x: 118px;
-    out property <length> progress-bar-x: 202px;
     out property <length> progress-bar-height: 4px;
-    // The ETA's slot, right-bounded by the overlay cluster below; the track
-    // ends before it, and a longer readout is elided.
-    out property <length> eta-width: 80px;
+    // The loading band's width as a share of the field it crosses, and the
+    // share of the band that fades in at each end.
+    out property <float> sweep-band-share: 0.35;
+    out property <float> sweep-band-edge: 0.3;
 
     // The bottom bar's overlay cluster, right of the progress track and left
     // of the zoom cluster. Its left edge sits at this inset from the bar's
@@ -201,18 +208,19 @@ export global ShellGeometry {
     out property <length> overlay-track-width: 100px;
     out property <length> overlay-rule-offset: 266px;
 
-    // The editor toolbar's own row -- every control shares
+    // The editor toolbar's row: chips from the inset, 8 px apart, a flexible
+    // gap, then Undo, Redo and Save checkpoint. Every control shares
     // `toolbar-button-height`/`toolbar-height` above.
-    out property <length> editor-toolbar-size-caption-x: 12px;
-    out property <length> editor-toolbar-size-track-x: 56px;
-    out property <length> editor-toolbar-soft-caption-x: 188px;
-    out property <length> editor-toolbar-soft-track-x: 236px;
-    out property <length> editor-toolbar-pipette-x: 376px;
-    out property <length> editor-toolbar-undo-x: 436px;
-    out property <length> editor-toolbar-redo-x: 468px;
+    out property <length> editor-toolbar-inset: 12px;
+    out property <length> editor-toolbar-chip-spacing: 8px;
+    out property <length> editor-toolbar-icon-gap: 5px;
+    out property <length> editor-toolbar-tail-gap: 8px;
     out property <length> editor-toolbar-icon-width: 27px;
     out property <length> editor-toolbar-save-checkpoint-right-inset: 13px;
     out property <length> editor-toolbar-save-checkpoint-width: 163px;
+    out property <length> editor-toolbar-save-checkpoint-narrow-width: 132px;
+    // Below this toolbar width Save checkpoint draws its narrow width.
+    out property <length> editor-toolbar-save-narrow-below: 984px;
     // The step calculator's summary band and its columns.
     out property <length> summary-band-height: 84px;
     out property <length> summary-cell-width: 102px;
@@ -245,4 +253,104 @@ export global ShellGeometry {
     out property <length> analytics-mm-width: 100px;
     out property <length> analytics-count-width: 56px;
     out property <length> analytics-bar-height: 10px;
+    // The overlap bar block: its height, the bar's top and thickness inside
+    // it, the gap between segments, the numbered and the plain boundary tick,
+    // the top of the number band, the box a number is centred in, the least
+    // distance between two shown numbers, a boundary's click column and its
+    // pressed line, the selected boundary's triangle and its gap above the
+    // bar, the segment widths from which the percent text and the no-data
+    // dash show, and the legend chip.
+    out property <length> overlap-block-height: 102px;
+    out property <length> overlap-bar-y: 66px;
+    out property <length> overlap-legend-y: 32px;
+    out property <length> overlap-bar-height: 20px;
+    out property <length> overlap-segment-gap: 1px;
+    out property <length> overlap-tick-width: 1px;
+    out property <length> overlap-tick-height: 3px;
+    out property <length> overlap-plain-tick-height: 2px;
+    out property <length> overlap-number-y: 88px;
+    out property <length> overlap-number-width: 24px;
+    out property <length> overlap-number-spacing: 40px;
+    out property <length> overlap-boundary-target-width: 6px;
+    out property <length> overlap-boundary-line-width: 2px;
+    out property <length> overlap-marker-width: 12px;
+    out property <length> overlap-marker-height: 9px;
+    out property <length> overlap-marker-gap: 1px;
+    out property <length> overlap-text-from: 40px;
+    out property <length> overlap-dash-from: 24px;
+    out property <length> overlap-legend-chip-height: 18px;
+    out property <length> overlap-legend-chip-inset: 6px;
+    out property <length> overlap-legend-chip-gap: 5px;
+    out property <length> overlap-legend-swatch: 8px;
+    // The brush cursor's mode chip: a square of this side.
+    out property <length> brush-tag-side: 16px;
+    // A function chip: its height, the inset before the glyph and after the
+    // chevron, the glyph box (the size dot is centred in it), the gap between
+    // parts, the chevron's box, and the dot's smallest and largest diameter.
+    out property <length> function-chip-height: 26px;
+    out property <length> function-chip-inset-left: 9px;
+    out property <length> function-chip-inset-right: 7px;
+    out property <length> function-chip-glyph-box: 16px;
+    out property <length> function-chip-gap: 6px;
+    out property <length> function-chip-chevron: 12px;
+    out property <length> function-chip-dot-min: 2px;
+    out property <length> function-chip-dot-max: 14px;
+    // The dash of a temporary chip's edge: length on, length off.
+    out property <length> function-chip-dash-on: 4px;
+    out property <length> function-chip-dash-off: 2px;
+    // A key cap: its height, its side padding, the gap between the caps of one
+    // key combination.
+    out property <length> key-cap-height: 16px;
+    out property <length> key-cap-padding: 4px;
+    out property <length> key-cap-gap: 3px;
+    // The upright rule between the search field and Undo.
+    out property <length> editor-toolbar-divider-height: 20px;
+    // The closed search field: its width, and the inset of its glyph and key
+    // caps from the edge (the gap between glyph and text is the same).
+    out property <length> search-field-width: 210px;
+    out property <length> search-field-inset: 8px;
+    // The search palette: its width and distance from the top of its area, the
+    // query row, a group heading row, a function row, the one-line empty body,
+    // the inset of content from the side, the x where labels start, and the
+    // gap between a row's reason and its key caps.
+    out property <length> search-palette-width: 540px;
+    out property <length> search-palette-top: 32px;
+    out property <length> search-query-row: 44px;
+    out property <length> search-group-row: 26px;
+    out property <length> search-row: 32px;
+    // A group heading's top inside its row, which centres the 10 px caps.
+    out property <length> search-group-heading-y: 7px;
+    out property <length> search-empty-body: 64px;
+    out property <length> search-palette-inset: 14px;
+    out property <length> search-palette-label-x: 40px;
+    out property <length> search-row-reason-gap: 12px;
+    // A row's pin button, the gap between it and the key caps, the pin glyph's
+    // stroke, and the footer band under the rows.
+    out property <length> search-pin-button: 24px;
+    out property <length> search-pin-gap: 10px;
+    out property <length> search-pin-stroke: 1.5px;
+    // The keyboard-selected row's edge, inset from the palette's sides.
+    out property <length> search-selected-inset: 4px;
+    out property <length> search-footer: 34px;
+    // A function flyout: its width, its header, the gap above and below a
+    // block of rows, a setting's row, the Mode block (its caption line, then
+    // the 28 px button group), the inset on both sides, where the caption
+    // column ends and the control column ends, the slider's track, the how-to
+    // block, the lock notice's box, its lock glyph and the gap after it.
+    out property <length> function-flyout-width: 280px;
+    out property <length> function-flyout-header: 38px;
+    out property <length> function-flyout-block-gap: 8px;
+    out property <length> function-flyout-row: 36px;
+    out property <length> function-flyout-mode-row: 58px;
+    out property <length> function-flyout-mode-caption: 26px;
+    out property <length> function-flyout-inset: 12px;
+    out property <length> function-flyout-caption-end: 96px;
+    out property <length> function-flyout-control-end: 268px;
+    out property <length> function-flyout-track: 100px;
+    out property <length> function-flyout-how-to: 56px;
+    out property <length> function-flyout-notice-width: 256px;
+    out property <length> function-flyout-notice-height: 78px;
+    out property <length> function-flyout-lock: 16px;
+    out property <length> function-flyout-lock-top: 9px;
+    out property <length> function-flyout-lock-gap: 6px;
 }

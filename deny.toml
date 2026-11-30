@@ -92,7 +92,7 @@ ignore = [
 [sources]
 allow-git = ["https://github.com/rust-cv/cv"]
 
-# wgpu is pinned to one major version by Slint's `unstable-wgpu-29` feature
+# wgpu is pinned to one major version by Slint's `unstable-wgpu-30` feature
 # (crates/gpu/src/lib.rs); this bans a second wgpu major by name.
 [[bans.deny]]
 name = "wgpu"

@@ -9,6 +9,7 @@
 //! `TilePlan::new` rather than guessed.
 
 use focusforge_core::algorithm::{StackAlgorithm, TileCtx, TileOutput, TileReader};
+use focusforge_core::align::{Transform, WarpingReader};
 use focusforge_core::display::{heat8, heat16};
 use focusforge_core::fuse::laplacian::{EligibleMasks, Laplacian, score_plane, score_radius};
 use focusforge_core::fuse::pyramid::{self, Plane};
@@ -24,7 +25,9 @@ use focusforge_gpu::harness::gpu_backend;
 use focusforge_gpu::pack::{packed_len, unpack_samples};
 use focusforge_gpu::transfer::{create_storage_buffer, download_buffer, download_f32, upload_f32};
 
-use crate::common::{NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, worst_delta};
+use crate::common::{
+    InMemoryFrames, NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, worst_delta,
+};
 
 fn read_tile(stack: &TiffStack, frame: usize, rect: Rect, spp: u32) -> Tile {
     let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
@@ -86,14 +89,15 @@ fn plane_conversion_matches_cpu() {
     let packed_buffer = create_storage_buffer(device, packed.len() as u64, "test-fuse-packed-in");
     queue.write_buffer(&packed_buffer, 0, &packed);
 
+    let mut batch = focusforge_gpu::fuse::TileBatch::new(device, queue);
     let f32_buffer = convert::plane_from_u16(
-        device,
-        queue,
+        &mut batch,
         &pipelines,
         &packed_buffer,
         word_count,
         sample_count as u32,
     );
+    batch.submit();
     let gpu_f32 = download_f32(device, queue, &f32_buffer, sample_count).expect("download_f32");
 
     let cpu_plane =
@@ -344,75 +348,28 @@ fn overlap_edge_tile_matches_cpu() {
     run_comparison(rect, 5).assert_within_one_lsb_and_zmap_near_ties("overlap-edge");
 }
 
-/// Whole frames held in memory, each `width` pixels wide at `spp` samples.
-struct InMemoryFrames {
-    frames: Vec<Vec<u16>>,
-    width: u32,
+/// The first `count` frames of `reader` over `rect`, as CPU tiles, with each
+/// frame's coverage mask (`None` where every pixel is covered).
+fn read_in_memory_tiles(
+    reader: &dyn TileReader,
+    count: usize,
+    rect: Rect,
     spp: u32,
-}
-
-impl InMemoryFrames {
-    /// One `width x height` frame per entry of `sources`, each repeating that
-    /// `mantis-512` frame across the canvas.
-    fn repeating_mantis(sources: &[usize], width: u32, height: u32) -> Self {
-        let stack = open_stack();
-        let spp = stack.header(0).samples_per_pixel;
-        let source_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 512,
-            height: 512,
-        };
-        let frames = sources
-            .iter()
-            .map(|&frame| {
-                let source = read_tile(&stack, frame, source_rect, spp).samples;
-                let mut samples = Vec::with_capacity((width * height * spp) as usize);
-                for y in 0..height {
-                    for x in 0..width {
-                        let at = (((y % 512) * 512 + x % 512) * spp) as usize;
-                        samples.extend_from_slice(&source[at..at + spp as usize]);
-                    }
-                }
-                samples
-            })
-            .collect();
-        InMemoryFrames { frames, width, spp }
-    }
-}
-
-impl TileReader for InMemoryFrames {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), focusforge_core::algorithm::AlgorithmError> {
-        let row_len = (rect.width * self.spp) as usize;
-        for row in 0..rect.height {
-            let from = (((rect.y + row) * self.width + rect.x) * self.spp) as usize;
-            let to = row as usize * row_len;
-            out[to..to + row_len].copy_from_slice(&self.frames[frame][from..from + row_len]);
-        }
-        Ok(())
-    }
-}
-
-/// The first `count` frames of `reader` over `rect`, as CPU tiles.
-fn read_in_memory_tiles(reader: &InMemoryFrames, count: usize, rect: Rect, spp: u32) -> Vec<Tile> {
+) -> (Vec<Tile>, Vec<Option<Vec<bool>>>) {
     (0..count)
         .map(|frame| {
             let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
-            reader
-                .read_tile_into(frame, rect, &mut samples)
-                .expect("read in-memory tile");
-            Tile {
+            let covered = reader
+                .read_tile_coverage_into(frame, rect, &mut samples)
+                .expect("read tile");
+            let tile = Tile {
                 rect,
                 samples_per_pixel: spp,
                 samples,
-            }
+            };
+            (tile, covered)
         })
-        .collect()
+        .unzip()
 }
 
 /// Every sample of `out` equals its channel's constant.
@@ -499,7 +456,7 @@ fn residual_large_n_matches_cpu() {
     };
     let sources: Vec<usize> = (0..999).map(|i| i % 8).collect();
     let reader = InMemoryFrames::repeating_mantis(&sources, 128, 128);
-    let tiles = read_in_memory_tiles(&reader, sources.len(), rect, spp);
+    let (tiles, _) = read_in_memory_tiles(&reader, sources.len(), rect, spp);
     let mut cfg = ParamValues::new();
     cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
     let cpu = Laplacian
@@ -537,7 +494,7 @@ fn tile_at_the_dispatch_limit_matches_cpu() {
         height: side - 1,
     };
     let reader = InMemoryFrames::repeating_mantis(&[0, 2], side, side);
-    let tiles = read_in_memory_tiles(&reader, 2, rect, spp);
+    let (tiles, _) = read_in_memory_tiles(&reader, 2, rect, spp);
 
     let mut cfg = ParamValues::new();
     cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
@@ -613,39 +570,102 @@ fn masked_fuse_matches_cpu() {
         return;
     };
     let (reader, rect, coverage) = masked_case();
-    let (spp, levels, frame_count) = (reader.spp, 5u32, reader.frames.len());
-    let tiles = read_in_memory_tiles(&reader, frame_count, rect, spp);
-    let mut cfg = ParamValues::new();
-    cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
-    let cpu = Laplacian
-        .fuse(&TileCtx::new(rect, &tiles).with_coverage(&coverage), &cfg)
-        .expect("cpu fuse");
-    let gpu = fuse_tile_gpu(
-        shared,
-        &reader,
-        &FusionPipelines::new(),
-        frame_count,
-        rect,
-        spp,
-        levels,
-        &coverage,
-    )
-    .expect("gpu fuse_tile_gpu");
-
+    let cpu =
+        assert_masked_fuse_matches_cpu(shared, "masked", &reader, rect, reader.spp, 5, &coverage);
     let uncovered = cpu.zmap.iter().filter(|&&z| z == NO_SOURCE).count();
     assert!(
         uncovered > 0,
         "the corner block must leave pixels without a source"
     );
+}
+
+/// `mantis-512` behind a warp that leaves the bottom rows of every frame
+/// uncovered, frame 0 included, fused over a 448x416 read rect that ends at
+/// the frame's last row, so every level's cone reaches the uncovered rows.
+#[test]
+fn masked_fuse_matches_cpu_where_warp_leaves_bottom_rows_uncovered() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let stack = open_stack();
+    let (frame, spp, frame_count) = (
+        stack.dimensions(),
+        stack.header(0).samples_per_pixel,
+        stack.len(),
+    );
+    let transforms: Vec<Transform> = (0..frame_count)
+        .map(|f| match f {
+            0 => Transform::translation(0.0, 21.0),
+            _ => Transform::similarity(1.005, 0.0075, 0.4, 13.75),
+        })
+        .collect();
+    let reader = WarpingReader::new(&stack, frame, spp, transforms);
+    let rect = Rect {
+        x: 32,
+        y: frame.1 - 416,
+        width: 448,
+        height: 416,
+    };
+    let (_, coverage) = read_in_memory_tiles(&reader, frame_count, rect, spp);
+    let frame0 = coverage[0]
+        .as_ref()
+        .expect("the shifted frame 0 has uncovered pixels");
+    let bottom = (rect.width * (rect.height - 34)) as usize;
+    assert!(
+        frame0[bottom..].iter().any(|&ok| !ok),
+        "frame 0 must be uncovered within the bottom 34 rows"
+    );
+    assert!(
+        frame0[..bottom].iter().all(|&ok| ok),
+        "frame 0 must be covered above the bottom 34 rows"
+    );
+    assert_masked_fuse_matches_cpu(shared, "warp-masked", &reader, rect, spp, 5, &coverage);
+}
+
+/// `fuse_tile_gpu` against `Laplacian::fuse` on `reader`'s frames over `rect`
+/// with `coverage`: the Z-Maps differ only at proven near-ties among the
+/// frames eligible there, and every other sample is within 1 LSB. Returns the
+/// CPU output.
+fn assert_masked_fuse_matches_cpu(
+    shared: &focusforge_gpu::device::SharedDevice,
+    label: &str,
+    reader: &dyn TileReader,
+    rect: Rect,
+    spp: u32,
+    levels: u32,
+    coverage: &[Option<Vec<bool>>],
+) -> TileOutput<u16> {
+    let frame_count = coverage.len();
+    let (tiles, _) = read_in_memory_tiles(reader, frame_count, rect, spp);
+    let mut cfg = ParamValues::new();
+    cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
+    let cpu = Laplacian
+        .fuse(&TileCtx::new(rect, &tiles).with_coverage(coverage), &cfg)
+        .expect("cpu fuse");
+    let gpu = fuse_tile_gpu(
+        shared,
+        reader,
+        &FusionPipelines::new(),
+        frame_count,
+        rect,
+        spp,
+        levels,
+        coverage,
+    )
+    .expect("gpu fuse_tile_gpu");
+    let uncovered = cpu.zmap.iter().filter(|&&z| z == NO_SOURCE).count();
 
     // A pixel may differ only where the two best frames eligible there score
     // within the near-tie bound.
     let radius = score_radius(levels, 0);
+    let pixel_count = (rect.width * rect.height) as usize;
     let eligible: Vec<Vec<bool>> = coverage
         .iter()
-        .map(|mask| {
-            let covered = mask.clone().expect("every frame carries a mask");
-            EligibleMasks::new(&covered, rect.width, rect.height, levels).levels[0].clone()
+        .map(|mask| match mask {
+            Some(covered) => {
+                EligibleMasks::new(covered, rect.width, rect.height, levels).levels[0].clone()
+            }
+            None => vec![true; pixel_count],
         })
         .collect();
     let scores: Vec<Vec<f32>> = tiles
@@ -674,11 +694,11 @@ fn masked_fuse_matches_cpu() {
         near_ties.insert(pixel);
     }
     println!(
-        "masked parity: {uncovered} pixels without a source, {} near-tie index(es)",
+        "{label} parity: {uncovered} pixels without a source, {} near-tie index(es)",
         near_ties.len()
     );
 
-    let worst = cpu
+    let deltas: Vec<i32> = cpu
         .tile
         .samples
         .chunks_exact(spp as usize)
@@ -687,10 +707,18 @@ fn masked_fuse_matches_cpu() {
         .filter(|(pixel, _)| !near_ties.contains(pixel))
         .flat_map(|(_, (cpu, gpu))| cpu.iter().zip(gpu))
         .map(|(&c, &g)| (i32::from(c) - i32::from(g)).abs())
-        .max()
-        .expect("a non-empty composite");
-    println!("masked composite parity: worst |delta|={worst} outside near-tie pixels");
-    assert!(worst <= 1, "composite parity exceeded 1 LSB: worst={worst}");
+        .collect();
+    let worst = *deltas.iter().max().expect("a non-empty composite");
+    let over = deltas.iter().filter(|&&d| d > 1).count();
+    println!(
+        "{label} composite parity: worst |delta|={worst}, {over} sample(s) over 1, outside \
+         near-tie pixels"
+    );
+    assert!(
+        worst <= 1,
+        "{label}: composite parity exceeded 1 LSB: worst={worst}, {over} sample(s) over 1"
+    );
+    cpu
 }
 
 #[test]
@@ -802,7 +830,7 @@ fn sharpness_heatmap_parity() {
 
     let (reader, rect, coverage) = masked_case();
     let (spp, levels, frame_count) = (reader.spp, 5u32, reader.frames.len());
-    let tiles = read_in_memory_tiles(&reader, frame_count, rect, spp);
+    let (tiles, _) = read_in_memory_tiles(&reader, frame_count, rect, spp);
     let mut cfg = ParamValues::new();
     cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
     let cpu = Laplacian

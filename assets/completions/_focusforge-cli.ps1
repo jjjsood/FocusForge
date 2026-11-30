@@ -32,6 +32,8 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('algorithms', 'algorithms', [CompletionResultType]::ParameterValue, 'List every registered algorithm, or print one named algorithm''s full parameter schema')
             [CompletionResult]::new('step-plan', 'step-plan', [CompletionResultType]::ParameterValue, 'Compute the focus step, frame count, duration and disk need of a focus stack')
             [CompletionResult]::new('sharp-areas', 'sharp-areas', [CompletionResultType]::ParameterValue, 'Count the areas of the image that are sharpest in each frame of a stack')
+            [CompletionResult]::new('hot-pixels', 'hot-pixels', [CompletionResultType]::ParameterValue, 'Find hot pixels: pixels that differ from their neighbours at the same sensor position in more than half the frames. Frames are read as they are, without alignment')
+            [CompletionResult]::new('sharpness-map', 'sharpness-map', [CompletionResultType]::ParameterValue, 'Write the focus score of every frame of a stack, and of a composite, as maps on one scale')
             [CompletionResult]::new('stack', 'stack', [CompletionResultType]::ParameterValue, 'Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images -- run `focusforge-cli export` for that')
             [CompletionResult]::new('export', 'export', [CompletionResultType]::ParameterValue, 'Turn a project into an image file: the image with `-o`, the Z-Map with `--zmap`, either or both in one invocation. At least one of the two is required. This is the only command that writes an image')
             [CompletionResult]::new('retouch', 'retouch', [CompletionResultType]::ParameterValue, 'Append an op list to a project as new states, one per op, each the previous one''s child: on the current head, or on `--from` as a branch. `export --checkpoint` writes any of them')
@@ -45,6 +47,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             break
         }
         'focusforge-cli;info' {
+            [CompletionResult]::new('--binned-preview', '--binned-preview', [CompletionResultType]::ParameterName, 'Also write a RAW file''s 2x2-binned read, half its width and height, as a 16-bit RGB TIFF to this path. Reads Bayer RAW and linear DNG frames; refuses X-Trans, monochrome, four-colour and rotated frames')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit the JSON document instead of human-readable text')
             [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
             [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
@@ -84,6 +87,28 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             break
         }
+        'focusforge-cli;hot-pixels' {
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the count and the sensor coordinates as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'focusforge-cli;sharpness-map' {
+            [CompletionResult]::new('--out', '--out', [CompletionResultType]::ParameterName, 'Directory the maps are written to; created if missing')
+            [CompletionResult]::new('--composite', '--composite', [CompletionResultType]::ParameterName, 'A composite image of the frames'' size to map on the frames'' scale')
+            [CompletionResult]::new('--priority', '--priority', [CompletionResultType]::ParameterName, 'How many frames are read at once; the maps are the same at either value')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the scale and the written maps as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
         'focusforge-cli;stack' {
             [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'Directory to collect this run''s projects into. Omit to write each project beside its own frames')
             [CompletionResult]::new('--output', '--output', [CompletionResultType]::ParameterName, 'Directory to collect this run''s projects into. Omit to write each project beside its own frames')
@@ -92,14 +117,18 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('--groups', '--groups', [CompletionResultType]::ParameterName, 'Group the frames as this TOML file says instead of proposing a grouping: one `[[group]]` block per stack, each with a `name` and a `frames` array of paths relative to `<dir>`. Every frame found under `<dir>` must appear in exactly one group')
             [CompletionResult]::new('--write-groups', '--write-groups', [CompletionResultType]::ParameterName, 'Write the proposed grouping to this path, in exactly the format `--groups` reads, then carry on with the run. Edit it and feed it back with `--groups` to override the proposal')
             [CompletionResult]::new('--only', '--only', [CompletionResultType]::ParameterName, 'Run only the named result(s), repeatable: matches a group''s identity (what `review --json`''s `identity` field prints, and what this run''s own `--status` stream uses) or its plain name. Every unselected group is skipped -- named on stderr, not re-run -- and its project on disk is left untouched. Combine with `--set`/`--align-set` to cheaply re-run a subset after changing a fusion or alignment parameter')
+            [CompletionResult]::new('--defect-mask', '--defect-mask', [CompletionResultType]::ParameterName, 'A painted defect mask to repair in every frame: a grey image the size of the frames in which black pixels mark defects. Needs `--set defect-removal=true`; `defect-grow-radius` widens the painted spots')
             [CompletionResult]::new('--align-algorithm', '--align-algorithm', [CompletionResultType]::ParameterName, 'Alignment algorithm id. Optional: defaults to the sole registered alignment algorithm, refusing (and listing the choices) when more than one is registered')
             [CompletionResult]::new('--align-set', '--align-set', [CompletionResultType]::ParameterName, 'Set an alignment parameter: `--align-set key=value`, repeatable. A repeated key is last-wins')
-            [CompletionResult]::new('--tile-size', '--tile-size', [CompletionResultType]::ParameterName, 'Override the scheduler''s outer tile size, in pixels. Omit to use the scheduler''s own default')
+            [CompletionResult]::new('--tile-size', '--tile-size', [CompletionResultType]::ParameterName, 'Override the scheduler''s outer tile size, in pixels. Omit to use the largest size both memory budgets allow without fewer tiles in flight than the method''s default size')
+            [CompletionResult]::new('--raw-precision', '--raw-precision', [CompletionResultType]::ParameterName, 'The sample width a RAW stack''s developed frames are stored and read at: `f16` (the default) or `f32`. `f32` keeps the develop unrounded and doubles the developed-frame store, about 537 MB per 45 MP frame instead of 269 MB. The project records it; a TIFF or JPEG stack ignores it')
             [CompletionResult]::new('--max-host-memory', '--max-host-memory', [CompletionResultType]::ParameterName, 'A **ceiling only** on the adaptive host-memory budget: it can lower the budget the host-derived estimate resolved to, and can never raise it. Nobody has to pass this to get the machine''s own concurrency -- omit it entirely and the budget is derived from the host. Accepts suffixed sizes (`8GiB`, `512MiB`, `4096`)')
             [CompletionResult]::new('--max-vram', '--max-vram', [CompletionResultType]::ParameterName, 'A **ceiling only** on the adaptive device (VRAM) budget: it can lower the budget the startup probe settled on, and can never raise it. Omit it entirely to get the probed value. Accepts the same suffixed sizes as `--max-host-memory`. Only present when the `gpu` feature is compiled in')
             [CompletionResult]::new('--preset', '--preset', [CompletionResultType]::ParameterName, 'Read parameter values from a TOML preset: the `algo` and `align-algo` keys plus the `[stack]` and `[align]` value tables. A flag always beats the file -- `--set`/`--align-set` override the tables, `--algorithm`/`--align-algorithm` override the keys')
             [CompletionResult]::new('--write-preset', '--write-preset', [CompletionResultType]::ParameterName, 'Write the preset that reproduces this run to this path: the algorithm ids plus the values you actually chose. Values left to an `auto` closure stay live and are never frozen into the file')
             [CompletionResult]::new('--status', '--status', [CompletionResultType]::ParameterName, 'Append one NDJSON status record for this stack to this path: identity, outcome, outputs and the error, if any. Every terminal path writes exactly one record')
+            [CompletionResult]::new('--cancel-file', '--cancel-file', [CompletionResultType]::ParameterName, 'Cancel the run when this file appears: it ends like the first Ctrl-C (work in flight finishes first, the resume state is kept, exit 130), for hosts that cannot send a signal. The file must not exist when the run starts; the run only watches it and never creates or deletes it')
+            [CompletionResult]::new('--progress-file', '--progress-file', [CompletionResultType]::ParameterName, 'Write progress to this file as JSON lines: one when each stage starts and at most two per second while a stage counts, each with `stage`, `done` and `total` (null when the stage counts nothing), `identity`, `group` and `groups`. The file is emptied when the run starts. It never holds the outcome: `--status` does')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit the JSON report instead of human-readable text')
             [CompletionResult]::new('--no-align', '--no-align', [CompletionResultType]::ParameterName, 'Skip alignment: frames are fused as read and the output keeps the full frame')
             [CompletionResult]::new('--no-crop', '--no-crop', [CompletionResultType]::ParameterName, 'Skip the auto-crop: the output keeps the full frame extent even when alignment is on')
@@ -144,7 +173,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             break
         }
         'focusforge-cli;retouch' {
-            [CompletionResult]::new('--ops', '--ops', [CompletionResultType]::ParameterName, 'The op list: a JSON array of ops in the persisted `Op` shape. A brush stroke blends frame `source_id` over the image along its path: fully within `radius * (1 - softness)`, fading linearly to nothing at `radius`. Every op is checked before anything is written; positions in error messages count from 0 in list order')
+            [CompletionResult]::new('--ops', '--ops', [CompletionResultType]::ParameterName, 'The op list: a JSON array of ops in the persisted `Op` shape. The source of a brush stroke is `"source": {"frame": n}`, a source frame, or `"source": {"checkpoint": "<id prefix>"}`, a checkpoint''s own render; `"source_id": n` reads as frame n. A checkpoint is named by any unique prefix of a visible checkpoint''s id, is stored as its full id, and must share the edited state''s pixel grid and sample type. A brush stroke blends its source over the image along its path: fully within `radius * (1 - softness)`, fading linearly to nothing at `radius`. A stroke may also carry `mode` (`normal`, `lighten`, `darken` or `detail`; default `normal`) and `opacity` (0 < x ≤ 1; default 1.0). An opacity too small to register still records a state but changes no sample. `lighten` changes a pixel only where the source''s sum over all its samples is greater than the image''s there, `darken` only where it is smaller; either then blends every sample by the same amount. `detail` keeps the image''s own brightness and takes only the source''s fine detail, over a reach about the brush radius. Every op is checked before anything is written; positions in error messages count from 0 in list order')
             [CompletionResult]::new('--from', '--from', [CompletionResultType]::ParameterName, 'The state to append under -- any unique prefix of its id. Defaults to the project''s current head')
             [CompletionResult]::new('--name', '--name', [CompletionResultType]::ParameterName, 'Name the last appended state')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit the JSON report instead of human-readable text')
@@ -162,7 +191,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List every visible checkpoint, newest first')
-            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
+            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
             [CompletionResult]::new('compact', 'compact', [CompletionResultType]::ParameterValue, 'Rewrite the project to its live checkpoints only and report the bytes reclaimed')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
@@ -199,7 +228,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
         }
         'focusforge-cli;history;help' {
             [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List every visible checkpoint, newest first')
-            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
+            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
             [CompletionResult]::new('compact', 'compact', [CompletionResultType]::ParameterValue, 'Rewrite the project to its live checkpoints only and report the bytes reclaimed')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
@@ -302,6 +331,8 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('algorithms', 'algorithms', [CompletionResultType]::ParameterValue, 'List every registered algorithm, or print one named algorithm''s full parameter schema')
             [CompletionResult]::new('step-plan', 'step-plan', [CompletionResultType]::ParameterValue, 'Compute the focus step, frame count, duration and disk need of a focus stack')
             [CompletionResult]::new('sharp-areas', 'sharp-areas', [CompletionResultType]::ParameterValue, 'Count the areas of the image that are sharpest in each frame of a stack')
+            [CompletionResult]::new('hot-pixels', 'hot-pixels', [CompletionResultType]::ParameterValue, 'Find hot pixels: pixels that differ from their neighbours at the same sensor position in more than half the frames. Frames are read as they are, without alignment')
+            [CompletionResult]::new('sharpness-map', 'sharpness-map', [CompletionResultType]::ParameterValue, 'Write the focus score of every frame of a stack, and of a composite, as maps on one scale')
             [CompletionResult]::new('stack', 'stack', [CompletionResultType]::ParameterValue, 'Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images -- run `focusforge-cli export` for that')
             [CompletionResult]::new('export', 'export', [CompletionResultType]::ParameterValue, 'Turn a project into an image file: the image with `-o`, the Z-Map with `--zmap`, either or both in one invocation. At least one of the two is required. This is the only command that writes an image')
             [CompletionResult]::new('retouch', 'retouch', [CompletionResultType]::ParameterValue, 'Append an op list to a project as new states, one per op, each the previous one''s child: on the current head, or on `--from` as a branch. `export --checkpoint` writes any of them')
@@ -326,6 +357,12 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
         'focusforge-cli;help;sharp-areas' {
             break
         }
+        'focusforge-cli;help;hot-pixels' {
+            break
+        }
+        'focusforge-cli;help;sharpness-map' {
+            break
+        }
         'focusforge-cli;help;stack' {
             break
         }
@@ -337,7 +374,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
         }
         'focusforge-cli;help;history' {
             [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List every visible checkpoint, newest first')
-            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
+            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete one checkpoint: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by `history compact`. Refuses the last visible checkpoint')
             [CompletionResult]::new('compact', 'compact', [CompletionResultType]::ParameterValue, 'Rewrite the project to its live checkpoints only and report the bytes reclaimed')
             break
         }

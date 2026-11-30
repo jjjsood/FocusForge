@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["spikes", "vendor"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0-rc.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/jjjsood/FocusForge"
@@ -20,6 +20,24 @@ debug = "line-tables-only"
 debug = false
 opt-level = 2
 
+# Each Slint UI crate is one generated source file, and one rustc process holds
+# the whole of it while it compiles. Measured on a single 69 MB file, cold
+# `cargo build --workspace --tests -j 24`: `debug = false` lowers the peak from
+# 16.70 to 15.39 GB; `incremental = false` cuts the compile time from 387 to
+# 205 s and the peak to 16.22 GB. `codegen-units = 16` (20.32 GB) and
+# `opt-level = 1` (17.05 GB) raise the peak and stay off.
+[profile.dev.package.focusforge-ui]
+debug = false
+incremental = false
+
+[profile.dev.package.focusforge-ui-comparison]
+debug = false
+incremental = false
+
+[profile.dev.package.focusforge-ui-theme-sheet]
+debug = false
+incremental = false
+
 # Installers retain this same-build information only long enough for the
 # platform packagers to extract native symbols.  Shipping copies are stripped.
 [profile.release]
@@ -33,8 +51,15 @@ split-debuginfo = "off"
 # from the Finder, lists the main executable with an empty name. Remove this
 # patch and vendor/minidump-writer as soon as a minidump-writer release
 # contains that commit.
+#
+# vendor/wgpu-hal is wgpu-hal 30.0.2 plus upstream commit 49afd3e3 (gfx-rs/wgpu#10124)
+# and a guard skipping the eager pool of a layout without descriptors (#11112).
+# Without them Intel's Windows Vulkan driver crashes at device creation on a
+# descriptor pool with no pool sizes. Remove both once a wgpu-hal 30.0.x
+# release contains #10124.
 [patch.crates-io]
 minidump-writer = { path = "vendor/minidump-writer" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

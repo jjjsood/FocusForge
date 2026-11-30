@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use focusforge_core::io::{
     ByteOrder, FrameDesc, FrameReader, JPEG_EXTENSIONS, JpegStack, RAW_EXTENSIONS, RawMetadata,
-    RawStack, ReaderKind, TiffError, TiffHeader, all_frame_paths, classify_header, has_extension,
-    is_frame_path,
+    RawStack, ReaderKind, Rect, TiffError, TiffHeader, TiffSpec, TiffWriter, all_frame_paths,
+    classify_header, has_extension, is_frame_path,
 };
 use focusforge_core::params::ParamValues;
 use focusforge_core::project::Project;
@@ -86,6 +86,7 @@ mod export;
 mod gpu;
 mod groups;
 mod history;
+mod hot_pixels;
 mod job;
 mod preset;
 mod progress;
@@ -93,6 +94,7 @@ mod retouch;
 mod review;
 mod set;
 mod sharp_areas;
+mod sharpness_map;
 mod signals;
 mod stack;
 mod status;
@@ -115,6 +117,21 @@ fn resolve_backend(
     {
         let _ = (algorithm_id, no_gpu, max_vram, quiet);
         stack::BackendChoice::cpu()
+    }
+}
+
+/// The accelerator for the sharpness maps and the sharp-area count: the lazy
+/// GPU backend when the `gpu` feature is on, which logs its choice and prints
+/// nothing; otherwise `None`.
+fn sharpness_backend() -> Option<&'static dyn focusforge_core::gpu::SharpnessBackend> {
+    #[cfg(feature = "gpu")]
+    {
+        focusforge_gpu::harness::sharpness_backend_for(false, None)
+            .map(|backend| backend as &'static dyn focusforge_core::gpu::SharpnessBackend)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        None
     }
 }
 
@@ -183,6 +200,12 @@ enum Command {
         /// Emit the JSON document instead of human-readable text.
         #[arg(long)]
         json: bool,
+        /// Also write a RAW file's 2x2-binned read, half its width and
+        /// height, as a 16-bit RGB TIFF to this path. Reads Bayer RAW and
+        /// linear DNG frames; refuses X-Trans, monochrome, four-colour and
+        /// rotated frames.
+        #[arg(long, value_name = "OUT")]
+        binned_preview: Option<PathBuf>,
     },
     /// List every registered algorithm, or print one named algorithm's full
     /// parameter schema.
@@ -213,7 +236,9 @@ enum Command {
     /// The image is divided into square cells. A cell is counted in the frame where
     /// its mean focus score peaks, when that peak exceeds the contrast times the cell's
     /// lowest score over the stack; a cell without that contrast is counted in no frame.
-    /// Frames are counted as read, without alignment.
+    /// Each pair of neighbouring frames also gets an overlap: twice the counted cells
+    /// sharp in both, divided by the sum of the counted cells sharp in each, or `no data`
+    /// when neither is sharp in any. Frames are counted as read, without alignment.
     #[command(after_help = set::parameter_help(&focusforge_core::sharp_areas::SHARP_AREA_PARAMS))]
     SharpAreas {
         /// Directory of frames to count (non-recursive, descending into a `frames` subdirectory).
@@ -224,6 +249,40 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// How many frames are read at once; the counts are the same at either value.
+        #[arg(long, value_enum, default_value_t = sharp_areas::Priority::Normal)]
+        priority: sharp_areas::Priority,
+    },
+    /// Find hot pixels: pixels that differ from their neighbours at the same sensor position in more than half the frames.
+    /// Frames are read as they are, without alignment.
+    #[command(after_help = set::parameter_help(&hot_pixels::params()))]
+    HotPixels {
+        /// Directory of frames to search (non-recursive, descending into a `frames` subdirectory).
+        dir: PathBuf,
+        #[command(flatten)]
+        set: set::SetArgs,
+        /// Print the count and the sensor coordinates as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the focus score of every frame of a stack, and of a composite, as maps on one scale.
+    ///
+    /// The scale is the 99th percentile of each pixel's peak focus score over the frames, so
+    /// a value means the same sharpness in every map; a map holds the focus score divided by
+    /// it, and a value above 1 is sharper than the scale. Frames are read without alignment;
+    /// `--composite` adds the composite's own focus score on the frames' scale.
+    SharpnessMap {
+        /// Directory of frames to map (non-recursive, descending into a `frames` subdirectory).
+        dir: PathBuf,
+        /// Directory the maps are written to; created if missing.
+        #[arg(long)]
+        out: PathBuf,
+        /// A composite image of the frames' size to map on the frames' scale.
+        #[arg(long)]
+        composite: Option<PathBuf>,
+        /// Print the scale and the written maps as one JSON object.
+        #[arg(long)]
+        json: bool,
+        /// How many frames are read at once; the maps are the same at either value.
         #[arg(long, value_enum, default_value_t = sharp_areas::Priority::Normal)]
         priority: sharp_areas::Priority,
     },
@@ -258,6 +317,12 @@ enum Command {
         /// when alignment is on.
         #[arg(long = "no-crop", action = clap::ArgAction::SetFalse)]
         crop: bool,
+        /// A painted defect mask to repair in every frame: a grey image the
+        /// size of the frames in which black pixels mark defects. Needs
+        /// `--set defect-removal=true`; `defect-grow-radius` widens the
+        /// painted spots.
+        #[arg(long = "defect-mask", value_name = "PATH")]
+        defect_mask: Option<PathBuf>,
         /// Refuse the run when an alignment fails. Meaningless with
         /// `--no-align`.
         #[arg(long)]
@@ -279,9 +344,17 @@ enum Command {
         #[arg(long)]
         no_progress: bool,
         /// Override the scheduler's outer tile size, in pixels. Omit to use
-        /// the scheduler's own default.
+        /// the largest size both memory budgets allow without fewer tiles in
+        /// flight than the method's default size.
         #[arg(long = "tile-size", value_name = "PX")]
         tile_size: Option<u32>,
+        /// The sample width a RAW stack's developed frames are stored and
+        /// read at: `f16` (the default) or `f32`. `f32` keeps the develop
+        /// unrounded and doubles the developed-frame store, about 537 MB per
+        /// 45 MP frame instead of 269 MB. The project records it; a TIFF or
+        /// JPEG stack ignores it.
+        #[arg(long = "raw-precision", value_name = "f16|f32", default_value = "f16")]
+        raw_precision: focusforge_core::io::RawPrecision,
         /// A **ceiling only** on the adaptive host-memory budget: it can
         /// lower the budget the host-derived estimate resolved to, and can
         /// never raise it. Nobody has to pass this to get the machine's own
@@ -322,6 +395,20 @@ enum Command {
         /// terminal path writes exactly one record.
         #[arg(long, value_name = "PATH")]
         status: Option<PathBuf>,
+        /// Cancel the run when this file appears: it ends like the first
+        /// Ctrl-C (work in flight finishes first, the resume state is kept,
+        /// exit 130), for hosts that cannot send a signal. The file must not
+        /// exist when the run starts; the run only watches it and never
+        /// creates or deletes it.
+        #[arg(long = "cancel-file", value_name = "PATH")]
+        cancel_file: Option<PathBuf>,
+        /// Write progress to this file as JSON lines: one when each stage
+        /// starts and at most two per second while a stage counts, each with
+        /// `stage`, `done` and `total` (null when the stage counts nothing),
+        /// `identity`, `group` and `groups`. The file is emptied when the run
+        /// starts. It never holds the outcome: `--status` does.
+        #[arg(long = "progress-file", value_name = "PATH")]
+        progress_file: Option<PathBuf>,
         /// Resolve everything, print what would happen -- parameters with
         /// their provenance, tile geometry, output paths -- and exit 0
         /// without computing or writing anything. Stops *before*
@@ -387,11 +474,24 @@ enum Command {
         /// The project to append to.
         project: PathBuf,
         /// The op list: a JSON array of ops in the persisted `Op` shape.
-        /// A brush stroke blends frame `source_id` over the image along
+        /// The source of a brush stroke is `"source": {"frame": n}`, a source
+        /// frame, or `"source": {"checkpoint": "<id prefix>"}`, a checkpoint's
+        /// own render; `"source_id": n` reads as frame n. A checkpoint is named
+        /// by any unique prefix of a visible checkpoint's id, is stored as its
+        /// full id, and must share the edited state's pixel grid and sample
+        /// type. A brush stroke blends its source over the image along
         /// its path: fully within `radius * (1 - softness)`, fading
-        /// linearly to nothing at `radius`. Every op is checked before
-        /// anything is written; positions in error messages count from 0 in
-        /// list order.
+        /// linearly to nothing at `radius`. A stroke may also carry `mode`
+        /// (`normal`, `lighten`, `darken` or `detail`; default `normal`) and
+        /// `opacity` (0 < x ≤ 1; default 1.0). An opacity too small to
+        /// register still records a state but changes no sample. `lighten`
+        /// changes a pixel only where the source's sum over all its samples
+        /// is greater than the image's there, `darken` only where it is
+        /// smaller; either then blends every sample by the same amount.
+        /// `detail` keeps the image's own brightness and takes only the
+        /// source's fine detail, over a reach about the brush radius.
+        /// Every op is checked before anything is written; positions in error
+        /// messages count from 0 in list order.
         #[arg(long, value_name = "FILE")]
         ops: PathBuf,
         /// The state to append under -- any unique prefix of its id.
@@ -550,6 +650,8 @@ fn command_name(command: &Command) -> &'static str {
         Command::Algorithms { .. } => "algorithms",
         Command::StepPlan { .. } => "step-plan",
         Command::SharpAreas { .. } => "sharp-areas",
+        Command::HotPixels { .. } => "hot-pixels",
+        Command::SharpnessMap { .. } => "sharpness-map",
         Command::Stack { .. } => "stack",
         Command::Export { .. } => "export",
         Command::Retouch { .. } => "retouch",
@@ -566,7 +668,15 @@ const ROOT_CATEGORIES: [(&str, &[&str]); 3] = [
     ("Processing", &["stack", "align", "retouch", "export"]),
     (
         "Inspection",
-        &["info", "review", "algorithms", "step-plan", "sharp-areas"],
+        &[
+            "info",
+            "review",
+            "algorithms",
+            "step-plan",
+            "sharp-areas",
+            "hot-pixels",
+            "sharpness-map",
+        ],
     ),
     (
         "Maintenance",
@@ -628,6 +738,8 @@ fn parse_cli() -> Cli {
 }
 
 fn main() -> ExitCode {
+    // First, while no other thread exists: every later allocation follows it.
+    focusforge_core::host::limit_allocator_retention();
     // Ahead of every parser: a re-spawned monitor process carries no
     // arguments of its own and never reaches the application's own work.
     if let Some(code) = focusforge_diagnostics::run_monitor() {
@@ -649,7 +761,11 @@ fn main() -> ExitCode {
     let _job = tracing::debug_span!("job", command = command_name(&cli.command)).entered();
     let quiet = cli.quiet;
     match cli.command {
-        Command::Info { path, json } => info(&path, json),
+        Command::Info {
+            path,
+            json,
+            binned_preview,
+        } => info(&path, json, binned_preview.as_deref()),
         Command::Algorithms { id, json, set } => algorithms::run(id.as_deref(), json, &set),
         Command::StepPlan { set, json } => step_plan::run(&set, json),
         Command::SharpAreas {
@@ -658,6 +774,14 @@ fn main() -> ExitCode {
             json,
             priority,
         } => sharp_areas::run(&dir, &set, json, priority),
+        Command::HotPixels { dir, set, json } => hot_pixels::run(&dir, &set, json),
+        Command::SharpnessMap {
+            dir,
+            out,
+            composite,
+            json,
+            priority,
+        } => sharpness_map::run(&dir, &out, composite.as_deref(), json, priority),
         Command::Stack {
             dir,
             output,
@@ -667,18 +791,22 @@ fn main() -> ExitCode {
             group_args,
             align,
             crop,
+            defect_mask,
             strict,
             align_algo,
             align_set,
             resume,
             no_progress,
             tile_size,
+            raw_precision,
             max_host_memory,
             #[cfg(feature = "gpu")]
             max_vram,
             preset,
             write_preset,
             status,
+            cancel_file,
+            progress_file,
             dry_run,
             #[cfg(feature = "gpu")]
             gpu,
@@ -700,6 +828,7 @@ fn main() -> ExitCode {
                 algo.as_deref(),
                 json,
                 &set,
+                defect_mask.as_deref(),
                 &align::AlignOptions {
                     align,
                     crop,
@@ -713,9 +842,9 @@ fn main() -> ExitCode {
                     no_progress,
                     tile_size,
                     cache,
-                    show_eta: progress::eta_display_enabled(
-                        std::env::var_os("FOCUSFORGE_SHOW_ETA").as_deref(),
-                    ),
+                    cancel_file,
+                    progress_file,
+                    raw_precision,
                 },
                 &preset::PresetOptions {
                     preset: preset.as_deref(),
@@ -1026,6 +1155,9 @@ struct ProjectInfoReport {
     channels: u32,
     source_count: usize,
     visible_checkpoint_count: usize,
+    /// The develop precision of a project made from RAW frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_precision: Option<focusforge_core::io::RawPrecision>,
 }
 
 fn byte_order_str(order: ByteOrder) -> &'static str {
@@ -1041,11 +1173,25 @@ fn byte_order_str(order: ByteOrder) -> &'static str {
 /// 5 when any member could not be read (`unreadable_count`), so a script can
 /// tell a partial listing from a clean one. A policy refusal like an
 /// unsupported compression is carried as data and exits 0.
-fn info(path: &Path, json: bool) -> ExitCode {
+fn info(path: &Path, json: bool, binned_preview: Option<&Path>) -> ExitCode {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(err) => return fail(format!("cannot read {}: {err}", path.display())),
     };
+    if binned_preview.is_some() {
+        if metadata.is_dir() {
+            return fail(format!(
+                "--binned-preview reads one RAW file; {} is a directory",
+                path.display()
+            ));
+        }
+        if !is_raw_path(path) {
+            return fail(format!(
+                "--binned-preview reads one RAW file; {} is not a RAW file",
+                path.display()
+            ));
+        }
+    }
 
     if metadata.is_file() && has_extension(path, &["ffp"]) {
         return info_project(path, metadata.len(), json);
@@ -1060,6 +1206,11 @@ fn info(path: &Path, json: bool) -> ExitCode {
     } else {
         if is_raw_path(path) {
             if let Err(err) = RawStack::open_files(&[path.to_path_buf()]) {
+                return fail(err);
+            }
+            if let Some(out) = binned_preview
+                && let Err(err) = write_binned_preview(path, out)
+            {
                 return fail(err);
             }
         } else if is_jpeg_path(path) {
@@ -1087,6 +1238,43 @@ fn info(path: &Path, json: bool) -> ExitCode {
         return ExitCode::from(5);
     }
     ExitCode::SUCCESS
+}
+
+/// Writes the binned read of the RAW file at `path` to `out`, narrowed through
+/// the highlight clip a document of that file uses.
+fn write_binned_preview(path: &Path, out: &Path) -> Result<(), String> {
+    use focusforge_core::tile::{Sample, SampleFormat};
+
+    let frame = focusforge_core::io::raw::read_binned(path).map_err(|err| err.to_string())?;
+    let mut samples = vec![0u16; frame.samples.len()];
+    match focusforge_core::io::raw::document_clip(Some(path), &[], SampleFormat::F32, 3) {
+        Some(clip) => clip.narrow_band(&frame.samples, &mut samples),
+        None => {
+            for (sample, value) in samples.iter_mut().zip(&frame.samples) {
+                *sample = u16::narrow(*value);
+            }
+        }
+    }
+    let (width, height) = (frame.width, frame.height);
+    let fail = |err: TiffError| format!("cannot write {}: {err}", out.display());
+    let mut writer = TiffWriter::create(
+        out,
+        TiffSpec {
+            width,
+            height,
+            samples_per_pixel: 3,
+            description: None,
+        },
+    )
+    .map_err(fail)?;
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    writer.write_tile(whole, &samples).map_err(fail)?;
+    writer.finish().map_err(fail)
 }
 
 fn info_project(path: &Path, bytes: u64, json: bool) -> ExitCode {
@@ -1123,6 +1311,12 @@ fn info_project(path: &Path, bytes: u64, json: bool) -> ExitCode {
         channels: fused.composite.samples_per_pixel,
         source_count: project.manifest().sources.len(),
         visible_checkpoint_count: project.history().visible().len(),
+        raw_precision: project
+            .manifest()
+            .sources
+            .first()
+            .is_some_and(|source| is_raw_path(Path::new(&source.path)))
+            .then(|| project.manifest().raw_precision()),
     };
 
     if json {
@@ -1157,6 +1351,9 @@ fn print_project_human(report: &ProjectInfoReport, params: &str) {
     println!("  channels: {}", report.channels);
     println!("  sources: {}", report.source_count);
     println!("  visible checkpoints: {}", report.visible_checkpoint_count);
+    if let Some(precision) = report.raw_precision {
+        println!("  raw develop precision: {precision}");
+    }
 }
 
 fn is_raw_path(path: &Path) -> bool {
@@ -2472,7 +2669,7 @@ mod tests {
         assert_eq!(first, generated_cli_assets());
         assert_eq!(
             first.keys().filter(|path| path.starts_with("man")).count(),
-            18
+            20
         );
         let manuals = first
             .keys()
@@ -2487,6 +2684,8 @@ mod tests {
                 std::path::Path::new("man/focusforge-cli-algorithms.1"),
                 std::path::Path::new("man/focusforge-cli-step-plan.1"),
                 std::path::Path::new("man/focusforge-cli-sharp-areas.1"),
+                std::path::Path::new("man/focusforge-cli-hot-pixels.1"),
+                std::path::Path::new("man/focusforge-cli-sharpness-map.1"),
                 std::path::Path::new("man/focusforge-cli-stack.1"),
                 std::path::Path::new("man/focusforge-cli-export.1"),
                 std::path::Path::new("man/focusforge-cli-retouch.1"),
@@ -2586,7 +2785,7 @@ mod tests {
             .keys()
             .filter(|path| path.starts_with("man"))
             .collect::<Vec<_>>();
-        assert_eq!(manuals.len(), 19);
+        assert_eq!(manuals.len(), 21);
         assert!(assets.contains_key(std::path::Path::new("man/focusforge-cli-visible-test.1")));
         assert!(!assets.contains_key(std::path::Path::new("man/focusforge-cli-hidden-test.1")));
         assert!(manuals.iter().all(|path| {
@@ -2633,7 +2832,7 @@ mod tests {
         assert_eq!(first, generated_cli_assets());
         assert_eq!(
             first.keys().filter(|path| path.starts_with("man")).count(),
-            18
+            20
         );
         assert!(first.contains_key(std::path::Path::new("completions/_focusforge-cli.ps1")));
         #[cfg(not(feature = "gpu"))]

@@ -13,21 +13,18 @@ use focusforge_core::algorithm::TileReader;
 use focusforge_core::align::warp::WarpedTile;
 use focusforge_core::align::{AlignError, SourceFootprint, Transform};
 use focusforge_core::tile::{Rect, SampleFormat, Tile};
-use focusforge_core::timing::{TimingCounter, gpu_tile_stage};
+use focusforge_core::timing::{TimingCounter, gpu_tile_stage, record_timing};
 
 use crate::device::SharedDevice;
+use crate::fuse::TileBatch;
 use crate::pack::{packed_len, unpack_samples};
-use crate::pipeline::{
-    Pipeline, build_pipeline, run_pass, storage_entry, uniform_entry, upload_params,
-};
-use crate::transfer::{
-    create_storage_buffer, download_buffer, download_f32, upload_f32, upload_storage, upload_tile,
-};
-use crate::warp_coords::map_coords;
+use crate::pipeline::{Pipeline, build_pipeline, storage_entry, uniform_entry};
+use crate::transfer::{download_buffer, download_f32, upload_f32, upload_tile};
+use crate::warp_coords::{COORD_BYTES, map_coords};
 
 /// The bicubic warp kernels' pipelines, one per [`SampleFormat`], each built
 /// on first use: 3 storage + 1 uniform binding. At a 512x512x3 destination
-/// the coord buffer is 6,291,456 bytes (24-byte `Coord` per pixel), the packed destination
+/// the coord buffer is 3,145,728 bytes (12-byte `Coord` per pixel), the packed destination
 /// 1,572,864 bytes, and the dispatch 6,144 workgroups, all within
 /// `crate::limits::required_limits`.
 #[derive(Default)]
@@ -119,8 +116,9 @@ pub fn warp_from_tile_gpu(
 ) -> Result<WarpedTile, AlignError> {
     let sample_count = dst.width as usize * dst.height as usize * src.samples_per_pixel as usize;
     let src_buffer = upload_tile(shared.device(), shared.queue(), src);
+    let mut batch = TileBatch::new(shared.device(), shared.queue());
     let (dst_buffer, covered) = warp_dispatch(
-        shared,
+        &mut batch,
         pipelines,
         src.rect,
         src.samples_per_pixel,
@@ -130,6 +128,7 @@ pub fn warp_from_tile_gpu(
         dst,
         t,
     )?;
+    batch.submit();
 
     let (_, byte_len) = dst_layout(SampleFormat::U16, sample_count);
     let bytes = download_buffer(shared.device(), shared.queue(), &dst_buffer, byte_len)?;
@@ -153,7 +152,7 @@ pub fn warp_from_tile_gpu(
 /// host's own coverage choice (never re-derived from a GPU readback).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warp_dispatch(
-    shared: &SharedDevice,
+    batch: &mut TileBatch,
     pipelines: &WarpPipelines,
     src_rect: Rect,
     spp: u32,
@@ -164,19 +163,43 @@ pub(crate) fn warp_dispatch(
     t: &Transform,
 ) -> Result<(wgpu::Buffer, Vec<bool>), AlignError> {
     let _stage = gpu_tile_stage(TimingCounter::GpuTileWarpNs);
-    let mapped = map_coords(src_rect, frame, dst, t)?;
 
-    let device = shared.device();
-    let queue = shared.queue();
+    let device = batch.device();
+    let queue = batch.queue();
     let pixel_count = dst.width as usize * dst.height as usize;
     let sample_count = pixel_count * spp as usize;
     let (invocations, dst_bytes) = dst_layout(format, sample_count);
 
-    let coords_buffer = upload_storage(device, queue, &mapped.bytes, "focusforge-gpu-warp-coords");
-    let dst_buffer = create_storage_buffer(device, dst_bytes, "focusforge-gpu-warp-dst");
+    // The coordinates stream into the pooled buffer row by row. A refusal
+    // part-way leaves the buffer half written, which nothing reads: the batch
+    // has recorded nothing for this frame yet.
+    let coords_len = (pixel_count * COORD_BYTES) as u64;
+    let coords_buffer = batch.scratch(coords_len, "focusforge-gpu-warp-coords");
+    let covered = if let Some(size) = wgpu::BufferSize::new(coords_len) {
+        let mut view = {
+            let _stage = gpu_tile_stage(TimingCounter::GpuTileUploadNs);
+            #[cfg(feature = "gpu-tests")]
+            crate::harness::forced_upload_loss();
+            queue
+                .write_buffer_with(&coords_buffer, 0, size)
+                .ok_or_else(|| AlignError::Backend {
+                    detail: format!("the device refused a {coords_len} B staging buffer"),
+                })?
+        };
+        let row_len = dst.width as usize * COORD_BYTES;
+        let covered = map_coords(src_rect, frame, dst, t, |row, bytes| {
+            view.slice(row * row_len..(row + 1) * row_len)
+                .copy_from_slice(bytes);
+        })?;
+        record_timing(TimingCounter::UploadBytes, coords_len);
+        covered
+    } else {
+        Vec::new()
+    };
+    let dst_buffer = batch.scratch(dst_bytes, "focusforge-gpu-warp-dst");
 
     let params = params_bytes(invocations, sample_count as u32, &src_rect, spp, frame);
-    let params_buffer = upload_params(device, queue, &params);
+    let params_buffer = batch.uniform(&params, "focusforge-gpu-warp-params");
 
     let pipeline = pipelines.bicubic(device, format);
     let entries = [
@@ -197,16 +220,9 @@ pub(crate) fn warp_dispatch(
             resource: params_buffer.as_entire_binding(),
         },
     ];
-    run_pass(
-        device,
-        queue,
-        pipeline,
-        &entries,
-        invocations,
-        "focusforge-gpu-warp-pass",
-    );
+    batch.record(pipeline, &entries, invocations, "focusforge-gpu-warp-pass");
 
-    Ok((dst_buffer, mapped.covered))
+    Ok((dst_buffer, covered))
 }
 
 /// Warps destination tile `dst` of `frame_index` (a `frame`-sized frame)
@@ -227,8 +243,9 @@ pub fn warp_tile_gpu(
     t: &Transform,
 ) -> Result<WarpedTile, AlignError> {
     let sample_count = dst.width as usize * dst.height as usize * samples_per_pixel as usize;
+    let mut batch = TileBatch::new(shared.device(), shared.queue());
     let (dst_buffer, covered) = warp_tile_dispatch(
-        shared,
+        &mut batch,
         pipelines,
         reader,
         SampleFormat::U16,
@@ -238,6 +255,7 @@ pub fn warp_tile_gpu(
         dst,
         t,
     )?;
+    batch.submit();
 
     let (_, byte_len) = dst_layout(SampleFormat::U16, sample_count);
     let bytes = download_buffer(shared.device(), shared.queue(), &dst_buffer, byte_len)?;
@@ -269,8 +287,9 @@ pub fn warp_tile_f32_gpu(
     t: &Transform,
 ) -> Result<(Vec<f32>, Vec<bool>), AlignError> {
     let sample_count = dst.width as usize * dst.height as usize * samples_per_pixel as usize;
+    let mut batch = TileBatch::new(shared.device(), shared.queue());
     let (dst_buffer, covered) = warp_tile_dispatch(
-        shared,
+        &mut batch,
         pipelines,
         reader,
         SampleFormat::F32,
@@ -280,6 +299,7 @@ pub fn warp_tile_f32_gpu(
         dst,
         t,
     )?;
+    batch.submit();
     let samples = download_f32(shared.device(), shared.queue(), &dst_buffer, sample_count)?;
     Ok((samples, covered))
 }
@@ -287,12 +307,11 @@ pub fn warp_tile_f32_gpu(
 /// The dispatch half of [`warp_tile_gpu`] and [`warp_tile_f32_gpu`], split
 /// off for the same reason as [`warp_dispatch`]: reads the source footprint
 /// in `format` and returns the destination in `format`. On
-/// [`SourceFootprint::Outside`], returns a fresh, device-zero-initialised
-/// [`create_storage_buffer`] and `covered: vec![false; ..]`, with no read and
-/// no dispatch.
+/// [`SourceFootprint::Outside`], returns a pooled destination zeroed on the
+/// device and `covered: vec![false; ..]`, with no read and no dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warp_tile_dispatch(
-    shared: &SharedDevice,
+    batch: &mut TileBatch,
     pipelines: &WarpPipelines,
     reader: &dyn TileReader,
     format: SampleFormat,
@@ -306,8 +325,8 @@ pub(crate) fn warp_tile_dispatch(
         SourceFootprint::Outside => {
             let pixel_count = dst.width as usize * dst.height as usize;
             let (_, byte_len) = dst_layout(format, pixel_count * samples_per_pixel as usize);
-            let buffer =
-                create_storage_buffer(shared.device(), byte_len, "focusforge-gpu-warp-dst-zeroed");
+            let buffer = batch.scratch(byte_len, "focusforge-gpu-warp-dst");
+            batch.clear(&buffer);
             Ok((buffer, vec![false; pixel_count]))
         }
         SourceFootprint::Covers { read, .. } => {
@@ -331,7 +350,7 @@ pub(crate) fn warp_tile_dispatch(
                         samples_per_pixel,
                         samples,
                     };
-                    upload_tile(shared.device(), shared.queue(), &tile)
+                    upload_tile(batch.device(), batch.queue(), &tile)
                 }
                 SampleFormat::F32 => {
                     let mut samples = vec![0f32; len];
@@ -341,11 +360,11 @@ pub(crate) fn warp_tile_dispatch(
                             .read_tile_f32_into(frame_index, read, &mut samples)
                             .map_err(read_error)?;
                     }
-                    upload_f32(shared.device(), shared.queue(), &samples)
+                    upload_f32(batch.device(), batch.queue(), &samples)
                 }
             };
             warp_dispatch(
-                shared,
+                batch,
                 pipelines,
                 read,
                 samples_per_pixel,

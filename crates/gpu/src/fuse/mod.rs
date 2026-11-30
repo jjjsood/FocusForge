@@ -16,6 +16,7 @@
 pub mod convert;
 pub mod pyramid;
 pub mod select;
+pub(crate) mod sharpness;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -31,10 +32,12 @@ use focusforge_core::zmap::{NO_SOURCE, validate_tile};
 use crate::device::SharedDevice;
 use crate::pack::{packed_len, unpack_samples};
 use crate::pipeline::{
-    Pipeline, build_pipeline, record_pass, run_pass, storage_entry, uniform_entry, upload_params,
+    Pipeline, build_pipeline, record_pass, run_pass, storage_entry, submit, uniform_entry,
+    upload_params,
 };
 use crate::transfer::{
-    create_storage_buffer, download_buffer, download_f32, upload_storage, upload_tile,
+    WAIT_TIMEOUT, collect_staging, create_staging_buffer, create_storage_buffer, upload_samples,
+    upload_storage, wait_for_submission,
 };
 
 /// Shape A: one storage buffer read, one storage buffer read/write, one
@@ -85,6 +88,16 @@ fn shape_e() -> Vec<wgpu::BindGroupLayoutEntry> {
     entries
 }
 
+/// Shape for `peak::bin`: the peaks and the histogram, both read/write
+/// atomics, and one uniform.
+fn shape_peak_bin() -> Vec<wgpu::BindGroupLayoutEntry> {
+    vec![
+        storage_entry(1, false),
+        uniform_entry(2),
+        storage_entry(3, false),
+    ]
+}
+
 /// One `OnceLock<Pipeline>` per kernel entry point, built on first use.
 #[derive(Default)]
 pub struct FusionPipelines {
@@ -102,6 +115,8 @@ pub struct FusionPipelines {
     residual_accumulate: OnceLock<Pipeline>,
     eligibility_exclude: OnceLock<Pipeline>,
     eligibility_mean_by_count: OnceLock<Pipeline>,
+    peak_fold: OnceLock<Pipeline>,
+    peak_bin: OnceLock<Pipeline>,
 }
 
 macro_rules! pipeline_getter {
@@ -217,6 +232,20 @@ impl FusionPipelines {
         "mean_by_count",
         shape_e
     );
+    pipeline_getter!(
+        peak_fold,
+        "peak.wgsl",
+        "focusforge-gpu-sharpness-peak-fold",
+        "fold",
+        shape_a
+    );
+    pipeline_getter!(
+        peak_bin,
+        "peak.wgsl",
+        "focusforge-gpu-sharpness-peak-bin",
+        "bin",
+        shape_peak_bin
+    );
 }
 
 /// One `f32` pyramid level's buffer plus the dimensions needed to dispatch
@@ -236,15 +265,20 @@ pub(crate) struct GpuPlane {
 type ScratchKey = (&'static str, u64);
 
 /// One tile frame's commands, recorded into one encoder and submitted once.
-/// [`scratch`](Self::scratch) pools storage buffers by label and size, reused
-/// by each later batch and never zeroed; a buffer that must start at zero is a
-/// fresh [`create_storage_buffer`]. The host never writes a pooled buffer.
+/// [`scratch`](Self::scratch) and [`uniform`](Self::uniform) pool storage and
+/// uniform buffers by label and size, reused by each later batch and never
+/// zeroed ([`clear`](Self::clear) records a device-side zero); a buffer that
+/// must start at zero and is not cleared is a fresh [`create_storage_buffer`].
+/// The host writes a pooled coordinate or uniform buffer only before the
+/// submit that reads it.
 pub struct TileBatch<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     encoder: Option<wgpu::CommandEncoder>,
     scratch: HashMap<ScratchKey, Vec<wgpu::Buffer>>,
     taken: HashMap<ScratchKey, usize>,
+    uniforms: HashMap<ScratchKey, Vec<wgpu::Buffer>>,
+    taken_uniforms: HashMap<ScratchKey, usize>,
     params: HashMap<Vec<u8>, wgpu::Buffer>,
     retained: Vec<wgpu::Buffer>,
 }
@@ -257,6 +291,8 @@ impl<'a> TileBatch<'a> {
             encoder: None,
             scratch: HashMap::new(),
             taken: HashMap::new(),
+            uniforms: HashMap::new(),
+            taken_uniforms: HashMap::new(),
             params: HashMap::new(),
             retained: Vec::new(),
         }
@@ -264,6 +300,10 @@ impl<'a> TileBatch<'a> {
 
     pub fn device(&self) -> &'a wgpu::Device {
         self.device
+    }
+
+    pub fn queue(&self) -> &'a wgpu::Queue {
+        self.queue
     }
 
     /// A pooled storage buffer of `byte_len` bytes, distinct from every other
@@ -291,11 +331,39 @@ impl<'a> TileBatch<'a> {
         buffer
     }
 
-    /// A uniform buffer for contents that do not repeat, held only until the
-    /// next [`submit`](Self::submit), never cached.
-    pub(crate) fn params_once(&mut self, bytes: &[u8]) -> wgpu::Buffer {
-        let buffer = upload_params(self.device, self.queue, bytes);
-        self.retain(buffer)
+    /// A pooled uniform buffer holding `bytes`, distinct from every other
+    /// uniform handed out since the last [`submit`](Self::submit) and
+    /// rewritten on each reuse: for contents that change per frame.
+    pub(crate) fn uniform(&mut self, bytes: &[u8], label: &'static str) -> wgpu::Buffer {
+        let key = (label, bytes.len() as u64);
+        let taken = self.taken_uniforms.entry(key).or_default();
+        let pool = self.uniforms.entry(key).or_default();
+        if *taken == pool.len() {
+            pool.push(upload_params(self.device, self.queue, bytes));
+        } else {
+            let _stage = gpu_tile_stage(TimingCounter::GpuTileUploadNs);
+            #[cfg(feature = "gpu-tests")]
+            crate::harness::forced_upload_loss();
+            self.queue.write_buffer(&pool[*taken], 0, bytes);
+            record_timing(TimingCounter::UploadBytes, bytes.len() as u64);
+        }
+        let buffer = pool[*taken].clone();
+        *taken += 1;
+        buffer
+    }
+
+    /// Records a device-side zero of `buffer`, which needs `COPY_DST`.
+    pub(crate) fn clear(&mut self, buffer: &wgpu::Buffer) {
+        self.encoder().clear_buffer(buffer, 0, None);
+    }
+
+    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        let device = self.device;
+        self.encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("focusforge-gpu-fuse-batch"),
+            })
+        })
     }
 
     /// Keeps `buffer` alive until the next [`submit`](Self::submit), for a
@@ -314,24 +382,29 @@ impl<'a> TileBatch<'a> {
         label: &str,
     ) {
         let device = self.device;
-        let encoder = self.encoder.get_or_insert_with(|| {
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("focusforge-gpu-fuse-batch"),
-            })
-        });
-        record_pass(device, encoder, pipeline, entries, invocation_count, label);
+        record_pass(
+            device,
+            self.encoder(),
+            pipeline,
+            entries,
+            invocation_count,
+            label,
+        );
     }
 
     /// Submits everything recorded since the last submit as one command
-    /// buffer; a batch with nothing recorded submits nothing.
-    pub fn submit(&mut self) {
+    /// buffer, returning its submission index; a batch with nothing recorded
+    /// submits nothing.
+    pub fn submit(&mut self) -> Option<wgpu::SubmissionIndex> {
         let _scope = measurement_scope("gpu_cpu_submit");
-        if let Some(encoder) = self.encoder.take() {
-            self.queue.submit(Some(encoder.finish()));
+        let index = self.encoder.take().map(|encoder| {
             record_timing(TimingCounter::CpuSubmissions, 1);
-        }
+            self.queue.submit(Some(encoder.finish()))
+        });
         self.retained.clear();
         self.taken.clear();
+        self.taken_uniforms.clear();
+        index
     }
 }
 
@@ -343,8 +416,7 @@ impl<'a> TileBatch<'a> {
 /// the warp kernel's destination buffer is byte-for-byte what this function
 /// consumes, so nothing here ever downloads or re-uploads a sample.
 pub(crate) fn plane_from_packed(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    batch: &mut TileBatch,
     pipelines: &FusionPipelines,
     packed: &wgpu::Buffer,
     width: u32,
@@ -354,14 +426,7 @@ pub(crate) fn plane_from_packed(
     let _stage = gpu_tile_stage(TimingCounter::GpuTilePyramidNs);
     let sample_count = width as usize * height as usize * spp as usize;
     let word_count = (packed_len(sample_count) / 4) as u32;
-    let buffer = convert::plane_from_u16(
-        device,
-        queue,
-        pipelines,
-        packed,
-        word_count,
-        sample_count as u32,
-    );
+    let buffer = convert::plane_from_u16(batch, pipelines, packed, word_count, sample_count as u32);
     GpuPlane {
         buffer,
         width,
@@ -382,26 +447,31 @@ pub(crate) fn plane_from_f32(buffer: wgpu::Buffer, width: u32, height: u32, spp:
     }
 }
 
-/// Uploads `tile`'s samples through the packed-`u32` transport plus
-/// [`plane_from_packed`] -- the only place `u16` samples cross the bus in
-/// this module for a tile that has not already been dispatched on the GPU
-/// (see [`crate::stack_tile::warp_fuse_tile_gpu`] for the identity-transform
-/// case, which reads and uploads exactly this way).
+/// Uploads `samples`, the samples of `rect` at `samples_per_pixel`, through
+/// the packed-`u32` transport plus [`plane_from_packed`] -- the only place
+/// `u16` samples cross the bus in this module for a tile that has not already
+/// been dispatched on the GPU (see [`crate::stack_tile::warp_fuse_tile_gpu`]
+/// for the identity-transform case, which reads and uploads exactly this way).
 fn upload_plane(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    batch: &mut TileBatch,
     pipelines: &FusionPipelines,
-    tile: &Tile,
+    samples: &[u16],
+    rect: Rect,
+    samples_per_pixel: u32,
 ) -> GpuPlane {
-    let packed = upload_tile(device, queue, tile);
+    let packed = upload_samples(
+        batch.device(),
+        batch.queue(),
+        samples,
+        "focusforge-gpu-tile-upload",
+    );
     plane_from_packed(
-        device,
-        queue,
+        batch,
         pipelines,
         &packed,
-        tile.rect.width,
-        tile.rect.height,
-        tile.samples_per_pixel,
+        rect.width,
+        rect.height,
+        samples_per_pixel,
     )
 }
 
@@ -476,13 +546,13 @@ pub trait FusedSample: Sample {
         sample_count: usize,
     ) -> wgpu::Buffer;
 
-    /// Reads `buffer` back as `sample_count` samples.
-    fn download(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        buffer: &wgpu::Buffer,
-        sample_count: usize,
-    ) -> Result<Vec<Self>, AlgorithmError>;
+    /// The bytes of the finalized buffer holding `sample_count` samples, a
+    /// multiple of 4.
+    fn byte_len(sample_count: usize) -> usize;
+
+    /// Decodes the first [`FusedSample::byte_len`] bytes of `bytes` read from
+    /// the finalized buffer into `sample_count` samples.
+    fn decode(bytes: &[u8], sample_count: usize) -> Vec<Self>;
 }
 
 impl FusedSample for u16 {
@@ -504,14 +574,12 @@ impl FusedSample for u16 {
         )
     }
 
-    fn download(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        buffer: &wgpu::Buffer,
-        sample_count: usize,
-    ) -> Result<Vec<Self>, AlgorithmError> {
-        let packed = download_buffer(device, queue, buffer, packed_len(sample_count) as u64)?;
-        Ok(unpack_samples(&packed, sample_count))
+    fn byte_len(sample_count: usize) -> usize {
+        packed_len(sample_count)
+    }
+
+    fn decode(bytes: &[u8], sample_count: usize) -> Vec<Self> {
+        unpack_samples(bytes, sample_count)
     }
 }
 
@@ -526,22 +594,29 @@ impl FusedSample for f32 {
         plane
     }
 
-    fn download(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        buffer: &wgpu::Buffer,
-        sample_count: usize,
-    ) -> Result<Vec<Self>, AlgorithmError> {
-        Ok(download_f32(device, queue, buffer, sample_count)?)
+    fn byte_len(sample_count: usize) -> usize {
+        sample_count * 4
+    }
+
+    fn decode(bytes: &[u8], sample_count: usize) -> Vec<Self> {
+        bytes[..sample_count * 4]
+            .chunks_exact(4)
+            .map(|word| {
+                f32::from_le_bytes(word.try_into().expect("chunks_exact(4) yields 4 bytes"))
+            })
+            .collect()
     }
 }
 
 /// Fuses `rect` across `frame_count` frames at pyramid depth `levels`,
 /// entirely on the GPU -- the WGSL twin of `Laplacian::fuse` (`u16`) or
 /// `Laplacian::fuse_f32` (`f32`). `source` supplies frame `i`'s base
-/// [`GpuPlane`], already resident. The two readbacks at the tail (composite,
-/// Z-Map) are the only ones; the module docs cover why frame 0 needs no
-/// special case.
+/// [`GpuPlane`], already resident. The one readback at the tail (composite and
+/// Z-Map together) is the only one; the module docs cover why frame 0 needs no
+/// special case. With `wait_previous_frame`, each frame's submit is followed
+/// by a wait on the frame before it, which bounds the host staging and
+/// deferred frees outstanding at one frame's worth; the result is unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fuse_planes_gpu<O: FusedSample>(
     shared: &SharedDevice,
     pipelines: &FusionPipelines,
@@ -549,7 +624,8 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
     rect: Rect,
     samples_per_pixel: u32,
     levels: u32,
-    source: &mut dyn FnMut(usize) -> Result<FrameSource, AlgorithmError>,
+    wait_previous_frame: bool,
+    source: &mut dyn FnMut(usize, &mut TileBatch) -> Result<FrameSource, AlgorithmError>,
 ) -> Result<TileOutput<O>, AlgorithmError> {
     let _tile = gpu_tile_scope();
     let device = shared.device();
@@ -562,9 +638,10 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
     let mut residual_dims = (0u32, 0u32);
     // Frames contributing at each residual pixel.
     let mut residual_counts: Vec<u32> = Vec::new();
+    let mut previous_frame: Option<wgpu::SubmissionIndex> = None;
 
     for frame in 0..frame_count {
-        let (base, covered) = source(frame)?;
+        let (base, covered) = source(frame, &mut batch)?;
         // A frame whose every eligibility mask is all-true takes the unmasked
         // path: no upload, no exclude pass, a plain `+1` residual count.
         let masks = covered
@@ -697,7 +774,14 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
             None => residual_counts.iter_mut().for_each(|count| *count += 1),
         }
         select::accumulate(&mut batch, pipelines, hi, lo, residual_buffer, residual_len);
-        batch.submit();
+        let submitted = batch.submit();
+        if wait_previous_frame {
+            // One frame stays in flight, so the device keeps working while the
+            // previous frame's staging and deferred frees are released.
+            if let Some(previous) = std::mem::replace(&mut previous_frame, submitted) {
+                wait_for_submission(device, previous)?;
+            }
+        }
     }
 
     let reconstruct = gpu_tile_stage(TimingCounter::GpuTileReconstructNs);
@@ -750,11 +834,29 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
     drop(reconstruct);
 
     let readback = gpu_tile_stage(TimingCounter::GpuTileReadbackNs);
-    let samples = O::download(device, queue, &out_buffer, sample_count)?;
 
     let (winner_best, ww, wh) = winner_buffer.expect("levels >= 1 guarantees a level-0 winner");
     let winner_count = ww as usize * wh as usize;
-    let raw = download_buffer(device, queue, &winner_best, (winner_count * 8) as u64)?;
+    // One staging buffer: the composite, then the winner words, which start
+    // 4-byte aligned because the composite's length is a multiple of 4.
+    let composite_len = O::byte_len(sample_count);
+    let total_len = (composite_len + winner_count * 8) as u64;
+    let staging = create_staging_buffer(device, total_len, "focusforge-gpu-readback-staging");
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("focusforge-gpu-readback-encoder"),
+    });
+    encoder.copy_buffer_to_buffer(&out_buffer, 0, &staging, 0, composite_len as u64);
+    encoder.copy_buffer_to_buffer(
+        &winner_best,
+        0,
+        &staging,
+        composite_len as u64,
+        (winner_count * 8) as u64,
+    );
+    let submission = submit(queue, encoder);
+    let bytes = collect_staging(device, &staging, total_len, submission, WAIT_TIMEOUT)?;
+    let samples = O::decode(&bytes[..composite_len], sample_count);
+    let raw = &bytes[composite_len..];
     let mut zmap = vec![0u16; winner_count];
     let mut scores = vec![0f32; winner_count];
     for (i, chunk) in raw.chunks_exact(8).enumerate() {
@@ -799,23 +901,22 @@ pub fn fuse_tile_gpu(
     levels: u32,
     coverage: &[Option<Vec<bool>>],
 ) -> Result<TileOutput, AlgorithmError> {
-    let device = shared.device();
-    let queue = shared.queue();
-    let pixel_count = rect.width as usize * rect.height as usize;
+    let sample_count = rect.width as usize * rect.height as usize * samples_per_pixel as usize;
 
-    let mut source = |frame: usize| -> Result<FrameSource, AlgorithmError> {
-        let mut samples = vec![0u16; pixel_count * samples_per_pixel as usize];
+    // One host read buffer per tile: each frame's read overwrites every sample
+    // of it, and the upload copies out before the next read.
+    let mut samples: Vec<u16> = Vec::new();
+    let mut source = |frame: usize, batch: &mut TileBatch| -> Result<FrameSource, AlgorithmError> {
+        samples.resize(sample_count, 0);
         {
             let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
             reader.read_tile_into(frame, rect, &mut samples)?;
         }
-        let tile = Tile {
-            rect,
-            samples_per_pixel,
-            samples,
-        };
         let covered = coverage.get(frame).cloned().flatten();
-        Ok((upload_plane(device, queue, pipelines, &tile), covered))
+        Ok((
+            upload_plane(batch, pipelines, &samples, rect, samples_per_pixel),
+            covered,
+        ))
     };
 
     fuse_planes_gpu::<u16>(
@@ -825,6 +926,7 @@ pub fn fuse_tile_gpu(
         rect,
         samples_per_pixel,
         levels,
+        false,
         &mut source,
     )
 }

@@ -2,38 +2,38 @@
 
 //! The whole-tile pipeline: warp every frame's contribution to `rect` on the
 //! GPU and fuse the result, with every intermediate kept on the device.
-//! No per-frame readback: the two `download_buffer` calls at the tail of
-//! `crate::fuse::fuse_planes_gpu` (composite, Z-Map) are the only reads
-//! back to the host on this path.
+//! No per-frame readback: the single readback at the tail of
+//! `crate::fuse::fuse_planes_gpu` (composite and Z-Map together) is the only
+//! read back to the host on this path.
 
 use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
 use focusforge_core::align::Transform;
-use focusforge_core::tile::{Rect, SampleFormat, Tile};
+use focusforge_core::tile::{Rect, SampleFormat};
 use focusforge_core::timing::{TimingCounter, gpu_tile_stage};
 
 use crate::device::SharedDevice;
 use crate::fuse::{
-    FrameSource, FusedSample, FusionPipelines, fuse_planes_gpu, plane_from_f32, plane_from_packed,
+    FrameSource, FusedSample, FusionPipelines, TileBatch, fuse_planes_gpu, plane_from_f32,
+    plane_from_packed,
 };
-use crate::transfer::{upload_f32, upload_tile};
+use crate::transfer::{upload_f32, upload_samples};
 use crate::warp::{WarpPipelines, warp_tile_dispatch};
 
-/// Reads `rect` of `frame_index` as `f32` and uploads it unchanged: an
-/// identity frame's base plane on the `f32` path.
+/// Reads `rect` of `frame_index` as `f32` into `samples` (every sample of
+/// which the read overwrites) and uploads it unchanged: an identity frame's
+/// base plane on the `f32` path.
 pub fn upload_frame_f32(
     shared: &SharedDevice,
     reader: &dyn TileReader,
     frame_index: usize,
     rect: Rect,
-    samples_per_pixel: u32,
+    samples: &mut [f32],
 ) -> Result<wgpu::Buffer, AlgorithmError> {
-    let mut samples =
-        vec![0f32; rect.width as usize * rect.height as usize * samples_per_pixel as usize];
     {
         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
-        reader.read_tile_f32_into(frame_index, rect, &mut samples)?;
+        reader.read_tile_f32_into(frame_index, rect, samples)?;
     }
-    Ok(upload_f32(shared.device(), shared.queue(), &samples))
+    Ok(upload_f32(shared.device(), shared.queue(), samples))
 }
 
 /// Drives the whole tile through both stages in one call. Takes no budget:
@@ -52,6 +52,10 @@ pub fn upload_frame_f32(
 ///
 /// A warped frame with uncovered pixels hands its coverage mask to fusion,
 /// which excludes it where the Laplacian reach touches those pixels.
+///
+/// With `wait_previous_frame`, each frame's submit is followed by a wait on the
+/// frame before it, which holds a tile's host-side device allocations to one
+/// frame ahead.
 #[allow(clippy::too_many_arguments)]
 pub fn warp_fuse_tile_gpu<O: FusedSample>(
     shared: &SharedDevice,
@@ -63,41 +67,44 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
     rect: Rect,
     samples_per_pixel: u32,
     levels: u32,
+    wait_previous_frame: bool,
 ) -> Result<TileOutput<O>, AlgorithmError> {
     let device = shared.device();
     let queue = shared.queue();
     let frame_count = transforms.len();
 
     let format = reader.sample_format();
-    let mut source = |i: usize| -> Result<FrameSource, AlgorithmError> {
+    // One host read buffer per tile: each identity frame's read overwrites
+    // every sample of it, and the upload copies out before the next read.
+    let sample_count = rect.width as usize * rect.height as usize * samples_per_pixel as usize;
+    let mut host_u16: Vec<u16> = Vec::new();
+    let mut host_f32: Vec<f32> = Vec::new();
+    let mut source = |i: usize, batch: &mut TileBatch| -> Result<FrameSource, AlgorithmError> {
         let t = &transforms[i];
         let (buffer, covered) = if *t == Transform::identity() {
             match format {
                 SampleFormat::U16 => {
-                    let mut samples =
-                        vec![
-                            0u16;
-                            rect.width as usize * rect.height as usize * samples_per_pixel as usize
-                        ];
+                    host_u16.resize(sample_count, 0);
                     {
                         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
-                        reader.read_tile_into(i, rect, &mut samples)?;
+                        reader.read_tile_into(i, rect, &mut host_u16)?;
                     }
-                    let tile = Tile {
-                        rect,
-                        samples_per_pixel,
-                        samples,
-                    };
-                    (upload_tile(device, queue, &tile), None)
+                    (
+                        upload_samples(device, queue, &host_u16, "focusforge-gpu-tile-upload"),
+                        None,
+                    )
                 }
-                SampleFormat::F32 => (
-                    upload_frame_f32(shared, reader, i, rect, samples_per_pixel)?,
-                    None,
-                ),
+                SampleFormat::F32 => {
+                    host_f32.resize(sample_count, 0.0);
+                    (
+                        upload_frame_f32(shared, reader, i, rect, &mut host_f32)?,
+                        None,
+                    )
+                }
             }
         } else {
             let (buffer, covered) = warp_tile_dispatch(
-                shared,
+                batch,
                 warp_pipelines,
                 reader,
                 format,
@@ -115,8 +122,7 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
         };
         let plane = match format {
             SampleFormat::U16 => plane_from_packed(
-                device,
-                queue,
+                batch,
                 fuse_pipelines,
                 &buffer,
                 rect.width,
@@ -135,6 +141,7 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
         rect,
         samples_per_pixel,
         levels,
+        wait_previous_frame,
         &mut source,
     )
 }

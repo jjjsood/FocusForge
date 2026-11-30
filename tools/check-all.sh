@@ -14,8 +14,8 @@
 #                nextest `quick` profile (.config/nextest.toml) instead of the
 #                whole workspace, clippy only over the crates with a changed
 #                path, and none of the stages that only the full run needs:
-#                both `build` stages, `fixture e2e`, `cargo test --doc`,
-#                `rustdoc`, `trace feature`, `advisories`.
+#                `build`, `check (no default features)`, `fixture e2e`,
+#                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`, `advisories`.
 #   --verbose    also stream every gate's output to the terminal. Unbounded:
 #                a caller with a fixed output budget will lose the summary.
 #   --tail N     lines of a failing gate's log to print inline (default 40,
@@ -23,26 +23,39 @@
 #   --log-dir D  write logs to D instead of .logs/gate/run-<stamp>/.
 #
 # Output contract: gate output goes to per-gate logs; stdout stays two
-# lines per gate. `fixture e2e` runs the built binary in the background,
-# cargo-free, after `build`. `build (no default features)` runs first so
-# `build`'s GPU-enabled binary is written last, the one later stages use.
-# Cargo and direct binary runs go through tools/with-lock.sh build; clippy
-# stays out of --static because it compiles; RUSTFLAGS is never set here.
+# lines per gate. `build` copies its CLI to .scratch/gate-cli/; `fixture e2e`,
+# `host Lua core` (both background, cargo-free) and `synthetic alignment truth`
+# run that copy. A building run takes the build lock once, before its first
+# stage, and holds it until the summary; wrapping this script in
+# tools/with-lock.sh is refused. Exit 3: lock refused, 4: wait timed out.
+# Clippy stays out of --static because it compiles; RUSTFLAGS is never set here.
+# Every cargo stage runs with CARGO_BUILD_JOBS=min(24, cores) unless the caller
+# sets it (tools/lib/cargo-jobs.sh holds the cap). A cold
+# `cargo build --workspace --all-targets` at 24 jobs peaks at 13.0 GB.
 # `manual book` (mdBook build plus link check) runs only when mdbook is on PATH;
 # otherwise it prints a SKIP line.
 #
 # Changed paths are those since the merge base with develop (FF_GATE_BASE
-# overrides the branch), committed or not. With --static and --quick the
-# selftests of the tooling itself run only when tools/, .githooks/, .github/
-# or .config/ changed; the full run always runs them.
+# overrides the branch), committed or not. With --quick the selftests of the
+# tooling itself run only when tools/, .githooks/, .github/ or .config/
+# changed; the full run always runs them. With --static the same selftests are
+# scoped by the paths staged in the index being committed (a rename counts both
+# of its sides), and always run in CI or when HEAD does not resolve. The full
+# run builds, lints and tests the theme sheet (`theme sheet feature`) and checks its size
+# budget only when a path under crates/ui*/ or crates/gui/, or the root
+# Cargo.toml, Cargo.lock or rust-toolchain.toml, changed; it always does in CI
+# and when no merge base resolves.
 #
 # Green-tree cache: a full or quick run that passes on a clean tree records the
 # tree id in the common git dir, shared by every checkout. A later run on
 # the same clean tree whose mode a record covers (full covers quick and static,
 # quick covers static) prints `CACHED:` and exits 0 without running anything.
+# A full run that skipped the theme sheet stage, or ran with
+# FOCUSFORGE_WITHOUT_LIGHTROOM=1, records `full-partial`, which covers quick and
+# static but not a later full run.
 # Off in CI and with FF_GATE_NO_CACHE=1.
 #
-# Exit code: 0 all gates passed, 1 at least one failed.
+# Exit code: 0 all gates passed, 1 at least one failed, 3 or 4 the build lock was refused or timed out.
 set -uo pipefail  # deliberately not -e: every gate runs, then the summary
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -76,6 +89,11 @@ done
 case "$TAIL_LINES" in
   ''|*[!0-9]*) usage ;;
 esac
+
+# shellcheck source=lib/cargo-jobs.sh
+. "$REPO/tools/lib/cargo-jobs.sh"
+CARGO_BUILD_JOBS="$(cargo_jobs)"
+export CARGO_BUILD_JOBS
 
 # On a Linux desktop the test stages briefly saturate every core and push
 # memory into swap, which freezes the session. A building run therefore
@@ -114,12 +132,19 @@ if [ -z "${CI:-}" ] && [ -z "${FF_GATE_NO_CACHE:-}" ] \
   GREEN_TREES="$(cd "$common" && pwd)/focusforge-green-trees"
   CLEAN_TREE="$(git rev-parse 'HEAD^{tree}')"
   covers='full'
-  [ "$MODE" = full ] || covers='full|quick'
+  [ "$MODE" = full ] || covers='full|full-partial|quick'
   if hit="$(grep -E "^$CLEAN_TREE ($covers) " "$GREEN_TREES" 2>/dev/null | tail -n 1)" && [ -n "$hit" ]; then
     read -r _ hit_mode hit_at <<<"$hit"
     echo "CACHED: tree $CLEAN_TREE passed the $hit_mode gate at $hit_at; nothing ran (FF_GATE_NO_CACHE=1 forces a run)"
     exit 0
   fi
+fi
+
+# A building run holds the build lock for all of its stages: re-execute once
+# under it. The marker counts only while the lock marker is set too, so a stray
+# FF_GATE_BUILD_LOCK still takes the lock.
+if [ "$MODE" != static ] && ! { [ -n "${FF_GATE_BUILD_LOCK:-}" ] && [ -n "${FF_LOCK_HELD:-}" ]; }; then
+  FF_GATE_BUILD_LOCK=1 exec "$REPO"/tools/with-lock.sh build -- "$BASH" "$REPO/tools/check-all.sh" ${ARGS+"${ARGS[@]}"}
 fi
 
 # Paths changed since the merge base, committed or not, plus untracked ones;
@@ -132,10 +157,29 @@ changed_paths() {
 CHANGED=ALL
 [ -n "${CI:-}" ] || CHANGED="$(changed_paths)" || CHANGED=ALL
 
+# The paths that decide the tooling selftests: the staged ones under --static
+# (git reads GIT_INDEX_FILE, so `commit -a` and `commit <path>` see their own
+# index), the changed ones otherwise.
+TOOLS_PATHS="$CHANGED"
+TOOLS_SCOPE="the merge base"
+if [ "$MODE" = static ]; then
+  TOOLS_SCOPE="the staged paths"
+  TOOLS_PATHS=ALL
+  if [ -z "${CI:-}" ] && git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    TOOLS_PATHS="$(git diff --cached --name-only --no-renames)" || TOOLS_PATHS=ALL
+  fi
+fi
 TOOLS_CHANGED=1
-if [ "$MODE" != full ] && [ "$CHANGED" != ALL ] \
-  && ! grep -qE '^(tools/|\.githooks/|\.github/|\.config/)' <<<"$CHANGED"; then
+if [ "$MODE" != full ] && [ "$TOOLS_PATHS" != ALL ] \
+  && ! grep -qE '^(tools/|\.githooks/|\.github/|\.config/)' <<<"$TOOLS_PATHS"; then
   TOOLS_CHANGED=0
+fi
+
+# 1 when the theme sheet stages run: a UI crate, the GUI or a root workspace input changed.
+UI_CHANGED=0
+if [ "$CHANGED" = ALL ] \
+  || grep -qE '^(crates/(ui[^/]*|gui)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$)' <<<"$CHANGED"; then
+  UI_CHANGED=1
 fi
 
 RUNLOG_ROOT="$REPO/.logs/gate"
@@ -170,7 +214,7 @@ tool_selftest() {
   if [ "$TOOLS_CHANGED" -eq 1 ]; then
     run_gate "$@"
   else
-    echo "SKIP $1: tooling unchanged since the merge base"
+    echo "SKIP $1: no tooling path changed in $TOOLS_SCOPE"
   fi
 }
 
@@ -221,6 +265,22 @@ manual_book() {
   python3 -I tools/check-book-links.py book
 }
 
+# The CLI the stages that run it use: a copy made by `build`, so a later stage
+# that relinks target/debug cannot change the binary under a background run.
+GATE_CLI_DIR=".scratch/gate-cli"
+GATE_CLI="$GATE_CLI_DIR/focusforge-cli"
+
+build_gate_cli() {
+  local exe
+  rm -rf "$GATE_CLI_DIR"
+  mkdir -p "$GATE_CLI_DIR"
+  cargo build --workspace --all-targets || return 1
+  for exe in target/debug/focusforge-cli target/debug/focusforge-cli.exe; do
+    [ -f "$exe" ] && cp "$exe" "$GATE_CLI_DIR/"
+  done
+  [ -f "$GATE_CLI" ] || [ -f "$GATE_CLI.exe" ]
+}
+
 # --- static checks: seconds each, no side effects ---------------------------
 run_gate "rustfmt"          cargo fmt --all --check
 run_gate "licenses"         tools/check-licenses.sh
@@ -235,72 +295,87 @@ tool_selftest "release assets selftest" python3 tools/check-release-assets-selft
 tool_selftest "release smoke selftest" tools/smoke-release-selftest.sh
 run_gate "fixture manifest" tools/check-fixtures.sh
 tool_selftest "fixture manifest selftest" tools/check-fixtures-selftest.sh
+tool_selftest "host Lua selftest" tools/check-host-lua-selftest.sh
 tool_selftest "lock directory selftest" tools/with-lock-selftest.sh
+tool_selftest "cargo jobs selftest" tools/cargo-jobs-selftest.sh
 tool_selftest "tiff-diff selftest" python3 tools/tiff-diff.py --selftest
 tool_selftest "image-metrics selftest" python3 tools/image-metrics.py --selftest
+tool_selftest "editor-latency selftest" python3 tools/editor-latency.py --selftest
+tool_selftest "perf-summary selftest" python3 tools/perf-summary.py --selftest
 tool_selftest "rawtiff selftest" python3 tools/lib/rawtiff.py --selftest
 tool_selftest "download selftest" python3 tools/lib/download.py --selftest
 tool_selftest "make-fixtures selftest" python3 tools/lib/make_fixtures.py --selftest
 run_gate "test bodies"      python3 tools/check-test-bodies.py
 tool_selftest "test bodies selftest" python3 tools/check-test-bodies.py --selftest
+tool_selftest "generated UI size selftest" python3 tools/check-ui-size.py --selftest
 tool_selftest "manual screenshot lists" python3 tools/manual-screenshots.py --selftest
 run_gate "manual coverage" python3 tools/check-manual-coverage.py
 tool_selftest "manual coverage selftest" python3 tools/check-manual-coverage.py --selftest
 
 if [ "$STATIC_ONLY" -eq 0 ]; then
-  # Build-only: proves the no-GPU path still compiles, test targets included.
-  # Must run BEFORE `build` -- see the header comment above for why the order
-  # is load-bearing. `--exclude focusforge-gui --exclude focusforge-ui`: the
-  # Slint backend is wgpu-only by construction (crates/ui/Cargo.toml pins
-  # `renderer-femtovg-wgpu` unconditionally, not behind the `gpu` feature),
-  # so these two crates always compile wgpu regardless of
-  # `--no-default-features` -- with them included this stage would still link
-  # wgpu and would prove nothing about the no-GPU path.
-  [ "$QUICK" -eq 1 ] || run_gate "build (no default features)" \
-                             tools/with-lock.sh build -- \
-                             cargo build --workspace --all-targets \
+  # Type-checks the no-GPU path, test targets included, and writes no binary.
+  # The UI crates are excluded: their Cargo.toml pins the wgpu-only Slint
+  # backend (`renderer-femtovg-wgpu`) unconditionally, not behind the `gpu`
+  # feature, so with them in this stage would still compile wgpu and prove
+  # nothing about the no-GPU path.
+  [ "$QUICK" -eq 1 ] || run_gate "check (no default features)" \
+                             cargo check --workspace --all-targets \
                              --no-default-features --exclude focusforge-gui \
-                             --exclude focusforge-ui
+                             --exclude 'focusforge-ui*'
 
   # Must come first among the GPU-enabled stages: it produces the binary the
-  # background stage runs, and it holds the target/ lock the cargo gates below
-  # queue on anyway.
-  # --quick leaves both builds and this stage to the full run: nextest builds
-  # what the tests need, and clippy type-checks the remaining targets.
+  # stages below run. A stage that runs it starts only when this one passed.
+  # --quick leaves this stage and the no-GPU check to the full run: nextest
+  # builds what the tests need, and clippy type-checks the remaining targets.
+  GATE_CLI_OK=0
   if [ "$QUICK" -eq 0 ]; then
-    run_gate "build"          tools/with-lock.sh build -- cargo build --workspace --all-targets
+    run_logged "build" build_gate_cli && GATE_CLI_OK=1
 
-    # The long background stage, started now and joined at the end. Not a
-    # cargo command -- see the header.
-    run_logged_bg "fixture e2e" tools/with-lock.sh build -- tools/fixture-e2e.sh
+    if [ "$GATE_CLI_OK" -eq 1 ]; then
+      # The long background stage, started now and joined at the end. Not a
+      # cargo command -- see the header.
+      run_logged_bg "fixture e2e" env CLI="$GATE_CLI" tools/fixture-e2e.sh
+
+      # Cargo-free like the stage above: runs the suite against the built binary.
+      run_logged_bg "host Lua core" env CLI="$GATE_CLI" tools/check-host-lua.sh
+    else
+      echo "SKIP fixture e2e: the CLI build failed"
+      echo "SKIP host Lua core: the CLI build failed"
+    fi
   fi
 
-  # Cargo-free, so no lock. Linux only: several groups feed /bin/true to a
+  # Cargo-free. Linux only: several groups feed /bin/true to a
   # parser that accepts only x86-64 ELF, and shell out to bash. The two PowerShell groups stay in
   # the full run before package builds.
   if [ "$(uname -s)" = Linux ]; then
     if [ "$TOOLS_CHANGED" -eq 1 ]; then
       run_logged_bg "packaging selftest" python3 tools/check-packaging-selftest.py --no-pwsh
     else
-      echo "SKIP packaging selftest: tooling unchanged since the merge base"
+      echo "SKIP packaging selftest: no tooling path changed in $TOOLS_SCOPE"
     fi
   fi
 
   # Foreground and BEFORE `cargo test`, never a background stage: `cargo
   # test` reads what this writes (.scratch/synth-align/measurement.json), so
   # a background stage joined at the end would race the test into skipping.
-  run_gate "synthetic alignment truth" tools/synth-align.sh
+  if [ "$QUICK" -eq 1 ]; then
+    run_gate "synthetic alignment truth" tools/synth-align.sh
+  elif [ "$GATE_CLI_OK" -eq 1 ]; then
+    run_gate "synthetic alignment truth" env CLI="$GATE_CLI" tools/synth-align.sh
+  else
+    echo "SKIP synthetic alignment truth: the CLI build failed"
+  fi
 
   # --- remaining gates --------------------------------------------------
   # The gpu-tests parity test tree is linted here, never run.
   if [ "$QUICK" -eq 0 ]; then
-    run_gate "clippy"         tools/with-lock.sh build -- cargo clippy --workspace --all-targets --features focusforge-gpu/gpu-tests,focusforge-gui/gpu-tests,focusforge-cli/gpu-tests -- -D warnings
+    run_gate "clippy"         cargo clippy --workspace --all-targets --features focusforge-gpu/gpu-tests,focusforge-gui/gpu-tests,focusforge-cli/gpu-tests -- -D warnings
   else
     quick_clippy_args
     if [ "${#CLIPPY_ARGS[@]}" -eq 0 ]; then
       echo "SKIP clippy: no crate changed since the merge base"
     else
-      run_gate "clippy"       tools/with-lock.sh build -- cargo clippy "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings
+      run_gate "clippy"       cargo clippy "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings
     fi
   fi
 
@@ -319,21 +394,38 @@ if [ "$STATIC_ONLY" -eq 0 ]; then
   mkdir -p "$TEST_TMP"
   NEXTEST_PROFILE=default
   [ "$QUICK" -eq 1 ] && NEXTEST_PROFILE=quick
-  run_gate "cargo nextest"  tools/with-lock.sh build -- \
-                              env FF_REQUIRE_SYNTH_ALIGN="$REQUIRE_SYNTH" TMPDIR="$TEST_TMP" TMP="$TEST_TMP" TEMP="$TEST_TMP" \
+  run_gate "cargo nextest"  env FF_REQUIRE_SYNTH_ALIGN="$REQUIRE_SYNTH" TMPDIR="$TEST_TMP" TMP="$TEST_TMP" TEMP="$TEST_TMP" \
                               cargo nextest run --workspace --no-fail-fast \
                               --profile "$NEXTEST_PROFILE"
   run_gate "test tmp residue" test_tmp_residue "$TEST_TMP"
-  [ "$QUICK" -eq 1 ] || run_gate "cargo test --doc" tools/with-lock.sh build -- \
-                              env FF_REQUIRE_SYNTH_ALIGN="$REQUIRE_SYNTH" cargo test --doc --workspace
+  [ "$QUICK" -eq 1 ] || run_gate "cargo test --doc" env FF_REQUIRE_SYNTH_ALIGN="$REQUIRE_SYNTH" cargo test --doc --workspace
   # The off-by-default `trace` feature's own suite: the stage above resolves
   # no profiling crate at all, and the clippy stage compiles the feature
-  # without running anything. ~13.5s on an already-compiled tree, most of it
-  # one real stack run over fixtures/mantis-512.
-  [ "$QUICK" -eq 1 ] || run_gate "trace feature"  tools/with-lock.sh build -- \
-                              cargo test -p focusforge-cli --features trace --test trace_cli
-  [ "$QUICK" -eq 1 ] || run_gate "rustdoc"        tools/with-lock.sh build -- \
-                              env RUSTDOCFLAGS="-D warnings" \
+  # without running anything. ~35s on an already-compiled tree: ~24s of
+  # `trace_cli`, whose tests run focusforge-cli over fixtures/mantis-512, and
+  # ~9s of `editor_trace`, whose two traced tests need a graphics adapter and
+  # skip without one.
+  [ "$QUICK" -eq 1 ] || run_gate "trace feature"  sh -c 'cargo test -p focusforge-cli --features trace --test trace_cli \
+                                && cargo test -p focusforge-gui --features trace --test editor_trace'
+  # The theme sheet is built out of the stages above; this one lints it and runs
+  # its tests, when a UI path or workspace input changed.
+  if [ "$QUICK" -eq 0 ]; then
+    if [ "$UI_CHANGED" -eq 1 ]; then
+      run_gate "theme sheet feature" sh -c 'cargo clippy -p focusforge-gui --features theme-sheet --all-targets -- -D warnings \
+                                && cargo nextest run -p focusforge-gui --features theme-sheet --test theme'
+    else
+      echo "SKIP theme sheet feature: no UI path or workspace input changed since the merge base"
+    fi
+  fi
+  # Asks cargo for the builds the stages above made and compares the generated Slint files
+  # with their budgets. Linux only: the sizes come from the .slint sources, not the OS.
+  if [ "$(uname -s)" = Linux ]; then
+    UI_SIZE_BUILDS="--build tests"
+    [ "$QUICK" -eq 0 ] && [ "$UI_CHANGED" -eq 1 ] && UI_SIZE_BUILDS="--build tests --build theme-sheet"
+    # shellcheck disable=SC2086
+    run_gate "generated UI size" python3 tools/check-ui-size.py $UI_SIZE_BUILDS
+  fi
+  [ "$QUICK" -eq 1 ] || run_gate "rustdoc"        env RUSTDOCFLAGS="-D warnings" \
                               cargo doc --workspace --no-deps --document-private-items
   # Separate from `licenses` on purpose: an advisory is a fact about the world
   # that can turn red without this repository changing, so it must not be able
@@ -355,6 +447,8 @@ runlog_summary gate
 
 if [ "$RUNLOG_FAILED" -eq 0 ] && [ -n "$CLEAN_TREE" ] && [ "$MODE" != static ] \
   && [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$CLEAN_TREE" ]; then
-  echo "$CLEAN_TREE $MODE $(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$GREEN_TREES"
+  rec_mode="$MODE"
+  [ "$MODE" = full ] && { [ "$UI_CHANGED" -eq 0 ] || [ "${FOCUSFORGE_WITHOUT_LIGHTROOM:-}" = 1 ]; } && rec_mode=full-partial
+  echo "$CLEAN_TREE $rec_mode $(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$GREEN_TREES"
 fi
 exit "$RUNLOG_FAILED"

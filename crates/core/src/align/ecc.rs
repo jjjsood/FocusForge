@@ -116,14 +116,13 @@
 //! transform reproducible run to run, matching `crate::fuse::pyramid`.
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::algorithm::AlgorithmError;
 use crate::align::error::AlignError;
 use crate::align::transform::Transform;
 use crate::align::warp::catmull_rom_weights;
 use crate::fuse::pyramid::Plane;
-use crate::gpu::{AlignBackend, ECC_MOMENTS, EccSessionRequest};
+use crate::gpu::{AlignBackend, ECC_MOMENTS, EccRetain, EccSessionRequest};
 use crate::tile::Rect;
 use crate::timing::{TimingCounter, mark_timing_saturated, measurement_scope, record_timing};
 
@@ -497,14 +496,12 @@ enum TemplateKind {
 /// normal matrix and full-overlap statistics, all pure functions of those
 /// inputs. Built once, it serves every solve against any moving plane.
 pub(crate) struct EccTemplate {
-    /// Unique per prepared template for the life of the process, so a backend
-    /// can cache by it; an address would be reused once a template drops.
-    id: u64,
+    /// The backend's device copy of this template, filled by the first
+    /// session a backend opens on it and dropped with the template.
+    retain: EccRetain,
     region: Rect,
     kind: TemplateKind,
 }
-
-static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(0);
 
 impl EccTemplate {
     /// Prepares `template` over `region`, after the region checks
@@ -550,7 +547,7 @@ impl EccTemplate {
             }
         };
         Ok(Self {
-            id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
+            retain: EccRetain::new(),
             region,
             kind,
         })
@@ -742,7 +739,7 @@ pub(crate) fn solve_prepared_on(
     match &template.kind {
         TemplateKind::Translation(data) => solve_on_backend::<2>(
             data,
-            (template.id, region),
+            (&template.retain, region),
             moving,
             initial,
             params,
@@ -754,7 +751,7 @@ pub(crate) fn solve_prepared_on(
             let (cx, cy) = similarity_centre(region);
             solve_on_backend::<4>(
                 data,
-                (template.id, region),
+                (&template.retain, region),
                 moving,
                 initial,
                 params,
@@ -769,7 +766,7 @@ pub(crate) fn solve_prepared_on(
 #[allow(clippy::too_many_arguments)]
 fn solve_on_backend<const K: usize>(
     data: &TemplateData<K>,
-    (template_id, region): (u64, Rect),
+    (retain, region): (&EccRetain, Rect),
     (moving, moving_origin): (&Plane, (u32, u32)),
     initial: &Transform,
     params: &EccParams,
@@ -785,7 +782,7 @@ fn solve_on_backend<const K: usize>(
     // the template mean is zero.
     let shift = data.values.iter().map(|&v| f64::from(v)).sum::<f64>() / data.values.len() as f64;
     let request = EccSessionRequest {
-        template_id,
+        retain,
         region,
         columns: K,
         template: &data.values,
@@ -927,15 +924,15 @@ fn prepare_data<const K: usize>(
     } else {
         let mut ir_zero = vec![0.0f64; region_pixel_count];
         allocated.add(ir_zero.capacity() * std::mem::size_of::<f64>());
-        compute_ir_stats(&values, &g_centered, None, c, &mut ir_zero).map(|(gt, v, num, ir_ss)| {
-            FullOverlapStats {
+        compute_ir_stats(&values, &g_centered, None, values.len(), c, &mut ir_zero).map(
+            |(gt, v, num, ir_ss)| FullOverlapStats {
                 ir_zero,
                 gt,
                 v,
                 num,
                 ir_ss,
-            }
-        })
+            },
+        )
     };
 
     TemplateData {
@@ -1185,7 +1182,6 @@ type Reduced<const K: usize> = Result<Reduction<K>, Divergence>;
 /// on every iteration.
 struct CpuScratch {
     iw_value: Vec<Option<f32>>,
-    iw_zero: Vec<f64>,
     ir_zero_partial: Vec<f64>,
 }
 
@@ -1194,11 +1190,9 @@ impl CpuScratch {
         let mut allocated = TimingBytes::new(TimingCounter::AllocationBytes);
         let scratch = Self {
             iw_value: vec![None; region_pixel_count],
-            iw_zero: vec![0.0f64; region_pixel_count],
             ir_zero_partial: vec![0.0f64; region_pixel_count],
         };
         allocated.add(scratch.iw_value.capacity() * std::mem::size_of::<Option<f32>>());
-        allocated.add(scratch.iw_zero.capacity() * std::mem::size_of::<f64>());
         allocated.add(scratch.ir_zero_partial.capacity() * std::mem::size_of::<f64>());
         scratch
     }
@@ -1234,7 +1228,6 @@ fn cpu_reduction<const K: usize>(
     let c = data.c;
     let CpuScratch {
         iw_value,
-        iw_zero,
         ir_zero_partial,
     } = scratch;
 
@@ -1279,6 +1272,7 @@ fn cpu_reduction<const K: usize>(
             &data.values,
             &data.g_centered,
             Some(iw_value.as_slice()),
+            valid_count,
             c,
             ir_zero_partial,
         );
@@ -1295,22 +1289,19 @@ fn cpu_reduction<const K: usize>(
     }
     let iw_mean = iw_sum / valid_count as f64;
 
-    for (zero, s) in iw_zero.iter_mut().zip(iw_value.iter()) {
-        *zero = s.map_or(0.0, |v| f64::from(v) - iw_mean);
-    }
-
     let mut gw = [0.0f64; K];
     let mut iw_ss = 0.0f64;
     let mut cross = 0.0f64;
-    for n in 0..region_pixel_count {
-        if iw_value[n].is_none() {
+    for (n, s) in iw_value.iter().enumerate() {
+        let Some(s) = s else {
             continue;
-        }
+        };
+        let zero = f64::from(*s) - iw_mean;
         for (acc, g) in gw.iter_mut().zip(&data.g_centered[n]) {
-            *acc += g * iw_zero[n];
+            *acc += g * zero;
         }
-        iw_ss += iw_zero[n] * iw_zero[n];
-        cross += ir_zero[n] * iw_zero[n];
+        iw_ss += zero * zero;
+        cross += ir_zero[n] * zero;
     }
     Ok(Reduction {
         valid_count,
@@ -1469,19 +1460,18 @@ impl crate::gpu::EccMomentSession for CpuMomentSession {
 /// Fills `ir_zero` with the zero-mean template vector and computes
 /// `(Gt, v = C^-1 Gt, num, ‖ī_r‖^2)` over the positions where `valid` is
 /// `Some` -- "the current overlap", per the module docs -- or over every
-/// position when `valid` is `None`. Invalid positions hold `0.0`. `None`
-/// means [`solve_linear`] found `C` singular.
+/// position when `valid` is `None`. `valid_count` is the number of those
+/// positions. Invalid positions hold `0.0`. `None` means [`solve_linear`]
+/// found `C` singular.
 fn compute_ir_stats<const K: usize>(
     template_values: &[f32],
     g_centered: &[[f64; K]],
     valid: Option<&[Option<f32>]>,
+    valid_count: usize,
     c: [[f64; K]; K],
     ir_zero: &mut [f64],
 ) -> Option<IrStats<K>> {
     let is_valid = |n: usize| valid.is_none_or(|samples| samples[n].is_some());
-    let valid_count = valid.map_or(template_values.len(), |samples| {
-        samples.iter().filter(|v| v.is_some()).count()
-    });
     let mut ir_mean = 0.0f64;
     for (n, &value) in template_values.iter().enumerate() {
         if is_valid(n) {
@@ -1722,6 +1712,116 @@ mod tests {
         3540,
         Some(4546068755340786267),
     );
+
+    /// Oracle for `compute_ir_stats` that recounts the valid samples from `valid` itself.
+    fn recounting_ir_stats<const K: usize>(
+        template_values: &[f32],
+        g_centered: &[[f64; K]],
+        valid: Option<&[Option<f32>]>,
+        c: [[f64; K]; K],
+        ir_zero: &mut [f64],
+    ) -> Option<IrStats<K>> {
+        let is_valid = |n: usize| valid.is_none_or(|samples| samples[n].is_some());
+        let valid_count = valid.map_or(template_values.len(), |samples| {
+            samples.iter().filter(|v| v.is_some()).count()
+        });
+        let mut ir_mean = 0.0f64;
+        for (n, &value) in template_values.iter().enumerate() {
+            if is_valid(n) {
+                ir_mean += f64::from(value);
+            }
+        }
+        ir_mean /= valid_count as f64;
+        let mut gt = [0.0f64; K];
+        let mut ir_ss = 0.0f64;
+        for n in 0..template_values.len() {
+            if !is_valid(n) {
+                ir_zero[n] = 0.0;
+                continue;
+            }
+            let v = f64::from(template_values[n]) - ir_mean;
+            ir_zero[n] = v;
+            ir_ss += v * v;
+            for k in 0..K {
+                gt[k] += g_centered[n][k] * v;
+            }
+        }
+        let v = solve_linear(c, gt)?;
+        let num = ir_ss - dot(&gt, &v);
+        Some((gt, v, num, ir_ss))
+    }
+
+    fn assert_ir_stats_match_the_recount<const K: usize>() {
+        // 25 x 17: not a multiple of 8 wide, so no vector tail hides a miscount.
+        let (width, height) = (25usize, 17usize);
+        let count = width * height;
+        let values: Vec<f32> = (0..count)
+            .map(|n| 1000.0 + 37.0 * (0.61 * n as f64).sin() as f32 + (n % 7) as f32)
+            .collect();
+        let g: Vec<[f64; K]> = (0..count)
+            .map(|n| {
+                std::array::from_fn(|k| {
+                    ((0.29 + 0.13 * k as f64) * n as f64 + k as f64).cos() * (1.0 + k as f64)
+                })
+            })
+            .collect();
+        let mut c = [[0.0f64; K]; K];
+        for row in &g {
+            for i in 0..K {
+                for j in 0..K {
+                    c[i][j] += row[i] * row[j];
+                }
+            }
+        }
+        // `min_valid_fraction` 0.5 of 425 needs 213: the last mask has one
+        // sample above it.
+        let masks: [(&str, Option<Vec<Option<f32>>>); 3] = [
+            (
+                "partial",
+                Some(
+                    (0..count)
+                        .map(|n| (n % width < 19).then_some(n as f32))
+                        .collect(),
+                ),
+            ),
+            ("full", None),
+            (
+                "just above the minimum",
+                Some((0..count).map(|n| (n < 213).then_some(n as f32)).collect()),
+            ),
+        ];
+        for (label, mask) in &masks {
+            let valid = mask.as_deref();
+            let valid_count = valid.map_or(count, |m| m.iter().flatten().count());
+            let mut recounted = vec![f64::NAN; count];
+            let mut counted = vec![f64::NAN; count];
+            let want = recounting_ir_stats(&values, &g, valid, c, &mut recounted)
+                .expect("the normal matrix is regular");
+            let got = compute_ir_stats(&values, &g, valid, valid_count, c, &mut counted)
+                .expect("the normal matrix is regular");
+            let bits = |s: &IrStats<K>| {
+                (
+                    s.0.map(f64::to_bits),
+                    s.1.map(f64::to_bits),
+                    s.2.to_bits(),
+                    s.3.to_bits(),
+                )
+            };
+            assert_eq!(bits(&got), bits(&want), "K={K} {label}: stats");
+            let plane_bits = |p: &[f64]| p.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                plane_bits(&counted),
+                plane_bits(&recounted),
+                "K={K} {label}: ir_zero"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_ir_stats_takes_the_reduction_s_valid_count() {
+        assert_ir_stats_match_the_recount::<2>();
+        assert_ir_stats_match_the_recount::<4>();
+    }
 
     #[test]
     fn partial_overlap_recomputes_and_still_recovers() {
@@ -2671,7 +2771,7 @@ mod tests {
         shift: f64,
     ) -> [f64; ECC_MOMENTS] {
         let request = EccSessionRequest {
-            template_id: 0,
+            retain: &EccRetain::new(),
             region,
             columns: K,
             template: &data.values,
@@ -2767,7 +2867,7 @@ mod tests {
             panic!("translation mode prepares a translation template");
         };
         let request = EccSessionRequest {
-            template_id: 0,
+            retain: &EccRetain::new(),
             region,
             columns: 2,
             template: &data.values,

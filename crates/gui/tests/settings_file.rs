@@ -5,8 +5,15 @@
 //! unparseable file left untouched and an unwritable directory not being
 //! fatal.
 
+mod common;
+
+use std::collections::BTreeMap;
 use std::fs;
 
+use focusforge_core::params::{ParamValue, ParamValues};
+use focusforge_gui::editor_settings::{self, EditorSettings};
+use focusforge_gui::function_bar_settings;
+use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::input_config::{self, Provenance};
 use focusforge_gui::input_map::InputTable;
 use focusforge_gui::recent::{self, RecentEntry};
@@ -529,4 +536,415 @@ fn updates_save_round_trips_and_keeps_siblings() {
         saved.starts_with(sibling),
         "the hand-edited sibling table stays byte-identical: {saved}"
     );
+}
+
+fn brush_values(overrides: &[(&str, ParamValue)]) -> ParamValues {
+    let mut values = EditorSettings::default().functions["brush"].clone();
+    for (key, value) in overrides {
+        values.insert((*key).to_string(), value.clone());
+    }
+    values
+}
+
+fn brush_settings(values: ParamValues) -> EditorSettings {
+    EditorSettings {
+        functions: BTreeMap::from([("brush".to_string(), values)]),
+    }
+}
+
+fn float(value: f64) -> ParamValue {
+    ParamValue::Float(value)
+}
+
+fn mode(id: &str) -> ParamValue {
+    ParamValue::Enum(id.to_string())
+}
+
+#[test]
+fn editor_function_sets_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+
+    let defaults = EditorSettings::default();
+    assert_eq!(
+        brush_values(&[]),
+        defaults.functions["brush"],
+        "the defaults are the registry's"
+    );
+    assert_eq!(
+        defaults.functions.keys().collect::<Vec<_>>(),
+        ["brush"],
+        "a function without settings has no block"
+    );
+    assert_eq!(editor_settings::load(dir.path()), defaults);
+    assert!(!path.exists(), "load writes nothing when there is no file");
+
+    let cases = [
+        brush_values(&[
+            ("size", float(2000.0)),
+            ("softness", float(37.5)),
+            ("opacity", float(80.0)),
+            ("mode", mode("darken")),
+            ("preview", ParamValue::Bool(true)),
+        ]),
+        brush_values(&[("size", float(1.0)), ("softness", float(0.0))]),
+        brush_values(&[("size", float(16384.0)), ("opacity", float(1.0))]),
+        brush_values(&[("mode", mode("detail"))]),
+        brush_values(&[]),
+    ];
+    for values in cases {
+        let settings = brush_settings(values);
+        editor_settings::save(dir.path(), &settings).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let editor = table["editor"].as_table().unwrap();
+        assert_eq!(editor.keys().collect::<Vec<_>>(), ["brush"], "{table}");
+        assert!(
+            editor["brush"].as_table().is_some_and(|b| b.len() == 5),
+            "{table}"
+        );
+        assert_eq!(editor_settings::load(dir.path()), settings, "{table}");
+    }
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("[editor.brush]").count(), 1, "{text}");
+    assert!(!text.contains("pipette"), "{text}");
+
+    // A TOML integer where a float is declared loads as that float.
+    fs::write(&path, "[editor.brush]\nopacity = 80\nsize = 100\n").unwrap();
+    let loaded = editor_settings::load(dir.path());
+    assert_eq!(loaded.functions["brush"]["opacity"], float(80.0));
+    assert_eq!(loaded.functions["brush"]["size"], float(100.0));
+}
+
+#[test]
+fn editor_function_set_invalid_values_fall_back_per_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+
+    let valid = [
+        ("size", float(300.0)),
+        ("softness", float(37.5)),
+        ("opacity", float(80.0)),
+        ("mode", mode("lighten")),
+        ("preview", ParamValue::Bool(true)),
+    ];
+    let valid_toml =
+        "size = 300.0\nsoftness = 37.5\nopacity = 80\nmode = \"lighten\"\npreview = true\n";
+    fs::write(&path, format!("[editor.brush]\n{valid_toml}")).unwrap();
+    assert_eq!(
+        editor_settings::load(dir.path()),
+        brush_settings(brush_values(&valid)),
+        "a well-formed block is read, so the cases below are not defaults by accident"
+    );
+
+    // One bad line replaces its valid twin; every other value stays.
+    let bad: [(&str, &str, &str); 11] = [
+        ("opacity", "opacity = 0", "opacity below the minimum"),
+        ("softness", "softness = 250", "softness above the maximum"),
+        ("size", "size = 20000", "size above the maximum"),
+        ("size", "size = nan", "size not finite"),
+        ("size", "size = \"big\"", "size as a string"),
+        ("preview", "preview = 1", "preview as an integer"),
+        ("opacity", "opacity = true", "opacity as a boolean"),
+        ("mode", "mode = \"screen\"", "unknown mode"),
+        ("mode", "mode = 3", "mode as an integer"),
+        ("softness", "softness = [1, 2]", "softness as an array"),
+        ("size", "size = { a = 1 }", "size as an inline table"),
+    ];
+    for (key, line, case) in bad {
+        let mut lines: Vec<&str> = valid_toml.lines().filter(|l| !l.starts_with(key)).collect();
+        lines.push(line);
+        lines.push("unknown = 5");
+        let contents = format!("[editor.brush]\n{}\n", lines.join("\n"));
+        fs::write(&path, &contents).unwrap();
+        let mut expected = valid.to_vec();
+        expected.retain(|(k, _)| *k != key);
+        assert_eq!(
+            editor_settings::load(dir.path()),
+            brush_settings(brush_values(&expected)),
+            "{case}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            contents,
+            "{case}: untouched"
+        );
+    }
+
+    let structural: [(&str, &[u8]); 8] = [
+        ("empty file", b""),
+        ("no [editor] table", b"[recent]\nx = 1\n"),
+        ("no brush block", b"[editor]\nother = true\n"),
+        ("[editor.brush] is not a table", b"[editor]\nbrush = 3\n"),
+        ("[editor] is not a table", b"editor = true\n"),
+        ("not TOML", b"[editor.brush\nsize = 5 ===\n"),
+        (
+            "non-UTF-8",
+            b"[input]\n# \xff\xfe\n[editor.brush]\nsize = 5\n",
+        ),
+        ("empty brush block", b"[editor.brush]\n"),
+    ];
+    for (case, contents) in structural {
+        fs::write(&path, contents).unwrap();
+        assert_eq!(
+            editor_settings::load(dir.path()),
+            EditorSettings::default(),
+            "{case}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), contents, "{case}: file untouched");
+    }
+}
+
+#[test]
+fn editor_function_set_save_failure_leaves_file_untouched() {
+    use focusforge_gui::settings::WriteError;
+
+    let on = brush_settings(brush_values(&[("preview", ParamValue::Bool(true))]));
+    type Case<'a> = (&'a str, &'a [u8], fn(&WriteError) -> bool);
+    let files: [Case; 2] = [
+        ("unparseable", b"[editor\npreview = false ===\n", |e| {
+            matches!(e, WriteError::Parse { .. })
+        }),
+        ("non-UTF-8", b"[input]\n# \xff\xfe garbage\n", |e| {
+            matches!(e, WriteError::CouldNotRead { .. })
+        }),
+    ];
+    for (case, original, expected) in files {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, original).unwrap();
+
+        let err = editor_settings::save(dir.path(), &on).expect_err(case);
+        assert!(expected(&err), "{case}: wrong error: {err:?}");
+
+        let mut controller = common::fused_tab("editor_save_failure", 1);
+        controller.install_recent(Vec::new(), dir.path().to_path_buf());
+        controller.toggle_brush_preview();
+        assert!(
+            controller.brush_preview(),
+            "{case}: the session still flips"
+        );
+        controller.set_brush_mode(focusforge_gui::job::BrushMode::Darken);
+        assert_eq!(
+            controller.brush_toolbar_view().mode,
+            focusforge_gui::job::BrushMode::Darken,
+            "{case}: the mode still changes"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original, "{case}: file untouched");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("focusforge");
+        fs::create_dir_all(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let err = editor_settings::save(&sub, &on).expect_err("unwritable dir");
+        assert!(
+            matches!(err, WriteError::Write { .. }),
+            "unwritable dir: wrong error: {err:?}"
+        );
+        let mut controller = common::fused_tab("editor_save_unwritable", 1);
+        controller.install_recent(Vec::new(), sub.clone());
+        controller.toggle_brush_preview();
+        assert!(controller.brush_preview(), "unwritable dir: session flips");
+        assert!(!sub.join("settings.toml").exists());
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn saving_editor_function_sets_keeps_hand_edited_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let before = "# my notes\n[input]\n# rebinding kept\n\n[recent]\nkeep = \"yes\" # hand edited\n\n\
+                  [appearance]\npresentation = \"large\" # chosen\n\n[zzz]\n# unknown table\nx = [1, 2] # c\n";
+    fs::write(&path, before).unwrap();
+
+    let settings = brush_settings(brush_values(&[("preview", ParamValue::Bool(true))]));
+    editor_settings::save(dir.path(), &settings).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.starts_with(before),
+        "siblings byte-identical: {saved}"
+    );
+    assert!(saved.contains("preview = true"), "{saved}");
+    assert_eq!(editor_settings::load(dir.path()), settings);
+
+    // Rewriting an `[editor]` table that sits between siblings changes only
+    // that table.
+    let after = "# tail\n[zzz2]\n# unknown table\ny = [3] # c\n";
+    let middle = format!("{before}[editor.brush]\npreview = true\n\n{after}");
+    fs::write(&path, &middle).unwrap();
+    let settings = brush_settings(brush_values(&[("size", float(200.0))]));
+    editor_settings::save(dir.path(), &settings).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(before), "leading siblings kept: {saved}");
+    assert!(saved.ends_with(after), "trailing sibling kept: {saved}");
+    assert!(saved.contains("size = 200.0"), "{saved}");
+    assert_eq!(saved.matches("[editor.brush]").count(), 1, "{saved}");
+    assert_eq!(editor_settings::load(dir.path()), settings);
+
+    // `[editor]` first.
+    let first = format!("[editor]\n[editor.brush]\nsize = 5.0\n\n{before}");
+    fs::write(&path, &first).unwrap();
+    editor_settings::save(dir.path(), &settings).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.ends_with(before), "trailing siblings kept: {saved}");
+    assert_eq!(editor_settings::load(dir.path()), settings);
+}
+
+#[test]
+fn legacy_editor_preview_key_is_read_into_the_brush_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let on = brush_values(&[("preview", ParamValue::Bool(true))]);
+
+    fs::write(&path, "[editor]\npreview = true\n").unwrap();
+    assert_eq!(
+        editor_settings::load(dir.path()),
+        brush_settings(on.clone())
+    );
+
+    // The block's own key wins over the legacy one.
+    let both = "[editor]\npreview = true\n\n[editor.brush]\npreview = false\nsize = 90\n";
+    fs::write(&path, both).unwrap();
+    let loaded = editor_settings::load(dir.path());
+    assert_eq!(
+        loaded,
+        brush_settings(brush_values(&[("size", float(90.0))]))
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        both,
+        "load writes nothing"
+    );
+
+    // A legacy value that is not a boolean is no value.
+    fs::write(&path, "[editor]\npreview = 1\n").unwrap();
+    assert_eq!(editor_settings::load(dir.path()), EditorSettings::default());
+
+    // The next save moves the value into the block and drops the old key.
+    fs::write(&path, "[editor]\npreview = true\n").unwrap();
+    editor_settings::save(dir.path(), &editor_settings::load(dir.path())).unwrap();
+    let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let editor = table["editor"].as_table().unwrap();
+    assert!(!editor.contains_key("preview"), "{table}");
+    assert_eq!(editor["brush"]["preview"], toml::Value::Boolean(true));
+    assert_eq!(editor_settings::load(dir.path()), brush_settings(on));
+}
+
+fn pin_controller(dir: &std::path::Path, name: &str) -> focusforge_gui::AppController {
+    let mut c = common::scratch_controller(name);
+    c.set_function_bar_capacity(1);
+    c.install_recent(vec![], dir.to_path_buf());
+    c
+}
+
+fn chip_ids(c: &focusforge_gui::AppController) -> Vec<FunctionId> {
+    c.function_chips().iter().map(|chip| chip.id).collect()
+}
+
+#[test]
+fn pins_round_trip_keeps_other_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let before = "# my notes\n[input]\n# rebinding kept\n\n[recent]\nkeep = \"yes\" # hand edited\n\n\
+                  [editor.brush]\npreview = true # chosen\n\n[zzz]\n# unknown table\nx = [1, 2] # c\n";
+    fs::write(&path, before).unwrap();
+
+    let mut c = pin_controller(dir.path(), "pins_round_trip");
+    assert_eq!(chip_ids(&c), FunctionId::ALL);
+    c.toggle_function_pin(FunctionId::Pipette);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.starts_with(before),
+        "siblings byte-identical: {saved}"
+    );
+    let table: toml::Table = saved.parse().unwrap();
+    assert_eq!(
+        table["function-bar"]["pinned"].as_array().unwrap(),
+        &[toml::Value::String("brush".into())]
+    );
+    assert!(table["editor"].get("pinned").is_none(), "{saved}");
+    assert_eq!(function_bar_settings::load(dir.path()), [FunctionId::BRUSH]);
+
+    c.toggle_function_pin(FunctionId::Pipette);
+    assert_eq!(function_bar_settings::load(dir.path()), FunctionId::ALL);
+    assert!(fs::read_to_string(&path).unwrap().starts_with(before));
+
+    c.toggle_function_pin(FunctionId::Pipette);
+    c.toggle_function_pin(FunctionId::BRUSH);
+    assert!(function_bar_settings::load(dir.path()).is_empty());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("pinned = []"), "{text}");
+
+    c.toggle_function_pin(FunctionId::Pipette);
+    let mut restarted = common::scratch_controller("pins_round_trip_restart");
+    restarted.set_function_bar_capacity(1);
+    restarted.set_pinned_functions(&function_bar_settings::load(dir.path()));
+    assert_eq!(chip_ids(&restarted), [FunctionId::Pipette]);
+}
+
+#[test]
+fn pins_load_tolerates_bad_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let load = || function_bar_settings::load(dir.path());
+
+    assert_eq!(load(), FunctionId::ALL, "no file");
+    fs::write(&path, "[recent]\nx = 1\n").unwrap();
+    assert_eq!(load(), FunctionId::ALL, "no table");
+    fs::write(&path, "[function-bar]\npinned = []\n").unwrap();
+    assert!(load().is_empty(), "an explicit empty list stays empty");
+
+    fs::write(
+        &path,
+        "[function-bar]\npinned = [\"pipette\", \"heal\", \"pipette\", \"brush\"]\n",
+    )
+    .unwrap();
+    assert_eq!(load(), [FunctionId::Pipette, FunctionId::BRUSH]);
+    let mut c = common::scratch_controller("pins_load_dupes");
+    c.set_function_bar_capacity(1);
+    c.set_pinned_functions(&load());
+    assert_eq!(chip_ids(&c), FunctionId::ALL, "installed in registry order");
+
+    for wrong in ["function-bar = 3\n", "[function-bar]\npinned = \"brush\"\n"] {
+        fs::write(&path, wrong).unwrap();
+        assert_eq!(load(), FunctionId::ALL, "{wrong:?}");
+    }
+    fs::write(&path, "[function-bar]\npinned = [\"brush\", 1]\n").unwrap();
+    assert_eq!(
+        load(),
+        [FunctionId::BRUSH],
+        "a non-string entry is dropped alone"
+    );
+    fs::write(&path, "[function-bar]\nother = 1\n").unwrap();
+    assert_eq!(load(), FunctionId::ALL, "a table without pinned");
+}
+
+#[test]
+fn pins_toggle_never_overwrites_a_file_it_cannot_read() {
+    let originals: [&[u8]; 2] = [b"not valid toml {{{", b"[input]\n# \xff\xfe garbage\n"];
+    for original in originals {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, original).unwrap();
+
+        assert_eq!(function_bar_settings::load(dir.path()), FunctionId::ALL);
+        assert!(function_bar_settings::save(dir.path(), &[FunctionId::BRUSH]).is_err());
+
+        let mut c = pin_controller(dir.path(), "pins_unreadable");
+        c.toggle_function_pin(FunctionId::Pipette);
+        assert_eq!(
+            chip_ids(&c),
+            [FunctionId::BRUSH],
+            "the toggle still applies"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original, "the file is untouched");
+    }
 }

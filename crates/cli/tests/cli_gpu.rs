@@ -24,8 +24,19 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{CliOutput, bin, export_both, mantis_512_dir, read_whole};
+
+static DEVICE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held for a whole test: every spawned CLI probes and fills the one device,
+/// and every spawn shares one data directory, so two tests at once starve each
+/// other's device budget probe or remove each other's data. A test that fails
+/// while holding it does not fail the tests after it.
+fn device_lock() -> MutexGuard<'static, ()> {
+    DEVICE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The largest absolute per-sample difference between two same-length
 /// sample buffers.
@@ -138,6 +149,7 @@ fn run_with_no_adapter(dir: &Path, args: &[&str]) -> Option<CliOutput> {
 /// (real alignment, not GPU error); `STACK_TOLERANCE` is that measured bound.
 #[test]
 fn stack_gpu_matches_stack_no_gpu() {
+    let _device = device_lock();
     /// 512 LSB, measured on this fixture/algo combination: real
     /// alignment can flip a near-tied Laplacian-selection winner between GPU
     /// and CPU, and the runner-up can differ by hundreds of LSB.
@@ -177,6 +189,17 @@ fn stack_gpu_matches_stack_no_gpu() {
         gpu_report["backend"], "cpu",
         "a usable adapter must select the GPU path with no flag: {gpu_report}"
     );
+    assert!(
+        gpu_report["gpu_fallback"].is_null(),
+        "a loss-free run reports no fallback: {gpu_report}"
+    );
+    for key in [
+        "max_device_bytes_in_flight",
+        "device_budget_provenance",
+        "device_peak_in_flight",
+    ] {
+        assert!(!gpu_report[key].is_null(), "{key} stays: {gpu_report}");
+    }
 
     let cpu = run(
         &cwd,
@@ -228,6 +251,7 @@ fn stack_gpu_matches_stack_no_gpu() {
 /// concern here.
 #[test]
 fn align_write_warped_gpu_matches_no_gpu() {
+    let _device = device_lock();
     const WARP_TOLERANCE: i32 = 1;
     let cwd = common::tmp_dir("cli_gpu_align_warped_cwd");
     let gpu_dir = common::tmp_dir("cli_gpu_align_warped_gpu");
@@ -307,6 +331,7 @@ fn align_write_warped_gpu_matches_no_gpu() {
 /// still exits 0 with a correct result.
 #[test]
 fn auto_falls_back_without_adapter() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_auto_falls_back_cwd");
     let dir = common::tmp_dir("cli_gpu_auto_falls_back");
     let output = dir.join("mantis-512.ffp");
@@ -351,6 +376,7 @@ fn auto_falls_back_without_adapter() {
 /// usable adapter must have printed a message about it.
 #[test]
 fn fallback_emits_a_message() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_fallback_emits_a_message_cwd");
     let dir = common::tmp_dir("cli_gpu_fallback_emits_a_message");
     let output = dir.join("mantis-512.ffp");
@@ -381,6 +407,7 @@ fn fallback_emits_a_message() {
 /// never even attempts (let alone reports) adapter selection.
 #[test]
 fn no_gpu_flag_forces_cpu_even_with_adapter() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_no_gpu_forces_cpu_cwd");
     let dir = common::tmp_dir("cli_gpu_no_gpu_forces_cpu");
     let output = dir.join("mantis-512.ffp");
@@ -422,6 +449,7 @@ fn no_gpu_flag_forces_cpu_even_with_adapter() {
 /// CPU path.
 #[test]
 fn max_vram_lowers_never_raises_and_json_reports_both_fields() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_max_vram_cwd");
     let dir = common::tmp_dir("cli_gpu_max_vram");
 
@@ -507,6 +535,7 @@ fn max_vram_lowers_never_raises_and_json_reports_both_fields() {
 /// count, which `--max-vram` cannot move. `null` on the CPU path.
 #[test]
 fn device_peak_in_flight_is_the_device_gates_own_high_water() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_device_peak_in_flight_cwd");
     let dir = common::tmp_dir("cli_gpu_device_peak_in_flight");
 
@@ -577,6 +606,7 @@ fn device_peak_in_flight_is_the_device_gates_own_high_water() {
 /// the planes a `--cpu` run writes.
 #[test]
 fn a_device_budget_below_one_tile_falls_back_to_the_cpu_path() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_budget_fallback_cwd");
     let dir = common::tmp_dir("cli_gpu_budget_fallback");
     let capped_dir = out_dir(&dir, "capped");
@@ -667,6 +697,7 @@ fn build_two_group_root(parent: &Path) -> PathBuf {
 /// flight, reports exactly 1.
 #[test]
 fn device_peak_in_flight_is_scoped_to_its_own_group() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_device_peak_two_group_cwd");
     let in_holder = common::tmp_dir("cli_gpu_device_peak_two_group_in");
     let out_holder = common::tmp_dir("cli_gpu_device_peak_two_group_out");
@@ -760,13 +791,26 @@ fn device_loss_stack_args(output_dir: &Path, extra: &[&str]) -> Vec<String> {
 /// run's.
 #[test]
 fn device_lost_falls_back() {
+    let _device = device_lock();
+    if !cfg!(target_os = "linux") {
+        println!("SKIP: pinning the run to one CPU uses taskset, which only exists on Linux");
+        return;
+    }
     let cwd = common::tmp_dir("cli_gpu_device_lost_cwd");
     let dir = common::tmp_dir("cli_gpu_device_lost");
     let gpu_dir = out_dir(&dir, "gpu");
     let cpu_dir = out_dir(&dir, "cpu");
 
-    let mut cmd = common::cli_bin("cli_gpu_device_lost");
-    let data_dir = common::data_dir_of(&cmd);
+    // One CPU leaves the tile scheduler one worker, which runs the tiles in
+    // plan order: tile 0 is the one fused on the device before it is lost, and
+    // it is the tile whose composite stays within 1 LSB of the host's.
+    let cli = common::cli_bin("cli_gpu_device_lost");
+    let data_dir = common::data_dir_of(&cli);
+    let mut cmd = Command::new("taskset");
+    cmd.args(["-c", "0"]).arg(cli.get_program()).envs(
+        cli.get_envs()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
     // A device budget between one and two tiles' footprints keeps one tile
     // in flight, so the first tile is genuinely finished -- and the device
     // genuinely destroyed -- before the second is dispatched. Without it all
@@ -778,7 +822,7 @@ fn device_lost_falls_back() {
             .current_dir(&*cwd)
             .env("FF_FORCE_DEVICE_LOST", "1")
             .output()
-            .expect("failed to run binary"),
+            .expect("failed to run the CLI under taskset"),
     );
     assert!(
         gpu.success,
@@ -797,6 +841,26 @@ fn device_lost_falls_back() {
             .is_some_and(|read| read > 0),
         "the tiles finished on the host must be counted: {gpu_report}"
     );
+    let fallback = gpu_report["gpu_fallback"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a mid-run loss must be reported: {gpu_report}"));
+    for part in [
+        "graphics device lost in fuse at tile index 1",
+        "Destroyed",
+        "the host fused 3 of 4 tiles",
+    ] {
+        assert!(fallback.contains(part), "{part:?} not in {fallback:?}");
+    }
+    for key in [
+        "max_device_bytes_in_flight",
+        "device_budget_provenance",
+        "device_peak_in_flight",
+    ] {
+        assert!(
+            !gpu_report[key].is_null(),
+            "tile 0 fused on the device, so {key} stays: {gpu_report}"
+        );
+    }
 
     let log = std::fs::read_to_string(log_path(&data_dir)).expect("the run must write a log");
     assert!(
@@ -808,11 +872,140 @@ fn device_lost_falls_back() {
         "the log must carry the loss's reason: {log}"
     );
 
-    let cpu = run_owned(&cwd, &device_loss_stack_args(&cpu_dir, &["--cpu"]));
+    assert_matches_host_run(&cwd, &gpu_dir, &cpu_dir);
+}
+
+/// A device destroyed inside a fuse tile's readback, between its map and its
+/// read, while all four tiles are in flight on several threads: the tile that
+/// was reading and every tile after it finish on the host. The run exits 0
+/// with no panic text and no crash report, and matches a host-only run.
+#[test]
+fn device_lost_mid_readback() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_device_lost_readback_cwd");
+    let dir = common::tmp_dir("cli_gpu_device_lost_readback");
+    let gpu_dir = out_dir(&dir, "gpu");
+    let cpu_dir = out_dir(&dir, "cpu");
+
+    let mut cmd = common::cli_bin("cli_gpu_device_lost_readback");
+    let data_dir = common::data_dir_of(&cmd);
+    let gpu = CliOutput::from(
+        cmd.args(
+            device_loss_stack_args(&gpu_dir, &[])
+                .iter()
+                .map(String::as_str),
+        )
+        .current_dir(&*cwd)
+        .env("FF_FORCE_DEVICE_LOST_IN_READBACK", "2")
+        .output()
+        .expect("failed to run binary"),
+    );
+    assert!(
+        gpu.success,
+        "a device lost inside a readback must still finish the run -- stderr: {}",
+        gpu.stderr
+    );
+    assert!(
+        !gpu.stderr.contains("panicked"),
+        "the readback panic must stay silent: {}",
+        gpu.stderr
+    );
+    let crashes = data_dir.join("focusforge").join("crashes");
+    assert!(
+        !crashes.exists() || std::fs::read_dir(&crashes).unwrap().next().is_none(),
+        "no crash report may be written: {crashes:?}"
+    );
+
+    let log = std::fs::read_to_string(log_path(&data_dir)).expect("the run must write a log");
+    assert!(
+        log.contains("graphics device lost; the tiles still to do run on the host"),
+        "the log must say the tiles continue on the host: {log}"
+    );
+
+    assert_matches_host_run(&cwd, &gpu_dir, &cpu_dir);
+}
+
+/// A device destroyed inside a fuse tile's queue write, where wgpu panics,
+/// while all four tiles are in flight on several threads: the tile that was
+/// writing and every tile after it finish on the host. The run exits 0 with no
+/// panic text and no crash report, and matches a host-only run.
+#[test]
+fn device_lost_mid_upload() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_device_lost_upload_cwd");
+    let dir = common::tmp_dir("cli_gpu_device_lost_upload");
+    let gpu_dir = out_dir(&dir, "gpu");
+    let cpu_dir = out_dir(&dir, "cpu");
+
+    let mut cmd = common::cli_bin("cli_gpu_device_lost_upload");
+    let data_dir = common::data_dir_of(&cmd);
+    let gpu = CliOutput::from(
+        cmd.args(
+            device_loss_stack_args(&gpu_dir, &[])
+                .iter()
+                .map(String::as_str),
+        )
+        .current_dir(&*cwd)
+        .env("FF_FORCE_DEVICE_LOST_IN_UPLOAD", "2")
+        .output()
+        .expect("failed to run binary"),
+    );
+    assert!(
+        gpu.success,
+        "a device lost inside a queue write must still finish the run -- stderr: {}",
+        gpu.stderr
+    );
+    assert!(
+        !gpu.stderr.contains("panicked"),
+        "the queue-write panic must stay silent: {}",
+        gpu.stderr
+    );
+    assert!(
+        !gpu.stderr.contains("job segment thread must not panic"),
+        "a tile thread must not take the job down: {}",
+        gpu.stderr
+    );
+    let crashes = data_dir.join("focusforge").join("crashes");
+    assert!(
+        !crashes.exists() || std::fs::read_dir(&crashes).unwrap().next().is_none(),
+        "no crash report may be written: {crashes:?}"
+    );
+
+    let log = std::fs::read_to_string(log_path(&data_dir)).expect("the run must write a log");
+    assert!(
+        log.contains("graphics device lost; the tiles still to do run on the host"),
+        "the log must say the tiles continue on the host: {log}"
+    );
+    let records: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every log line is a JSON record"))
+        .collect();
+    let message_has = |record: &serde_json::Value, text: &str| {
+        record["message"].as_str().is_some_and(|m| m.contains(text))
+    };
+    let lost: Vec<usize> = (0..records.len())
+        .filter(|&i| message_has(&records[i], "graphics device lost;"))
+        .collect();
+    assert_eq!(lost.len(), 1, "exactly one loss line: {log}");
+    assert!(
+        !records[lost[0]..].iter().any(|record| {
+            record["level"] == "ERROR" && message_has(record, "graphics kernel failed validation")
+        }),
+        "no validation error is logged at ERROR after the loss: {log}"
+    );
+
+    assert_matches_host_run(&cwd, &gpu_dir, &cpu_dir);
+}
+
+/// Runs the `--cpu` twin of a device-loss run into `cpu_dir` and asserts that
+/// the run in `gpu_dir` has a composite within 1 LSB of it and an identical
+/// Z-Map.
+fn assert_matches_host_run(cwd: &Path, gpu_dir: &Path, cpu_dir: &Path) {
+    let cpu = run_owned(cwd, &device_loss_stack_args(cpu_dir, &["--cpu"]));
     assert!(cpu.success, "cpu run stderr: {}", cpu.stderr);
 
-    let (gpu_composite, gpu_zmap) = export_both(&cwd, &gpu_dir.join("mantis-512.ffp"));
-    let (cpu_composite, cpu_zmap) = export_both(&cwd, &cpu_dir.join("mantis-512.ffp"));
+    let (gpu_composite, gpu_zmap) = export_both(cwd, &gpu_dir.join("mantis-512.ffp"));
+    let (cpu_composite, cpu_zmap) = export_both(cwd, &cpu_dir.join("mantis-512.ffp"));
 
     let (gpu_samples, gpu_w, gpu_h, gpu_spp) = read_whole(&gpu_composite);
     let (cpu_samples, cpu_w, cpu_h, cpu_spp) = read_whole(&cpu_composite);
@@ -837,6 +1030,7 @@ fn device_lost_falls_back() {
 /// whose reader lacks the gain shifts by zero.
 #[test]
 fn equalized_stack_gpu_matches_no_gpu() {
+    let _device = device_lock();
     /// Per-sample bound between the two equalized composites, the same
     /// measured near-tie bound as `stack_gpu_matches_stack_no_gpu`.
     const TOLERANCE: i32 = 512;
@@ -897,6 +1091,7 @@ fn equalized_stack_gpu_matches_no_gpu() {
 /// there.
 #[test]
 fn adapter_logged_once() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_adapter_logged_cwd");
     let in_holder = common::tmp_dir("cli_gpu_adapter_logged_in");
     let out_holder = common::tmp_dir("cli_gpu_adapter_logged_out");
@@ -980,6 +1175,7 @@ const TRANSLATION: [&str; 2] = ["--set", "mode=translation"];
 /// alignment agrees with the CPU run to the geometric budget.
 #[test]
 fn align_large_synthetic_stack_uses_the_gpu() {
+    let _device = device_lock();
     const CORNER_BUDGET: f64 = 0.04;
     let cwd = common::tmp_dir("cli_gpu_align_large_cwd");
     let input = large_synthetic_stack("cli_gpu_align_large_in");
@@ -1018,6 +1214,7 @@ fn align_large_synthetic_stack_uses_the_gpu() {
 /// on the CPU: the result is the `--cpu` result, exactly.
 #[test]
 fn align_reruns_on_cpu_after_device_loss() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_loss_cwd");
     let input = large_synthetic_stack("cli_gpu_align_loss_in");
 
@@ -1050,9 +1247,110 @@ fn align_reruns_on_cpu_after_device_loss() {
     );
 }
 
+/// A device destroyed inside the first ECC queue write, where wgpu panics,
+/// reruns the whole stage on the CPU: the result is the `--cpu` result,
+/// exactly, and the panic stays silent.
+#[test]
+fn align_reruns_on_cpu_after_upload_loss() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_align_upload_loss_cwd");
+    let input = large_synthetic_stack("cli_gpu_align_upload_loss_in");
+
+    let mut lossy = bin();
+    lossy.env("FF_FORCE_DEVICE_LOST_IN_UPLOAD", "1");
+    let (lost, lost_report) = align_json(lossy, &cwd, &input, &TRANSLATION);
+    assert!(
+        lost.success,
+        "a device lost inside a queue write must still finish: {}",
+        lost.stderr
+    );
+    assert_eq!(
+        lost_report["align_backend"], "cpu",
+        "stderr: {}\nreport: {lost_report}",
+        lost.stderr
+    );
+    assert!(
+        lost.stderr.contains("reran on the CPU"),
+        "stderr must give the loss reason: {}",
+        lost.stderr
+    );
+    assert!(
+        !lost.stderr.contains("panicked"),
+        "the queue-write panic must stay silent: {}",
+        lost.stderr
+    );
+
+    let mut cpu_args = TRANSLATION.to_vec();
+    cpu_args.push("--cpu");
+    let (cpu, cpu_report) = align_json(bin(), &cwd, &input, &cpu_args);
+    assert!(cpu.success, "cpu align stderr: {}", cpu.stderr);
+    assert_eq!(
+        lost_report["alignments"], cpu_report["alignments"],
+        "every transform must equal the CPU run's"
+    );
+}
+
+/// A device destroyed inside the first ECC queue write of a `stack` run is
+/// reported in `gpu_fallback` as lost during alignment; no fusion tile
+/// touched the device, so the run reports the CPU and no device figures.
+#[test]
+fn stack_reports_a_loss_during_alignment() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_stack_align_loss_cwd");
+    let input = large_synthetic_stack("cli_gpu_stack_align_loss_in");
+    let dir = common::tmp_dir("cli_gpu_stack_align_loss");
+    let output = out_dir(&dir, "gpu");
+
+    let mut cmd = bin();
+    cmd.env("FF_FORCE_DEVICE_LOST_IN_UPLOAD", "1");
+    let out = common::run_in(
+        &mut cmd,
+        &cwd,
+        &[
+            "stack",
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--algorithm",
+            "laplacian",
+            "--align-algorithm",
+            "pyramidal-ecc",
+            "--align-set",
+            "mode=translation",
+            "--json",
+        ],
+    );
+    assert!(
+        out.success,
+        "a lost device must still finish: {}",
+        out.stderr
+    );
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("--json must parse");
+    assert_eq!(report["align_backend"], "cpu", "report: {report}");
+    let fallback = report["gpu_fallback"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an alignment loss must be reported: {report}"));
+    assert!(
+        fallback.contains("graphics device lost in align"),
+        "gpu_fallback: {fallback}"
+    );
+    assert_eq!(report["backend"], "cpu", "report: {report}");
+    for key in [
+        "max_device_bytes_in_flight",
+        "device_budget_provenance",
+        "device_peak_in_flight",
+    ] {
+        assert!(
+            report[key].is_null(),
+            "no tile touched the device: {report}"
+        );
+    }
+}
+
 /// `--cpu` never brings up an adapter: the log holds no adapter record.
 #[test]
 fn align_no_gpu_never_probes_an_adapter() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_no_gpu_cwd");
     let mut cmd = bin();
     let data_dir = common::data_dir_of(&cmd);
@@ -1086,6 +1384,7 @@ fn align_no_gpu_never_probes_an_adapter() {
 /// the log holds no adapter record and stderr no selection line.
 #[test]
 fn align_without_eligible_region_never_probes_an_adapter() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_small_cwd");
     let mut cmd = bin();
     let data_dir = common::data_dir_of(&cmd);
@@ -1117,6 +1416,7 @@ fn align_without_eligible_region_never_probes_an_adapter() {
 /// With no adapter the alignment runs on the CPU and says why.
 #[test]
 fn align_without_adapter_runs_on_cpu() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_no_adapter_cwd");
     let input = large_synthetic_stack("cli_gpu_align_no_adapter_in");
     let Some(out) = run_with_no_adapter(
@@ -1148,6 +1448,7 @@ fn align_without_adapter_runs_on_cpu() {
 /// which adapter they declined.
 #[test]
 fn software_adapter_stacks_on_the_cpu() {
+    let _device = device_lock();
     const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
     if !cfg!(target_os = "linux") || !Path::new(LAVAPIPE_ICD).exists() {
         println!("SKIP: needs the lavapipe Vulkan driver");
@@ -1210,6 +1511,7 @@ fn software_adapter_stacks_on_the_cpu() {
 /// still serves the level.
 #[test]
 fn align_max_vram_caps_the_gpu_backend() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_cap_cwd");
     let input = large_synthetic_stack("cli_gpu_align_cap_in");
     let mut args = TRANSLATION.to_vec();
@@ -1228,6 +1530,7 @@ fn align_max_vram_caps_the_gpu_backend() {
 /// the report names; a stack with no eligible region reports `cpu`.
 #[test]
 fn align_report_names_the_backend() {
+    let _device = device_lock();
     let cwd = common::tmp_dir("cli_gpu_align_names_cwd");
     let input = large_synthetic_stack("cli_gpu_align_names_in");
     let (out, report) = align_json(bin(), &cwd, &input, &TRANSLATION);

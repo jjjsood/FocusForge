@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// One editor function's settings, drawn from the rows its caller supplies.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
+import { FFSlider } from "ff_slider.slint";
+import { FFSegmented } from "ff_segmented.slint";
+import { FFToggle } from "ff_toggle.slint";
+
+// One setting. `kind`: "enum" (a button group over `choices`, `selected`
+// chosen), "bool" (a switch, `on`), any other (a slider at `fraction`).
+export struct FlyoutRow {
+    kind: string,
+    id: string,
+    label: string,
+    value-text: string,
+    fraction: float,
+    choices: [string],
+    selected: string,
+    on: bool,
+}
+
+export component FFFunctionFlyout inherits Rectangle {
+    in property <string> title;
+    in property <[string]> key-caps: [];
+    // One line in place of settings, for a function without any.
+    in property <string> how-to: "";
+    in property <string> notice-reason: "";
+    in property <string> notice-remedy: "";
+    // The settings are drawn dimmed and refuse input.
+    in property <bool> locked: false;
+    in property <[FlyoutRow]> rows: [];
+    callback fraction-changed(string, float);
+    callback committed(string);
+    callback choice-selected(string, string);
+    callback toggled(string);
+
+    width: ShellGeometry.function-flyout-width;
+    height: content.preferred-height;
+    background: Theme.surface-overlay;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    drop-shadow-color: Theme.shadow-floating-color;
+    drop-shadow-offset-y: Theme.shadow-floating-offset-y;
+    drop-shadow-blur: Theme.shadow-floating-blur;
+
+    content := VerticalLayout {
+        alignment: start;
+
+        Rectangle {
+            height: ShellGeometry.function-flyout-header;
+
+            Text {
+                x: ShellGeometry.function-flyout-inset;
+                height: parent.height;
+                text: root.title;
+                color: Theme.text-primary;
+                font-size: Theme.text-flyout-title.size;
+                font-weight: Theme.text-flyout-title.weight;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                x: parent.width - self.preferred-width - ShellGeometry.function-flyout-inset;
+                y: (parent.height - ShellGeometry.key-cap-height) / 2;
+                spacing: ShellGeometry.key-cap-gap;
+                for cap in root.key-caps: FFKeyCap { text: cap; }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border-strong;
+        }
+        if root.how-to != "": Rectangle {
+            height: ShellGeometry.function-flyout-how-to;
+
+            Text {
+                x: ShellGeometry.function-flyout-inset;
+                width: parent.width - 2 * ShellGeometry.function-flyout-inset;
+                height: parent.height;
+                text: root.how-to;
+                color: Theme.text-muted;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+        if root.notice-reason != "": Rectangle {
+            height: ShellGeometry.function-flyout-block-gap + ShellGeometry.function-flyout-notice-height;
+
+            Rectangle {
+                x: ShellGeometry.function-flyout-inset;
+                y: ShellGeometry.function-flyout-block-gap;
+                width: ShellGeometry.function-flyout-notice-width;
+                height: ShellGeometry.function-flyout-notice-height;
+                background: Theme.surface-base;
+                border-width: 1px;
+                border-color: Theme.border-default;
+
+                Image {
+                    x: ShellGeometry.function-flyout-inset;
+                    y: ShellGeometry.function-flyout-lock-top;
+                    width: ShellGeometry.function-flyout-lock;
+                    height: ShellGeometry.function-flyout-lock;
+                    source: @image-url("../../../../assets/icons/lock.svg");
+                    colorize: Theme.text-secondary;
+                }
+                VerticalLayout {
+                    x: ShellGeometry.function-flyout-inset + ShellGeometry.function-flyout-lock + ShellGeometry.function-flyout-lock-gap;
+                    y: ShellGeometry.function-flyout-block-gap;
+                    width: parent.width - self.x - ShellGeometry.function-flyout-inset;
+                    height: parent.height - self.y;
+                    alignment: start;
+                    spacing: Theme.space-1;
+
+                    Text {
+                        text: root.notice-reason;
+                        color: Theme.text-primary;
+                        font-size: Theme.text-value-strong.size;
+                        font-weight: Theme.text-value-strong.weight;
+                    }
+                    Text {
+                        text: root.notice-remedy;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        if root.rows.length > 0: Rectangle {
+            height: ShellGeometry.function-flyout-block-gap;
+        }
+        for row in root.rows: Rectangle {
+            height: row.kind == "enum" ? ShellGeometry.function-flyout-mode-row : ShellGeometry.function-flyout-row;
+
+            Text {
+                x: ShellGeometry.function-flyout-inset;
+                y: 0px;
+                width: ShellGeometry.function-flyout-caption-end - self.x;
+                height: row.kind == "enum" ? ShellGeometry.function-flyout-mode-caption : ShellGeometry.function-flyout-row;
+                text: row.label;
+                color: Theme.text-muted;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
+                vertical-alignment: center;
+                opacity: root.locked ? 0.5 : 1.0;
+            }
+            if row.kind == "enum": FFSegmented {
+                x: ShellGeometry.function-flyout-inset;
+                y: ShellGeometry.function-flyout-mode-caption;
+                width: ShellGeometry.function-flyout-notice-width;
+                recessed: true;
+                disabled: root.locked;
+                segments: row.choices;
+                selected: row.selected;
+                segment-selected(label) => { root.choice-selected(row.id, label); }
+            }
+            if row.kind == "bool": FFToggle {
+                x: ShellGeometry.function-flyout-caption-end;
+                y: (parent.height - self.height) / 2;
+                recessed: true;
+                outlined: true;
+                disabled: root.locked;
+                on: row.on;
+                name: row.label;
+                toggled => { root.toggled(row.id); }
+            }
+            if row.kind != "enum" && row.kind != "bool": FFSlider {
+                x: ShellGeometry.function-flyout-caption-end;
+                y: (parent.height - self.height) / 2;
+                width: ShellGeometry.function-flyout-control-end - self.x;
+                compact: true;
+                recessed: true;
+                disabled: root.locked;
+                track-width: ShellGeometry.function-flyout-track;
+                fraction: row.fraction;
+                fraction-changed(f) => { root.fraction-changed(row.id, f); }
+                released => { root.committed(row.id); }
+            }
+            if row.kind != "enum" && row.kind != "bool": Text {
+                x: ShellGeometry.function-flyout-control-end - self.width;
+                width: ShellGeometry.function-flyout-control-end - ShellGeometry.function-flyout-caption-end - ShellGeometry.function-flyout-track;
+                height: parent.height;
+                text: row.value-text;
+                color: Theme.text-primary;
+                font-size: Theme.text-value.size;
+                font-weight: Theme.text-value.weight;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                opacity: root.locked ? 0.5 : 1.0;
+            }
+        }
+        if root.rows.length > 0: Rectangle {
+            height: ShellGeometry.function-flyout-block-gap;
+        }
+    }
+}

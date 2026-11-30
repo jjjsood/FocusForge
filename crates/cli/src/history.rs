@@ -19,7 +19,8 @@ pub enum HistoryCommand {
     /// List every visible checkpoint, newest first.
     List(ListArgs),
     /// Delete one checkpoint: it is hidden, and dropped from the project once no
-    /// visible checkpoint is built on it; its space is reclaimed by
+    /// visible checkpoint is built on it and no stroke paints from it (a
+    /// checkpoint a stroke paints from stays stored); its space is reclaimed by
     /// `history compact`. Refuses the last visible checkpoint.
     Delete(DeleteArgs),
     /// Rewrite the project to its live checkpoints only and report the bytes
@@ -78,8 +79,9 @@ pub fn run(command: HistoryCommand) -> ExitCode {
 
 /// Maps a refusal to its own exit code: 3 not a project, 4 truncated, 6 a
 /// missing entry, 7 a blob hash mismatch, 8 a structural link failure (a
-/// dangling parent, a parent cycle, a fingerprint disagreement, ops with no
-/// parent to record them against). Anything else stays the generic 1.
+/// dangling parent or stroke source, a parent or stroke-source cycle, a
+/// fingerprint disagreement, ops with no parent to record them against).
+/// Anything else stays the generic 1.
 pub(crate) fn exit_code_for(err: &ProjectError) -> u8 {
     match err {
         ProjectError::NotAProject { .. } => 3,
@@ -88,6 +90,8 @@ pub(crate) fn exit_code_for(err: &ProjectError) -> u8 {
         ProjectError::HashMismatch { .. } => 7,
         ProjectError::DanglingParent { .. }
         | ProjectError::ParentCycle { .. }
+        | ProjectError::DanglingStrokeSource { .. }
+        | ProjectError::StrokeSourceCycle { .. }
         | ProjectError::FingerprintDisagrees { .. }
         | ProjectError::OpsWithoutParent { .. } => 8,
         _ => 1,
@@ -219,11 +223,8 @@ fn list(project_path: &Path, json: bool, accept_changed_sources: bool) -> ExitCo
         .map(|c| CheckpointRecord {
             id: c.id.clone(),
             parent: history
-                .ancestors(&c.id)
+                .nearest_visible_ancestor(&c.id)
                 .expect("open validated every parent link")
-                .into_iter()
-                .skip(1)
-                .find(|ancestor| !ancestor.hidden)
                 .map(|ancestor| ancestor.id.clone()),
             algorithm: c.algorithm.clone(),
             created_at: c.created_at,
@@ -255,6 +256,7 @@ struct DeleteReport {
     hidden: String,
     removed: Vec<String>,
     head: String,
+    strokes_using: usize,
 }
 
 fn delete(
@@ -263,21 +265,20 @@ fn delete(
     json: bool,
     accept_changed_sources: bool,
 ) -> ExitCode {
-    let target = {
-        let project = match open_for_history(project_path, accept_changed_sources) {
-            Ok(project) => project,
-            Err(exit) => return exit,
-        };
-        match resolve_checkpoint(project.history(), project_path, checkpoint_id) {
-            Ok(checkpoint) => checkpoint.id.clone(),
-            Err(message) => return fail(message),
-        }
+    let mut project = match open_for_history(project_path, accept_changed_sources) {
+        Ok(project) => project,
+        Err(exit) => return exit,
+    };
+    let target = match resolve_checkpoint(project.history(), project_path, checkpoint_id) {
+        Ok(checkpoint) => checkpoint.id.clone(),
+        Err(message) => return fail(message),
     };
 
-    let deleted = match project::delete_checkpoint(project_path, &target) {
+    let deleted = match project::delete_checkpoint_in(&mut project, &target) {
         Ok(deleted) => deleted,
         Err(err) => return fail(err),
     };
+    drop(project);
     compact_after_save(project_path);
 
     let report = DeleteReport {
@@ -285,6 +286,7 @@ fn delete(
         hidden: deleted.hidden,
         removed: deleted.removed,
         head: deleted.head,
+        strokes_using: deleted.strokes_using,
     };
     if json {
         match serde_json::to_string_pretty(&report) {
@@ -293,10 +295,11 @@ fn delete(
         }
     } else {
         println!(
-            "{}\nhidden: {}\nremoved: {}\nhead: {}",
+            "{}\nhidden: {}\nremoved: {}\nstrokes using it: {}\nhead: {}",
             report.project,
             report.hidden,
             report.removed.join(", "),
+            report.strokes_using,
             report.head
         );
     }

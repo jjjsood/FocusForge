@@ -19,7 +19,7 @@ use crate::limits::{LimitShortfall, describe_shortfalls, device_limits, required
 /// The `for_resource_creation` threshold, as a percent of a heap's own
 /// budget: the value gfx-rs/wgpu#7460 itself proposes. Only D3D12 and
 /// (optionally, when `VK_EXT_memory_budget` is enabled) Vulkan honour this
-/// at all in wgpu 29.0.4.
+/// at all in wgpu 30.
 const MEMORY_BUDGET_THRESHOLD_PERCENT: u8 = 90;
 
 /// Everything that can go wrong bringing up the shared device, named rather
@@ -58,6 +58,11 @@ pub enum GpuError {
     /// or the mapping it delivered was an error.
     #[error("readback failed: {detail}")]
     Readback { detail: String },
+
+    /// A device call of a tile or alignment operation panicked, as wgpu does
+    /// when a queue write meets a lost device, and the loss is confirmed.
+    #[error("graphics device lost: {detail}")]
+    DeviceLost { detail: String },
 
     /// An in-run allocation refusal caught by a `push_error_scope` /
     /// `pop_error_scope(OutOfMemory)` pair around a tile's dispatch. Its
@@ -137,14 +142,14 @@ pub struct SharedDevice {
 
 impl SharedDevice {
     /// The `wgpu::Instance` the device was created from. `wgpu::Instance` is
-    /// `Clone` in the pinned wgpu 29.0.4, so callers can retain their own
+    /// `Clone` in the pinned wgpu 30, so callers can retain their own
     /// handle without moving this crate's copy.
     pub fn instance(&self) -> &wgpu::Instance {
         &self.instance
     }
 
     /// The `wgpu::Adapter` the device was requested from. `wgpu::Adapter` is
-    /// `Clone` in the pinned wgpu 29.0.4, for the same reason.
+    /// `Clone` in the pinned wgpu 30, for the same reason.
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
@@ -191,21 +196,54 @@ impl SharedDevice {
     /// polls, 1 ms apart.
     #[cfg(feature = "gpu-tests")]
     pub fn force_loss(&self) {
-        const POLLS: u32 = 1000;
         self.device.destroy();
-        for _ in 0..POLLS {
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            if crate::errors::compute_device_lost() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        panic!("forced device loss was not observed after {POLLS} polls");
+        assert!(
+            await_loss(&self.device),
+            "forced device loss was not observed after {LOSS_POLLS} polls"
+        );
     }
 }
 
+const LOSS_POLLS: u32 = 1000;
+
+/// Polls `device` until its loss is confirmed, up to [`LOSS_POLLS`] polls
+/// 1 ms apart: the shared compute device by its loss flag, which wgpu sets
+/// only after destroying the lost device's buffers, and any other device,
+/// which may have no device-lost callback, by [`probe_lost`].
+pub(crate) fn await_loss(device: &wgpu::Device) -> bool {
+    let compute = matches!(settled_device(), Some(Ok(shared)) if shared.device() == device);
+    for _ in 0..LOSS_POLLS {
+        let _ = device.poll(wgpu::PollType::Poll);
+        let lost = if compute {
+            crate::errors::compute_device_lost()
+        } else {
+            probe_lost(device)
+        };
+        if lost {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Whether `device` is lost: mapping a buffer created on a lost device is a
+/// validation error, which the scope captures, while on a healthy device the
+/// map is valid.
+fn probe_lost(device: &wgpu::Device) -> bool {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let probe = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("focusforge-gpu-loss-probe"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    probe.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    block_on(scope.pop()).is_some()
+}
+
 /// wgpu's adapter/device request and error-scope futures are ready on first
-/// poll on every native platform (the same approach `i-slint-core`'s wgpu_29
+/// poll on every native platform (the same approach `i-slint-core`'s wgpu_30
 /// backend takes), so no async executor is needed.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let waker = Waker::noop();
@@ -245,6 +283,7 @@ fn init() -> Result<SharedDevice, GpuError> {
         power_preference: PowerPreference::HighPerformance,
         force_fallback_adapter: false,
         compatible_surface: None,
+        apply_limit_buckets: false,
     }))
     .map_err(|err| GpuError::NoAdapter {
         reason: err.to_string(),
@@ -271,7 +310,7 @@ fn init() -> Result<SharedDevice, GpuError> {
         required_features: crate::limits::REQUIRED_FEATURES,
         required_limits: limits.clone(),
         experimental_features: ExperimentalFeatures::disabled(),
-        memory_hints: MemoryHints::default(),
+        memory_hints: memory_hints_for(adapter_info.device_type),
         trace: Trace::default(),
     }))?;
 
@@ -315,10 +354,41 @@ pub fn shared_device() -> Result<&'static SharedDevice, &'static GpuError> {
     SHARED.get_or_init(init).as_ref()
 }
 
+/// A device of its own on the shared adapter, with no handlers installed, so
+/// a test can lose it without losing the shared one. `None` where
+/// [`shared_device_or_skip`] skips.
+#[cfg(all(test, feature = "gpu-tests"))]
+pub(crate) fn spare_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let shared = shared_device_or_skip()?;
+    let device = block_on(shared.adapter.request_device(&DeviceDescriptor {
+        label: Some("focusforge-gpu-spare-device"),
+        required_features: crate::limits::REQUIRED_FEATURES,
+        required_limits: shared.limits.clone(),
+        experimental_features: ExperimentalFeatures::disabled(),
+        memory_hints: MemoryHints::default(),
+        trace: Trace::default(),
+    }))
+    .expect("the adapter serves a second device");
+    Some(device)
+}
+
 /// The process-wide device if a caller already initialised it; never
 /// initialises it.
 pub(crate) fn settled_device() -> Option<Result<&'static SharedDevice, &'static GpuError>> {
     SHARED.get().map(Result::as_ref)
+}
+
+/// Allocator block sizing for the adapter. An integrated adapter's blocks come
+/// out of host RAM and the OS charges the whole block, so it takes the small
+/// blocks of `MemoryUsage`; others keep the default.
+fn memory_hints_for(device_type: wgpu::DeviceType) -> MemoryHints {
+    match device_type {
+        wgpu::DeviceType::IntegratedGpu => MemoryHints::MemoryUsage,
+        wgpu::DeviceType::DiscreteGpu
+        | wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::Cpu
+        | wgpu::DeviceType::Other => MemoryHints::default(),
+    }
 }
 
 /// What a test does with the device request's outcome.
@@ -383,7 +453,9 @@ pub fn adapter_report(info: &focusforge_core::gpu::BackendInfo) -> String {
 mod tests {
     use wgpu::DeviceType;
 
-    use super::{DeviceVerdict, GpuError, device_verdict};
+    use wgpu::MemoryHints;
+
+    use super::{DeviceVerdict, GpuError, device_verdict, memory_hints_for};
 
     const HARDWARE: [DeviceType; 4] = [
         DeviceType::DiscreteGpu,
@@ -450,6 +522,29 @@ mod tests {
             assert_eq!(
                 device_verdict(false, Ok(device_type)),
                 DeviceVerdict::Use,
+                "{device_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_integrated_adapter_asks_for_the_small_block_allocator() {
+        assert!(matches!(
+            memory_hints_for(DeviceType::IntegratedGpu),
+            MemoryHints::MemoryUsage
+        ));
+    }
+
+    #[test]
+    fn every_other_adapter_keeps_the_default_hints() {
+        for device_type in [
+            DeviceType::DiscreteGpu,
+            DeviceType::VirtualGpu,
+            DeviceType::Cpu,
+            DeviceType::Other,
+        ] {
+            assert!(
+                matches!(memory_hints_for(device_type), MemoryHints::Performance),
                 "{device_type:?}"
             );
         }

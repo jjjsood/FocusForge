@@ -19,8 +19,9 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-CLI=target/debug/focusforge-cli
+CLI="${CLI:-target/debug/focusforge-cli}"
 [ -f "$CLI.exe" ] && CLI="$CLI.exe"
+export CLI
 OUT=.scratch/synth-align
 GENERATOR=spikes/synthetic-ground-truth/synth_stack.py
 

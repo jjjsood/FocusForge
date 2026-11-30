@@ -15,7 +15,7 @@ name  = "stacking-fuse-picker"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 steps = [
   ["wait-text", "DEFAULT", "120"],
-  ["click-id", "FFMenu::root", "0"],
+  ["click-id", "FFMenu::root", "1"],
   ["wait-id", "FFMenuList::option-area"],
   ["pause", "500"],
 ]
@@ -26,12 +26,13 @@ pad   = 8
 [[shot]]
 name  = "stacking-soft-transitions"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
+size  = "1280x1000"
 steps = [
   ["wait-text", "DEFAULT", "120"],
-  ["click-id", "FFMenu::root", "0"],
+  ["click-id", "FFMenu::root", "1"],
   ["click-id", "FFMenuList::option-area", "1"],
   ["wait-text", "Sharp-source preference"],
-  ["click-id", "FFMoreToggle::header-area", "1"],
+  ["click-id", "FFMoreToggle::header-area", "2"],
   ["wait-text", "Radius"],
   ["pause", "500"],
 ]
@@ -42,11 +43,12 @@ pad   = 8
 [[shot]]
 name  = "stacking-focus-map"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
+size  = "1280x1000"
 steps = [
   ["wait-text", "DEFAULT", "120"],
-  ["click-id", "FFMenu::root", "0"],
+  ["click-id", "FFMenu::root", "1"],
   ["click-id", "FFMenuList::option-area", "2"],
-  ["click-id", "FFMoreToggle::header-area", "1"],
+  ["click-id", "FFMoreToggle::header-area", "2"],
   ["wait-text", "Smoothing Radius"],
   ["pause", "500"],
 ]
@@ -59,7 +61,7 @@ name  = "stacking-details-levels"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 steps = [
   ["wait-text", "DEFAULT", "120"],
-  ["click-id", "FFMoreToggle::header-area", "1"],
+  ["click-id", "FFMoreToggle::header-area", "2"],
   ["wait-text", "Levels"],
   ["pause", "500"],
 ]
@@ -70,6 +72,7 @@ pad   = 8
 [[shot]]
 name  = "stacking-prepare"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
+size  = "1280x1000"
 steps = [
   ["wait-text", "DEFAULT", "120"],
   ["click-id", "FFMoreToggle::header-area", "0"],
@@ -83,6 +86,7 @@ pad   = 8
 [[shot]]
 name  = "stacking-prepare-on"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
+size  = "1280x1000"
 steps = [
   ["wait-text", "DEFAULT", "120"],
   ["click-id", "FFMoreToggle::header-area", "0"],
@@ -104,7 +108,7 @@ args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1300"
 steps = [
   ["wait-text", "DEFAULT", "120"],
-  ["click-id", "FFMoreToggle::header-area", "2"],
+  ["click-id", "FFMoreToggle::header-area", "1"],
   ["wait-text", "Reference Frame"],
   ["pause", "500"],
 ]

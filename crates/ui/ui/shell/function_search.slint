@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The function search: a window-wide layer that closes it, and over the canvas area
+// the palette with its rows grouped under headings.
+
+import { ShellGeometry } from "../geometry.slint";
+import { FFSearchPalette } from "../components/ff_search_palette.slint";
+import { FFSectionHeading } from "../components/ff_section_heading.slint";
+import { FFFunctionSearchRow } from "../components/ff_function_search_row.slint";
+
+export struct SearchRowView {
+    id: string,
+    label: string,
+    icon: image,
+    show-dot: bool,
+    dot-diameter: length,
+    key-caps: [string],
+    reason: string,
+    muted: bool,
+    pinned: bool,
+    pin-enabled: bool,
+    highlighted: bool,
+}
+
+export struct SearchGroupView {
+    label: string,
+    rows: [SearchRowView],
+}
+
+export component FFFunctionSearch inherits Rectangle {
+    in property <[SearchGroupView]> groups: [];
+    // One line in place of the rows, set while a query matches nothing.
+    in property <string> empty-text: "";
+    // The pin count under the rows and, at the limit, how to pin another.
+    in property <string> footer-text: "";
+    in property <string> footer-note: "";
+    // The canvas rectangle the palette and its scrim cover.
+    in property <length> area-x;
+    in property <length> area-y;
+    in property <length> area-width;
+    in property <length> area-height;
+    callback dismissed();
+    callback edited(string);
+    callback chosen(string);
+    callback pin-toggled(string);
+    callback highlight-moved(int);
+    callback accepted();
+    callback other-key-pressed(KeyEvent) -> EventResult;
+
+    public function focus-query() { palette.focus-query(); }
+
+    init => { root.focus-query(); }
+
+    // A click outside the panel closes the search; the wheel goes no further.
+    TouchArea {
+        clicked => { root.dismissed(); }
+        scroll-event(e) => { accept }
+    }
+
+    palette := FFSearchPalette {
+        x: root.area-x;
+        y: root.area-y;
+        width: root.area-width;
+        height: root.area-height;
+        empty-text: root.empty-text;
+        footer-text: root.footer-text;
+        footer-note: root.footer-note;
+        edited(query) => { root.edited(query); }
+        moved(delta) => { root.highlight-moved(delta); }
+        accepted => { root.accepted(); }
+        other-key-pressed(event) => { return root.other-key-pressed(event); }
+
+        for group in root.groups: VerticalLayout {
+            Rectangle {
+                height: ShellGeometry.search-group-row;
+
+                FFSectionHeading {
+                    y: ShellGeometry.search-group-heading-y;
+                    label: group.label;
+                    flat: true;
+                    strong: true;
+                    inset: ShellGeometry.search-palette-inset;
+                }
+            }
+            for row in group.rows: FFFunctionSearchRow {
+                label: row.label;
+                icon: row.icon;
+                show-dot: row.show-dot;
+                dot-diameter: row.dot-diameter;
+                key-caps: row.key-caps;
+                reason: row.reason;
+                muted: row.muted;
+                show-pin: true;
+                pinned: row.pinned;
+                pin-enabled: row.pin-enabled;
+                selected: row.highlighted;
+                clicked => { root.chosen(row.id); }
+                pin-toggled => { root.pin-toggled(row.id); }
+            }
+        }
+    }
+}

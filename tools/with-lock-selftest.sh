@@ -13,6 +13,10 @@ FAIL=0
 # The host's real RAM use and a caller's slot settings must not queue these cases; exercise_build_slots fakes them.
 export FF_BUILD_RAM_CAP_GB=0
 unset FF_BUILD_SLOTS FF_BUILD_PRIORITY
+# Run inside a gate's own hold, the cases would reuse its lock, slot and quiet pass instead of taking theirs.
+unset FF_LOCK_HELD FF_BUILD_SLOT_HELD FF_QUIET_PASS
+# A caller's lock directory would send every case to the real shared locks; cases set it themselves.
+unset FF_LOCK_DIR
 
 lock_dir() {
   local checkout="$1"
@@ -24,15 +28,21 @@ lock_dir() {
   )
 }
 
-expect_dir() {
-  local name="$1" checkout="$2" expected="$3" actual
-  actual="$(lock_dir "$checkout")"
-  if [ "$actual" = "$expected" ]; then
-    echo "ok   [$name]"
+compare_dir() {  # compare_dir <name> <expected> <actual>
+  if [ "$3" = "$2" ]; then
+    echo "ok   [$1]"
   else
-    echo "FAIL [$name]: expected $expected, got $actual" >&2
+    echo "FAIL [$1]: expected $2, got $3" >&2
     FAIL=1
   fi
+}
+
+# Checks the derived directory, that an empty FF_LOCK_DIR keeps it, and that a set one replaces it.
+expect_dir() {
+  local name="$1" checkout="$2" expected="$3" override="$TMP/override lock dir"
+  compare_dir "$name" "$expected" "$(lock_dir "$checkout")"
+  compare_dir "$name, empty FF_LOCK_DIR" "$expected" "$(FF_LOCK_DIR='' lock_dir "$checkout")"
+  compare_dir "$name, FF_LOCK_DIR set" "$override" "$(FF_LOCK_DIR="$override" lock_dir "$checkout")"
 }
 
 make_repo() {
@@ -106,6 +116,20 @@ wait_ready() {  # wait_ready <holder name> <pid> <ready path>
   done
 }
 
+# A holder command: signals readiness through $1, then lives until $2 exists (bounded to about 10 s).
+HOLD_UNTIL_RELEASED='printf held >"$1"; n=0; while [ ! -e "$2" ] && [ "$n" -lt 500 ]; do sleep 0.02; n=$((n + 1)); done'
+
+wait_tickets() {  # wait_tickets <queue dir> <count>: until that many waiters are queued
+  local queue="$1" want="$2" deadline=$((SECONDS + 10))
+  while [ "$(find "$queue" -type f 2>/dev/null | wc -l)" -lt "$want" ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "$want waiters did not queue within 10 seconds" >&2
+      return 1
+    fi
+    sleep 0.02
+  done
+}
+
 reap_holder() {  # reap_holder <pid>; only called for this selftest's children
   local holder="$1"
   kill -TERM "$holder" 2>/dev/null || true
@@ -161,8 +185,43 @@ expect_status() {  # expect_status <name> <expected> <command...>
   fi
 }
 
+# A plain checkout naming a linked checkout's derived directory through FF_LOCK_DIR
+# shares its gpu lock in both directions; a missing FF_LOCK_DIR is created.
+exercise_override_shares_lock() {  # exercise_override_shares_lock <flock|native>
+  local backend="$1" repo="$TMP/override repo $1" plain="$TMP/override plain $1"
+  local ready="$TMP/$1-override-ready" release="$TMP/$1-override-release" holder
+  make_repo "$repo"
+  make_link "$repo" "$repo/.pool/cargo-target/leaf"
+  mkdir -p "$plain"
+
+  rm -f "$ready" "$release"
+  FF_LOCK_DIR="$repo/.locks" run_lock "$plain" "$backend" 5 gpu -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" \
+    >"$TMP/$backend-override-holder.log" 2>&1 &
+  holder=$!
+  require_ready "$backend FF_LOCK_DIR holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
+  expect_status "$backend FF_LOCK_DIR holder blocks a derived taker" 4 \
+    run_lock "$repo" "$backend" 0.1 gpu -- true
+  : >"$release"
+  wait "$holder"
+
+  rm -f "$ready" "$release"
+  run_lock "$repo" "$backend" 5 gpu -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" \
+    >"$TMP/$backend-derived-holder.log" 2>&1 &
+  holder=$!
+  require_ready "$backend derived holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
+  FF_LOCK_DIR="$repo/.locks" expect_status "$backend derived holder blocks an FF_LOCK_DIR taker" 4 \
+    run_lock "$plain" "$backend" 0.1 gpu -- true
+  : >"$release"
+  wait "$holder"
+
+  local fresh="$TMP/fresh lock dir $backend/nested"
+  FF_LOCK_DIR="$fresh" expect_status "$backend FF_LOCK_DIR creates a missing directory" 0 \
+    run_lock "$plain" "$backend" 2 gpu -- true
+  expect_status "$backend gpu.lock lands in FF_LOCK_DIR" 0 test -f "$fresh/gpu.lock"
+}
+
 exercise_backend() {  # exercise_backend <flock|native>
-  local backend="$1" space="$TMP/lock space $1" ready="$TMP/$1-ready" holder out script
+  local backend="$1" space="$TMP/lock space $1" ready="$TMP/$1-ready" release="$TMP/$1-release" holder out script
   mkdir -p "$space"
 
   expect_status "$backend child exit" 37 \
@@ -199,12 +258,14 @@ exercise_backend() {  # exercise_backend <flock|native>
     rm -f "$ready"
   fi
 
-  run_lock "$space" "$backend" 5 build -- sh -c 'printf held >"$1"; sleep 1' sh "$ready" \
+  rm -f "$release"
+  run_lock "$space" "$backend" 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" \
     >"$TMP/$backend-holder.log" 2>&1 &
   holder=$!
   require_ready "$backend contention holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
   expect_status "$backend timeout" 4 \
     run_lock "$space" "$backend" 0.1 build -- true
+  : >"$release"
   wait "$holder"
   expect_status "$backend competing process" 0 \
     run_lock "$space" "$backend" 2 build -- true
@@ -303,10 +364,11 @@ exercise_resource_identity() {
 }
 
 exercise_owner_cleanup() {  # exercise_owner_cleanup <flock|native>
-  local backend="$1" space="$TMP/owner cleanup $1" ready="$TMP/owner-ready-$1" holder before after owner
+  local backend="$1" space="$TMP/owner cleanup $1" ready="$TMP/owner-ready-$1" release="$TMP/owner-release-$1" holder before after owner
   mkdir -p "$space"
   owner="$space/.locks/build.lock.owner"
-  run_lock "$space" "$backend" 5 build -- sh -c 'printf held >"$1"; sleep 1' sh "$ready" \
+  rm -f "$release"
+  run_lock "$space" "$backend" 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" \
     >"$TMP/owner-holder.log" 2>&1 &
   holder=$!
   require_ready "$backend owner holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
@@ -320,6 +382,7 @@ exercise_owner_cleanup() {  # exercise_owner_cleanup <flock|native>
     echo "FAIL [foreign owner retained]: expected $before, got $after" >&2
     FAIL=1
   fi
+  : >"$release"
   wait "$holder"
   expect_status "native owner cleanup" 0 \
     run_lock "$space" native 2 build -- true
@@ -332,12 +395,13 @@ exercise_owner_cleanup() {  # exercise_owner_cleanup <flock|native>
 }
 
 exercise_cleanup_handoff() {
-  local space="$TMP/cleanup handoff" ready="$TMP/cleanup-handoff-ready" holder owner before after
+  local space="$TMP/cleanup handoff" ready="$TMP/cleanup-handoff-ready" release="$TMP/cleanup-handoff-release" holder owner before after
   mkdir -p "$space"
   mkdir -p "$space/.locks"
   owner="$space/.locks/build.lock.owner"
   printf '%s\n' "stale old-token" >"$owner"
-  run_lock "$space" native 5 build -- sh -c 'printf held >"$1"; sleep 1' sh "$ready" \
+  rm -f "$release"
+  run_lock "$space" native 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" \
     >"$TMP/cleanup-handoff-holder.log" 2>&1 &
   holder=$!
   require_ready "cleanup handoff holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
@@ -351,6 +415,7 @@ exercise_cleanup_handoff() {
     echo "FAIL [native successor owner retained]: owner changed or holder exited" >&2
     FAIL=1
   fi
+  : >"$release"
   wait "$holder"
   if [ ! -e "$owner" ]; then
     echo "ok   [native successor cleanup]"
@@ -395,15 +460,17 @@ exercise_live_holder_timeout() {
 
 # One build slot by default queues separate targets; two slots let them build side by side; the RAM cap queues too.
 exercise_build_slots() {
-  local pool="$TMP/slot pool" ready="$TMP/slot-ready" meminfo="$TMP/meminfo" holder
+  local pool="$TMP/slot pool" ready="$TMP/slot-ready" release="$TMP/slot-release" meminfo="$TMP/meminfo" holder
   mkdir -p "$pool/a" "$pool/b"
   make_link "$pool/a" "$pool/cargo-target/a"
   make_link "$pool/b" "$pool/cargo-target/b"
-  run_lock "$pool/a" flock 5 build -- sh -c 'printf held >"$1"; sleep 1' sh "$ready" >/dev/null 2>&1 &
+  rm -f "$release"
+  run_lock "$pool/a" flock 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" >/dev/null 2>&1 &
   holder=$!
   require_ready "slot holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
   expect_status "default slot queues separate target" 4 run_lock "$pool/b" flock 0 build -- true
   FF_BUILD_SLOTS=2 expect_status "two slots build separate targets alongside" 0 run_lock "$pool/b" flock 0 build -- true
+  : >"$release"
   wait "$holder"
   printf 'MemTotal: %s kB\nMemAvailable: %s kB\n' 62914560 10485760 >"$meminfo"
   FF_LOCK_MEMINFO="$meminfo" FF_BUILD_RAM_CAP_GB=50 \
@@ -416,20 +483,22 @@ exercise_build_slots() {
 # Slot waiters queue in arrival order; the build.conf priority target and its
 # sub-targets go first; build.conf sets the slot count; a dead waiter is skipped.
 queue_order() {  # queue_order <pool> <build.conf> <first> <second>
-  local pool="$1" ready="$TMP/queue-ready" holder w pids=()
+  local pool="$1" ready="$TMP/queue-ready" release="$TMP/queue-release" holder w pids=()
   printf '%s' "$2" >"$pool/.locks/build.conf"
-  rm -f "$ready" "$TMP/order"
+  rm -f "$ready" "$release" "$TMP/order"
   mkdir -p "$pool/$3" "$pool/$4"
   [ -L "$pool/$3/target" ] || make_link "$pool/$3" "$pool/cargo-target/$3"
   [ -L "$pool/$4/target" ] || make_link "$pool/$4" "$pool/cargo-target/$4"
-  run_lock "$pool/a" flock 5 build -- sh -c 'printf held >"$1"; sleep 2' sh "$ready" >/dev/null 2>&1 &
+  run_lock "$pool/a" flock 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" >/dev/null 2>&1 &
   holder=$!
   wait_ready "queue holder" "$holder" "$ready" >&2 || { reap_holder "$holder"; return; }
   for w in "$3" "$4"; do
     run_lock "$pool/$w" flock 10 build -- sh -c 'echo "$1" >>"$2"' sh "$w" "$TMP/order" >/dev/null 2>&1 &
     pids+=("$!")
-    sleep 0.3
+    # A waiter's ticket exists once it queues; the next one must arrive after it.
+    wait_tickets "$pool/.locks/build-queue" "${#pids[@]}" >&2 || break
   done
+  : >"$release"
   wait "$holder" "${pids[@]}"
   tr -d '\n' <"$TMP/order"
 }
@@ -447,7 +516,7 @@ expect_order() {  # expect_order <name> <wanted> <queue_order args...>
 }
 
 exercise_build_queue() {  # exercise_build_queue <pool>
-  local pool="$1" ready="$TMP/queue-ready" holder dead
+  local pool="$1" ready="$TMP/queue-ready" release="$TMP/queue-conf-release" holder dead
   rm -f "$pool/.locks/build.conf"
   expect_status "no build.conf builds under set -euo pipefail" 0 \
     bash -c 'set -euo pipefail; cd "$1"; . "$2"; with_lock build -- true' -- "$pool/b" "$LOCK_LIB"
@@ -455,11 +524,12 @@ exercise_build_queue() {  # exercise_build_queue <pool>
   expect_order "priority target jumps the queue" cb "$pool" $'priority=c\n' b c
   expect_order "priority covers the target's sub-targets" c-xb "$pool" $'priority=c\n' b c-x
   printf 'slots=2\n' >"$pool/.locks/build.conf"
-  rm -f "$ready"
-  run_lock "$pool/a" flock 5 build -- sh -c 'printf held >"$1"; sleep 1' sh "$ready" >/dev/null 2>&1 &
+  rm -f "$ready" "$release"
+  run_lock "$pool/a" flock 5 build -- sh -c "$HOLD_UNTIL_RELEASED" sh "$ready" "$release" >/dev/null 2>&1 &
   holder=$!
   require_ready "conf slot holder" "$holder" "$ready" || { reap_holder "$holder"; return; }
   expect_status "build.conf slots=2 builds separate targets alongside" 0 run_lock "$pool/b" flock 0 build -- true
+  : >"$release"
   wait "$holder"
   : >"$pool/.locks/build.conf"
   sh -c true &
@@ -469,15 +539,47 @@ exercise_build_queue() {  # exercise_build_queue <pool>
   expect_status "a dead waiter's ticket does not block the queue" 0 run_lock "$pool/b" flock 0 build -- true
 }
 
+# A live quiet.owner holds a command back until its pid is gone; a command that
+# is already running keeps quiet.lock shared, so an exclusive taker waits for it.
+exercise_quiet_mode() {
+  local checkout="$TMP/quiet" holder waiter
+  mkdir -p "$checkout/.locks"
+  sleep 30 &
+  holder=$!
+  echo "$holder 0 tester latency" >"$checkout/.locks/quiet.owner"
+  run_lock "$checkout" flock 5 build -- touch "$checkout/ran" 2>"$checkout/err" &
+  waiter=$!
+  sleep 1.5
+  if [ -e "$checkout/ran" ] || ! grep -q "quiet mode -- tester is measuring (latency)" "$checkout/err"; then
+    echo "FAIL [quiet mode holds a command back]" >&2
+    FAIL=1
+  else
+    echo "ok   [quiet mode holds a command back]"
+  fi
+  kill "$holder"
+  wait "$holder" 2>/dev/null || true
+  wait "$waiter" || true
+  expect_status "command runs once the quiet holder is gone" 0 test -e "$checkout/ran"
+  run_lock "$checkout" flock 5 build -- sleep 1.5 &
+  waiter=$!
+  sleep 0.5
+  expect_status "a running command keeps quiet.lock shared" 1 flock -n "$checkout/.locks/quiet.lock" true
+  wait "$waiter"
+  expect_status "quiet.lock is free after the command" 0 flock -n "$checkout/.locks/quiet.lock" true
+}
+
 if command -v flock >/dev/null 2>&1; then
   exercise_backend flock
+  exercise_override_shares_lock flock
   exercise_build_slots
+  exercise_quiet_mode
 fi
 if [ ! -x "$REPO/tools/lib/native-lock.py" ]; then
   echo "FAIL [native helper]: tools/lib/native-lock.py is not executable" >&2
   FAIL=1
 fi
 exercise_backend native
+exercise_override_shares_lock native
 mkdir -p "$TMP/auto native"
 expect_status "auto native without flock" 0 \
   run_lock_without_flock "$TMP/auto native" 2 build -- bash -c 'exit 0'

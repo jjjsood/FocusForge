@@ -5,7 +5,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
+#[cfg(feature = "theme-sheet")]
+use focusforge_gui::ThemeSheet;
 use focusforge_gui::bridge::Canvas;
-use focusforge_gui::{
-    AppController, AppWindow, Theme, ThemeSheet, bridge, job, picker, screenshot,
-};
+use focusforge_gui::{AppController, AppWindow, Theme, bridge, job, picker, screenshot};
 use slint::ComponentHandle;
-use slint::wgpu_29::wgpu;
+use slint::wgpu_30::wgpu;
 #[cfg(target_os = "linux")]
 use slint::winit_030::winit::platform::startup_notify::WindowAttributesExtStartupNotify;
 #[cfg(target_os = "linux")]
@@ -190,11 +190,13 @@ struct Args {
     /// a checkpointed project with no click sequence.
     #[arg(long)]
     frame_remove_warning: Option<usize>,
-    /// Presses `Export image` on the active tab's current row once `--open`
-    /// settles, confirming with the proposed destination -- a real export
-    /// through `AppController`/`job::export_position`, not
+    /// Presses `Export image` on the active tab's current row once the opened
+    /// frames or project (positional paths or `--open`) have settled and every
+    /// `--fuse-tabs` run has settled, confirming with the proposed destination
+    /// -- a real export through `AppController`/`job::export_position`, not
     /// `--export-dialog-preview`'s literal text, for inspecting an actual
-    /// refusal (or a real success) with no click sequence.
+    /// refusal (or a real success) with no click sequence. `--save-active-project`
+    /// and `--request-quit` wait for the export.
     #[arg(long)]
     export_active_row: bool,
     /// Selects these tab indices in turn and presses `Fuse stack` on each,
@@ -219,7 +221,11 @@ struct Args {
     #[arg(long, allow_hyphen_values = true)]
     slow_open: Option<String>,
     /// Writes every project save and image export into this existing folder
-    /// under its proposed file name, with no save dialog.
+    /// under its proposed file name, with no save dialog. A file appears under
+    /// its final name only once it is complete; a write cut short leaves a
+    /// `.partial` file. Closing the window waits for an export that is still
+    /// writing. A folder that is missing or not writable refuses the launch
+    /// (exit 2).
     #[arg(long, value_name = "DIR", allow_hyphen_values = true)]
     save_folder: Option<String>,
 }
@@ -348,6 +354,7 @@ fn start_fuse_tabs_timer(
     indices: Vec<usize>,
     follow_up: FuseTabsFollowUp,
     open_timer: &Rc<RefCell<Option<slint::Timer>>>,
+    export_gate: &ExportGate,
 ) {
     let FuseTabsFollowUp {
         save,
@@ -359,6 +366,11 @@ fn start_fuse_tabs_timer(
     } = follow_up;
     let timer_slot = slot.clone();
     let open_timer = open_timer.clone();
+    let ExportGate {
+        timer: export_timer,
+        fuse_presses_left: presses_left,
+    } = export_gate.clone();
+    presses_left.set(!indices.is_empty());
     let mut pending: std::collections::VecDeque<usize> = indices.into();
     let mut pressed: Vec<usize> = Vec::new();
     let timer = slint::Timer::default();
@@ -388,10 +400,15 @@ fn start_fuse_tabs_timer(
             app.invoke_tab_selected(index as i32);
             app.invoke_fuse_requested();
         }
+        presses_left.set(false);
         if (save || close || quit || overlay || enter_editor || cancel_quit_after.is_some()) && {
             let controller = controller.lock().unwrap();
             controller.work_pending() || controller.pending_divergence().is_some()
-        } {
+        } || export_timer
+            .borrow()
+            .as_ref()
+            .is_some_and(slint::Timer::running)
+        {
             return;
         }
         if enter_editor {
@@ -475,8 +492,23 @@ fn startup_loads(args: &Args) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     Some((vec![first.clone()], rest.to_vec()))
 }
 
+/// Whether `--export-active-row` has a load to wait for: positional paths or
+/// `--open`.
+fn export_active_row_runs(args: &Args) -> bool {
+    args.export_active_row && startup_loads(args).is_some()
+}
+
+/// What `--export-active-row` and `--fuse-tabs` wait on in each other: the
+/// export timer's slot, and whether a `--fuse-tabs` press is still to come.
+#[derive(Clone, Default)]
+struct ExportGate {
+    timer: Rc<RefCell<Option<slint::Timer>>>,
+    fuse_presses_left: Rc<Cell<bool>>,
+}
+
 /// Presses `Export image` and confirms with the proposed destination once
-/// the `--open`ed project settles, then polls the real worker
+/// the opened frames or project and every `--fuse-tabs` run have settled,
+/// then polls the real worker
 /// (`AppController::settle_export`) to completion and repaints --
 /// `--export-active-row`'s own timer, `start_fuse_tabs_timer`'s pattern for
 /// one press instead of several.
@@ -484,8 +516,10 @@ fn start_export_active_row_timer(
     app_weak: slint::Weak<AppWindow>,
     controller: Arc<Mutex<AppController>>,
     slot: &Rc<RefCell<Option<slint::Timer>>>,
+    fuse_presses_left: &Rc<Cell<bool>>,
 ) {
     let timer_slot = slot.clone();
+    let fuse_presses_left = fuse_presses_left.clone();
     let mut pressed = false;
     let mut started = false;
     let timer = slint::Timer::default();
@@ -494,10 +528,14 @@ fn start_export_active_row_timer(
             return;
         };
         if !pressed {
-            if controller.lock().unwrap().load_in_flight() {
+            let mut controller = controller.lock().unwrap();
+            if controller.load_in_flight()
+                || fuse_presses_left.get()
+                || controller.work_pending()
+                || controller.pending_divergence().is_some()
+            {
                 return;
             }
-            let mut controller = controller.lock().unwrap();
             controller.checkpoint_export_requested();
             controller.export_confirmed(|proposed| Some(save_destination(proposed)));
             started = controller.take_export_started();
@@ -579,7 +617,7 @@ fn first_working_adapter<A, D>(
 /// Builds the one device used by Slint and every imported canvas texture.
 fn manual_wgpu_configuration(
     #[cfg(target_os = "linux")] display_backend: LinuxDisplayBackend,
-) -> Result<slint::wgpu_29::WGPUConfiguration, String> {
+) -> Result<slint::wgpu_30::WGPUConfiguration, String> {
     let flags = wgpu::InstanceFlags::from_build_config().with_env();
     #[cfg(target_os = "linux")]
     let flags = adjust_manual_wgpu_flags(
@@ -620,6 +658,7 @@ fn manual_wgpu_configuration(
     })
     .map_err(|error| format!("could not create FocusForge's shared wgpu device: {error}"))?;
     let info = adapter.get_info();
+    tracing::info!("graphics adapter {} on {:?}", info.name, info.backend);
     if info.device_type == wgpu::DeviceType::Cpu {
         tracing::warn!(
             "no GPU-backed adapter works; rendering on the software adapter {}",
@@ -631,7 +670,7 @@ fn manual_wgpu_configuration(
     // shutdown, after wgpu's queue lock trace has already been destroyed.
     let _queue_until_process_exit = Box::leak(Box::new(queue.clone()));
 
-    Ok(slint::wgpu_29::WGPUConfiguration::Manual {
+    Ok(slint::wgpu_30::WGPUConfiguration::Manual {
         instance,
         adapter,
         device,
@@ -775,7 +814,7 @@ fn startup_failed(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// Selects Slint's pinned wgpu 29 backend before any window is created.
+/// Selects Slint's pinned wgpu 30 backend before any window is created.
 /// Returns whether the session is native Wayland, where dropping files onto
 /// the window does not work.
 fn select_backend(
@@ -794,6 +833,13 @@ fn select_backend(
         Ok(config) => config,
         Err(error) => return Err(startup_failed(&error)),
     };
+    // The compute device's Vulkan instance is created and enumerated here, on
+    // the thread that renders and before any job thread exists: the Vulkan
+    // loader frees the drivers a new instance finds no device on while
+    // debug-utils object naming on the window's instance walks the same
+    // lists under another lock. A failure is stored and fuse runs fall back
+    // to the CPU.
+    let _ = focusforge_gpu::device::shared_device();
     #[cfg(not(target_os = "linux"))]
     let LaunchTokens = launch_tokens;
     // The drop route is installed on this *existing* `BackendSelector`
@@ -817,7 +863,7 @@ fn select_backend(
         None => selector,
     };
     let selector = selector
-        .require_wgpu_29(config)
+        .require_wgpu_30(config)
         .with_winit_custom_application_handler(bridge::DropHandler::new(
             controller,
             canvas,
@@ -836,11 +882,11 @@ fn select_backend(
     }
     #[cfg(target_os = "linux")]
     println!(
-        "selected backend: {}, renderer: renderer-femtovg-wgpu (wgpu 29.0.4, Manual)",
+        "selected backend: {}, renderer: renderer-femtovg-wgpu (wgpu 30.0.2, Manual)",
         display_backend.label()
     );
     #[cfg(not(target_os = "linux"))]
-    println!("selected backend: winit, renderer: renderer-femtovg-wgpu (wgpu 29.0.4, Manual)");
+    println!("selected backend: winit, renderer: renderer-femtovg-wgpu (wgpu 30.0.2, Manual)");
     #[cfg(target_os = "linux")]
     return Ok(display_backend == LinuxDisplayBackend::Wayland);
     #[cfg(not(target_os = "linux"))]
@@ -943,7 +989,7 @@ fn run_window<T: ComponentHandle + 'static>(
             .set_rendering_notifier(move |state, api| match state {
                 slint::RenderingState::RenderingSetup => {
                     begin_lifecycle(&lifecycle);
-                    let slint::GraphicsAPI::WGPU29 {
+                    let slint::GraphicsAPI::WGPU30 {
                         device: next,
                         queue,
                         ..
@@ -1002,6 +1048,7 @@ fn run_window<T: ComponentHandle + 'static>(
                 // Slint reports no scale-factor change on its own, and one
                 // without a resize leaves the pane geometry stale.
                 slint::RenderingState::BeforeRendering => {
+                    bridge::record_frame_begin();
                     if let Some(app) = app_handle.as_ref().and_then(|app| app.upgrade())
                         && last_scale.replace(app.window().scale_factor())
                             != app.window().scale_factor()
@@ -1184,9 +1231,11 @@ fn run_window<T: ComponentHandle + 'static>(
     // Quitting never interrupts a write in progress.
     if let Some(controller) = &controller {
         let mut controller = controller.lock().unwrap();
+        controller.stop_background_work();
         controller.finish_saves();
         controller.finish_compactions();
         controller.detach_blender();
+        controller.remove_own_stores();
     }
     if let Some(app) = app_handle.and_then(|app| app.upgrade()) {
         app.set_frame_source(slint::Image::default());
@@ -1291,6 +1340,14 @@ fn apply_appearance_preview(app: &AppWindow, preview: Option<AppearancePreview>)
 
 fn preview_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRowView {
     focusforge_gui::ImageRowView {
+        kind: "frame".into(),
+        method: "".into(),
+        strokes: "".into(),
+        badges: Default::default(),
+        collapsed: false,
+        top: 0.0,
+        height: 0.0,
+        index: 0,
         chip: slint::Color::from_rgb_u8(chip[0], chip[1], chip[2]),
         name: name.into(),
         time_text: time.into(),
@@ -1307,16 +1364,44 @@ fn preview_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRo
     }
 }
 
+#[cfg(feature = "theme-sheet")]
+fn run_sheet(args: &Args, inspection: &Inspection) -> i32 {
+    let sheet = ThemeSheet::new().expect("failed to instantiate ThemeSheet");
+    fill_stage_sheet(&sheet);
+    match focusforge_gui::sheet_specimens::preview_specimens() {
+        Ok(specimens) => {
+            sheet.set_preview_specimens(slint::ModelRc::new(slint::VecModel::from(specimens)));
+        }
+        Err(e) => eprintln!("brush preview specimens: {e}"),
+    }
+    run_window(sheet, args, None, None, None, inspection)
+}
+
+#[cfg(not(feature = "theme-sheet"))]
+fn run_sheet(_args: &Args, _inspection: &Inspection) -> i32 {
+    unreachable!("`--theme-sheet` is refused before a window is created")
+}
+
 /// Samples for the sheet's stage view: a 5 x 4 tile grid over a synthetic
 /// picture, the first eight tiles fused, the next two the front.
+#[cfg(feature = "theme-sheet")]
 fn fill_stage_sheet(sheet: &ThemeSheet) {
-    use focusforge_gui::{StageTile, Theme};
+    use focusforge_gui::theme_sheet::{StageTile, Theme};
     const COLS: usize = 5;
     const ROWS: usize = 4;
     const TILE: (usize, usize) = (40, 35);
     const FUSED: usize = 5;
     const FRONT: usize = 7;
-    let ramp = bridge::heat_ramp(&sheet.global::<Theme>());
+    let ramp = {
+        let theme = sheet.global::<Theme>();
+        bridge::heat_ramp([
+            theme.get_surface_canvas(),
+            theme.get_accent_subtle(),
+            theme.get_accent_pressed(),
+            theme.get_accent_default(),
+            theme.get_text_primary(),
+        ])
+    };
     let (w, h) = (COLS * TILE.0, ROWS * TILE.1);
     let heat_at = |x: usize, y: usize| {
         let ripple = (x as f32 * 0.17).sin() * (y as f32 * 0.23).cos();
@@ -1365,6 +1450,14 @@ fn fill_stage_sheet(sheet: &ThemeSheet) {
     sheet.set_stage_complete(build(&|_| true, &|_| false, false));
     sheet.set_stage_heat(build(&|t| t < FRONT, &|_| false, true));
     sheet.set_stage_tiles(slint::ModelRc::new(slint::VecModel::from(tiles)));
+    let chip = |c| {
+        let [r, g, b] = job::checkpoint_color(c, 61);
+        slint::Color::from_rgb_u8(r, g, b)
+    };
+    sheet.set_checkpoint_c0(chip(0));
+    sheet.set_checkpoint_c1(chip(1));
+    sheet.set_checkpoint_c2(chip(2));
+    sheet.set_checkpoint_c3(chip(3));
 }
 
 fn preview_image() -> slint::Image {
@@ -1373,6 +1466,28 @@ fn preview_image() -> slint::Image {
         220, 201, 55, 255, 112, 132, 48, 255, 160, 222, 58, 255, 180, 171, 53, 255,
     ]);
     slint::Image::from_rgba8(pixels)
+}
+
+/// Installs `rows` stacked from the top of the list at `row_height` each, as
+/// the live panel places them, with the content height they add up to.
+fn set_stacked_preview_rows(
+    app: &AppWindow,
+    rows: Vec<focusforge_gui::ImageRowView>,
+    row_height: f32,
+) {
+    let content_height = rows.len() as f32 * row_height;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| focusforge_gui::ImageRowView {
+            top: index as f32 * row_height,
+            height: row_height,
+            index: index as i32,
+            ..row
+        })
+        .collect();
+    app.set_list_preview_content_height(content_height);
+    app.set_list_preview_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
 fn image_list_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRowView {
@@ -1516,7 +1631,7 @@ fn apply_list_preview(app: &AppWindow, preview: Option<ListPreview>) {
     app.set_list_preview_mode(mode.into());
     app.set_list_preview_presentation("list".into());
     app.set_list_preview_header_text(header.into());
-    app.set_list_preview_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    set_stacked_preview_rows(app, rows, focusforge_gui::images::ROW_HEIGHT);
     app.set_list_preview_drag_offset(offset);
     app.set_list_preview_dragging_row(dragging);
     app.set_list_preview_drag_target_row(target);
@@ -1714,7 +1829,7 @@ fn apply_image_list_preview(app: &AppWindow, preview: Option<ImageListPreview>) 
     app.set_list_preview_mode(if editor { "editor" } else { "stacking" }.into());
     app.set_list_preview_presentation("image-list".into());
     app.set_list_preview_header_text(header.into());
-    app.set_list_preview_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    set_stacked_preview_rows(app, rows, 120.0);
     app.set_list_preview_dragging_row(dragging);
     app.set_list_preview_drag_target_row(target);
     app.set_list_preview_drag_offset(offset);
@@ -1903,7 +2018,7 @@ fn apply_large_preview(app: &AppWindow, preview: Option<LargePreview>) {
     app.set_list_preview_mode(if editor { "editor" } else { "stacking" }.into());
     app.set_list_preview_presentation("large".into());
     app.set_list_preview_header_text(header.into());
-    app.set_list_preview_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    set_stacked_preview_rows(app, rows, 200.0);
     app.set_list_preview_dragging_row(dragging);
     app.set_list_preview_drag_target_row(target);
     app.set_list_preview_drag_offset(offset);
@@ -1924,11 +2039,12 @@ fn install_diagnostics(
     focusforge_gui::bridge::push_diagnostics_view(app, controller);
 }
 
-/// Loads the `Recent` list, the export choice and the performance settings
-/// from the same config directory `install_input_table` resolves and installs
-/// them on `controller`. A directory that fails to resolve leaves the list
-/// empty and the performance settings at their defaults (GPU processing on)
-/// for the session, never a reason the window fails to open.
+/// Loads the `Recent` list, the export choice, the performance settings and
+/// the pinned functions from the same config directory `install_input_table`
+/// resolves and installs them on `controller`. A directory that fails to
+/// resolve leaves the list empty and the performance settings at their
+/// defaults (GPU processing on) for the session, never a reason the window
+/// fails to open.
 fn install_recent(
     controller: &std::sync::Arc<std::sync::Mutex<focusforge_gui::AppController>>,
     app: &AppWindow,
@@ -1940,6 +2056,7 @@ fn install_recent(
             focusforge_gui::performance_settings::PerformanceSettings::default(),
         );
         controller.install_updates(focusforge_gui::update_settings::UpdateSettings::default());
+        controller.install_editor(focusforge_gui::editor_settings::EditorSettings::default());
         return;
     };
     let entries = focusforge_gui::recent::load(&config_dir);
@@ -1947,11 +2064,15 @@ fn install_recent(
     let performance = focusforge_gui::performance_settings::load(&config_dir);
     let appearance = focusforge_gui::appearance_settings::load(&config_dir);
     let updates = focusforge_gui::update_settings::load(&config_dir);
+    let editor = focusforge_gui::editor_settings::load(&config_dir);
+    let pinned = focusforge_gui::function_bar_settings::load(&config_dir);
     let mut controller = controller.lock().unwrap();
     controller.install_export_choice(choice);
     controller.install_performance(performance);
     controller.install_appearance(appearance);
     controller.install_updates(updates);
+    controller.install_editor(editor);
+    controller.set_pinned_functions(&pinned);
     app.set_appearance_presentation(controller.source_presentation().slug().into());
     app.set_appearance_sharpness_heatmap(controller.sharpness_heatmap());
     app.set_appearance_reduce_motion(controller.reduce_motion());
@@ -2026,27 +2147,28 @@ fn save_destination(proposed: &Path) -> PathBuf {
 }
 
 /// Hands `--save-folder` to the pickers. A folder that is missing, not a
-/// folder or not writable is logged and leaves the native save dialogs in
-/// place.
-fn install_save_folder(args: &Args) {
+/// folder or not writable is an error naming the folder and the cause.
+fn install_save_folder(args: &Args) -> Result<(), String> {
     let Some(spec) = &args.save_folder else {
-        return;
+        return Ok(());
     };
-    let checked = std::fs::canonicalize(spec).and_then(|dir| {
-        if !dir.is_dir() {
-            return Err(std::io::Error::other("not a folder"));
-        }
-        let probe = dir.join(".focusforge-write-probe");
-        std::fs::File::create_new(&probe)?;
-        std::fs::remove_file(&probe)?;
-        Ok(dir)
-    });
-    match checked {
-        Ok(dir) => picker::set_save_folder(dir),
-        Err(cause) => tracing::warn!(
-            "--save-folder expects an existing folder you can write to, got {spec:?}: {cause}"
-        ),
-    }
+    let dir = std::fs::canonicalize(spec)
+        .and_then(|dir| {
+            if !dir.is_dir() {
+                return Err(std::io::Error::other("not a folder"));
+            }
+            let probe = dir.join(".focusforge-write-probe");
+            std::fs::File::create_new(&probe)?;
+            std::fs::remove_file(&probe)?;
+            Ok(dir)
+        })
+        .map_err(|cause| {
+            format!(
+                "--save-folder expects an existing folder you can write to, got {spec:?}: {cause}"
+            )
+        })?;
+    picker::set_save_folder(dir);
+    Ok(())
 }
 
 /// A windowed Windows process starts without a console, so clap's help,
@@ -2084,6 +2206,137 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+/// Class of the window winit creates on the event-loop thread to receive what
+/// other threads post to the loop. It is visible, has no owner and no
+/// caption, so a tool that closes "the process's main window" can pick it.
+#[cfg(windows)]
+const EVENT_TARGET_CLASS: &str = "Winit Thread Event Target";
+
+/// The main window's slot, filled once it exists.
+type MainWindowSlot = Rc<RefCell<Option<slint::Weak<AppWindow>>>>;
+
+#[cfg(windows)]
+thread_local! {
+    /// The event target's window procedure before `event_target_proc` took over.
+    static EVENT_TARGET_PROC: Cell<isize> = const { Cell::new(0) };
+    static CLOSE_TARGET: RefCell<Option<MainWindowSlot>> = const { RefCell::new(None) };
+}
+
+/// Sends the main window the close request a native close produces, from the
+/// event loop, so the close guards run exactly as for Alt+F4. Before the main
+/// window exists the request is dropped.
+#[cfg(windows)]
+fn forward_close_to_main_window() {
+    let Some(app) = CLOSE_TARGET
+        .with_borrow(Clone::clone)
+        .and_then(|slot| slot.borrow().clone())
+    else {
+        return;
+    };
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(app) = app.upgrade() {
+            app.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        }
+    });
+}
+
+/// Window procedure of the event target: a close request is forwarded to the
+/// main window and never reaches `DefWindowProcW`, which would destroy the
+/// window and drop every later wake-up of the event loop, the quit that ends
+/// it included. Everything else goes to winit's own procedure.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe extern "system" fn event_target_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WNDPROC,
+    };
+    if msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wparam as u32 & 0xFFF0) == SC_CLOSE) {
+        forward_close_to_main_window();
+        return 0;
+    }
+    let previous = EVENT_TARGET_PROC.get();
+    // SAFETY: `previous` is the procedure `SetWindowLongPtrW` returned for
+    // this window, never null once this procedure is installed; the message
+    // goes through unchanged.
+    unsafe {
+        CallWindowProcW(
+            std::mem::transmute::<isize, WNDPROC>(previous),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+/// `EnumThreadWindows` callback: stores the event target's handle through
+/// `lparam` and stops.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe extern "system" fn find_event_target(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer is as long as the length passed.
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    if String::from_utf16_lossy(&class[..len.max(0) as usize]) != EVENT_TARGET_CLASS {
+        return 1;
+    }
+    // SAFETY: `lparam` is the `HWND` slot `forward_event_target_close` lends
+    // for the duration of the enumeration.
+    unsafe { *(lparam as *mut windows_sys::Win32::Foundation::HWND) = hwnd };
+    0
+}
+
+/// A `WM_CLOSE` or `SC_CLOSE` sent to winit's event target window, by
+/// `taskkill` without `/F` or by a tool that closes the process's first
+/// visible window, becomes a close request on the main window held in
+/// `app_handle`. Call on the event-loop thread once the backend is selected.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn forward_event_target_close(app_handle: MainWindowSlot) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GWLP_WNDPROC, SetWindowLongPtrW,
+    };
+    CLOSE_TARGET.with_borrow_mut(|target| *target = Some(app_handle));
+    let mut found: HWND = std::ptr::null_mut();
+    // SAFETY: the callback writes only through `lparam`, which points at
+    // `found` for the duration of the call.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(find_event_target),
+            &mut found as *mut HWND as LPARAM,
+        )
+    };
+    if found.is_null() {
+        tracing::warn!("no `{EVENT_TARGET_CLASS}` window on the event-loop thread");
+        return;
+    }
+    // SAFETY: the window belongs to this thread, and `event_target_proc` has
+    // the window procedure signature.
+    let previous =
+        unsafe { SetWindowLongPtrW(found, GWLP_WNDPROC, event_target_proc as *const () as isize) };
+    if previous == 0 {
+        tracing::warn!("cannot subclass the `{EVENT_TARGET_CLASS}` window");
+        return;
+    }
+    EVENT_TARGET_PROC.set(previous);
+}
+
+#[cfg(not(windows))]
+fn forward_event_target_close(_app_handle: MainWindowSlot) {}
+
 /// Lets Slint accept the software adapter `manual_wgpu_configuration` may
 /// choose; a value the user set is kept.
 #[allow(unsafe_code)]
@@ -2099,6 +2352,7 @@ fn main() -> ExitCode {
     // and none reads the environment while it changes.
     let launch_tokens = take_launch_tokens();
     allow_software_adapter();
+    focusforge_gui::performance_settings::limit_allocator_retention();
     // Ahead of every parser: a re-spawned monitor process carries no
     // arguments of its own and never opens a window.
     if let Some(code) = focusforge_diagnostics::run_monitor() {
@@ -2129,6 +2383,14 @@ fn main() -> ExitCode {
 /// normally, 1 for a failure while opening one, 2 for a refused argument, 3
 /// for a session ended because the graphics device was lost.
 fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
+    #[cfg(not(feature = "theme-sheet"))]
+    if args.theme_sheet {
+        tracing::error!(
+            "--theme-sheet needs a build with the theme-sheet feature \
+             (cargo build -p focusforge-gui --features theme-sheet)"
+        );
+        return ExitCode::from(2);
+    }
     if let Some(section) = &args.settings_section
         && focusforge_gui::SettingsSection::from_slug(section).is_none()
     {
@@ -2158,15 +2420,23 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         tracing::error!("--toolbar-state accepts one of {TOOLBAR_STATES:?}, got {state:?}");
         return ExitCode::from(2);
     }
+    if let Err(refusal) = install_save_folder(args) {
+        tracing::error!("{refusal}");
+        return ExitCode::from(2);
+    }
 
     // Built before `select_backend`: the drop route (`bridge::DropHandler`)
     // installs on the `BackendSelector` chain before any window exists, and
     // needs the same renderer cell every other open path feeds.
     let mut controller_state = AppController::new();
+    let removed = controller_state.remove_orphaned_stores();
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "removed developed-frame stores left by ended processes"
+        );
+    }
     controller_state.set_analytics_background(true);
-    controller_state.set_eta_display(job::eta_display_enabled(
-        std::env::var_os("FOCUSFORGE_SHOW_ETA").as_deref(),
-    ));
     let controller = Arc::new(Mutex::new(controller_state));
     let canvas: Rc<RefCell<Canvas>> = Rc::new(RefCell::new(Canvas::default()));
     let app_handle: Rc<RefCell<Option<slint::Weak<AppWindow>>>> = Rc::new(RefCell::new(None));
@@ -2183,12 +2453,11 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         Ok(unavailable) => unavailable,
         Err(code) => return code,
     };
+    forward_event_target_close(app_handle.clone());
 
     let inspection = Inspection::default();
     let code = if args.theme_sheet {
-        let sheet = ThemeSheet::new().expect("failed to instantiate ThemeSheet");
-        fill_stage_sheet(&sheet);
-        run_window(sheet, args, None, None, None, &inspection)
+        run_sheet(args, &inspection)
     } else {
         let app = AppWindow::new().expect("failed to instantiate AppWindow");
         *app_handle.borrow_mut() = Some(app.as_weak());
@@ -2214,7 +2483,6 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
             None => start_update_check(&controller, args),
         }
         install_slow_down(&controller, args);
-        install_save_folder(args);
         bridge::push_performance_view(&app, &controller);
         bridge::push_storage_view(&app, &controller);
         bridge::push_about_view(&app);
@@ -2396,17 +2664,17 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
             );
         }
 
-        let export_active_row_timer: Rc<RefCell<Option<slint::Timer>>> =
-            Rc::new(RefCell::new(None));
-        if args.export_active_row && !args.open.is_empty() {
+        let export_gate = ExportGate::default();
+        let fuse_tabs_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
+        if export_active_row_runs(args) {
             start_export_active_row_timer(
                 app.as_weak(),
                 controller.clone(),
-                &export_active_row_timer,
+                &export_gate.timer,
+                &export_gate.fuse_presses_left,
             );
         }
 
-        let fuse_tabs_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
         if !args.fuse_tabs.is_empty() {
             start_fuse_tabs_timer(
                 app.as_weak(),
@@ -2422,6 +2690,7 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                     cancel_quit_after: args.cancel_quit_after,
                 },
                 &open_wait_timer,
+                &export_gate,
             );
         }
 
@@ -2606,6 +2875,7 @@ mod tests {
                 cancel_quit_after: None,
             },
             &open_slot,
+            &ExportGate::default(),
         );
 
         pump_until_settled(&app, &controller, &[&open_slot, &press_slot]);
@@ -2728,6 +2998,27 @@ mod tests {
             Some((paths(&["x"]), paths(&["y", "z"])))
         );
         assert_eq!(startup_loads(&parse(&[]).unwrap()), None);
+    }
+
+    #[test]
+    fn export_active_row_runs_for_every_way_of_opening_frames() {
+        for opened in [
+            &["a.tif", "b.tif"][..],
+            &["frames"][..],
+            &["--open", "frames"][..],
+        ] {
+            let mut argv = opened.to_vec();
+            argv.push("--export-active-row");
+            assert!(
+                export_active_row_runs(&parse(&argv).unwrap()),
+                "{argv:?} opens frames, so the export fires"
+            );
+        }
+        assert!(
+            !export_active_row_runs(&parse(&["--export-active-row"]).unwrap()),
+            "nothing is opened, so there is nothing to export"
+        );
+        assert!(!export_active_row_runs(&parse(&["a.tif"]).unwrap()));
     }
 
     #[test]
@@ -2872,6 +3163,46 @@ mod tests {
         let error =
             first_working_adapter::<(), ()>(Vec::new(), |_| Ok(())).expect_err("nothing to try");
         assert!(error.contains("no wgpu adapter"), "{error}");
+    }
+
+    /// Whether the Images panel's scrollbar draws a thumb, which it does
+    /// only while the list's content is taller than the list.
+    fn images_scrollbar_thumb_shown(app: &AppWindow) -> bool {
+        i_slint_backend_testing::ElementQuery::from_root(app)
+            .match_id("FFImagesPanel::scrollbar")
+            .find_first()
+            .expect("the Images panel mounts its scrollbar")
+            .query_descendants()
+            .match_id("FFScrollbar::thumb")
+            .find_first()
+            .is_some()
+    }
+
+    #[test]
+    fn a_static_preview_scrolls_by_its_own_rows() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        // Each window leaves the list shorter than the preview's rows.
+        for (name, height) in [("list", 400), ("image-list", 500), ("large", 700)] {
+            app.window()
+                .set_size(slint::PhysicalSize::new(1440, height));
+            match name {
+                "list" => apply_list_preview(&app, Some(ListPreview::Complete)),
+                "image-list" => apply_image_list_preview(&app, Some(ImageListPreview::Complete)),
+                _ => apply_large_preview(&app, Some(LargePreview::Complete)),
+            }
+            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+            assert!(
+                images_scrollbar_thumb_shown(&app),
+                "{name} preview in a {height} px window: rows taller than the list show a scrollbar thumb"
+            );
+        }
+        app.window().set_size(slint::PhysicalSize::new(1440, 1600));
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        assert!(
+            !images_scrollbar_thumb_shown(&app),
+            "the large preview's rows fit a 1600 px window, so no thumb"
+        );
     }
 
     #[test]

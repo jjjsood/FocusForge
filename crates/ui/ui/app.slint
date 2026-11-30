@@ -8,8 +8,6 @@ import { Theme, TypeRole, ThemeProbe } from "theme.slint";
 // unreachable outside `theme.slint`.
 export { Theme, TypeRole, ThemeProbe }
 
-import { ThemeSheet } from "theme_sheet.slint";
-export { ThemeSheet }
 import { StageTile } from "components/ff_stage_view.slint";
 export { StageTile }
 
@@ -17,22 +15,24 @@ import { ShellGeometry } from "geometry.slint";
 import { FFTabStrip, ProjectTabView } from "shell/tab_strip.slint";
 export { ProjectTabView }
 import { FFToolbar } from "shell/toolbar.slint";
-import { FFEditorToolbar } from "shell/editor_toolbar.slint";
+import { FFEditorToolbar, FunctionChipView, FlyoutRow } from "shell/editor_toolbar.slint";
+export { FunctionChipView, FlyoutRow }
+import { FFFunctionSearch, SearchGroupView, SearchRowView } from "shell/function_search.slint";
+export { SearchGroupView, SearchRowView }
 import { FFCanvas } from "shell/canvas.slint";
-import { ComparisonWindow } from "comparison_window.slint";
-export { ComparisonWindow }
-import { FFDock, SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView } from "shell/dock.slint";
-export { SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView }
+import { FFDock, SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView } from "shell/dock.slint";
+export { SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView }
 import { FFBottomBar } from "shell/bottom_bar.slint";
 import { FFIconBar } from "shell/icon_bar.slint";
 import { FFNotificationCenter, NotificationRowView } from "shell/notification_center.slint";
-import { AboutState, FFSettingsModal, UpdateControlsState, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState } from "shell/settings_modal.slint";
-export { AboutState, UpdateControlsState, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
+import { AboutState, FFSettingsModal, UpdateControlsState, InputGroup, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState } from "shell/settings_modal.slint";
+export { AboutState, UpdateControlsState, InputGroup, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
 import { FFCheckpointDelete, FFCloseGuard, FFDivergenceWarning, ExportRowView, FFExportDialog, FFFingerprintMismatch, FFFrameSetWarning, FFGroupingQuestion, FFRefusalDialog, FFSourcesMissing } from "shell/dialogs.slint";
 import { FFToast } from "components/ff_toast.slint";
 import { FFProjectsOverlay, ProjectCardView, RecentRowView } from "shell/projects_overlay.slint";
 import { FFCalculatorOverlay, CalculatorFieldView, SummaryCell } from "shell/calculator_overlay.slint";
 import { FFAnalyticsOverlay, AnalyticsRowView } from "shell/analytics_overlay.slint";
+import { OverlapSegmentView } from "components/ff_overlap_bar.slint";
 import { FFLoadingIndicator } from "shell/loading.slint";
 export { ProjectCardView, RecentRowView, ExportRowView, NotificationRowView, CalculatorFieldView, SummaryCell }
 
@@ -52,9 +52,20 @@ export component AppWindow inherits Window {
     callback cancel-requested();
     callback retry-requested();
     // The editor toolbar, forwarded one-for-one from `FFEditorToolbar` below.
-    callback brush-size-fraction-changed(float);
-    callback brush-softness-fraction-changed(float);
-    callback pipette-toggled();
+    callback function-selected(string);
+    callback function-flyout-toggled(string);
+    callback function-flyout-dismissed();
+    callback flyout-fraction-changed(string, float);
+    callback flyout-committed(string);
+    callback flyout-choice-selected(string, string);
+    callback flyout-setting-toggled(string);
+    callback function-search-requested();
+    callback function-search-edited(string);
+    callback function-search-chosen(string);
+    callback function-search-pin-toggled(string);
+    callback function-search-dismissed();
+    callback function-search-highlight-moved(int);
+    callback function-search-accepted();
     callback undo-requested();
     callback redo-requested();
     callback save-checkpoint-requested();
@@ -65,20 +76,32 @@ export component AppWindow inherits Window {
     in property <string> mode: "stacking";
     in property <string> dock-tab: "images";
     // Named `window-maximized`, not `maximized`: `Window` already declares
-    // an in-out `maximized` (`i-slint-compiler` 1.17.1's `Window` builtin,
-    // `//-shadowable`), which is native window state reached only through
+    // an in-out `maximized` (`i-slint-compiler` 1.19.1's `Window` builtin,
+    // `@shadowable`), which is native window state reached only through
     // the runtime `Window` API (`src/bridge.rs`), never as a generated root
     // accessor. This property is the separate, plain chrome state the tab
     // strip's maximize glyph draws from.
     in property <bool> window-maximized: false;
-    // The editor toolbar's own state, pushed from `AppController::brush_toolbar_view`
-    // (`src/bridge.rs`) on every `ShellEvent::EditorChanged`.
-    in property <string> brush-size-text: "";
-    in property <float> brush-size-fraction: 0.0;
-    in property <int> brush-size-ceiling: 1;
-    in property <string> brush-soft-text: "";
-    in property <float> brush-soft-fraction: 0.0;
-    in property <bool> brush-picking: false;
+    // The editor toolbar's own state, pushed from `AppController` on every
+    // `ShellEvent::EditorChanged` (`src/bridge.rs`).
+    in property <[FunctionChipView]> function-chips: [];
+    in property <bool> function-flyout-open: false;
+    // More functions than the bar holds: the search field, divider and
+    // palette exist only then.
+    in property <bool> function-search-available: false;
+    in property <bool> function-search-open: false;
+    in property <[SearchGroupView]> function-search-groups: [];
+    in property <string> function-search-empty-text: "";
+    in property <string> function-search-footer-text: "";
+    in property <string> function-search-footer-note: "";
+    in property <[string]> function-search-key-caps: ["Ctrl", "K"];
+    in property <string> flyout-title;
+    in property <[string]> flyout-key-caps: [];
+    in property <string> flyout-how-to: "";
+    in property <string> flyout-notice-reason: "";
+    in property <string> flyout-notice-remedy: "";
+    in property <bool> flyout-locked: false;
+    in property <[FlyoutRow]> flyout-rows: [];
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
     in property <bool> can-save-checkpoint: false;
@@ -90,11 +113,19 @@ export component AppWindow inherits Window {
     in property <string> cursor-core-commands;
     in property <bool> cursor-picking: false;
     in property <color> cursor-pick-color;
+    in property <string> cursor-mode-tag: "";
+    in property <length> cursor-tag-origin;
+    in property <bool> cursor-checkpoint-source: false;
     in property <bool> cursor-visible: false;
     in property <length> cursor-frame-x;
     in property <length> cursor-frame-y;
     in property <length> cursor-composite-x;
     in property <length> cursor-composite-y;
+    in property <image> cursor-preview;
+    in property <length> cursor-preview-x;
+    in property <length> cursor-preview-y;
+    in property <length> cursor-preview-width;
+    in property <length> cursor-preview-height;
 
     no-frame: true;
     resize-border-width: 8px;
@@ -111,7 +142,7 @@ export component AppWindow inherits Window {
     // never fire and every key-chord row (`ctrl+z`, `ctrl+shift+z`,
     // `space+left-drag`) is dead code in the real window. `forward-focus` is
     // the compiler-recognised `Window` property for exactly this
-    // (`i-slint-compiler` 1.17.1's `forward-focus` builtin), not a second
+    // (`i-slint-compiler` 1.19.1's `forward-focus` builtin), not a second
     // handler.
     forward-focus: canvas-ground;
 
@@ -199,29 +230,6 @@ export component AppWindow inherits Window {
         retry-requested => { root.retry-requested(); }
     }
 
-    if root.mode == "editor": editor-toolbar := FFEditorToolbar {
-        x: ShellGeometry.icon-bar-width;
-        y: ShellGeometry.strip-height;
-        width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
-        height: ShellGeometry.toolbar-height;
-        size-text: root.brush-size-text;
-        size-fraction: root.brush-size-fraction;
-        size-ceiling: root.brush-size-ceiling;
-        soft-text: root.brush-soft-text;
-        soft-fraction: root.brush-soft-fraction;
-        picking: root.brush-picking;
-        can-undo: root.can-undo;
-        can-redo: root.can-redo;
-        can-save-checkpoint: root.can-save-checkpoint;
-
-        brush-size-fraction-changed(f) => { root.brush-size-fraction-changed(f); }
-        brush-softness-fraction-changed(f) => { root.brush-softness-fraction-changed(f); }
-        pipette-toggled => { root.pipette-toggled(); }
-        undo-requested => { root.undo-requested(); }
-        redo-requested => { root.redo-requested(); }
-        save-checkpoint-requested => { root.save-checkpoint-requested(); }
-    }
-
     // The images are `in` properties set from Rust
     // (`crates/gui/src/gpu_canvas.rs`) once a project is loaded -- the wgpu
     // texture is never computed here.
@@ -231,6 +239,9 @@ export component AppWindow inherits Window {
     // composite above.
     in property <image> frame-source;
     in property <string> frame-label: "";
+    in property <bool> frame-label-icon: false;
+    in property <bool> frame-label-swatch: false;
+    in property <color> frame-label-icon-color;
     // Each pane's refusal, one entry per line: the selected frame's on the
     // left, the current checkpoint's on the right.
     in property <[string]> frame-message-lines: [];
@@ -272,6 +283,7 @@ export component AppWindow inherits Window {
     // (`src/bridge.rs`) on every `ShellEvent::CheckpointsChanged`, forwarded
     // one line into `FFDock`.
     in property <[CheckpointEntryView]> checkpoint-rows: [];
+    in property <CheckpointStickyView> checkpoint-sticky;
     in property <length> checkpoint-scroll-y: 0px;
     in property <length> checkpoint-content-height: 0px;
     callback checkpoint-selected(int);
@@ -363,6 +375,9 @@ export component AppWindow inherits Window {
             composite-source: root.composite-source;
             frame-source: root.frame-source;
             frame-label: root.frame-label;
+            frame-label-icon: root.frame-label-icon;
+            frame-label-swatch: root.frame-label-swatch;
+            frame-label-icon-color: root.frame-label-icon-color;
             frame-message-lines: root.frame-message-lines;
             composite-message-lines: root.composite-message-lines;
             undock-enabled: root.canvas-undock-enabled;
@@ -420,11 +435,19 @@ export component AppWindow inherits Window {
             cursor-core-commands: root.cursor-core-commands;
             cursor-picking: root.cursor-picking;
             cursor-pick-color: root.cursor-pick-color;
+            cursor-mode-tag: root.cursor-mode-tag;
+            cursor-tag-origin: root.cursor-tag-origin;
+            cursor-checkpoint-source: root.cursor-checkpoint-source;
         cursor-visible: root.cursor-visible;
         cursor-frame-x: root.cursor-frame-x;
         cursor-frame-y: root.cursor-frame-y;
         cursor-composite-x: root.cursor-composite-x;
         cursor-composite-y: root.cursor-composite-y;
+        cursor-preview: root.cursor-preview;
+        cursor-preview-x: root.cursor-preview-x;
+        cursor-preview-y: root.cursor-preview-y;
+        cursor-preview-width: root.cursor-preview-width;
+        cursor-preview-height: root.cursor-preview-height;
 
             frame-undock-requested => { root.frame-undock-requested(); }
             composite-undock-requested => { root.composite-undock-requested(); }
@@ -465,6 +488,7 @@ export component AppWindow inherits Window {
     // (`src/bridge.rs`) on every `ShellEvent::ImagesChanged`, forwarded
     // one line into `FFDock`.
     in property <[ImageRowView]> images-rows: [];
+    in property <length> images-content-height: 0px;
     in property <string> images-header-text: "";
     in property <string> images-presentation: "list";
     in-out property <length> images-list-viewport-y: 0px;
@@ -481,6 +505,7 @@ export component AppWindow inherits Window {
     in property <bool> list-preview-active: false;
     in property <string> list-preview-mode: "stacking";
     in property <[ImageRowView]> list-preview-rows: [];
+    in property <length> list-preview-content-height: 0px;
     in property <string> list-preview-header-text: "";
     in property <string> list-preview-presentation: "list";
     in property <int> list-preview-dragging-row: -1;
@@ -495,7 +520,7 @@ export component AppWindow inherits Window {
     callback images-frame-remove-requested(int);
     callback images-frame-drag-pointer(int, int, length);
     callback images-viewport-scrolled(length);
-    callback images-frame-wheel(length);
+    callback images-frame-wheel(int, length) -> bool;
     callback images-scrollbar-pointer(int, length);
     callback images-scrollbar-dragged(length);
     callback images-viewport-height-changed(length);
@@ -512,6 +537,7 @@ export component AppWindow inherits Window {
         checkpoint-line: root.checkpoint-line;
         checkpoint-export-enabled: root.checkpoint-export-enabled;
         checkpoint-rows: root.checkpoint-rows;
+        checkpoint-sticky: root.checkpoint-sticky;
         checkpoint-scroll-y: root.checkpoint-scroll-y;
         checkpoint-content-height: root.checkpoint-content-height;
         settings-rows: root.settings-rows;
@@ -520,6 +546,7 @@ export component AppWindow inherits Window {
         settings-content-height: root.settings-content-height;
         settings-enabled: root.settings-enabled;
         images-rows: root.list-preview-active ? root.list-preview-rows : root.images-rows;
+        images-content-height: root.list-preview-active ? root.list-preview-content-height : root.images-content-height;
         images-header-text: root.list-preview-active ? root.list-preview-header-text : root.images-header-text;
         images-presentation: root.list-preview-active ? root.list-preview-presentation : root.images-presentation;
         tooltip-max-width: root.width;
@@ -559,11 +586,13 @@ export component AppWindow inherits Window {
         images-frame-keyboard-moved(delta) => { root.images-frame-keyboard-moved(delta); }
         images-other-key-pressed(event) => { return root.window-key-pressed(event); }
         images-other-key-released(event) => { return root.window-key-released(event); }
+        settings-other-key-pressed(event) => { return root.window-key-pressed(event); }
+        settings-other-key-released(event) => { return root.window-key-released(event); }
         images-frame-excluded-toggled(i) => { root.images-frame-excluded-toggled(i); }
         images-frame-remove-requested(i) => { root.images-frame-remove-requested(i); }
         images-frame-drag-pointer(i, kind, y) => { root.images-frame-drag-pointer(i, kind, y); }
         images-viewport-scrolled(offset) => { root.images-viewport-scrolled(offset); }
-        images-frame-wheel(delta) => { root.images-frame-wheel(delta); }
+        images-frame-wheel(row, delta) => { return root.images-frame-wheel(row, delta); }
         images-scrollbar-pointer(kind, y) => { root.images-scrollbar-pointer(kind, y); }
         images-scrollbar-dragged(y) => { root.images-scrollbar-dragged(y); }
         images-viewport-height-changed(h) => { root.images-viewport-height-changed(h); }
@@ -573,9 +602,12 @@ export component AppWindow inherits Window {
     // (`src/main.rs`, `--settings-section`) and toggled through
     // `AppController::open_settings`/`close_settings`.
     in property <bool> settings-open: false;
-    in property <[InputRow]> input-rows: [];
+    in property <[InputGroup]> input-groups: [];
     in property <string> input-source: "";
     in property <[string]> input-problems: [];
+    in-out property <length> input-map-viewport-y: 0px;
+    callback input-map-scrollbar-pointer(int, length, length, length, length);
+    callback input-map-scrollbar-dragged(length, length, length);
     in property <string> settings-section: "performance";
     callback settings-open-requested();
     // The unread count on the bell, and whether the notification center is
@@ -665,7 +697,6 @@ export component AppWindow inherits Window {
     in property <string> step-text: "";
     in property <float> bar-fraction: 0.0;
     in property <string> bar-tone: "running";
-    in property <string> eta-text: "";
 
     // The bottom bar's overlay controls; disabled without a finished fuse.
     in property <bool> overlay-available: false;
@@ -715,7 +746,6 @@ export component AppWindow inherits Window {
         step-text: root.step-text;
         bar-fraction: root.bar-fraction;
         bar-tone: root.bar-tone;
-        eta-text: root.eta-text;
         overlay-available: root.overlay-available;
         overlay-on: root.overlay-on;
         overlay-fraction: root.overlay-fraction;
@@ -726,6 +756,8 @@ export component AppWindow inherits Window {
         zoom-fit-requested => { root.zoom-fit-requested(); }
         overlay-toggled(on) => { root.overlay-toggled(on); }
         overlay-fraction-changed(f) => { root.overlay-fraction-changed(f); }
+        overlay-other-key-pressed(event) => { return root.window-key-pressed(event); }
+        overlay-other-key-released(event) => { return root.window-key-released(event); }
     }
 
     // The projects overlay's gallery: pushed from `AppController::project_cards`
@@ -751,6 +783,67 @@ export component AppWindow inherits Window {
     callback projects-save-project-requested();
     callback projects-recent-clicked(int);
     out property <length> gallery-width: projects-overlay.gallery-width;
+
+    // The flyout paints over the canvas and dock; a press anywhere else
+    // closes it and goes no further.
+    if root.mode == "editor" && root.function-flyout-open: TouchArea {
+        clicked => { root.function-flyout-dismissed(); }
+    }
+
+    if root.mode == "editor": editor-toolbar := FFEditorToolbar {
+        x: ShellGeometry.icon-bar-width;
+        y: ShellGeometry.strip-height;
+        width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
+        height: ShellGeometry.toolbar-height;
+        chips: root.function-chips;
+        flyout-title: root.flyout-title;
+        flyout-key-caps: root.flyout-key-caps;
+        flyout-how-to: root.flyout-how-to;
+        flyout-notice-reason: root.flyout-notice-reason;
+        flyout-notice-remedy: root.flyout-notice-remedy;
+        flyout-locked: root.flyout-locked;
+        flyout-rows: root.flyout-rows;
+        can-undo: root.can-undo;
+        can-redo: root.can-redo;
+        can-save-checkpoint: root.can-save-checkpoint;
+        search-available: root.function-search-available;
+        search-key-caps: root.function-search-key-caps;
+
+        function-selected(id) => { root.function-selected(id); }
+        function-flyout-toggled(id) => { root.function-flyout-toggled(id); }
+        flyout-fraction-changed(setting, f) => { root.flyout-fraction-changed(setting, f); }
+        flyout-committed(setting) => { root.flyout-committed(setting); }
+        flyout-choice-selected(setting, label) => { root.flyout-choice-selected(setting, label); }
+        flyout-setting-toggled(setting) => { root.flyout-setting-toggled(setting); }
+        function-search-requested => { root.function-search-requested(); }
+        undo-requested => { root.undo-requested(); }
+        redo-requested => { root.redo-requested(); }
+        save-checkpoint-requested => { root.save-checkpoint-requested(); }
+        other-key-pressed(event) => { return root.window-key-pressed(event); }
+        other-key-released(event) => { return root.window-key-released(event); }
+    }
+
+    if root.mode == "editor" && root.function-search-available && root.function-search-open: function-search := FFFunctionSearch {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        area-x: canvas-ground.x;
+        area-y: canvas-ground.y;
+        area-width: canvas-ground.width;
+        area-height: canvas-ground.height;
+        groups: root.function-search-groups;
+        empty-text: root.function-search-empty-text;
+        footer-text: root.function-search-footer-text;
+        footer-note: root.function-search-footer-note;
+        dismissed => { root.function-search-dismissed(); }
+        edited(query) => { root.function-search-edited(query); }
+        chosen(id) => { root.function-search-chosen(id); }
+        pin-toggled(id) => { root.function-search-pin-toggled(id); }
+        highlight-moved(delta) => { root.function-search-highlight-moved(delta); }
+        accepted => { root.function-search-accepted(); }
+        other-key-pressed(event) => { return root.window-key-pressed(event); }
+    }
 
     projects-overlay := FFProjectsOverlay {
         x: ShellGeometry.icon-bar-width;
@@ -827,8 +920,12 @@ export component AppWindow inherits Window {
     in property <bool> analytics-open: false;
     in property <string> analytics-state: "waiting";
     in property <[AnalyticsRowView]> analytics-rows: [];
+    in property <[OverlapSegmentView]> analytics-segments: [];
     in property <string> analytics-error: "";
+    in property <[string]> analytics-boundary-tooltips: [];
+    in property <int> analytics-selected-frame: -1;
     callback analytics-toggled();
+    callback analytics-frame-chosen(int);
 
     analytics-overlay := FFAnalyticsOverlay {
         x: ShellGeometry.icon-bar-width;
@@ -839,9 +936,13 @@ export component AppWindow inherits Window {
         open: root.analytics-open;
         state: root.analytics-state;
         rows: root.analytics-rows;
+        segments: root.analytics-segments;
         error: root.analytics-error;
+        boundary-tooltips: root.analytics-boundary-tooltips;
+        selected-frame: root.analytics-selected-frame;
 
         close-requested => { root.analytics-toggled(); }
+        frame-chosen(index) => { root.analytics-frame-chosen(index); }
     }
 
     notification-center := FFNotificationCenter {
@@ -866,9 +967,10 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         settings-open: root.settings-open;
-        input-rows: root.input-rows;
+        input-groups: root.input-groups;
         input-source: root.input-source;
         input-problems: root.input-problems;
+        input-map-viewport-y <=> root.input-map-viewport-y;
         settings-section: root.settings-section;
         performance: root.performance;
         appearance-presentation: root.appearance-presentation;
@@ -907,6 +1009,8 @@ export component AppWindow inherits Window {
             canvas-ground.focus();
         }
         settings-section-selected(s) => { root.settings-section-selected(s); }
+        input-map-scrollbar-pointer(kind, y, cy, ch, vh) => { root.input-map-scrollbar-pointer(kind, y, cy, ch, vh); }
+        input-map-scrollbar-dragged(y, ch, vh) => { root.input-map-scrollbar-dragged(y, ch, vh); }
         performance-gpu-toggled(on) => { root.performance-gpu-toggled(on); }
         performance-host-cap-edited(t) => { root.performance-host-cap-edited(t); }
         performance-vram-cap-edited(t) => { root.performance-vram-cap-edited(t); }
@@ -1074,6 +1178,18 @@ export component AppWindow inherits Window {
         }
     }
 
+    changed function-search-open => {
+        if !root.function-search-open {
+            root.return-focus-to-canvas();
+        }
+    }
+
+    changed function-flyout-open => {
+        if !root.function-flyout-open {
+            root.return-focus-to-canvas();
+        }
+    }
+
     changed calculator-open => {
         if !root.calculator-open {
             root.return-focus-to-canvas();
@@ -1209,6 +1325,8 @@ export component AppWindow inherits Window {
         quality-changed(fraction) => { root.export-quality-changed(fraction); }
         chroma-chosen(id, label) => { root.export-chroma-chosen(id, label); }
         metadata-toggled => { root.export-metadata-toggled(); }
+        other-key-pressed(event) => { return root.window-key-pressed(event); }
+        other-key-released(event) => { return root.window-key-released(event); }
     }
 
     // Declared after the mismatch and sources-missing dialogs so a refusal

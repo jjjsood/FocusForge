@@ -41,7 +41,9 @@
 //! order. Both the pass order and the accumulation order are pinned
 //! because `f32` addition is not associative -- a different order is a
 //! different result at the ulp level, and a WGSL twin must match both
-//! to stay inside 1 LSB.
+//! to stay inside 1 LSB. The clamp is evaluated only where it can bind: an
+//! output sample whose taps all lie inside the axis skips it and sums the same
+//! products in the same order, so the result is bit-for-bit the clamped one.
 //!
 //! [`expand`] takes its **target dimensions as explicit arguments, never
 //! inferred**: `ceil` halving both `5` and `6` reduce to `3`, so given only
@@ -204,6 +206,22 @@ fn clamp_index(v: i64, dim: u32) -> u32 {
     v.clamp(0, dim as i64 - 1) as u32
 }
 
+/// The refusals of [`Plane::from_u16`], in its order, for a buffer of `len`
+/// samples.
+fn check_buffer(len: usize, width: u32, height: u32, spp: u32) -> Result<(), PyramidError> {
+    if width == 0 || height == 0 {
+        return Err(PyramidError::EmptyExtent { width, height });
+    }
+    if spp == 0 {
+        return Err(PyramidError::SamplesPerPixelZero);
+    }
+    let expected = width as usize * height as usize * spp as usize;
+    if len != expected {
+        return Err(PyramidError::BufferSize { expected, got: len });
+    }
+    Ok(())
+}
+
 /// One `f32` pyramid level (or the base image before any pyramid math):
 /// `width * height * samples_per_pixel` samples, **interleaved** --
 /// `data[(y * width + x) * samples_per_pixel + c]`. This matches
@@ -239,19 +257,7 @@ impl Plane {
         height: u32,
         samples_per_pixel: u32,
     ) -> Result<Self, PyramidError> {
-        if width == 0 || height == 0 {
-            return Err(PyramidError::EmptyExtent { width, height });
-        }
-        if samples_per_pixel == 0 {
-            return Err(PyramidError::SamplesPerPixelZero);
-        }
-        let expected = width as usize * height as usize * samples_per_pixel as usize;
-        if samples.len() != expected {
-            return Err(PyramidError::BufferSize {
-                expected,
-                got: samples.len(),
-            });
-        }
+        check_buffer(samples.len(), width, height, samples_per_pixel)?;
         let data = samples.iter().map(|&s| s.widen()).collect();
         Ok(Plane {
             width,
@@ -333,19 +339,7 @@ impl Plane {
         height: u32,
         samples_per_pixel: u32,
     ) -> Result<Self, PyramidError> {
-        if width == 0 || height == 0 {
-            return Err(PyramidError::EmptyExtent { width, height });
-        }
-        if samples_per_pixel == 0 {
-            return Err(PyramidError::SamplesPerPixelZero);
-        }
-        let expected = width as usize * height as usize * samples_per_pixel as usize;
-        if samples.len() != expected {
-            return Err(PyramidError::BufferSize {
-                expected,
-                got: samples.len(),
-            });
-        }
+        check_buffer(samples.len(), width, height, samples_per_pixel)?;
         Ok(Plane {
             width,
             height,
@@ -383,52 +377,99 @@ pub fn gaussian_levels(base: Plane, levels: u32) -> Result<Vec<Plane>, PyramidEr
     Ok(gaussians)
 }
 
+/// One reduce output sample: the five products of [`KERNEL`] with the
+/// `taps`, summed in increasing tap order from `0.0`.
+#[inline(always)]
+pub(crate) fn reduce_sum(taps: [f32; 5]) -> f32 {
+    let mut acc = 0.0f32;
+    for (&coef, tap) in KERNEL.iter().zip(taps) {
+        acc += coef * tap;
+    }
+    acc
+}
+
+/// Horizontal reduce of one output sample whose taps may leave the row.
+fn reduce_clamped_sample(row: &[f32], width: u32, spp: u32, x: u32, c: u32) -> f32 {
+    reduce_sum(std::array::from_fn(|k| {
+        let src_x = clamp_index(2 * x as i64 + k as i64 - 2, width);
+        row[(src_x * spp + c) as usize]
+    }))
+}
+
 /// Filter-and-decimate one row-major `f32` buffer along its horizontal
-/// axis with [`KERNEL`], halving the width by `ceil`. The first of
-/// [`reduce`]'s two pinned passes.
-fn reduce_horizontal(data: &[f32], width: u32, height: u32, spp: u32) -> (Vec<f32>, u32) {
+/// axis with [`KERNEL`], halving the width by `ceil`; the result replaces
+/// `out`'s contents. The first of [`reduce`]'s two pinned passes. Returns
+/// the output width.
+fn reduce_horizontal_into(
+    data: &[f32],
+    width: u32,
+    height: u32,
+    spp: u32,
+    out: &mut Vec<f32>,
+) -> u32 {
     let out_width = width.div_ceil(2);
-    let mut out = vec![0.0f32; out_width as usize * height as usize * spp as usize];
-    for y in 0..height {
-        for x in 0..out_width {
-            for c in 0..spp {
-                let mut acc = 0.0f32;
-                for (k, &coef) in KERNEL.iter().enumerate() {
-                    let offset = k as i64 - 2;
-                    let src_x = clamp_index(2 * x as i64 + offset, width);
-                    let idx = ((y * width + src_x) * spp + c) as usize;
-                    acc += coef * data[idx];
-                }
-                let out_idx = ((y * out_width + x) * spp + c) as usize;
-                out[out_idx] = acc;
-            }
+    let spp_len = spp as usize;
+    out.clear();
+    out.reserve(out_width as usize * height as usize * spp_len);
+    // Output `x` reads source `2x - 2 ..= 2x + 2`: all inside the row for
+    // `1 <= x < hi`.
+    let hi = if width >= 3 { (width - 3) / 2 + 1 } else { 0 }.max(1);
+    for row in data.chunks_exact(width as usize * spp_len) {
+        out.extend((0..spp).map(|c| reduce_clamped_sample(row, width, spp, 0, c)));
+        out.extend(
+            row.windows(5 * spp_len)
+                .step_by(2 * spp_len)
+                .take(hi as usize - 1)
+                .flat_map(|w| {
+                    (0..spp_len).map(move |c| {
+                        reduce_sum([
+                            w[c],
+                            w[c + spp_len],
+                            w[c + 2 * spp_len],
+                            w[c + 3 * spp_len],
+                            w[c + 4 * spp_len],
+                        ])
+                    })
+                }),
+        );
+        for x in hi..out_width {
+            out.extend((0..spp).map(|c| reduce_clamped_sample(row, width, spp, x, c)));
         }
     }
-    (out, out_width)
+    out_width
 }
 
 /// Filter-and-decimate one row-major `f32` buffer along its vertical axis
-/// with [`KERNEL`], halving the height by `ceil`. The second of
-/// [`reduce`]'s two pinned passes.
-fn reduce_vertical(data: &[f32], width: u32, height: u32, spp: u32) -> (Vec<f32>, u32) {
+/// with [`KERNEL`], halving the height by `ceil`; the result replaces `out`'s
+/// contents. The second of [`reduce`]'s two pinned passes. Returns the output
+/// height.
+fn reduce_vertical_into(
+    data: &[f32],
+    width: u32,
+    height: u32,
+    spp: u32,
+    out: &mut Vec<f32>,
+) -> u32 {
     let out_height = height.div_ceil(2);
-    let mut out = vec![0.0f32; width as usize * out_height as usize * spp as usize];
+    let stride = width as usize * spp as usize;
+    out.clear();
+    out.reserve(out_height as usize * stride);
     for y in 0..out_height {
-        for x in 0..width {
-            for c in 0..spp {
-                let mut acc = 0.0f32;
-                for (k, &coef) in KERNEL.iter().enumerate() {
-                    let offset = k as i64 - 2;
-                    let src_y = clamp_index(2 * y as i64 + offset, height);
-                    let idx = ((src_y * width + x) * spp + c) as usize;
-                    acc += coef * data[idx];
-                }
-                let out_idx = ((y * width + x) * spp + c) as usize;
-                out[out_idx] = acc;
-            }
-        }
+        let row = |k: i64| {
+            let src_y = clamp_index(2 * y as i64 + k, height) as usize;
+            &data[src_y * stride..][..stride]
+        };
+        let (r0, r1, r2, r3, r4) = (row(-2), row(-1), row(0), row(1), row(2));
+        out.extend(
+            r0.iter()
+                .zip(r1)
+                .zip(r2)
+                .zip(r3)
+                .zip(r4)
+                .map(|((((&a, &b), &c), &d), &e)| reduce_sum([a, b, c, d, e])),
+        );
     }
-    (out, out_height)
+    out_height
 }
 
 /// Gaussian-blurs and decimates `src` by two, `(ceil(w/2), ceil(h/2))`,
@@ -436,8 +477,10 @@ fn reduce_vertical(data: &[f32], width: u32, height: u32, spp: u32) -> (Vec<f32>
 /// order, kernel, border rule and accumulation order.
 pub fn reduce(src: &Plane) -> Plane {
     let spp = src.samples_per_pixel;
-    let (h_data, out_width) = reduce_horizontal(&src.data, src.width, src.height, spp);
-    let (v_data, out_height) = reduce_vertical(&h_data, out_width, src.height, spp);
+    let mut h_data = Vec::new();
+    let out_width = reduce_horizontal_into(&src.data, src.width, src.height, spp, &mut h_data);
+    let mut v_data = Vec::new();
+    let out_height = reduce_vertical_into(&h_data, out_width, src.height, spp, &mut v_data);
     Plane {
         width: out_width,
         height: out_height,
@@ -446,70 +489,106 @@ pub fn reduce(src: &Plane) -> Plane {
     }
 }
 
-/// One output sample of a 1D expand along an axis of length `src_len`,
-/// reading source samples through `get`. See the module docs for the two
-/// phase kernels this implements.
-fn expand_1d(src_len: u32, out_index: u32, get: impl Fn(u32) -> f32) -> f32 {
-    let x = out_index as i64;
+/// An even output index of a 1D expand: the `0.125/0.75/0.125` phase.
+#[inline(always)]
+fn expand_even(lo: f32, mid: f32, hi: f32) -> f32 {
+    0.125 * lo + 0.75 * mid + 0.125 * hi
+}
+
+/// An odd output index of a 1D expand: the `0.5/0.5` phase.
+#[inline(always)]
+fn expand_odd(lo: f32, hi: f32) -> f32 {
+    0.5 * lo + 0.5 * hi
+}
+
+/// One horizontal expand output sample whose taps may leave the row,
+/// reading a source row of `src_len` pixels.
+fn expand_clamped_sample(row: &[f32], src_len: u32, spp: u32, x: u32, c: u32) -> f32 {
+    let at = |i: i64| row[(clamp_index(i, src_len) * spp + c) as usize];
+    let x = i64::from(x);
     if x % 2 == 0 {
-        let c = x / 2;
-        let lo = get(clamp_index(c - 1, src_len));
-        let mid = get(clamp_index(c, src_len));
-        let hi = get(clamp_index(c + 1, src_len));
-        0.125 * lo + 0.75 * mid + 0.125 * hi
+        expand_even(at(x / 2 - 1), at(x / 2), at(x / 2 + 1))
     } else {
-        let lo = get(clamp_index((x - 1) / 2, src_len));
-        let hi = get(clamp_index((x + 1) / 2, src_len));
-        0.5 * lo + 0.5 * hi
+        expand_odd(at((x - 1) / 2), at((x + 1) / 2))
     }
 }
 
 /// Upsamples `data` (row-major, `src_width x height`) to `out_width x
-/// height` along the horizontal axis. The first of [`expand`]'s two
-/// pinned passes.
-fn expand_horizontal(
+/// height` along the horizontal axis; the result replaces `out`'s contents.
+/// The first of [`expand`]'s two pinned passes.
+fn expand_horizontal_into(
     data: &[f32],
     src_width: u32,
     height: u32,
     spp: u32,
     out_width: u32,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; out_width as usize * height as usize * spp as usize];
-    for y in 0..height {
-        for x in 0..out_width {
-            for c in 0..spp {
-                let value = expand_1d(src_width, x, |sx| {
-                    data[((y * src_width + sx) * spp + c) as usize]
-                });
-                out[((y * out_width + x) * spp + c) as usize] = value;
+    out: &mut Vec<f32>,
+) {
+    let spp_len = spp as usize;
+    out.clear();
+    out.reserve(out_width as usize * height as usize * spp_len);
+    // From `x = 2` up to `2 * (src_width - 1)` every tap is inside the row.
+    let lo = 2.min(out_width);
+    let hi = (2 * (src_width - 1)).min(out_width).max(lo);
+    for row in data.chunks_exact(src_width as usize * spp_len) {
+        for x in 0..lo {
+            out.extend((0..spp).map(|c| expand_clamped_sample(row, src_width, spp, x, c)));
+        }
+        for x in lo as usize..hi as usize {
+            let m = x / 2 * spp_len;
+            if x % 2 == 0 {
+                out.extend(
+                    (0..spp_len).map(|c| {
+                        expand_even(row[m - spp_len + c], row[m + c], row[m + spp_len + c])
+                    }),
+                );
+            } else {
+                out.extend((0..spp_len).map(|c| expand_odd(row[m + c], row[m + spp_len + c])));
             }
         }
+        for x in hi..out_width {
+            out.extend((0..spp).map(|c| expand_clamped_sample(row, src_width, spp, x, c)));
+        }
     }
-    out
 }
 
 /// Upsamples `data` (row-major, `width x src_height`) to `width x
-/// out_height` along the vertical axis. The second of [`expand`]'s two
-/// pinned passes.
-fn expand_vertical(
+/// out_height` along the vertical axis, replacing each sample `d` of `dst`
+/// (`width x out_height`, already holding a plane of that size) by `op(d,
+/// expanded)`. The second of [`expand`]'s two pinned passes; `op` is the
+/// Laplacian subtraction, the collapse addition, or the plain store.
+fn expand_vertical_apply(
     data: &[f32],
     width: u32,
     src_height: u32,
     spp: u32,
     out_height: u32,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; width as usize * out_height as usize * spp as usize];
-    for y in 0..out_height {
-        for x in 0..width {
-            for c in 0..spp {
-                let value = expand_1d(src_height, y, |sy| {
-                    data[((sy * width + x) * spp + c) as usize]
-                });
-                out[((y * width + x) * spp + c) as usize] = value;
+    dst: &mut [f32],
+    op: impl Fn(f32, f32) -> f32,
+) {
+    let stride = width as usize * spp as usize;
+    for (y, out_row) in dst
+        .chunks_exact_mut(stride)
+        .enumerate()
+        .take(out_height as usize)
+    {
+        let row = |i: i64| {
+            let src_y = clamp_index(i, src_height) as usize;
+            &data[src_y * stride..][..stride]
+        };
+        let y = y as i64;
+        if y % 2 == 0 {
+            let (lo, mid, hi) = (row(y / 2 - 1), row(y / 2), row(y / 2 + 1));
+            for (((d, &lo), &mid), &hi) in out_row.iter_mut().zip(lo).zip(mid).zip(hi) {
+                *d = op(*d, expand_even(lo, mid, hi));
+            }
+        } else {
+            let (lo, hi) = (row((y - 1) / 2), row((y + 1) / 2));
+            for ((d, &lo), &hi) in out_row.iter_mut().zip(lo).zip(hi) {
+                *d = op(*d, expand_odd(lo, hi));
             }
         }
     }
-    out
 }
 
 /// Upsamples `src` to exactly `(width, height)` -- **target dimensions are
@@ -518,8 +597,18 @@ fn expand_vertical(
 /// vertical to `(width, height)`.
 pub fn expand(src: &Plane, width: u32, height: u32) -> Plane {
     let spp = src.samples_per_pixel;
-    let h_data = expand_horizontal(&src.data, src.width, src.height, spp, width);
-    let v_data = expand_vertical(&h_data, width, src.height, spp, height);
+    let mut h_data = Vec::new();
+    expand_horizontal_into(&src.data, src.width, src.height, spp, width, &mut h_data);
+    let mut v_data = vec![0.0f32; width as usize * height as usize * spp as usize];
+    expand_vertical_apply(
+        &h_data,
+        width,
+        src.height,
+        spp,
+        height,
+        &mut v_data,
+        |_, e| e,
+    );
     Plane {
         width,
         height,
@@ -553,6 +642,45 @@ impl Pyramid {
         &self.levels
     }
 
+    /// The Laplacian levels by value, finest first; the residual is dropped.
+    pub fn into_levels(self) -> Vec<Plane> {
+        self.levels
+    }
+
+    /// [`collapse`] consuming the pyramid: each `A_k` is written over
+    /// `levels[k]`'s own buffer, so the only allocation is the half-plane
+    /// intermediate.
+    pub fn into_collapsed(self) -> Plane {
+        let Pyramid {
+            mut levels,
+            residual,
+        } = self;
+        let mut scratch = Vec::new();
+        for k in (0..levels.len()).rev() {
+            let (fine, coarse) = levels.split_at_mut(k + 1);
+            let lap = &mut fine[k];
+            let current = coarse.first().unwrap_or(&residual);
+            expand_horizontal_into(
+                &current.data,
+                current.width,
+                current.height,
+                lap.samples_per_pixel,
+                lap.width,
+                &mut scratch,
+            );
+            expand_vertical_apply(
+                &scratch,
+                lap.width,
+                current.height,
+                lap.samples_per_pixel,
+                lap.height,
+                &mut lap.data,
+                |l, e| l + e,
+            );
+        }
+        levels.into_iter().next().unwrap_or(residual)
+    }
+
     /// Mutable access to Laplacian level `k`, for per-level selection that
     /// rewrites levels in place before [`collapse`]. Panics on an
     /// out-of-range `k`, like slice indexing.
@@ -584,39 +712,110 @@ impl Pyramid {
 }
 
 /// Builds a [`Pyramid`] from an already-converted base [`Plane`]. `build`
-/// delegates to this after [`Plane::from_u16`], so a caller that already
-/// holds a `Plane` (a `f32` intermediate, or a level being rebuilt) skips
-/// the `u16` round trip.
+/// delegates to the same code after widening its samples, so a caller that
+/// already holds a `Plane` (a `f32` intermediate, or a level being rebuilt)
+/// skips the `u16` round trip.
 ///
 /// `levels > max_levels(base.width(), base.height())` is
 /// [`PyramidError::LevelsTooDeep`], never a silently truncated pyramid.
 pub fn build_from_plane(base: Plane, levels: u32) -> Result<Pyramid, PyramidError> {
-    let mut gaussians = gaussian_levels(base, levels)?;
+    build_planes(base, levels, Vec::new(), &mut Vec::new())
+}
 
-    let mut laplacians = Vec::with_capacity(levels as usize);
-    for k in 0..levels as usize {
-        let g_k = &gaussians[k];
-        let g_k1 = &gaussians[k + 1];
-        let expanded = expand(g_k1, g_k.width, g_k.height);
-        let data = g_k
-            .data
-            .iter()
-            .zip(expanded.data.iter())
-            .map(|(&a, &b)| a - b)
-            .collect();
-        laplacians.push(Plane {
-            width: g_k.width,
-            height: g_k.height,
-            samples_per_pixel: g_k.samples_per_pixel,
+/// The pyramid of `base`, taking each plane's storage from `pool` (last
+/// entry first) before allocating. `G_k` is built into `levels[k]`, then
+/// each `L_k = G_k - expand(G_{k+1})` replaces `G_k` in place, finest first,
+/// while `G_{k+1}` is still Gaussian. `scratch` holds the horizontal half of
+/// every pass.
+fn build_planes(
+    base: Plane,
+    levels: u32,
+    mut pool: Vec<Vec<f32>>,
+    scratch: &mut Vec<f32>,
+) -> Result<Pyramid, PyramidError> {
+    let max = max_levels(base.width, base.height);
+    if levels > max {
+        return Err(PyramidError::LevelsTooDeep {
+            requested: levels,
+            max,
+            width: base.width,
+            height: base.height,
+        });
+    }
+    let spp = base.samples_per_pixel;
+
+    let mut planes = Vec::with_capacity(levels as usize + 1);
+    planes.push(base);
+    for _ in 0..levels {
+        let src = planes.last().expect("planes is never empty");
+        let width = reduce_horizontal_into(&src.data, src.width, src.height, spp, scratch);
+        let mut data = pool.pop().unwrap_or_default();
+        let height = reduce_vertical_into(scratch, width, src.height, spp, &mut data);
+        planes.push(Plane {
+            width,
+            height,
+            samples_per_pixel: spp,
             data,
         });
     }
 
-    let residual = gaussians.pop().expect("gaussians has levels + 1 entries");
+    for k in 0..levels as usize {
+        let (fine, coarse) = planes.split_at_mut(k + 1);
+        let (g_k, g_k1) = (&mut fine[k], &coarse[0]);
+        expand_horizontal_into(&g_k1.data, g_k1.width, g_k1.height, spp, g_k.width, scratch);
+        expand_vertical_apply(
+            scratch,
+            g_k.width,
+            g_k1.height,
+            spp,
+            g_k.height,
+            &mut g_k.data,
+            |g, e| g - e,
+        );
+    }
+
+    let residual = planes.pop().expect("planes has levels + 1 entries");
     Ok(Pyramid {
-        levels: laplacians,
+        levels: planes,
         residual,
     })
+}
+
+/// [`build`] over the planes of `spare`, a pyramid of an earlier call, whose
+/// buffers are overwritten in full and reused (level `k` keeps its storage;
+/// a spare of another size or depth only changes how much is reallocated),
+/// and with `scratch` as the one intermediate buffer of every pass. The
+/// samples are those of a fresh [`build`].
+pub(crate) fn build_reusing<S: Sample>(
+    samples: &[S],
+    width: u32,
+    height: u32,
+    samples_per_pixel: u32,
+    levels: u32,
+    spare: Option<Pyramid>,
+    scratch: &mut Vec<f32>,
+) -> Result<Pyramid, PyramidError> {
+    check_buffer(samples.len(), width, height, samples_per_pixel)?;
+    let mut pool: Vec<Vec<f32>> = spare
+        .into_iter()
+        .flat_map(|p| {
+            p.levels
+                .into_iter()
+                .chain([p.residual])
+                .map(|plane| plane.data)
+        })
+        .collect();
+    pool.reverse();
+    let mut data = pool.pop().unwrap_or_default();
+    data.clear();
+    data.extend(samples.iter().map(|&s| s.widen()));
+    let base = Plane {
+        width,
+        height,
+        samples_per_pixel,
+        data,
+    };
+    build_planes(base, levels, pool, scratch)
 }
 
 /// Builds a [`Pyramid`] over `width x height` samples of any [`Sample`] type
@@ -631,31 +830,22 @@ pub fn build<S: Sample>(
     samples_per_pixel: u32,
     levels: u32,
 ) -> Result<Pyramid, PyramidError> {
-    let base = Plane::from_samples(samples, width, height, samples_per_pixel)?;
-    build_from_plane(base, levels)
+    build_reusing(
+        samples,
+        width,
+        height,
+        samples_per_pixel,
+        levels,
+        None,
+        &mut Vec::new(),
+    )
 }
 
 /// Collapses a [`Pyramid`] back into one [`Plane`]: `A_N = residual`,
 /// `A_k = levels[k] + expand(A_{k+1}, levels[k].width, levels[k].height)`,
 /// walking from the coarsest level to the finest.
 pub fn collapse(pyramid: &Pyramid) -> Plane {
-    let mut current = pyramid.residual.clone();
-    for lap in pyramid.levels.iter().rev() {
-        let expanded = expand(&current, lap.width, lap.height);
-        let data = lap
-            .data
-            .iter()
-            .zip(expanded.data.iter())
-            .map(|(&a, &b)| a + b)
-            .collect();
-        current = Plane {
-            width: lap.width,
-            height: lap.height,
-            samples_per_pixel: lap.samples_per_pixel,
-            data,
-        };
-    }
-    current
+    pyramid.clone().into_collapsed()
 }
 
 /// [`collapse`], writing the result into `out` as `u16` via
@@ -664,6 +854,218 @@ pub fn collapse_into(pyramid: &Pyramid, out: &mut [u16]) -> Result<(), PyramidEr
     collapse(pyramid).to_u16_into(out)
 }
 
+/// The per-tap clamping passes, kept as the oracle the clamp-free passes are compared against bit for bit.
+#[cfg(test)]
+mod reference {
+    use super::{KERNEL, Plane, Pyramid, clamp_index};
+
+    /// Filter-and-decimate one row-major `f32` buffer along its horizontal
+    /// axis with [`KERNEL`], halving the width by `ceil`. The first of
+    /// [`reduce`]'s two pinned passes.
+    pub(super) fn reduce_horizontal(
+        data: &[f32],
+        width: u32,
+        height: u32,
+        spp: u32,
+    ) -> (Vec<f32>, u32) {
+        let out_width = width.div_ceil(2);
+        let mut out = vec![0.0f32; out_width as usize * height as usize * spp as usize];
+        for y in 0..height {
+            for x in 0..out_width {
+                for c in 0..spp {
+                    let mut acc = 0.0f32;
+                    for (k, &coef) in KERNEL.iter().enumerate() {
+                        let offset = k as i64 - 2;
+                        let src_x = clamp_index(2 * x as i64 + offset, width);
+                        let idx = ((y * width + src_x) * spp + c) as usize;
+                        acc += coef * data[idx];
+                    }
+                    let out_idx = ((y * out_width + x) * spp + c) as usize;
+                    out[out_idx] = acc;
+                }
+            }
+        }
+        (out, out_width)
+    }
+
+    /// Filter-and-decimate one row-major `f32` buffer along its vertical axis
+    /// with [`KERNEL`], halving the height by `ceil`. The second of
+    /// [`reduce`]'s two pinned passes.
+    pub(super) fn reduce_vertical(
+        data: &[f32],
+        width: u32,
+        height: u32,
+        spp: u32,
+    ) -> (Vec<f32>, u32) {
+        let out_height = height.div_ceil(2);
+        let mut out = vec![0.0f32; width as usize * out_height as usize * spp as usize];
+        for y in 0..out_height {
+            for x in 0..width {
+                for c in 0..spp {
+                    let mut acc = 0.0f32;
+                    for (k, &coef) in KERNEL.iter().enumerate() {
+                        let offset = k as i64 - 2;
+                        let src_y = clamp_index(2 * y as i64 + offset, height);
+                        let idx = ((src_y * width + x) * spp + c) as usize;
+                        acc += coef * data[idx];
+                    }
+                    let out_idx = ((y * width + x) * spp + c) as usize;
+                    out[out_idx] = acc;
+                }
+            }
+        }
+        (out, out_height)
+    }
+
+    /// Gaussian-blurs and decimates `src` by two, `(ceil(w/2), ceil(h/2))`,
+    /// same `samples_per_pixel`. See the module docs for the pinned pass
+    /// order, kernel, border rule and accumulation order.
+    pub(super) fn reduce(src: &Plane) -> Plane {
+        let spp = src.samples_per_pixel;
+        let (h_data, out_width) = reduce_horizontal(&src.data, src.width, src.height, spp);
+        let (v_data, out_height) = reduce_vertical(&h_data, out_width, src.height, spp);
+        Plane {
+            width: out_width,
+            height: out_height,
+            samples_per_pixel: spp,
+            data: v_data,
+        }
+    }
+
+    /// One output sample of a 1D expand along an axis of length `src_len`,
+    /// reading source samples through `get`. See the module docs for the two
+    /// phase kernels this implements.
+    fn expand_1d(src_len: u32, out_index: u32, get: impl Fn(u32) -> f32) -> f32 {
+        let x = out_index as i64;
+        if x % 2 == 0 {
+            let c = x / 2;
+            let lo = get(clamp_index(c - 1, src_len));
+            let mid = get(clamp_index(c, src_len));
+            let hi = get(clamp_index(c + 1, src_len));
+            0.125 * lo + 0.75 * mid + 0.125 * hi
+        } else {
+            let lo = get(clamp_index((x - 1) / 2, src_len));
+            let hi = get(clamp_index((x + 1) / 2, src_len));
+            0.5 * lo + 0.5 * hi
+        }
+    }
+
+    /// Upsamples `data` (row-major, `src_width x height`) to `out_width x
+    /// height` along the horizontal axis. The first of [`expand`]'s two
+    /// pinned passes.
+    fn expand_horizontal(
+        data: &[f32],
+        src_width: u32,
+        height: u32,
+        spp: u32,
+        out_width: u32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; out_width as usize * height as usize * spp as usize];
+        for y in 0..height {
+            for x in 0..out_width {
+                for c in 0..spp {
+                    let value = expand_1d(src_width, x, |sx| {
+                        data[((y * src_width + sx) * spp + c) as usize]
+                    });
+                    out[((y * out_width + x) * spp + c) as usize] = value;
+                }
+            }
+        }
+        out
+    }
+
+    /// Upsamples `data` (row-major, `width x src_height`) to `width x
+    /// out_height` along the vertical axis. The second of [`expand`]'s two
+    /// pinned passes.
+    fn expand_vertical(
+        data: &[f32],
+        width: u32,
+        src_height: u32,
+        spp: u32,
+        out_height: u32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; width as usize * out_height as usize * spp as usize];
+        for y in 0..out_height {
+            for x in 0..width {
+                for c in 0..spp {
+                    let value = expand_1d(src_height, y, |sy| {
+                        data[((sy * width + x) * spp + c) as usize]
+                    });
+                    out[((y * width + x) * spp + c) as usize] = value;
+                }
+            }
+        }
+        out
+    }
+
+    /// Upsamples `src` to exactly `(width, height)` -- **target dimensions are
+    /// explicit, never inferred**; see the module docs for why. Two separable
+    /// passes in the pinned order: horizontal to `(width, src.height())`, then
+    /// vertical to `(width, height)`.
+    pub(super) fn expand(src: &Plane, width: u32, height: u32) -> Plane {
+        let spp = src.samples_per_pixel;
+        let h_data = expand_horizontal(&src.data, src.width, src.height, spp, width);
+        let v_data = expand_vertical(&h_data, width, src.height, spp, height);
+        Plane {
+            width,
+            height,
+            samples_per_pixel: spp,
+            data: v_data,
+        }
+    }
+
+    /// Reference pyramid: the Gaussian chain, separate Laplacian planes and
+    /// the collapse, built on the clamping passes above.
+    pub(super) fn build_from_plane(base: Plane, levels: u32) -> Pyramid {
+        let mut gaussians = vec![base];
+        for _ in 0..levels {
+            let next = reduce(gaussians.last().unwrap());
+            gaussians.push(next);
+        }
+        let mut laplacians = Vec::new();
+        for k in 0..levels as usize {
+            let g_k = &gaussians[k];
+            let expanded = expand(&gaussians[k + 1], g_k.width, g_k.height);
+            let data = g_k
+                .data
+                .iter()
+                .zip(expanded.data.iter())
+                .map(|(&a, &b)| a - b)
+                .collect();
+            laplacians.push(Plane {
+                width: g_k.width,
+                height: g_k.height,
+                samples_per_pixel: g_k.samples_per_pixel,
+                data,
+            });
+        }
+        let residual = gaussians.pop().unwrap();
+        Pyramid {
+            levels: laplacians,
+            residual,
+        }
+    }
+
+    pub(super) fn collapse(pyramid: &Pyramid) -> Plane {
+        let mut current = pyramid.residual.clone();
+        for lap in pyramid.levels.iter().rev() {
+            let expanded = expand(&current, lap.width, lap.height);
+            let data = lap
+                .data
+                .iter()
+                .zip(expanded.data.iter())
+                .map(|(&a, &b)| a + b)
+                .collect();
+            current = Plane {
+                width: lap.width,
+                height: lap.height,
+                samples_per_pixel: lap.samples_per_pixel,
+                data,
+            };
+        }
+        current
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1604,182 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // ---- clamp-free passes against the clamping reference -----------------
+
+    /// `f32` samples with negatives, `0.0` and `-0.0` mixed in.
+    fn f32_noise(width: u32, height: u32, spp: u32, seed: u32) -> Vec<f32> {
+        let mut rng = XorShift32(0x9E3779B9 ^ seed);
+        (0..width as usize * height as usize * spp as usize)
+            .map(|i| match i % 13 {
+                0 => -0.0,
+                1 => 0.0,
+                _ => (rng.next() % 200_000) as f32 / 4.0 - 25_000.0,
+            })
+            .collect()
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn assert_plane_bits(got: &Plane, want: &Plane, what: &str) {
+        assert_eq!(
+            (got.width(), got.height(), got.samples_per_pixel()),
+            (want.width(), want.height(), want.samples_per_pixel()),
+            "{what}: dimensions"
+        );
+        assert_eq!(bits(got.data()), bits(want.data()), "{what}: samples");
+    }
+
+    fn assert_pyramid_bits(got: &Pyramid, want: &Pyramid, what: &str) {
+        assert_eq!(got.level_count(), want.level_count(), "{what}: level count");
+        for (k, (g, w)) in got.levels().iter().zip(want.levels()).enumerate() {
+            assert_plane_bits(g, w, &format!("{what}: level {k}"));
+        }
+        assert_plane_bits(
+            got.residual(),
+            want.residual(),
+            &format!("{what}: residual"),
+        );
+    }
+
+    /// One input per sample kind: `u16` noise widened, and `f32` noise.
+    fn plane_inputs(width: u32, height: u32, spp: u32) -> [Plane; 2] {
+        [
+            Plane::from_u16(&pseudo_random(width, height, spp), width, height, spp).unwrap(),
+            Plane::from_f32_vec(f32_noise(width, height, spp, 7), width, height, spp).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn passes_match_the_clamping_reference() {
+        for spp in 1..=4u32 {
+            for h in 1..=40u32 {
+                for w in 1..=40u32 {
+                    for src in plane_inputs(w, h, spp) {
+                        assert_plane_bits(
+                            &reduce(&src),
+                            &reference::reduce(&src),
+                            &format!("reduce {w}x{h} spp {spp}"),
+                        );
+                        for (tw, th) in [
+                            (2 * w - 1, 2 * h - 1),
+                            (2 * w, 2 * h - 1),
+                            (2 * w - 1, 2 * h),
+                            (2 * w, 2 * h),
+                        ] {
+                            assert_plane_bits(
+                                &expand(&src, tw, th),
+                                &reference::expand(&src, tw, th),
+                                &format!("expand {w}x{h} -> {tw}x{th} spp {spp}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_build_matches_the_reference_build() {
+        let mut scratch = Vec::new();
+        for (w, h) in [(8, 8), (9, 8), (16, 16), (23, 17), (32, 40), (40, 37)] {
+            for spp in [1u32, 3] {
+                for base in plane_inputs(w, h, spp) {
+                    for levels in 0..=max_levels(w, h) {
+                        let what = format!("{w}x{h} spp {spp} levels {levels}");
+                        let want = reference::build_from_plane(base.clone(), levels);
+                        let want_collapsed = reference::collapse(&want);
+
+                        let built = build_from_plane(base.clone(), levels).unwrap();
+                        assert_pyramid_bits(&built, &want, &format!("build_from_plane {what}"));
+                        let reused =
+                            build_reusing(base.data(), w, h, spp, levels, None, &mut scratch)
+                                .unwrap();
+                        assert_pyramid_bits(&reused, &want, &format!("build_reusing {what}"));
+
+                        assert_plane_bits(
+                            &collapse(&want),
+                            &want_collapsed,
+                            &format!("collapse {what}"),
+                        );
+                        assert_plane_bits(
+                            &built.into_collapsed(),
+                            &want_collapsed,
+                            &format!("into_collapsed {what}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rebuild_reuses_every_buffer() {
+        let (w, h, spp, levels) = (40u32, 37u32, 3u32, 3u32);
+        let first = f32_noise(w, h, spp, 1);
+        let second = f32_noise(w, h, spp, 2);
+        let mut scratch = Vec::new();
+        let p1 = build_reusing(&first, w, h, spp, levels, None, &mut scratch).unwrap();
+        let ptrs = |p: &Pyramid| -> Vec<(*const f32, usize)> {
+            p.levels()
+                .iter()
+                .chain([p.residual()])
+                .map(|l| (l.data().as_ptr(), l.data.capacity()))
+                .collect()
+        };
+        let before = ptrs(&p1);
+        let scratch_before = (scratch.as_ptr(), scratch.capacity());
+
+        let p2 = build_reusing(&second, w, h, spp, levels, Some(p1), &mut scratch).unwrap();
+
+        assert_eq!(ptrs(&p2), before, "pyramid buffers");
+        assert_eq!(
+            (scratch.as_ptr(), scratch.capacity()),
+            scratch_before,
+            "scratch"
+        );
+        assert_pyramid_bits(
+            &p2,
+            &build(&second, w, h, spp, levels).unwrap(),
+            "second frame",
+        );
+    }
+
+    #[test]
+    fn rebuild_after_another_size_equals_fresh() {
+        let mut scratch = Vec::new();
+        let mut spare: Option<Pyramid> = None;
+        let mut seed = 0;
+        // (width, height, levels), the max a size allows written as `u32::MAX`.
+        let chain = [
+            (40, 37, 1),
+            (9, 8, 1),
+            (40, 37, 1),
+            (40, 37, u32::MAX),
+            (9, 8, u32::MAX),
+            (40, 37, u32::MAX),
+            (40, 37, 2),
+            (40, 37, 0),
+            (40, 37, 3),
+            (9, 8, 1),
+        ];
+        for (w, h, levels) in chain {
+            let levels = levels.min(max_levels(w, h));
+            seed += 1;
+            let samples = f32_noise(w, h, 3, seed);
+            let got = build_reusing(&samples, w, h, 3, levels, spare.take(), &mut scratch).unwrap();
+            let fresh = build(&samples, w, h, 3, levels).unwrap();
+            assert_pyramid_bits(&got, &fresh, &format!("{w}x{h} levels {levels}"));
+            assert_plane_bits(
+                &got.clone().into_collapsed(),
+                &reference::collapse(&fresh),
+                &format!("collapse {w}x{h} levels {levels}"),
+            );
+            spare = Some(got);
         }
     }
 }

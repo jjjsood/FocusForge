@@ -13,14 +13,17 @@ use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
 use focusforge_core::align::warp::WarpedTile;
 use focusforge_core::align::{AlignError, Transform};
 use focusforge_core::gpu::{
-    AlignBackend, BackendInfo, EccMomentSession, EccSessionRequest, TileBackend,
+    AlignBackend, BackendInfo, EccMomentSession, EccSessionRequest, ScalePeaks, SharpnessBackend,
+    TileBackend,
 };
-use focusforge_core::tile::{Rect, SampleFormat, Tile};
+use focusforge_core::sharpness_map::BINS;
+use focusforge_core::tile::{Rect, SampleFormat, Tile, TilePlan};
 
 use crate::budget::{
-    DeviceBudget, ProbeOutcome, VramBudget, buffer_limit_shortfalls, device_bytes_per_tile,
-    dispatch_limit_shortfall, largest_buffer_bytes, max_tile_side, probe_budget,
-    tile_shortfall_message,
+    DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT, DeviceBudget, OwnedPermit, PROBE_START_MULTIPLE,
+    ProbeOutcome, VramBudget, buffer_limit_shortfalls, device_bytes_per_tile,
+    dispatch_limit_shortfall, gate_bytes, largest_buffer_bytes, max_tile_side, permit_bytes,
+    probe_budget, sharpness_bytes_per_tile, tile_shortfall_message,
 };
 use crate::device::{GpuError, SharedDevice, block_on, settled_device, shared_device};
 use crate::ecc::{self, EccState};
@@ -30,7 +33,10 @@ use crate::pack::{packed_len, unpack_samples};
 use crate::pipeline::{
     Pipeline, build_pipeline, run_pass, storage_entry, uniform_entry, upload_params,
 };
-use crate::transfer::{create_storage_buffer, download_buffer, upload_tile};
+use crate::transfer::{
+    contain_device_loss, create_storage_buffer, download_buffer, download_f32, operation_lost,
+    upload_tile,
+};
 use crate::vram::WgpuAllocProbe;
 use crate::warp::{self, WarpPipelines};
 
@@ -49,6 +55,9 @@ pub struct GpuBackend {
     /// [`Self::with_max_device_bytes`] for the non-singleton constructor a
     /// test uses to drive a deliberately tiny ceiling.
     budget: Arc<VramBudget>,
+    /// Whether the adapter is integrated, which scales a tile's permit bytes
+    /// by its kind ([`permit_bytes`]).
+    integrated: bool,
     /// The settled budget and its provenance, reported through
     /// [`Self::device_budget`].
     device_budget: DeviceBudget,
@@ -64,13 +73,18 @@ impl GpuBackend {
         device: &'static SharedDevice,
         device_budget: DeviceBudget,
         probed_budget: DeviceBudget,
+        integrated: bool,
     ) -> Self {
         GpuBackend {
             device,
             pipeline: OnceLock::new(),
             fuse_pipelines: FusionPipelines::new(),
             warp_pipelines: WarpPipelines::new(),
-            budget: Arc::new(VramBudget::new(device_budget.bytes())),
+            budget: Arc::new(VramBudget::new(gate_bytes(
+                device_budget.bytes(),
+                integrated,
+            ))),
+            integrated,
             device_budget,
             probed_budget,
             ecc: EccState::default(),
@@ -78,7 +92,8 @@ impl GpuBackend {
     }
 
     /// Probes the device for a working budget
-    /// ([`probe_budget`] over a real [`WgpuAllocProbe`]), applies `ceiling`
+    /// ([`probe_budget`] over a real [`WgpuAllocProbe`]), limits it for an
+    /// integrated adapter ([`settle_device_budget`]), applies `ceiling`
     /// (never raising, only ever lowering -- [`DeviceBudget::capped_to`]),
     /// and builds the backend. `Err(GpuError::VramExhausted)` when the probe
     /// refused all the way down to `crate::budget::PROBE_MIN_DEVICE_BYTES`:
@@ -86,20 +101,22 @@ impl GpuBackend {
     /// startup case falls back to the CPU path; a mid-run exhaustion after
     /// this probe already succeeded does not.
     fn probed(device: &'static SharedDevice, ceiling: Option<u64>) -> Result<GpuBackend, GpuError> {
+        let device_type = device.adapter().get_info().device_type;
         let probe = WgpuAllocProbe::new(device.device());
-        let device_budget = match probe_budget(|bytes| probe.try_reserve(bytes)) {
-            ProbeOutcome::Settled { bytes, .. } => DeviceBudget::probed(bytes),
-            ProbeOutcome::Exhausted { floor, detail } => {
-                return Err(GpuError::VramExhausted {
-                    floor_bytes: floor,
-                    detail,
-                });
-            }
-        };
+        let probed_bytes =
+            match probe_budget(probe_start(device_type), |bytes| probe.try_reserve(bytes)) {
+                ProbeOutcome::Settled { bytes, .. } => bytes,
+                ProbeOutcome::Exhausted { floor, detail } => {
+                    return Err(GpuError::VramExhausted {
+                        floor_bytes: floor,
+                        detail,
+                    });
+                }
+            };
+        let (in_force, settled) = settle_device_budget(probed_bytes, device_type, ceiling);
+        let integrated = device_type == wgpu::DeviceType::IntegratedGpu;
         Ok(GpuBackend::with_budget(
-            device,
-            device_budget.capped_to(ceiling),
-            device_budget,
+            device, in_force, settled, integrated,
         ))
     }
 
@@ -111,7 +128,7 @@ impl GpuBackend {
     pub fn with_max_device_bytes(max_device_bytes: u64) -> Result<GpuBackend, &'static GpuError> {
         let device = shared_device()?;
         let budget = DeviceBudget::explicit(max_device_bytes);
-        Ok(GpuBackend::with_budget(device, budget, budget))
+        Ok(GpuBackend::with_budget(device, budget, budget, false))
     }
 
     /// The budget wrapping [`Self::warp_fuse_tile`]'s dispatch -- the
@@ -354,6 +371,10 @@ impl TileBackend for GpuBackend {
     fn device_lost(&self) -> bool {
         self.device.lost()
     }
+
+    fn device_lost_reason(&self) -> Option<String> {
+        errors::compute_device_lost_detail().map(str::to_owned)
+    }
 }
 
 impl GpuBackend {
@@ -379,16 +400,8 @@ impl GpuBackend {
         );
         self.check_tile(rect.width, rect.height, samples_per_pixel, warped)?;
 
-        let _permit = self.budget.acquire(bytes);
-
-        // Both scopes are pushed and popped on this one rayon worker: wgpu
-        // routes an error to the innermost matching scope of the *raising*
-        // thread. One pair per tile, never per pyramid level -- a validation
-        // error names its kernel from the dispatch label instead.
-        let device = self.device.device();
-        let result = errors::with_validation_scope(device, || {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let result = crate::stack_tile::warp_fuse_tile_gpu::<O>(
+        self.scoped(permit_bytes(bytes, warped, self.integrated), || {
+            crate::stack_tile::warp_fuse_tile_gpu::<O>(
                 self.device,
                 &self.warp_pipelines,
                 &self.fuse_pipelines,
@@ -398,7 +411,30 @@ impl GpuBackend {
                 rect,
                 samples_per_pixel,
                 levels,
-            );
+                self.integrated,
+            )
+        })
+    }
+
+    /// Runs one tile's device work under a budget permit of `bytes` and the
+    /// error scopes.
+    fn scoped<T>(
+        &self,
+        bytes: u64,
+        run: impl FnOnce() -> Result<T, AlgorithmError>,
+    ) -> Result<T, AlgorithmError> {
+        let _permit = self.budget.acquire(bytes);
+
+        // Both scopes are pushed and popped on this one rayon worker: wgpu
+        // routes an error to the innermost matching scope of the *raising*
+        // thread. One pair per tile, never per pyramid level -- a validation
+        // error names its kernel from the dispatch label instead.
+        let device = self.device.device();
+        let result = errors::with_compute_validation_scope(device, || {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let result = contain_device_loss(device, operation_lost, run)
+                .map_err(AlgorithmError::from)
+                .and_then(std::convert::identity);
             let oom = block_on(scope.pop());
             match oom {
                 // `result`'s `Ok` value is discarded even if the dispatch
@@ -420,6 +456,180 @@ impl GpuBackend {
         forced_device_loss(self.device);
 
         result
+    }
+}
+
+impl SharpnessBackend for GpuBackend {
+    fn device_lost(&self) -> bool {
+        self.device.lost()
+    }
+
+    fn score_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: usize,
+        read: Rect,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Vec<f32>>, AlgorithmError> {
+        let bytes = sharpness_bytes_per_tile(read.width, read.height, samples_per_pixel);
+        let fits = self
+            .check_tile(read.width, read.height, samples_per_pixel, false)
+            .map_err(|error| tracing::info!(%error, "sharpness tile declined"))
+            .is_ok()
+            && bytes <= self.device_budget.bytes();
+        if !fits {
+            return Ok(None);
+        }
+        self.scoped(bytes, || {
+            fuse::sharpness::score_tile(
+                self.device,
+                &self.fuse_pipelines,
+                reader,
+                frame,
+                read,
+                samples_per_pixel,
+            )
+        })
+        .map(Some)
+    }
+
+    fn open_scale(
+        &self,
+        plan: &TilePlan,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Box<dyn ScalePeaks + '_>>, AlgorithmError> {
+        let tiles: Vec<(Rect, Rect)> = plan
+            .tiles()
+            .iter()
+            .map(|tile| (tile.read(), tile.interior()))
+            .collect();
+        let peak_bytes = |read: &Rect| u64::from(read.width) * u64::from(read.height) * 4;
+        let retained =
+            tiles.iter().map(|(read, _)| peak_bytes(read)).sum::<u64>() + BINS as u64 * 4;
+        let pixels: u64 = tiles
+            .iter()
+            .map(|(_, interior)| u64::from(interior.width) * u64::from(interior.height))
+            .sum();
+        let widest = tiles.iter().map(|(read, _)| read.width).max().unwrap_or(0);
+        let tallest = tiles.iter().map(|(read, _)| read.height).max().unwrap_or(0);
+        let tile_bytes = sharpness_bytes_per_tile(widest, tallest, samples_per_pixel);
+        // The retained permit is one slot of the budget's count and holds
+        // `retained` bytes, so a fold needs a second slot and `tile_bytes`
+        // beside them.
+        let fits = pixels <= u64::from(u32::MAX)
+            && self
+                .check_tile(widest, tallest, samples_per_pixel, false)
+                .map_err(|error| tracing::info!(%error, "sharpness scale declined"))
+                .is_ok()
+            && retained + tile_bytes <= self.budget.max_bytes()
+            && self.budget.limit_for(tile_bytes) >= 2;
+        if !fits {
+            return Ok(None);
+        }
+        let peaks = self.scoped(retained, || {
+            Ok(tiles
+                .iter()
+                .map(|(read, _)| {
+                    create_storage_buffer(
+                        self.device.device(),
+                        peak_bytes(read),
+                        "focusforge-gpu-sharpness-peaks",
+                    )
+                })
+                .collect::<Vec<_>>())
+        })?;
+        Ok(Some(Box::new(ScaleSession {
+            backend: self,
+            spp: samples_per_pixel,
+            tiles,
+            peaks,
+            _retained: self.budget.acquire_owned(retained),
+        })))
+    }
+}
+
+/// The per-pixel peaks of one scale pass: a buffer per tile of the plan,
+/// zeroed when created and held on the device, and a budget permit for the
+/// session's life.
+struct ScaleSession<'a> {
+    backend: &'a GpuBackend,
+    spp: u32,
+    /// Each tile's read rect and interior.
+    tiles: Vec<(Rect, Rect)>,
+    peaks: Vec<wgpu::Buffer>,
+    _retained: OwnedPermit,
+}
+
+impl ScalePeaks for ScaleSession<'_> {
+    fn fold(
+        &self,
+        tile: usize,
+        reader: &dyn TileReader,
+        frame: usize,
+    ) -> Result<(), AlgorithmError> {
+        let read = self.tiles[tile].0;
+        let bytes = sharpness_bytes_per_tile(read.width, read.height, self.spp);
+        self.backend.scoped(bytes, || {
+            fuse::sharpness::fold_tile(
+                self.backend.device,
+                &self.backend.fuse_pipelines,
+                reader,
+                frame,
+                read,
+                self.spp,
+                &self.peaks[tile],
+            )
+        })
+    }
+
+    fn histogram(&mut self) -> Result<Vec<u64>, AlgorithmError> {
+        let backend = self.backend;
+        let (gpu, queue) = (backend.device.device(), backend.device.queue());
+        let bytes = BINS as u64 * 4;
+        backend.scoped(bytes, || {
+            let histogram = create_storage_buffer(gpu, bytes, "focusforge-gpu-sharpness-histogram");
+            let mut batch = fuse::TileBatch::new(gpu, queue);
+            for (peaks, &(read, interior)) in self.peaks.iter().zip(&self.tiles) {
+                fuse::sharpness::bin_tile(
+                    &mut batch,
+                    &backend.fuse_pipelines,
+                    peaks,
+                    &histogram,
+                    read,
+                    interior,
+                );
+            }
+            batch.submit();
+            let counts = download_buffer(gpu, queue, &histogram, bytes)?;
+            Ok(counts
+                .chunks_exact(4)
+                .map(|count| {
+                    u64::from(u32::from_le_bytes(
+                        count.try_into().expect("chunks_exact(4) yields 4 bytes"),
+                    ))
+                })
+                .collect())
+        })
+    }
+
+    fn interior_peaks(&self, tile: usize) -> Result<Vec<f32>, AlgorithmError> {
+        let (read, interior) = self.tiles[tile];
+        let backend = self.backend;
+        let pixels = read.width as usize * read.height as usize;
+        backend.scoped(pixels as u64 * 4, || {
+            let all = download_f32(
+                backend.device.device(),
+                backend.device.queue(),
+                &self.peaks[tile],
+                pixels,
+            )?;
+            let mut inner = Vec::with_capacity(interior.width as usize * interior.height as usize);
+            for y in interior.y..interior.y + interior.height {
+                let start = ((y - read.y) * read.width + (interior.x - read.x)) as usize;
+                inner.extend_from_slice(&all[start..start + interior.width as usize]);
+            }
+            Ok(inner)
+        })
     }
 }
 
@@ -453,7 +663,13 @@ impl AlignBackend for GpuBackend {
         &self,
         request: &EccSessionRequest<'_>,
     ) -> Result<Option<Box<dyn EccMomentSession>>, AlgorithmError> {
-        ecc::open(self.device, &self.budget, &self.ecc, request)
+        ecc::open(
+            self.device,
+            &self.budget,
+            &self.ecc,
+            self.integrated,
+            request,
+        )
     }
 }
 
@@ -487,6 +703,52 @@ pub(crate) fn forced_device_loss(device: &SharedDevice) {
     };
     if GPU_OPERATIONS.fetch_add(1, Ordering::SeqCst) + 1 == after {
         device.force_loss();
+    }
+}
+
+/// Destroys the shared device inside the `FF_FORCE_DEVICE_LOST_IN_READBACK`th
+/// readback, after its map and before its mapped range is read; an absent or
+/// unparsable value does nothing.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn forced_readback_loss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static READBACKS: AtomicUsize = AtomicUsize::new(0);
+
+    let Some(after) = std::env::var("FF_FORCE_DEVICE_LOST_IN_READBACK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        return;
+    };
+    if READBACKS.fetch_add(1, Ordering::SeqCst) + 1 == after
+        && let Ok(device) = shared_device()
+    {
+        device.force_loss();
+    }
+}
+
+/// Destroys the shared device and panics inside the
+/// `FF_FORCE_DEVICE_LOST_IN_UPLOAD`th queue write, as wgpu does when a write
+/// after a loss cannot begin its encoder; an absent or unparsable value does
+/// nothing.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn forced_upload_loss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static UPLOADS: AtomicUsize = AtomicUsize::new(0);
+
+    let Some(after) = std::env::var("FF_FORCE_DEVICE_LOST_IN_UPLOAD")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        return;
+    };
+    if UPLOADS.fetch_add(1, Ordering::SeqCst) + 1 == after {
+        if let Ok(device) = shared_device() {
+            device.force_loss();
+        }
+        panic!("queue write failed: OutOfMemory");
     }
 }
 
@@ -526,6 +788,7 @@ pub fn settled_backend() -> Option<Result<&'static GpuBackend, &'static GpuError
 pub fn vram_cap_settled() -> bool {
     GPU_BACKEND.get().is_some()
         || LAZY_ALIGN_BACKEND.get().is_some()
+        || LAZY_SHARPNESS_BACKEND.get().is_some()
         || matches!(settled_device(), Some(Err(_)))
 }
 
@@ -581,7 +844,7 @@ impl LazyAlignBackend {
     /// Whether the device a level already opened is lost. `false` before any
     /// level has opened it: asking never brings the adapter up.
     pub fn lost(&self) -> bool {
-        matches!(self.selected.get(), Some(Some(backend)) if backend.device_lost())
+        matches!(self.selected.get(), Some(Some(backend)) if TileBackend::device_lost(*backend))
     }
 
     /// Brings the backend up on first call and reports the outcome to
@@ -651,6 +914,81 @@ pub fn align_backend_for(
     (Some(lazy), String::new())
 }
 
+/// The stack sharpness passes' accelerator, brought up on the first tile
+/// offered to it: a run below the eligibility threshold never touches the
+/// GPU. The outcome is logged once; a failed bring-up declines every tile.
+pub struct LazySharpnessBackend {
+    max_vram: Option<u64>,
+    selected: OnceLock<Option<&'static GpuBackend>>,
+}
+
+impl LazySharpnessBackend {
+    fn resolve(&self) -> Option<&'static GpuBackend> {
+        *self
+            .selected
+            .get_or_init(|| match compute_backend(self.max_vram) {
+                Ok(backend) => {
+                    tracing::info!(adapter = %backend.info(), "sharpness scores on the GPU");
+                    Some(backend)
+                }
+                Err(line) => {
+                    tracing::info!("{line}; sharpness scores on the CPU");
+                    None
+                }
+            })
+    }
+}
+
+impl SharpnessBackend for LazySharpnessBackend {
+    fn device_lost(&self) -> bool {
+        matches!(self.selected.get(), Some(Some(backend)) if SharpnessBackend::device_lost(*backend))
+    }
+
+    fn score_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: usize,
+        read: Rect,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Vec<f32>>, AlgorithmError> {
+        match self.resolve() {
+            Some(backend) => {
+                SharpnessBackend::score_tile(backend, reader, frame, read, samples_per_pixel)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn open_scale(
+        &self,
+        plan: &TilePlan,
+        samples_per_pixel: u32,
+    ) -> Result<Option<Box<dyn ScalePeaks + '_>>, AlgorithmError> {
+        match self.resolve() {
+            Some(backend) => SharpnessBackend::open_scale(backend, plan, samples_per_pixel),
+            None => Ok(None),
+        }
+    }
+}
+
+static LAZY_SHARPNESS_BACKEND: OnceLock<LazySharpnessBackend> = OnceLock::new();
+
+/// The accelerator for the stack sharpness passes, or `None` when `no_gpu`
+/// forces the CPU. No adapter is probed until the first tile of a run that
+/// reaches [`SharpnessBackend::min_pixel_frames`]. The first call's
+/// `max_vram` wins.
+pub fn sharpness_backend_for(
+    no_gpu: bool,
+    max_vram: Option<u64>,
+) -> Option<&'static LazySharpnessBackend> {
+    (!no_gpu).then(|| {
+        LAZY_SHARPNESS_BACKEND.get_or_init(|| LazySharpnessBackend {
+            max_vram,
+            selected: OnceLock::new(),
+        })
+    })
+}
+
 /// The backend a stack run computes on, or the one-line reason it computes on
 /// the CPU. An adapter of device type `Cpu` is refused before the VRAM probe,
 /// which would otherwise allocate system RAM on it. [`gpu_backend_capped`]
@@ -661,6 +999,46 @@ fn compute_backend(max_vram: Option<u64>) -> Result<&'static GpuBackend, String>
         return Err(software_adapter_line(&device.info().name));
     }
     gpu_backend_capped(max_vram).map_err(cpu_fallback_line)
+}
+
+/// Largest device budget an integrated adapter settles at. Its memory is
+/// shared host RAM, so the allocation probe succeeds at startup for memory
+/// the run later needs. On an Intel UHD 620 laptop an 18-frame 15 MP stack
+/// lost the device with 2 GiB or more and finished with 1 GiB.
+const INTEGRATED_MAX_DEVICE_BYTES: u64 = 1 << 30;
+
+/// The first request of the VRAM probe: an integrated adapter's budget is
+/// limited to [`INTEGRATED_MAX_DEVICE_BYTES`] anyway, so asking for more only
+/// commits shared host memory the run never uses. The start never depends on
+/// `--max-vram`, because the probed budget is reported before any ceiling.
+fn probe_start(device_type: wgpu::DeviceType) -> u64 {
+    match device_type {
+        wgpu::DeviceType::IntegratedGpu => INTEGRATED_MAX_DEVICE_BYTES,
+        wgpu::DeviceType::DiscreteGpu
+        | wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::Cpu
+        | wgpu::DeviceType::Other => PROBE_START_MULTIPLE * DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT,
+    }
+}
+
+/// The device budget in force and the probed budget it was derived from, in
+/// that order. An integrated adapter's probed bytes are limited to
+/// [`INTEGRATED_MAX_DEVICE_BYTES`], other adapters' are kept; `ceiling`
+/// (`--max-vram`) only ever lowers the budget in force.
+fn settle_device_budget(
+    probed_bytes: u64,
+    device_type: wgpu::DeviceType,
+    ceiling: Option<u64>,
+) -> (DeviceBudget, DeviceBudget) {
+    let bytes = match device_type {
+        wgpu::DeviceType::IntegratedGpu => probed_bytes.min(INTEGRATED_MAX_DEVICE_BYTES),
+        wgpu::DeviceType::DiscreteGpu
+        | wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::Cpu
+        | wgpu::DeviceType::Other => probed_bytes,
+    };
+    let probed = DeviceBudget::probed(bytes);
+    (probed.capped_to(ceiling), probed)
 }
 
 /// Whether an adapter of this type may run fusion and alignment: a software
@@ -695,6 +1073,7 @@ fn cpu_fallback_line(reason: &GpuError) -> String {
         GpuError::TileTooLarge { .. } => "tile exceeds a device limit".to_string(),
         GpuError::KernelValidation { kernel, .. } => format!("kernel {kernel} failed validation"),
         GpuError::Readback { .. } => "readback failed".to_string(),
+        GpuError::DeviceLost { .. } => "graphics device lost".to_string(),
         GpuError::DeviceOutOfMemory { .. } => "GPU ran out of device memory mid-run".to_string(),
         GpuError::VramExhausted { floor_bytes, .. } => {
             format!("device cannot serve even the minimum VRAM budget of {floor_bytes} bytes")
@@ -706,13 +1085,15 @@ fn cpu_fallback_line(reason: &GpuError) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LazyAlignBackend, align_backend_for, backend_for, compute_adapter_usable,
-        cpu_fallback_line, settled_backend, software_adapter_line, vram_cap_settled,
+        INTEGRATED_MAX_DEVICE_BYTES, LazyAlignBackend, align_backend_for, backend_for,
+        compute_adapter_usable, cpu_fallback_line, probe_start, settle_device_budget,
+        settled_backend, software_adapter_line, vram_cap_settled,
     };
     use crate::device::GpuError;
     use focusforge_core::algorithm::{AlignAlgorithm, StackAlgorithm};
     use focusforge_core::align::PyramidalEcc;
     use focusforge_core::fuse::laplacian::Laplacian;
+    use focusforge_core::params::Provenance;
 
     #[test]
     fn cpu_fallback_line_names_the_reason_class_without_detail() {
@@ -832,5 +1213,71 @@ mod tests {
         assert!(lazy.is_some());
         assert!(vram_cap_settled(), "the lazy align backend fixed its cap");
         assert!(settled_backend().is_none(), "no backend was probed");
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn probe_start_is_the_integrated_ceiling_only_on_integrated() {
+        assert_eq!(
+            probe_start(wgpu::DeviceType::IntegratedGpu),
+            INTEGRATED_MAX_DEVICE_BYTES
+        );
+        for device_type in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+            wgpu::DeviceType::Cpu,
+        ] {
+            assert_eq!(probe_start(device_type), 8 * GIB, "{device_type:?}");
+        }
+    }
+
+    #[test]
+    fn integrated_budget_leaves_every_other_device_type_at_the_probed_bytes() {
+        for device_type in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+            wgpu::DeviceType::Cpu,
+        ] {
+            for probed in [8 * GIB, 512 << 20] {
+                let (in_force, settled) = settle_device_budget(probed, device_type, None);
+                assert_eq!(settled.bytes(), probed, "{device_type:?} at {probed}");
+                assert_eq!(settled.provenance(), Provenance::Host);
+                assert_eq!(in_force, settled);
+            }
+        }
+    }
+
+    #[test]
+    fn integrated_budget_clamps_to_the_ceiling_and_keeps_a_lower_probe() {
+        let (in_force, settled) =
+            settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, None);
+        assert_eq!(settled.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
+        assert_eq!(settled.provenance(), Provenance::Host);
+        assert_eq!(in_force, settled);
+
+        let floor = INTEGRATED_MAX_DEVICE_BYTES / 4;
+        let (_, settled) = settle_device_budget(floor, wgpu::DeviceType::IntegratedGpu, None);
+        assert_eq!(settled.bytes(), floor);
+        assert_eq!(settled.provenance(), Provenance::Host);
+    }
+
+    #[test]
+    fn integrated_budget_max_vram_only_lowers_it() {
+        let half = INTEGRATED_MAX_DEVICE_BYTES / 2;
+        let (in_force, settled) =
+            settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, Some(half));
+        assert_eq!(in_force.bytes(), half);
+        assert_eq!(in_force.provenance(), Provenance::Explicit);
+        assert_eq!(settled.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
+
+        for ceiling in [2 * INTEGRATED_MAX_DEVICE_BYTES, u64::MAX] {
+            let (in_force, _) =
+                settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, Some(ceiling));
+            assert_eq!(in_force.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
+            assert_eq!(in_force.provenance(), Provenance::Host);
+        }
     }
 }

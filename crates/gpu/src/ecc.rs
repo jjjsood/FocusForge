@@ -7,9 +7,8 @@
 //! encoder of four dispatches and reads back the 18 moments (72 bytes); no
 //! image data moves after the session opens.
 
-use std::collections::HashMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use focusforge_core::algorithm::AlgorithmError;
@@ -18,11 +17,11 @@ use focusforge_core::gpu::{ECC_MOMENTS, EccMomentSession, EccSessionRequest};
 use focusforge_core::tile::Rect;
 use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 
-use crate::budget::{OwnedPermit, VramBudget, buffer_limit_shortfalls};
+use crate::budget::{OwnedPermit, VramBudget, buffer_limit_shortfalls, permit_bytes};
 use crate::device::{GpuError, SharedDevice, block_on};
 use crate::errors;
 use crate::pipeline::{Pipeline, build_pipeline, storage_entry, uniform_entry, upload_params};
-use crate::transfer::{create_storage_buffer, upload_f32};
+use crate::transfer::{WAIT_TIMEOUT, create_storage_buffer, upload_f32};
 
 const SOURCE: &str = include_str!("ecc.wgsl");
 
@@ -38,7 +37,6 @@ const PARAMS_BYTES: usize = 64;
 const MOMENT_BYTES: u64 = ECC_MOMENTS as u64 * 4;
 /// The result and staging buffers round the moments up to this.
 const RESULT_BYTES: u64 = 128;
-const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct EccPipelines {
     sample: Pipeline,
@@ -109,50 +107,73 @@ impl EccPipelines {
     }
 }
 
-/// A prepared template and its Jacobian, resident on the device. Sessions of
-/// one prepared template share it through [`EccState`]'s weak handles, so a
-/// template no session holds frees its device memory.
+/// A prepared template and its Jacobian, resident on the device. The copy
+/// belongs to the prepared template's [`focusforge_core::gpu::EccRetain`]
+/// slot: every session opened on that template shares it, whether or not
+/// another session is live, and it is freed when the template drops. It holds
+/// a resident permit for its bytes for as long as it lives.
 struct ResidentTemplate {
     template: wgpu::Buffer,
     jacobian: wgpu::Buffer,
+    /// Dropped last, after the buffers are released.
+    _permit: OwnedPermit,
 }
 
+/// What a backend stores in an [`focusforge_core::gpu::EccRetain`]: the
+/// template's resident copy, guarded so that concurrent first sessions on one
+/// template upload it once while another template's first session does not
+/// wait for that upload.
+#[derive(Default)]
+struct TemplateSlot(Mutex<Option<Arc<ResidentTemplate>>>);
+
 /// The ECC half of a [`crate::harness::GpuBackend`]: its pipelines, built on
-/// first use, and the resident templates its live sessions share.
+/// first use.
 #[derive(Default)]
 pub(crate) struct EccState {
     pipelines: OnceLock<EccPipelines>,
-    templates: Mutex<HashMap<u64, Weak<ResidentTemplate>>>,
 }
 
 impl EccState {
     fn pipelines(&self, device: &wgpu::Device) -> &EccPipelines {
         self.pipelines.get_or_init(|| EccPipelines::new(device))
     }
+}
 
-    /// The resident copy of `request`'s template, uploaded when no live
-    /// session already holds it.
-    fn resident(
-        &self,
-        device: &SharedDevice,
-        request: &EccSessionRequest<'_>,
-    ) -> Arc<ResidentTemplate> {
-        let mut cache = self
-            .templates
-            .lock()
-            .expect("a panic never holds the template cache lock");
-        if let Some(found) = cache.get(&request.template_id).and_then(Weak::upgrade) {
-            return found;
-        }
-        cache.retain(|_, held| held.strong_count() > 0);
-        let jacobian: Vec<f32> = request.jacobian.iter().map(|&g| g as f32).collect();
-        let resident = Arc::new(ResidentTemplate {
-            template: upload_f32(device.device(), device.queue(), request.template),
-            jacobian: upload_f32(device.device(), device.queue(), &jacobian),
-        });
-        cache.insert(request.template_id, Arc::downgrade(&resident));
-        resident
+/// The resident copy of `request`'s template: the one in its retain slot, or
+/// the one uploaded now and kept there. A failed upload leaves the slot empty.
+fn resident(
+    device: &SharedDevice,
+    budget: &Arc<VramBudget>,
+    resident_bytes: u64,
+    request: &EccSessionRequest<'_>,
+) -> Result<Arc<ResidentTemplate>, GpuError> {
+    let slot = request
+        .retain
+        .get_or_init(|| Arc::new(TemplateSlot::default()))
+        .clone()
+        .downcast::<TemplateSlot>()
+        // A slot another backend filled holds nothing of ours: upload
+        // without keeping the copy.
+        .unwrap_or_else(|_| Arc::new(TemplateSlot::default()));
+    let mut held = slot
+        .0
+        .lock()
+        .expect("a panic never holds the template slot lock");
+    if let Some(found) = held.as_ref() {
+        return Ok(Arc::clone(found));
     }
+    let wgpu_device = device.device();
+    let uploaded = scoped(wgpu_device, || {
+        let jacobian: Vec<f32> = request.jacobian.iter().map(|&g| g as f32).collect();
+        Ok(ResidentTemplate {
+            template: upload_f32(wgpu_device, device.queue(), request.template),
+            jacobian: upload_f32(wgpu_device, device.queue(), &jacobian),
+            _permit: budget.acquire_resident(resident_bytes),
+        })
+    })?;
+    let uploaded = Arc::new(uploaded);
+    *held = Some(Arc::clone(&uploaded));
+    Ok(uploaded)
 }
 
 /// The shape of one level's solve as the kernel sees it.
@@ -228,15 +249,19 @@ impl Geometry {
         }))
     }
 
-    /// The device bytes a session of this level holds, a shared template
-    /// included.
+    /// The device bytes a session of this level holds, its shared template
+    /// excluded (see [`Self::template_resident_bytes`]).
     fn session_bytes(&self) -> u64 {
         self.moving_bytes
-            + self.template_bytes
-            + self.jacobian_bytes
             + u64::from(self.groups) * PARTIAL_SLOTS * 4
             + 2 * RESULT_BYTES
             + PARAMS_BYTES as u64
+    }
+
+    /// The device bytes of the level's template and Jacobian, which the
+    /// template's resident copy holds.
+    fn template_resident_bytes(&self) -> u64 {
+        self.template_bytes + self.jacobian_bytes
     }
 
     /// The kernel's parameter block for `warp`.
@@ -349,9 +374,11 @@ fn scoped<T>(
     device: &wgpu::Device,
     f: impl FnOnce() -> Result<T, GpuError>,
 ) -> Result<T, GpuError> {
-    errors::with_validation_scope(device, || {
+    errors::with_compute_validation_scope(device, || {
         let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let value = f();
+        let value =
+            crate::transfer::contain_device_loss(device, crate::transfer::operation_lost, f)
+                .and_then(std::convert::identity);
         match block_on(scope.pop()) {
             // A value built after an allocation refusal is discarded: it
             // would hold error buffers.
@@ -414,12 +441,19 @@ fn submit_stages(
     index
 }
 
+/// The bytes a session's permit holds: its buffers charged as an unwarped
+/// tile, so an integrated adapter admits sessions at the unwarped factor.
+fn session_permit_bytes(session_bytes: u64, integrated: bool) -> u64 {
+    permit_bytes(session_bytes, false, integrated)
+}
+
 /// Opens a session for one level, or declines it when a buffer of the level
 /// exceeds the device's limits.
 pub(crate) fn open(
     device: &'static SharedDevice,
     budget: &Arc<VramBudget>,
     state: &EccState,
+    integrated: bool,
     request: &EccSessionRequest<'_>,
 ) -> Result<Option<Box<dyn EccMomentSession>>, AlgorithmError> {
     if device.lost() {
@@ -430,11 +464,16 @@ pub(crate) fn open(
     let Some(geometry) = Geometry::new(device, request)? else {
         return Ok(None);
     };
-    let permit = budget.acquire_owned(geometry.session_bytes());
+    let permit = budget.acquire_owned(session_permit_bytes(geometry.session_bytes(), integrated));
     let wgpu_device = device.device();
     let session = scoped(wgpu_device, || {
         let pipelines = state.pipelines(wgpu_device);
-        let template = state.resident(device, request);
+        let template = resident(
+            device,
+            budget,
+            session_permit_bytes(geometry.template_resident_bytes(), integrated),
+            request,
+        )?;
         let moving = upload_f32(wgpu_device, device.queue(), request.moving);
         let partials = create_storage_buffer(
             wgpu_device,
@@ -528,6 +567,8 @@ impl Session {
     fn iterate(&self, params: &[u8; PARAMS_BYTES]) -> Result<[f64; ECC_MOMENTS], GpuError> {
         let device = self.device.device();
         let queue = self.device.queue();
+        #[cfg(feature = "gpu-tests")]
+        crate::harness::forced_upload_loss();
         queue.write_buffer(&self.params, 0, params);
         let groups = self.geometry.groups;
         let stages = [
@@ -563,24 +604,18 @@ impl Session {
                 detail: format!("failed to map the ECC moments: {err}"),
             })?;
 
-        // wgpu panics when the device is destroyed or lost between the map's
-        // completion and this read; that is a failure of the iteration like
-        // any other, reported as a loss once the flag is set.
-        let moments = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut moments = [0.0f64; ECC_MOMENTS];
-            {
-                let view = slice.get_mapped_range();
+        let moments = crate::transfer::read_mapped(device, || {
+            let moments = slice.get_mapped_range().map(|view| {
+                let mut moments = [0.0f64; ECC_MOMENTS];
                 for (slot, word) in moments.iter_mut().zip(view.chunks_exact(4)) {
                     *slot = f64::from(f32::from_le_bytes(
                         word.try_into().expect("chunks_exact(4) yields 4 bytes"),
                     ));
                 }
-            }
+                moments
+            });
             self.staging.unmap();
             moments
-        }))
-        .map_err(|_| GpuError::Readback {
-            detail: "the ECC staging buffer was invalidated while it was read".to_string(),
         })?;
         record_timing(TimingCounter::UploadBytes, PARAMS_BYTES as u64);
         record_timing(TimingCounter::ReadbackBytes, MOMENT_BYTES);
@@ -661,8 +696,20 @@ pub(crate) fn sample_values(
 
 #[cfg(test)]
 mod tests {
-    use super::{groups_for, window_map};
+    use super::{groups_for, session_permit_bytes, window_map};
+    use crate::budget::permit_bytes;
     use focusforge_core::align::Transform;
+
+    #[test]
+    fn a_session_permit_is_an_unwarped_tile_permit() {
+        for session in [60_000_000u64, 200_000_000] {
+            assert_eq!(session_permit_bytes(session, false), session);
+            assert_eq!(
+                session_permit_bytes(session, true),
+                permit_bytes(session, false, true)
+            );
+        }
+    }
 
     /// The window position the kernel forms from a split map.
     fn rebuilt(map: &([f32; 6], i32, i32), i: u32, j: u32) -> (f64, f64) {

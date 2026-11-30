@@ -33,6 +33,7 @@ _focusforge-cli() {
         case $line[1] in
             (info)
 _arguments "${_arguments_options[@]}" : \
+'--binned-preview=[Also write a RAW file'\''s 2x2-binned read, half its width and height, as a 16-bit RGB TIFF to this path. Reads Bayer RAW and linear DNG frames; refuses X-Trans, monochrome, four-colour and rotated frames]:OUT:_files' \
 '--json[Emit the JSON document instead of human-readable text]' \
 '*-v[Increase log detail (repeatable)]' \
 '-q[Log errors only]' \
@@ -79,6 +80,33 @@ normal\:"As many frames at once as the host has threads"))' \
 ':dir -- Directory of frames to count (non-recursive, descending into a `frames` subdirectory):_files' \
 && ret=0
 ;;
+(hot-pixels)
+_arguments "${_arguments_options[@]}" : \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--json[Print the count and the sensor coordinates as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':dir -- Directory of frames to search (non-recursive, descending into a `frames` subdirectory):_files' \
+&& ret=0
+;;
+(sharpness-map)
+_arguments "${_arguments_options[@]}" : \
+'--out=[Directory the maps are written to; created if missing]:OUT:_files' \
+'--composite=[A composite image of the frames'\'' size to map on the frames'\'' scale]:COMPOSITE:_files' \
+'--priority=[How many frames are read at once; the maps are the same at either value]:PRIORITY:((low\:"One frame at a time, leaving the other cores to other work"
+normal\:"As many frames at once as the host has threads"))' \
+'--json[Print the scale and the written maps as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':dir -- Directory of frames to map (non-recursive, descending into a `frames` subdirectory):_files' \
+&& ret=0
+;;
 (stack)
 _arguments "${_arguments_options[@]}" : \
 '-o+[Directory to collect this run'\''s projects into. Omit to write each project beside its own frames]:DIR:_files' \
@@ -88,14 +116,18 @@ _arguments "${_arguments_options[@]}" : \
 '--groups=[Group the frames as this TOML file says instead of proposing a grouping\: one \`\[\[group\]\]\` block per stack, each with a \`name\` and a \`frames\` array of paths relative to \`<dir>\`. Every frame found under \`<dir>\` must appear in exactly one group]:PATH:_files' \
 '--write-groups=[Write the proposed grouping to this path, in exactly the format \`--groups\` reads, then carry on with the run. Edit it and feed it back with \`--groups\` to override the proposal]:PATH:_files' \
 '*--only=[Run only the named result(s), repeatable\: matches a group'\''s identity (what \`review --json\`'\''s \`identity\` field prints, and what this run'\''s own \`--status\` stream uses) or its plain name. Every unselected group is skipped -- named on stderr, not re-run -- and its project on disk is left untouched. Combine with \`--set\`/\`--align-set\` to cheaply re-run a subset after changing a fusion or alignment parameter]:ID:_default' \
+'--defect-mask=[A painted defect mask to repair in every frame\: a grey image the size of the frames in which black pixels mark defects. Needs \`--set defect-removal=true\`; \`defect-grow-radius\` widens the painted spots]:PATH:_files' \
 '--align-algorithm=[Alignment algorithm id. Optional\: defaults to the sole registered alignment algorithm, refusing (and listing the choices) when more than one is registered]:ALIGN_ALGO:_default' \
 '*--align-set=[Set an alignment parameter\: \`--align-set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
-'--tile-size=[Override the scheduler'\''s outer tile size, in pixels. Omit to use the scheduler'\''s own default]:PX:_default' \
+'--tile-size=[Override the scheduler'\''s outer tile size, in pixels. Omit to use the largest size both memory budgets allow without fewer tiles in flight than the method'\''s default size]:PX:_default' \
+'--raw-precision=[The sample width a RAW stack'\''s developed frames are stored and read at\: \`f16\` (the default) or \`f32\`. \`f32\` keeps the develop unrounded and doubles the developed-frame store, about 537 MB per 45 MP frame instead of 269 MB. The project records it; a TIFF or JPEG stack ignores it]:f16|f32:_default' \
 '--max-host-memory=[A **ceiling only** on the adaptive host-memory budget\: it can lower the budget the host-derived estimate resolved to, and can never raise it. Nobody has to pass this to get the machine'\''s own concurrency -- omit it entirely and the budget is derived from the host. Accepts suffixed sizes (\`8GiB\`, \`512MiB\`, \`4096\`)]:SIZE:_default' \
 '--max-vram=[A **ceiling only** on the adaptive device (VRAM) budget\: it can lower the budget the startup probe settled on, and can never raise it. Omit it entirely to get the probed value. Accepts the same suffixed sizes as \`--max-host-memory\`. Only present when the \`gpu\` feature is compiled in]:SIZE:_default' \
 '--preset=[Read parameter values from a TOML preset\: the \`algo\` and \`align-algo\` keys plus the \`\[stack\]\` and \`\[align\]\` value tables. A flag always beats the file -- \`--set\`/\`--align-set\` override the tables, \`--algorithm\`/\`--align-algorithm\` override the keys]:PATH:_files' \
 '--write-preset=[Write the preset that reproduces this run to this path\: the algorithm ids plus the values you actually chose. Values left to an \`auto\` closure stay live and are never frozen into the file]:PATH:_files' \
 '--status=[Append one NDJSON status record for this stack to this path\: identity, outcome, outputs and the error, if any. Every terminal path writes exactly one record]:PATH:_files' \
+'--cancel-file=[Cancel the run when this file appears\: it ends like the first Ctrl-C (work in flight finishes first, the resume state is kept, exit 130), for hosts that cannot send a signal. The file must not exist when the run starts; the run only watches it and never creates or deletes it]:PATH:_files' \
+'--progress-file=[Write progress to this file as JSON lines\: one when each stage starts and at most two per second while a stage counts, each with \`stage\`, \`done\` and \`total\` (null when the stage counts nothing), \`identity\`, \`group\` and \`groups\`. The file is emptied when the run starts. It never holds the outcome\: \`--status\` does]:PATH:_files' \
 '--json[Emit the JSON report instead of human-readable text]' \
 '--no-align[Skip alignment\: frames are fused as read and the output keeps the full frame]' \
 '--no-crop[Skip the auto-crop\: the output keeps the full frame extent even when alignment is on]' \
@@ -144,7 +176,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (retouch)
 _arguments "${_arguments_options[@]}" : \
-'--ops=[The op list\: a JSON array of ops in the persisted \`Op\` shape. A brush stroke blends frame \`source_id\` over the image along its path\: fully within \`radius * (1 - softness)\`, fading linearly to nothing at \`radius\`. Every op is checked before anything is written; positions in error messages count from 0 in list order]:FILE:_files' \
+'--ops=[The op list\: a JSON array of ops in the persisted \`Op\` shape. The source of a brush stroke is \`"source"\: {"frame"\: n}\`, a source frame, or \`"source"\: {"checkpoint"\: "<id prefix>"}\`, a checkpoint'\''s own render; \`"source_id"\: n\` reads as frame n. A checkpoint is named by any unique prefix of a visible checkpoint'\''s id, is stored as its full id, and must share the edited state'\''s pixel grid and sample type. A brush stroke blends its source over the image along its path\: fully within \`radius * (1 - softness)\`, fading linearly to nothing at \`radius\`. A stroke may also carry \`mode\` (\`normal\`, \`lighten\`, \`darken\` or \`detail\`; default \`normal\`) and \`opacity\` (0 < x ≤ 1; default 1.0). An opacity too small to register still records a state but changes no sample. \`lighten\` changes a pixel only where the source'\''s sum over all its samples is greater than the image'\''s there, \`darken\` only where it is smaller; either then blends every sample by the same amount. \`detail\` keeps the image'\''s own brightness and takes only the source'\''s fine detail, over a reach about the brush radius. Every op is checked before anything is written; positions in error messages count from 0 in list order]:FILE:_files' \
 '--from=[The state to append under -- any unique prefix of its id. Defaults to the project'\''s current head]:FROM:_default' \
 '--name=[Name the last appended state]:NAME:_default' \
 '--json[Emit the JSON report instead of human-readable text]' \
@@ -385,6 +417,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(hot-pixels)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(sharpness-map)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (stack)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -481,6 +521,8 @@ _focusforge-cli_commands() {
 'algorithms:List every registered algorithm, or print one named algorithm'\''s full parameter schema' \
 'step-plan:Compute the focus step, frame count, duration and disk need of a focus stack' \
 'sharp-areas:Count the areas of the image that are sharpest in each frame of a stack' \
+'hot-pixels:Find hot pixels\: pixels that differ from their neighbours at the same sensor position in more than half the frames. Frames are read as they are, without alignment' \
+'sharpness-map:Write the focus score of every frame of a stack, and of a composite, as maps on one scale' \
 'stack:Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images -- run \`focusforge-cli export\` for that' \
 'export:Turn a project into an image file\: the image with \`-o\`, the Z-Map with \`--zmap\`, either or both in one invocation. At least one of the two is required. This is the only command that writes an image' \
 'retouch:Append an op list to a project as new states, one per op, each the previous one'\''s child\: on the current head, or on \`--from\` as a branch. \`export --checkpoint\` writes any of them' \
@@ -557,6 +599,8 @@ _focusforge-cli__subcmd__help_commands() {
 'algorithms:List every registered algorithm, or print one named algorithm'\''s full parameter schema' \
 'step-plan:Compute the focus step, frame count, duration and disk need of a focus stack' \
 'sharp-areas:Count the areas of the image that are sharpest in each frame of a stack' \
+'hot-pixels:Find hot pixels\: pixels that differ from their neighbours at the same sensor position in more than half the frames. Frames are read as they are, without alignment' \
+'sharpness-map:Write the focus score of every frame of a stack, and of a composite, as maps on one scale' \
 'stack:Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per detected stack, through a registered stacking algorithm. A run prepares projects for review; it does not export images -- run \`focusforge-cli export\` for that' \
 'export:Turn a project into an image file\: the image with \`-o\`, the Z-Map with \`--zmap\`, either or both in one invocation. At least one of the two is required. This is the only command that writes an image' \
 'retouch:Append an op list to a project as new states, one per op, each the previous one'\''s child\: on the current head, or on \`--from\` as a branch. \`export --checkpoint\` writes any of them' \
@@ -616,7 +660,7 @@ _focusforge-cli__subcmd__help__subcmd__help_commands() {
 _focusforge-cli__subcmd__help__subcmd__history_commands() {
     local commands; commands=(
 'list:List every visible checkpoint, newest first' \
-'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
+'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
 'compact:Rewrite the project to its live checkpoints only and report the bytes reclaimed' \
     )
     _describe -t commands 'focusforge-cli help history commands' commands "$@"
@@ -635,6 +679,11 @@ _focusforge-cli__subcmd__help__subcmd__history__subcmd__delete_commands() {
 _focusforge-cli__subcmd__help__subcmd__history__subcmd__list_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli help history list commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__hot-pixels_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__hot-pixels_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help hot-pixels commands' commands "$@"
 }
 (( $+functions[_focusforge-cli__subcmd__help__subcmd__info_commands] )) ||
 _focusforge-cli__subcmd__help__subcmd__info_commands() {
@@ -656,6 +705,11 @@ _focusforge-cli__subcmd__help__subcmd__sharp-areas_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli help sharp-areas commands' commands "$@"
 }
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__sharpness-map_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__sharpness-map_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help sharpness-map commands' commands "$@"
+}
 (( $+functions[_focusforge-cli__subcmd__help__subcmd__stack_commands] )) ||
 _focusforge-cli__subcmd__help__subcmd__stack_commands() {
     local commands; commands=()
@@ -670,7 +724,7 @@ _focusforge-cli__subcmd__help__subcmd__step-plan_commands() {
 _focusforge-cli__subcmd__history_commands() {
     local commands; commands=(
 'list:List every visible checkpoint, newest first' \
-'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
+'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
 'compact:Rewrite the project to its live checkpoints only and report the bytes reclaimed' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -690,7 +744,7 @@ _focusforge-cli__subcmd__history__subcmd__delete_commands() {
 _focusforge-cli__subcmd__history__subcmd__help_commands() {
     local commands; commands=(
 'list:List every visible checkpoint, newest first' \
-'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it; its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
+'delete:Delete one checkpoint\: it is hidden, and dropped from the project once no visible checkpoint is built on it and no stroke paints from it (a checkpoint a stroke paints from stays stored); its space is reclaimed by \`history compact\`. Refuses the last visible checkpoint' \
 'compact:Rewrite the project to its live checkpoints only and report the bytes reclaimed' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -721,6 +775,11 @@ _focusforge-cli__subcmd__history__subcmd__list_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli history list commands' commands "$@"
 }
+(( $+functions[_focusforge-cli__subcmd__hot-pixels_commands] )) ||
+_focusforge-cli__subcmd__hot-pixels_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli hot-pixels commands' commands "$@"
+}
 (( $+functions[_focusforge-cli__subcmd__info_commands] )) ||
 _focusforge-cli__subcmd__info_commands() {
     local commands; commands=()
@@ -740,6 +799,11 @@ _focusforge-cli__subcmd__review_commands() {
 _focusforge-cli__subcmd__sharp-areas_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli sharp-areas commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__sharpness-map_commands] )) ||
+_focusforge-cli__subcmd__sharpness-map_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli sharpness-map commands' commands "$@"
 }
 (( $+functions[_focusforge-cli__subcmd__stack_commands] )) ||
 _focusforge-cli__subcmd__stack_commands() {

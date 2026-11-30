@@ -16,30 +16,38 @@
 //! `Action`. They read `crate::input_map`'s types only -- no `use slint::`
 //! here either.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::analytics::{self, AnalyticsView, CountError, CountPriority, RowValue};
+use crate::analytics::{self, AnalyticsView, CountError, CountPriority, RowValue, SharpAreas};
 use crate::appearance_settings::{self, AppearanceSettings, SourcePresentation};
 use crate::brush;
 use crate::calculator::{Calculator, CalculatorView};
-use crate::canvas::{FrameView, OverlayDraw, PaneSource};
+use crate::canvas::{
+    FrameView, LandedStroke, OpsKey, OverlayDraw, PaneSource, SharedCheckpointSources, SharedOrigin,
+};
 use crate::checkpoints;
 use crate::diagnostics::{
     DiagnosticsEntryView, DiagnosticsScan, DiagnosticsScanEntry, DiagnosticsStatus,
-    DiagnosticsView, clamp_manifest_scroll, manifest_content_height, measurement_scope, size_text,
+    DiagnosticsView, EditSpanFields, clamp_manifest_scroll, manifest_content_height,
+    measurement_scope, measurement_scope_with_edit, measurement_scope_with_fields, size_text,
+    timing_enabled,
 };
+use crate::editor_settings::{self, EditorSettings};
 use crate::entry;
 use crate::export_settings::{self, ExportChoice, ExportView};
+use crate::function_bar::{self, ChipModel, FlyoutModel, SearchGroup, SearchRow};
+use crate::function_bar_settings;
+use crate::function_registry::{Availability, FunctionId};
 use crate::images;
 use crate::input_map::{
-    Action, ActionEvent, Button, InputRowView, InputTable, Modifiers, PointerKind, Trigger,
+    Action, ActionEvent, Button, InputGroupView, InputTable, Modifiers, PointerKind, Trigger,
 };
-use crate::job::{self, ExportFormat, ExportOptions, params_for};
+use crate::job::{self, ExportFormat, ExportOptions, ProjectSnapshot, params_for};
 use crate::notifications::{Banner, CrashEvidence, Kind, Notification, Notifications, Source};
 use crate::overlay::{self, CardView, FailureCard, FailureKind};
 use crate::performance_settings::{self, CapNotes, CapUnit, DeviceState, PerformanceSettings};
@@ -48,7 +56,8 @@ use crate::settings_panel::{
     self, PanelModel, ParamValue, ParamValues, ParamViolation, StackContext, slider_value,
 };
 use crate::source_previews::{
-    MAX_CACHE_BYTES, PreviewError, PreviewPixels, PreviewRequest, PreviewWorker,
+    HeldSnapshot, MAX_CACHE_BYTES, PlaneCache, PreviewError, PreviewPixels, PreviewProject,
+    PreviewRequest, PreviewSource, PreviewWorker,
 };
 use crate::update_settings::{self, PreviewRelease, UpdateSettings};
 use crate::viewport::{ImageSize, PaneDraw, PaneRect, Viewport};
@@ -193,6 +202,10 @@ pub struct UpdateControlsView {
     pub save_error: String,
 }
 
+/// Rows past the visible window whose previews are requested, on each side.
+const PREFETCH_ROWS: usize = 2;
+/// Rows past the visible window the list instantiates, on each side.
+const LIST_ROW_MARGIN: usize = 1;
 /// Shown while a run is live and the clear is refused.
 const STORAGE_REFUSAL: &str = "A run is active.";
 const BUILT_IN_BINDINGS_LINE: &str = "Built-in bindings.";
@@ -276,6 +289,13 @@ pub enum ShellEvent {
         generation: u64,
         scan: DiagnosticsScan,
     },
+    /// Raised by the thread [`AppController::set_destination`] starts once it
+    /// knows whether the destination exists, carrying the destination
+    /// generation it checked.
+    DiagnosticsDestinationChecked {
+        generation: u64,
+        exists: bool,
+    },
     /// Raised by [`AppController::start_update_check`]'s background thread
     /// once the check has settled.
     UpdateChecked(job::UpdateCheck),
@@ -356,6 +376,24 @@ pub enum ShellEvent {
     /// A region-render worker has parked its rendered regions
     /// ([`AppController::settle_region_renders`]).
     RegionRenderReady,
+    /// An edit-session open, a checkpoint-source render or a frame-set
+    /// re-open has parked its result ([`AppController::settle_edit_session`]).
+    EditSessionReady,
+    /// An origin-readers worker has parked its readers
+    /// ([`AppController::settle_origin_readers`]).
+    OriginReadersReady,
+    /// A checkpoint render has parked its outcome
+    /// ([`AppController::settle_checkpoint_render`]).
+    CheckpointRenderReady,
+    /// A thumbnail worker has parked its picture
+    /// ([`AppController::settle_thumbnails`]).
+    ThumbnailsReady,
+    /// An export worker has parked its outcome
+    /// ([`AppController::settle_export`]).
+    ExportReady,
+    /// A source-preview worker has parked outcomes
+    /// ([`AppController::poll_source_previews`]).
+    SourcePreviewsReady,
 }
 
 /// The native window that owns a chrome operation.
@@ -424,7 +462,14 @@ struct InputState {
 struct BrushState {
     size: f32,
     soft: f32,
+    mode: job::BrushMode,
+    /// A whole percentage, `1.0..=100.0`.
+    opacity: f32,
+    /// The function whose flyout is showing; at most one.
+    open_flyout: Option<FunctionId>,
     picking: bool,
+    /// Whether the brush circle previews the stroke's result.
+    preview: bool,
 }
 
 impl Default for BrushState {
@@ -432,9 +477,34 @@ impl Default for BrushState {
         Self {
             size: 64.0,
             soft: 30.0,
+            mode: job::BrushMode::Normal,
+            opacity: 100.0,
+            open_flyout: None,
             picking: false,
+            preview: false,
         }
     }
+}
+
+/// The id `mode` has in the brush settings and in the toolbar's mode list.
+pub(crate) fn brush_mode_id(mode: job::BrushMode) -> &'static str {
+    match mode {
+        job::BrushMode::Normal => "normal",
+        job::BrushMode::Lighten => "lighten",
+        job::BrushMode::Darken => "darken",
+        job::BrushMode::Detail => "detail",
+    }
+}
+
+pub(crate) fn brush_mode_from_id(id: &str) -> Option<job::BrushMode> {
+    [
+        job::BrushMode::Normal,
+        job::BrushMode::Lighten,
+        job::BrushMode::Darken,
+        job::BrushMode::Detail,
+    ]
+    .into_iter()
+    .find(|mode| brush_mode_id(*mode) == id)
 }
 
 /// The rainbow overlay's own state: window-wide, since the same values
@@ -452,6 +522,21 @@ impl Default for OverlayState {
             opacity: 0.65,
         }
     }
+}
+
+/// The preview of the one-point stroke a press at source point `point` would
+/// store; `None` when that point is off the image.
+fn press_preview(
+    (width, height): (u32, u32),
+    (sx, sy): (f64, f64),
+    radius: f32,
+    softness: f32,
+    mode: job::BrushMode,
+    opacity: f32,
+) -> Option<brush::BrushPreviewSpec> {
+    let on_image =
+        sx >= 0.0 && sy >= 0.0 && (sx.floor() as u32) < width && (sy.floor() as u32) < height;
+    on_image.then(|| brush::preview_spec((sx, sy), radius, softness, mode, opacity))
 }
 
 /// `size = ceiling^fraction` -- the logarithmic slider mapping, so the
@@ -490,6 +575,13 @@ pub struct BrushToolbarView {
     pub soft: f32,
     /// The linear slider's own thumb position, `0.0..=1.0`.
     pub soft_fraction: f32,
+    pub mode: job::BrushMode,
+    /// A whole percentage, `1.0..=100.0`.
+    pub opacity: f32,
+    /// The opacity slider's thumb position, `0.01..=1.0`.
+    pub opacity_fraction: f32,
+    /// Whether the brush circle previews the stroke's result.
+    pub preview: bool,
     pub picking: bool,
     /// Whether the active tab's edit session has an op to undo/redo.
     pub can_undo: bool,
@@ -505,6 +597,36 @@ pub struct BrushToolbarView {
 pub struct OverlayView {
     pub on: bool,
     pub opacity: f32,
+}
+
+/// What the left pane shows -- [`AppController::frame_pane`]'s return value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FramePane {
+    /// The selected frame, with its view onto the newest fuse.
+    Frame(PathBuf, Option<FrameView>),
+    /// The scratch render of the chosen checkpoint, read as it is.
+    Checkpoint(PathBuf),
+    /// The chosen checkpoint is still rendering and a reduced picture of it
+    /// is ready: `pixels` stand in at the result's full `extent` until the
+    /// full picture opens. Display only; no sample is read from it.
+    Preview {
+        pixels: Arc<PreviewPixels>,
+        extent: (u32, u32),
+    },
+    /// The chosen checkpoint is still rendering; the pane shows nothing.
+    Rendering,
+    /// The chosen checkpoint cannot be rendered; the pane shows these lines.
+    Refused(Vec<String>),
+}
+
+/// The mark ahead of the left pane label -- [`AppController::frame_pane_label_mark`]'s
+/// return value, in the colour carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelMark {
+    /// The checkpoint glyph, in the checkpoint's colour.
+    Icon([u8; 3]),
+    /// A filled square in the selected frame's source colour.
+    Swatch([u8; 3]),
 }
 
 /// The brush cursor overlay's own view -- [`AppController::brush_cursor_view`]'s
@@ -523,6 +645,13 @@ pub struct BrushCursorView {
     /// The shared source point projected into each pane's local coordinates.
     pub frame_position: (f32, f32),
     pub composite_position: (f32, f32),
+    /// The active brush mode's one-letter tag, empty while `picking`.
+    pub mode_tag: &'static str,
+    /// The tag chip's top-left on both axes of the cursor square.
+    pub tag_origin: f32,
+    /// The chosen checkpoint's colour while the brush source is a checkpoint,
+    /// `None` for a frame source.
+    pub checkpoint_colour: Option<[u8; 3]>,
 }
 
 /// The diagnostics panel's own state: the data directory a bundle is
@@ -549,6 +678,9 @@ struct DiagnosticsState {
     /// [`AppController::diagnostics_destination_cursor_moved`] whenever the
     /// cursor would otherwise land outside the field's visible width.
     destination_scroll_x: f32,
+    /// Bumped by every destination change, so an existence check answering
+    /// for an earlier destination can be told apart from the current one.
+    destination_generation: u64,
     /// Bumped by every [`AppController::start_manifest_scan`] call, so a
     /// report from a superseded scan can be told apart from the current one.
     scan_generation: u64,
@@ -641,6 +773,14 @@ struct ProjectTab {
     /// tab is created, and kept in step by every edit that moves or shortens
     /// `frames`.
     selected: usize,
+    /// The checkpoint the left pane shows, and the brush paints from in the
+    /// editor, by list id (`held:<n>` for an unsaved one), while one is chosen
+    /// in place of the frame at `selected`. Counts only while the Results
+    /// group lists it.
+    source_checkpoint: Option<String>,
+    /// Whether the editor list's Results and Frames groups hide their rows.
+    results_collapsed: bool,
+    frames_collapsed: bool,
     /// The sort menu's own selection -- `None` is the dragged state, where
     /// neither `Name` nor `Capture time` is checked. Cleared by a manual
     /// drag.
@@ -670,14 +810,109 @@ struct ProjectTab {
     /// whenever the selected row or planes are replaced (a restore, a new
     /// checkpoint).
     edit: Option<job::EditState>,
+    /// The readers that tell where this tab's Lighten and Darken strokes act,
+    /// once opened for the current row and frames.
+    origin: Option<Arc<job::OriginReaders>>,
+    /// The checkpoint renders the strokes of a row opened without a session
+    /// are decided against; the session's own map takes over once it is
+    /// installed.
+    origin_sources: HashMap<String, Arc<job::CheckpointSource>>,
+    /// The full pictures of the results the left pane showed, least recently
+    /// shown first. They outlive the session and are shared with its map;
+    /// the tab's closing drops them.
+    kept_sources: Vec<KeptSource>,
+    /// The screen-size previews of the listed results, kept with the tab.
+    result_previews: Vec<ResultPreview>,
+    /// Results whose preview could not be made, by key and stamp.
+    preview_failed: Vec<(String, Option<u64>)>,
+    /// Whether opening or reading [`Self::origin`] failed for the current
+    /// row and frames; they are not opened again until those change.
+    origin_failed: bool,
     /// Bumped whenever the session this tab holds, or is opening, is dropped:
     /// an opening session lands only while its generation is still this one.
     session_generation: u64,
+    /// The overlay's op list as last built, shared by every draw until the
+    /// ops change.
+    overlay_ops: Mutex<Option<OverlayOps>>,
+    /// The memory limit the frame set behind [`Self::edit`] and
+    /// [`Self::origin`] was last opened, or re-opened, under.
+    frames_cap: Option<u64>,
+    /// The developed RAW frames of this tab's session reader, kept so the next
+    /// reader of the same frames reads them without developing again.
+    developed: Option<job::DevelopedStore>,
+    /// The frame set of this tab's last dropped session or origin readers,
+    /// with the frame list it was opened for, while neither is open: the next
+    /// session or origin readers over the same frames and memory limit read it
+    /// instead of opening the set again.
+    kept_frames: Option<(Vec<PathBuf>, job::SharedFrames)>,
     /// This tab's own failed, cancelled or sources-missing run, if its most
     /// recent attempt did not succeed -- `None` once a later success clears
     /// it. Keyed by tab rather than by path so it survives an Unsaved ->
     /// Opened identity change and disappears with the tab on close.
     failure: Option<TabFailure>,
+}
+
+/// The next [`OpsKey::base`]; a build takes one, so no two builds share it.
+static NEXT_OPS_BASE: AtomicU64 = AtomicU64::new(1);
+
+/// What a tab's overlay op list was built from, bar the dragged stroke.
+struct OpsInputs {
+    /// With a session: its generation and op revision.
+    session: Option<(u64, u64)>,
+    /// With none: the selected row and the count of in-memory rows.
+    row: Option<String>,
+    held: usize,
+    /// The colour of a checkpoint stroke depends on the frame count.
+    frames: usize,
+}
+
+impl OpsInputs {
+    fn of(tab: &ProjectTab) -> Self {
+        match &tab.edit {
+            Some(edit) => Self {
+                session: Some((tab.session_generation, edit.op_revision())),
+                row: None,
+                held: 0,
+                frames: tab.frames.len(),
+            },
+            None => Self {
+                session: None,
+                row: tab.selected_checkpoint.clone(),
+                held: tab.held.len(),
+                frames: tab.frames.len(),
+            },
+        }
+    }
+
+    /// The dragged stroke that has landed on `tab` since these were taken,
+    /// when that is the only change: its id and path length.
+    fn landed_since(&self, tab: &ProjectTab) -> Option<(u64, usize)> {
+        let (id, len, before) = tab.edit.as_ref()?.landed_stroke()?;
+        (self.frames == tab.frames.len() && self.session == Some((tab.session_generation, before)))
+            .then_some((id, len))
+    }
+
+    /// Whether `tab` still has these inputs, compared without copying.
+    fn is_current(&self, tab: &ProjectTab) -> bool {
+        self.frames == tab.frames.len()
+            && match &tab.edit {
+                Some(edit) => self.session == Some((tab.session_generation, edit.op_revision())),
+                None => {
+                    self.session.is_none()
+                        && self.row.as_deref() == tab.selected_checkpoint.as_deref()
+                        && self.held == tab.held.len()
+                }
+            }
+    }
+}
+
+/// A tab's overlay op list and checkpoint colours as last built.
+#[derive(Clone)]
+struct OverlayOps {
+    inputs: Arc<OpsInputs>,
+    key: OpsKey,
+    ops: Arc<[job::Op]>,
+    checkpoint_colors: Arc<BTreeMap<String, [u8; 3]>>,
 }
 
 /// A run outcome recorded against its own tab rather than the project's
@@ -768,14 +1003,122 @@ struct EditSlot {
     /// Set when a worker starts, until [`AppController::take_session_started`].
     started: bool,
     parked: Arc<Mutex<Vec<ParkedSession>>>,
+    /// Frame sets being re-opened under a changed memory limit: tab id,
+    /// session generation and the limit each was started for.
+    reopening: Vec<(u64, u64, Option<u64>)>,
+    parked_reopens: Arc<Mutex<Vec<ParkedReopen>>>,
 }
 
 type ParkedSession = (u64, u64, Result<job::EditState, String>);
+
+type ParkedReopen = (u64, u64, Option<u64>, Result<job::SharedFrames, String>);
 
 impl EditSlot {
     fn opening(&self, tab_id: u64, generation: u64) -> bool {
         self.in_flight.contains(&(tab_id, generation))
     }
+
+    /// Whether the tab's frame set is being re-opened for `generation`.
+    fn reopening(&self, tab_id: u64, generation: u64) -> bool {
+        self.reopening
+            .iter()
+            .any(|&(tab, started, _)| (tab, started) == (tab_id, generation))
+    }
+}
+
+/// The checkpoint renders workers make for edit sessions: the tab id,
+/// session generation and checkpoint key of each running one and of each that
+/// failed, and where workers park the render or why it failed.
+#[derive(Default)]
+struct SourceSlot {
+    in_flight: Vec<(u64, u64, String)>,
+    failed: Vec<(u64, u64, String)>,
+    parked: Arc<Mutex<Vec<ParkedSource>>>,
+    /// Renders started so far; names the next scratch file.
+    renders: u64,
+    /// The tab, session generation and key of the one running render a
+    /// choice of a result started.
+    choice: Option<(u64, u64, String)>,
+    /// The tab whose newest choice waits for the running one to end.
+    waiting: Option<u64>,
+    /// While set, a render worker waits before it renders.
+    hold: Arc<AtomicBool>,
+}
+
+/// Tab id, session generation, key, held stamp the render was made for, and
+/// the render or why it failed.
+type ParkedSource = (
+    u64,
+    u64,
+    String,
+    Option<u64>,
+    Result<job::CheckpointSource, String>,
+);
+
+/// A listed result's screen-size preview.
+struct ResultPreview {
+    key: String,
+    /// The [`held_stamp`] the preview was made for; `None` for a saved id.
+    stamp: Option<u64>,
+    pixels: Arc<PreviewPixels>,
+}
+
+/// A result's full picture kept for a revisit.
+struct KeptSource {
+    key: String,
+    /// The [`held_stamp`] the picture was rendered for; `None` for a saved id.
+    stamp: Option<u64>,
+    source: Arc<job::CheckpointSource>,
+}
+
+impl SourceSlot {
+    /// Whether the render of `key` runs or failed for the tab's session.
+    fn knows(&self, tab_id: u64, generation: u64, key: &str) -> bool {
+        self.in_flight
+            .iter()
+            .chain(&self.failed)
+            .any(|(tab, started, k)| (*tab, *started, k.as_str()) == (tab_id, generation, key))
+    }
+}
+
+/// The origin readers being opened and where their workers park the results:
+/// tab id, the session generation each was started for, the checkpoint the
+/// worker renders into the plane cache (if any), and the readers or why they
+/// failed.
+#[derive(Default)]
+struct OriginSlot {
+    in_flight: Vec<(u64, u64, Option<String>)>,
+    /// Set when a worker starts, until [`AppController::take_origin_started`].
+    started: bool,
+    parked: Arc<Mutex<Vec<ParkedOrigin>>>,
+}
+
+type ParkedOrigin = (u64, u64, Result<Arc<job::OriginReaders>, String>);
+
+impl OriginSlot {
+    fn opening(&self, tab_id: u64, generation: u64) -> bool {
+        self.in_flight
+            .iter()
+            .any(|(tab, started, _)| (*tab, *started) == (tab_id, generation))
+    }
+
+    /// The checkpoints the running workers render into the plane cache.
+    fn rendering(&self) -> Vec<String> {
+        self.in_flight
+            .iter()
+            .filter_map(|(.., id)| id.clone())
+            .collect()
+    }
+}
+
+/// Where an origin worker finds the composite the strokes were drawn over.
+enum OriginComposite {
+    Cached(PathBuf),
+    Render {
+        project: ProjectSnapshot,
+        scratch_root: PathBuf,
+        id: String,
+    },
 }
 
 /// Whether the active tab has an editor session, is opening one, or cannot.
@@ -867,6 +1210,8 @@ type ExportOutcome = Result<(), job::ExportRefusal>;
 struct ExportSlot {
     in_flight: Option<u64>,
     started: bool,
+    /// A window close arrived while the write ran and is held until it settles.
+    quit_waiting: bool,
     outcome: Arc<Mutex<Option<ExportOutcome>>>,
 }
 
@@ -885,6 +1230,98 @@ fn fused_of(entry: &job::InMemoryCheckpoint) -> Option<&job::HeldCheckpoint> {
     }
 }
 
+/// A number that changes when unsaved entry `index` or any entry it builds
+/// on changes: each link's creation time and its fuse files or op count
+/// (ops are only appended), so a new stroke gives a new preview identity.
+fn held_stamp(held: &[job::InMemoryCheckpoint], index: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut next = Some(index);
+    while let Some(at) = next.take() {
+        let Some(entry) = held.get(at) else { break };
+        at.hash(&mut hasher);
+        match &entry.kind {
+            job::InMemoryKind::Fused(fused) => {
+                (fused.created_at, &fused.composite).hash(&mut hasher);
+            }
+            job::InMemoryKind::Ops { ops, created_at } => {
+                (created_at, ops.len()).hash(&mut hasher);
+            }
+        }
+        match &entry.parent {
+            Some(job::ParentRef::Entry(parent)) if *parent < at => next = Some(*parent),
+            Some(job::ParentRef::Saved(id)) => id.hash(&mut hasher),
+            _ => {}
+        }
+    }
+    hasher.finish()
+}
+
+/// The left pane's label for the checkpoint of `row`, the fields its Results
+/// row shows.
+fn checkpoint_pane_label(row: &images::ResultRow) -> String {
+    let mut label = String::from("Checkpoint \u{b7} ");
+    if let Some(name) = &row.label {
+        label.push_str(name);
+        label.push_str(" \u{b7} ");
+    }
+    label.push_str(&format!("{} {}", row.method, row.time));
+    let strokes = images::stroke_text(row.strokes);
+    if !strokes.is_empty() {
+        label.push(' ');
+        label.push_str(&strokes);
+    }
+    label
+}
+
+/// How many brush strokes `ops` hold.
+fn stroke_count(ops: &[job::Op]) -> usize {
+    ops.iter()
+        .filter(|op| matches!(op, job::Op::BrushStroke { .. }))
+        .count()
+}
+
+/// The delete question's body for a checkpoint that strokes paint from:
+/// `stored` is `(strokes, checkpoints)` in other checkpoints, `live` the
+/// strokes of the open edit, `untouched` the sentence on the other rows.
+/// `None` when no stroke uses it.
+fn used_checkpoint_body(
+    (stored, containers): (usize, usize),
+    live: usize,
+    untouched: &str,
+) -> Option<String> {
+    let strokes = |n: usize| match n {
+        1 => "1 brush stroke".to_string(),
+        n => format!("{n} brush strokes"),
+    };
+    let places = match (stored, live) {
+        (0, 0) => return None,
+        (0, _) => format!("{} in the current edit", strokes(live)),
+        (_, 0) => format!("{} in {}", strokes(stored), other_checkpoints(containers)),
+        _ => format!(
+            "{} in {} and {live} in the current edit",
+            strokes(stored),
+            other_checkpoints(containers)
+        ),
+    };
+    let those = if stored + live == 1 {
+        "that stroke keeps its"
+    } else {
+        "those strokes keep their"
+    };
+    Some(format!(
+        "This checkpoint is the source of {places}.\n\nIt is hidden and kept in the project, so {those} pixels. {untouched}"
+    ))
+}
+
+/// "another checkpoint" or "N other checkpoints".
+fn other_checkpoints(n: usize) -> String {
+    match n {
+        1 => "another checkpoint".to_string(),
+        n => format!("{n} other checkpoints"),
+    }
+}
+
 /// A held checkpoint whose run diverged on `diverged`, by frame file name.
 struct ParkedRun {
     held: job::HeldCheckpoint,
@@ -892,18 +1329,29 @@ struct ParkedRun {
 }
 
 impl ProjectTab {
+    /// The RAW develop precision this tab's fuse runs at: an opened
+    /// project's own, half precision for one not saved yet.
+    fn raw_precision(&self) -> job::RawPrecision {
+        match &self.project {
+            GuiProject::Unsaved(_) => Default::default(),
+            GuiProject::Opened(project) => project.manifest().raw_precision(),
+        }
+    }
+
     /// `thumbnail` is the picture the load worker already decoded, if any.
-    /// `meta` is the frames' metadata when already read; `None` reads it here.
+    /// `meta` and `geometry` (`entry::tab_geometry`) are the frames' metadata
+    /// and first-frame geometry when already read; `None` reads each here.
     fn new(
         project: GuiProject,
         id: u64,
         thumbnail: Option<Arc<overlay::Thumbnail>>,
         meta: Option<HashMap<PathBuf, images::FrameMeta>>,
+        geometry: Option<Option<(u32, u32, u32)>>,
     ) -> Self {
         let title = entry::tab_title(&project);
-        let ctx = entry::tab_stack_context(&project);
-        let image =
-            entry::tab_image_size(&project).map(|(width, height)| ImageSize { width, height });
+        let geometry = geometry.unwrap_or_else(|| entry::tab_geometry(&project));
+        let ctx = entry::stack_context_from(&project, geometry);
+        let image = geometry.map(|(width, height, _)| ImageSize { width, height });
         let (fuse_id, fuse_values, align_id, align_values, project_values) =
             settings_panel::seed_algorithm_state(&project);
         let selected_checkpoint = match &project {
@@ -942,6 +1390,9 @@ impl ProjectTab {
             frames,
             excluded,
             selected,
+            source_checkpoint: None,
+            results_collapsed: false,
+            frames_collapsed: false,
             frame_sort: None,
             meta,
             thumbnail,
@@ -949,7 +1400,17 @@ impl ProjectTab {
             run: job::RunState::Idle,
             request: None,
             edit: None,
+            origin: None,
+            origin_sources: HashMap::new(),
+            kept_sources: Vec::new(),
+            result_previews: Vec::new(),
+            preview_failed: Vec::new(),
+            origin_failed: false,
             session_generation: 0,
+            overlay_ops: Mutex::new(None),
+            frames_cap: None,
+            developed: None,
+            kept_frames: None,
             failure: None,
         }
     }
@@ -1050,7 +1511,9 @@ impl ProjectTab {
             .filter(|path| !self.meta.contains_key(*path))
             .cloned()
             .collect();
-        self.meta.extend(images::read_metadata(&missing));
+        if !missing.is_empty() {
+            self.meta.extend(images::read_metadata(&missing));
+        }
     }
 
     /// The sources and registration behind this tab's *selected* row --
@@ -1069,6 +1532,23 @@ impl ProjectTab {
                 Some((held.sources.clone(), held.registration.clone()))
             }
             RowBase::Saved(id) => self.saved_fused(&id),
+        }
+    }
+
+    /// How many sources [`Self::fused`] would return, read without cloning
+    /// them.
+    fn fused_source_count(&self) -> Option<usize> {
+        let saved_count = |id: &str| match &self.project {
+            GuiProject::Opened(project) => Some(project.fuse_record(id).ok()?.sources.len()),
+            _ => None,
+        };
+        let key = self.selected_checkpoint.as_deref()?;
+        if checkpoints::held_index(key).is_none() {
+            return saved_count(key);
+        }
+        match self.resolve_row(key)? {
+            RowBase::Held(base) => Some(fused_of(self.held.get(base)?)?.sources.len()),
+            RowBase::Saved(id) => saved_count(&id),
         }
     }
 
@@ -1120,8 +1600,281 @@ impl ProjectTab {
         };
         // `ids` holds one id per written entry.
         let kept = job::kept_entries(&self.held, &self.pending_deletes, keep);
+        if !kept.get(entry).copied().unwrap_or(false) {
+            return None;
+        }
         ids.get(kept[..entry].iter().filter(|written| **written).count())
             .cloned()
+    }
+
+    /// The nearest checkpoint without ops at or above list row `key`: the
+    /// fuse a retouch chain starts from.
+    fn fused_origin(&self, key: &str) -> Option<String> {
+        let saved_origin = |id: &str| {
+            let GuiProject::Opened(project) = &self.project else {
+                return None;
+            };
+            let chain = project.history().ancestors(id).ok()?;
+            chain
+                .into_iter()
+                .find(|c| c.ops.is_empty())
+                .map(|c| c.id.clone())
+        };
+        let Some(mut index) = checkpoints::held_index(key) else {
+            return saved_origin(key);
+        };
+        loop {
+            let entry = self.held.get(index)?;
+            if fused_of(entry).is_some() {
+                return Some(checkpoints::held_key(index));
+            }
+            match entry.parent.as_ref()? {
+                job::ParentRef::Entry(parent) if *parent < index => index = *parent,
+                job::ParentRef::Entry(_) => return None,
+                job::ParentRef::Saved(id) => return saved_origin(id),
+            }
+        }
+    }
+
+    /// Whether the editor list shows checkpoint `key` as a Results row.
+    fn lists_checkpoint(&self, key: &str) -> bool {
+        self.image_groups().rows.iter().any(|row| row.key == key)
+    }
+
+    /// The colour of checkpoint `key`, a saved id or an unsaved entry's key:
+    /// hidden checkpoints keep theirs. `None` for a key the tab does not hold.
+    fn checkpoint_colour(&self, key: &str) -> Option<[u8; 3]> {
+        let history = match &self.project {
+            GuiProject::Opened(project) => Some(project.history()),
+            GuiProject::Unsaved(_) => None,
+        };
+        let colour = match checkpoints::held_index(key) {
+            Some(index) if index < self.held.len() => job::entry_colour_index(
+                history.map_or(0, |history| history.next_colour_index()),
+                index,
+            ),
+            Some(_) => return None,
+            None => history?.colour_index(key).ok()?,
+        };
+        let sources = u32::try_from(self.frames.len().max(1)).unwrap_or(u32::MAX);
+        Some(job::checkpoint_color(colour, sources))
+    }
+
+    /// The editor list's Results rows: every checkpoint the checkpoint list
+    /// shows, in its order, whose pixel grid matches the edited row's; the
+    /// rest are counted per reason.
+    fn image_groups(&self) -> images::Groups {
+        let _scope = measurement_scope("gui_image_groups");
+        let (saved, history) = match &self.project {
+            GuiProject::Opened(project) => (project.history().all(), Some(project.history())),
+            GuiProject::Unsaved(_) => (Vec::new(), None),
+        };
+        let listed = checkpoints::build_model(
+            &saved,
+            &self.held,
+            &self.pending_deletes,
+            checkpoints::today(),
+            None,
+            0.0,
+        );
+        let base = self.selected_checkpoint.as_deref();
+        let origin = base
+            .and_then(|key| self.fused_origin(key))
+            .filter(|origin| Some(origin.as_str()) != base);
+        // Each saved checkpoint's nearest op-less ancestor, itself included:
+        // the fuse it renders against. A checkpoint is walked once however
+        // many rows descend from it; a chain without one is left out.
+        let mut fused = HashMap::with_capacity(saved.len());
+        if let Some(history) = history {
+            let mut walked = Vec::new();
+            for &checkpoint in &saved {
+                walked.clear();
+                let mut current = checkpoint;
+                let found = loop {
+                    if let Some(&known) = fused.get(current.id.as_str()) {
+                        break Some(known);
+                    }
+                    walked.push(current.id.as_str());
+                    if current.ops.is_empty() {
+                        break Some(current);
+                    }
+                    match current.parent.as_deref().map(|parent| history.get(parent)) {
+                        Some(Ok(parent)) => current = parent,
+                        _ => break None,
+                    }
+                };
+                if let Some(found) = found {
+                    for id in walked.drain(..) {
+                        fused.insert(id, found);
+                    }
+                }
+            }
+        }
+        let saved_grid = |id: &str| {
+            let GuiProject::Opened(project) = &self.project else {
+                return None;
+            };
+            Some(project.pixel_grid(fused.get(id)?.fuse.as_ref()?))
+        };
+        let grid = |row: &RowBase| match row {
+            RowBase::Held(index) => self
+                .held
+                .get(*index)
+                .and_then(fused_of)
+                .map(job::PixelGrid::held),
+            RowBase::Saved(id) => saved_grid(id),
+        };
+        let base_grid = base
+            .and_then(|key| self.resolve_row(key))
+            .and_then(|row| grid(&row));
+        // Saved rows on one fuse share its verdict.
+        let mut verdicts: HashMap<&str, Option<job::GridMismatch>> = HashMap::new();
+        let mut mismatch = |candidate: &RowBase| {
+            let base_grid = base_grid.as_ref()?;
+            match candidate {
+                RowBase::Saved(id) => *verdicts
+                    .entry(fused.get(id.as_str())?.id.as_str())
+                    .or_insert_with(|| base_grid.mismatch(&saved_grid(id)?)),
+                RowBase::Held(_) => base_grid.mismatch(&grid(candidate)?),
+            }
+        };
+        let mut hidden = [0usize; images::MISMATCH_ORDER.len()];
+        let mut rows = Vec::new();
+        for key in listed.entries.into_iter().filter_map(|entry| entry.id) {
+            if base != Some(key.as_str())
+                && let Some(candidate) = self.resolve_row(&key)
+                && let Some(reason) = mismatch(&candidate)
+            {
+                let slot = images::MISMATCH_ORDER
+                    .iter()
+                    .position(|r| *r == reason)
+                    .expect("MISMATCH_ORDER names every reason");
+                hidden[slot] += 1;
+                continue;
+            }
+            let held_at = checkpoints::held_index(&key);
+            let (algorithm, created_at, label, strokes) = match held_at {
+                Some(index) => {
+                    let Some(entry) = self.held.get(index) else {
+                        continue;
+                    };
+                    let strokes = match &entry.kind {
+                        job::InMemoryKind::Ops { ops, .. } => stroke_count(ops),
+                        job::InMemoryKind::Fused(_) => 0,
+                    };
+                    (
+                        checkpoints::held_algorithm(index, &self.held, &saved),
+                        entry.created_at(),
+                        None,
+                        strokes,
+                    )
+                }
+                None => {
+                    let Some(history) = history else { continue };
+                    let Ok(checkpoint) = history.get(&key) else {
+                        continue;
+                    };
+                    (
+                        checkpoint.algorithm.clone(),
+                        checkpoint.created_at,
+                        checkpoint.label.clone(),
+                        stroke_count(&checkpoint.ops),
+                    )
+                }
+            };
+            let mut badges = Vec::new();
+            if base == Some(key.as_str()) {
+                badges.push("BASE");
+            } else if origin.as_deref() == Some(key.as_str()) {
+                badges.push("FUSION");
+            }
+            if held_at.is_some() {
+                badges.push("UNSAVED");
+            }
+            rows.push(images::ResultRow {
+                colour: self
+                    .checkpoint_colour(&key)
+                    .expect("a listed checkpoint has a colour"),
+                label,
+                method: checkpoints::algorithm_label(&algorithm),
+                time: checkpoints::local_hhmmss(created_at),
+                strokes,
+                badges,
+                key,
+            });
+        }
+        let selected = self
+            .source_checkpoint
+            .clone()
+            .filter(|key| rows.iter().any(|row| &row.key == key));
+        images::Groups {
+            rows,
+            hidden: images::MISMATCH_ORDER.into_iter().zip(hidden).collect(),
+            selected,
+            results_collapsed: self.results_collapsed,
+            frames_collapsed: self.frames_collapsed,
+        }
+    }
+
+    /// What the thumbnail of `row` shows: the frame, or the checkpoint with a
+    /// copy of the unsaved entries (`held` builds it, only when an unsaved row
+    /// needs it). `None` for rows without a thumbnail and for a frame whose
+    /// file is unresolved.
+    fn preview_source(
+        &self,
+        row: &images::ImageRow,
+        scratch_root: &Path,
+        held: impl FnOnce() -> HeldSnapshot,
+    ) -> Option<PreviewSource> {
+        match row.kind {
+            images::RowKind::Frame => {
+                let unresolved = self.meta.get(&row.path).is_none_or(|meta| meta.unresolved);
+                (row.frame.is_some() && !unresolved).then(|| PreviewSource::Frame(row.path.clone()))
+            }
+            images::RowKind::Checkpoint => {
+                Some(self.checkpoint_preview_source(row.key.clone()?, scratch_root, held))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the preview of result `key` renders from.
+    fn checkpoint_preview_source(
+        &self,
+        key: String,
+        scratch_root: &Path,
+        held: impl FnOnce() -> HeldSnapshot,
+    ) -> PreviewSource {
+        let (stamp, held) = match checkpoints::held_index(&key) {
+            Some(index) => (held_stamp(&self.held, index), held()),
+            None => (0, HeldSnapshot::default()),
+        };
+        let (project, planes) = match &self.project {
+            GuiProject::Opened(project) => (
+                Some(PreviewProject(project.snapshot())),
+                PlaneCache(Some(scratch_root.to_path_buf())),
+            ),
+            GuiProject::Unsaved(_) => (None, PlaneCache::default()),
+        };
+        PreviewSource::Checkpoint {
+            project,
+            key,
+            stamp,
+            held,
+            planes,
+        }
+    }
+
+    /// The chosen checkpoint, while the Results group lists it.
+    fn listed_source(&self) -> Option<String> {
+        self.source_checkpoint.as_ref()?;
+        self.image_groups().selected
+    }
+
+    /// Falls back to the frame at `selected` once the chosen checkpoint is
+    /// no longer listed.
+    fn prune_source_checkpoint(&mut self) {
+        self.source_checkpoint = self.listed_source();
     }
 
     /// Where a checkpoint taken from the current row is recorded: under the
@@ -1149,6 +1902,22 @@ impl ProjectTab {
         }
     }
 
+    /// The current row's composite file once it exists: a fused in-memory
+    /// row's own, a saved row's once its planes are ready.
+    fn row_composite(&self) -> Option<PathBuf> {
+        let key = self.selected_checkpoint.as_deref()?;
+        if let Some(held) = checkpoints::held_index(key)
+            .and_then(|index| self.held.get(index))
+            .and_then(fused_of)
+        {
+            return Some(held.composite.clone());
+        }
+        match &self.row_planes {
+            Some(RowPlanes::Ready(composite, _)) => Some(composite.clone()),
+            _ => None,
+        }
+    }
+
     /// The ops the row's planes already show: a saved checkpoint's render
     /// carries its own op chain; a fused in-memory row's planes carry none.
     fn base_ops(&self) -> Vec<job::Op> {
@@ -1170,8 +1939,62 @@ impl ProjectTab {
 
     /// Every stroke the overlay draws: the ones in the row's planes, the
     /// session's own and the stroke being dragged. With no session, the
-    /// row's planes' strokes and its in-memory ones.
-    fn overlay_ops(&self) -> Vec<job::Op> {
+    /// row's planes' strokes and its in-memory ones. Built again only when
+    /// they change.
+    fn overlay_ops(&self) -> OverlayOps {
+        let live = self
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.stroke.as_ref())
+            .map(|stroke| (stroke.id(), stroke.path_so_far().len()));
+        let mut cache = self
+            .overlay_ops
+            .lock()
+            .expect("no thread panics holding the overlay op cache");
+        let mut landed = None;
+        let base = match cache.as_ref() {
+            Some(built) if built.inputs.is_current(self) => {
+                if built.key.live == live {
+                    return built.clone();
+                }
+                built.key.base
+            }
+            stale => {
+                landed = stale.filter(|_| live.is_none()).and_then(|built| {
+                    let (id, len) = built.inputs.landed_since(self)?;
+                    let (dragged, _) = built.key.live?;
+                    (dragged == id).then_some(LandedStroke {
+                        from: built.key.base,
+                        id,
+                        len,
+                    })
+                });
+                NEXT_OPS_BASE.fetch_add(1, Ordering::Relaxed)
+            }
+        };
+        let ops: Arc<[job::Op]> = self.listed_ops().into();
+        let checkpoint_colors = ops
+            .iter()
+            .filter_map(|op| match op {
+                job::Op::BrushStroke {
+                    source: job::StrokeSource::Checkpoint(id),
+                    ..
+                } => Some((id.clone(), self.checkpoint_colour(id)?)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+            .into();
+        let built = OverlayOps {
+            inputs: Arc::new(OpsInputs::of(self)),
+            key: OpsKey { base, live, landed },
+            ops,
+            checkpoint_colors,
+        };
+        *cache = Some(built.clone());
+        built
+    }
+
+    fn listed_ops(&self) -> Vec<job::Op> {
         let Some(edit) = &self.edit else {
             let held = self
                 .selected_checkpoint
@@ -1184,10 +2007,12 @@ impl ProjectTab {
         let mut ops = edit.drawn_ops();
         if let Some(stroke) = &edit.stroke {
             ops.push(job::Op::BrushStroke {
-                source_id: stroke.source(),
-                path: stroke.path_so_far(),
+                source: stroke.source().clone(),
+                path: stroke.path_so_far().to_vec(),
                 radius: stroke.radius(),
                 softness: stroke.softness(),
+                mode: stroke.mode(),
+                opacity: stroke.opacity(),
             });
         }
         ops
@@ -1195,10 +2020,205 @@ impl ProjectTab {
 
     /// Drops the installed session, if any, and starts a new session
     /// generation so one still opening for the old state is dropped when it
-    /// lands. Returns whether an installed session was dropped.
+    /// lands. The frame set of the dropped session or origin readers is kept
+    /// for the next ones.
+    /// Returns whether an installed session was dropped.
     fn drop_session(&mut self) -> bool {
         self.session_generation += 1;
-        self.edit.take().is_some()
+        let origin = self.origin.take();
+        self.origin_sources.clear();
+        self.origin_failed = false;
+        let edit = self.edit.take();
+        let dropped = edit.is_some();
+        let reader = match edit {
+            Some(edit) => {
+                if let Some(store) = edit.sources.developed_store() {
+                    self.developed = Some(store);
+                }
+                Some(edit.sources)
+            }
+            None => origin.map(|origin| Arc::clone(origin.sources())),
+        };
+        if let Some(reader) = reader {
+            let frames = (0..reader.len())
+                .map(|index| reader.frame(index).path.clone())
+                .collect();
+            self.kept_frames = Some((frames, reader));
+        }
+        dropped
+    }
+
+    /// The checkpoints rendered for the left pane and the brush: with a
+    /// session, the chosen one and every one a stroke of the session paints
+    /// from, base ops included; with none, the chosen one and, once the
+    /// origin readers are open, every one a stroke of the row's ops paints
+    /// from.
+    fn wanted_sources(&self) -> BTreeSet<String> {
+        let mut wanted = self.stroke_sources();
+        wanted.extend(self.listed_source());
+        wanted
+    }
+
+    /// The checkpoints the strokes of the session, or of the row's ops once
+    /// its origin readers are open, paint from.
+    fn stroke_sources(&self) -> BTreeSet<String> {
+        let Some(edit) = &self.edit else {
+            let mut wanted = BTreeSet::new();
+            if self.origin.is_some() {
+                wanted.extend(self.overlay_ops().ops.iter().filter_map(|op| match op {
+                    job::Op::BrushStroke {
+                        source: job::StrokeSource::Checkpoint(id),
+                        ..
+                    } => Some(id.clone()),
+                    _ => None,
+                }));
+            }
+            return wanted;
+        };
+        edit.stroke_checkpoints()
+    }
+
+    /// What [`KeptSource::stamp`] is for `key` now; `None` for a saved id and
+    /// for an in-memory row that is gone.
+    fn kept_stamp(&self, key: &str) -> Option<u64> {
+        let index = checkpoints::held_index(key)?;
+        (index < self.held.len()).then(|| held_stamp(&self.held, index))
+    }
+
+    /// The kept picture of result `key`, while it is still the one the row
+    /// shows.
+    fn kept(&self, key: &str) -> Option<&Arc<job::CheckpointSource>> {
+        let stamp = self.kept_stamp(key);
+        self.kept_sources
+            .iter()
+            .find(|kept| kept.key == key && kept.stamp == stamp)
+            .map(|kept| &kept.source)
+    }
+
+    /// Keeps `source` as the picture of `key`, last shown.
+    fn keep(&mut self, key: &str, stamp: Option<u64>, source: Arc<job::CheckpointSource>) {
+        self.kept_sources.retain(|kept| kept.key != key);
+        self.kept_sources.push(KeptSource {
+            key: key.to_string(),
+            stamp,
+            source,
+        });
+    }
+
+    /// Marks the kept picture of `key`, if any, as the last shown.
+    fn touch_kept(&mut self, key: &str) {
+        if let Some(at) = self.kept_sources.iter().position(|kept| kept.key == key) {
+            let kept = self.kept_sources.remove(at);
+            self.kept_sources.push(kept);
+        }
+    }
+
+    /// Drops the kept pictures of results no longer listed, of in-memory rows
+    /// that changed, and of composites that were removed.
+    fn prune_kept(&mut self) {
+        if self.kept_sources.is_empty() {
+            return;
+        }
+        let listed: BTreeSet<String> = self
+            .image_groups()
+            .rows
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        let stamps: Vec<Option<u64>> = self
+            .kept_sources
+            .iter()
+            .map(|kept| self.kept_stamp(&kept.key))
+            .collect();
+        let mut stamps = stamps.into_iter();
+        self.kept_sources.retain(|kept| {
+            stamps.next() == Some(kept.stamp)
+                && listed.contains(&kept.key)
+                && !kept.source.borrowed_file_gone()
+        });
+    }
+
+    /// The preview of result `key`, while it is still the one the row shows.
+    fn result_preview(&self, key: &str) -> Option<&Arc<PreviewPixels>> {
+        let stamp = self.kept_stamp(key);
+        self.result_previews
+            .iter()
+            .find(|preview| preview.key == key && preview.stamp == stamp)
+            .map(|preview| &preview.pixels)
+    }
+
+    fn preview_bytes(&self) -> u64 {
+        self.result_previews
+            .iter()
+            .map(|preview| preview.pixels.rgba.len() as u64)
+            .sum()
+    }
+
+    /// The listed results' keys in order and the index of the current row:
+    /// the chosen result, else the selected checkpoint, else the first.
+    fn result_order(&self) -> (Vec<String>, usize) {
+        let groups = self.image_groups();
+        let keys: Vec<String> = groups.rows.into_iter().map(|row| row.key).collect();
+        let current = groups
+            .selected
+            .or_else(|| self.selected_checkpoint.clone())
+            .and_then(|current| keys.iter().position(|key| *key == current))
+            .unwrap_or(0);
+        (keys, current)
+    }
+
+    /// Drops the previews and failures of results no longer listed and of
+    /// in-memory rows that changed.
+    fn prune_previews(&mut self) {
+        if self.result_previews.is_empty() && self.preview_failed.is_empty() {
+            return;
+        }
+        let listed: BTreeSet<String> = self.result_order().0.into_iter().collect();
+        let current = |key: &String, stamp: Option<u64>| {
+            listed.contains(key) && self.kept_stamp(key) == stamp
+        };
+        let previews: Vec<bool> = self
+            .result_previews
+            .iter()
+            .map(|preview| current(&preview.key, preview.stamp))
+            .collect();
+        let failed: Vec<bool> = self
+            .preview_failed
+            .iter()
+            .map(|(key, stamp)| current(key, *stamp))
+            .collect();
+        let (mut previews, mut failed) = (previews.into_iter(), failed.into_iter());
+        self.result_previews
+            .retain(|_| previews.next() == Some(true));
+        self.preview_failed.retain(|_| failed.next() == Some(true));
+    }
+
+    /// Drops the least recently shown picture owning a file that `keep` does
+    /// not name; `false` when there is none.
+    fn evict_kept(&mut self, keep: &BTreeSet<String>) -> bool {
+        let Some(at) = self
+            .kept_sources
+            .iter()
+            .position(|kept| kept.source.owned_bytes() > 0 && !keep.contains(&kept.key))
+        else {
+            return false;
+        };
+        self.kept_sources.remove(at);
+        true
+    }
+
+    /// The composite of in-memory row `key` when it is a finished fuse.
+    fn held_fusion(&self, key: &str) -> Option<PathBuf> {
+        let entry = self.held.get(checkpoints::held_index(key)?)?;
+        fused_of(entry).map(|held| held.composite.clone())
+    }
+
+    /// The checkpoint renders strokes are decided against: the session's, or
+    /// the row's own with no session.
+    fn checkpoint_sources(&self) -> &HashMap<String, Arc<job::CheckpointSource>> {
+        self.edit
+            .as_ref()
+            .map_or(&self.origin_sources, job::EditState::checkpoint_sources)
     }
 
     /// Whether the selected row is an in-memory entry holding ops.
@@ -1215,14 +2235,65 @@ impl ProjectTab {
         self.edit.as_ref().is_some_and(|edit| edit.op_count() > 0)
     }
 
+    /// The in-memory entries plus, when the session holds strokes, one more
+    /// entry for them under the current row: what a save would write.
+    fn held_and_live(&self) -> Vec<job::InMemoryCheckpoint> {
+        let mut entries = self.held.clone();
+        if let Some(edit) = self.edit.as_ref().filter(|edit| edit.op_count() > 0) {
+            entries.push(job::InMemoryCheckpoint {
+                kind: job::InMemoryKind::Ops {
+                    ops: edit.ops().cloned().collect(),
+                    created_at: 0,
+                },
+                parent: self.row_parent(),
+            });
+        }
+        entries
+    }
+
+    /// The strokes that paint from checkpoint `key` (a saved id or an unsaved
+    /// entry's key): `(strokes, containers)` over the stored checkpoints and
+    /// the op entries a save would write, and the strokes of the session.
+    fn strokes_using(&self, key: &str) -> ((usize, usize), usize) {
+        let entries = self.held_and_live();
+        let kept = job::kept_entries(&entries, &self.pending_deletes, self.row_parent().as_ref());
+        fn ops_of(entry: &job::InMemoryCheckpoint) -> Option<&[job::Op]> {
+            match &entry.kind {
+                job::InMemoryKind::Ops { ops, .. } => Some(ops.as_slice()),
+                job::InMemoryKind::Fused(_) => None,
+            }
+        }
+        let history = match &self.project {
+            GuiProject::Opened(project) => Some(project.history()),
+            GuiProject::Unsaved(_) => None,
+        };
+        let held = self
+            .held
+            .iter()
+            .zip(&kept)
+            .filter_map(|(entry, kept)| ops_of(entry).filter(|_| *kept));
+        let queued = |id: &str| {
+            self.pending_deletes
+                .contains(&job::ParentRef::Saved(id.to_string()))
+        };
+        let stored = history
+            .into_iter()
+            .flat_map(|h| h.op_groups())
+            .filter(|(id, _)| !queued(id))
+            .map(|(_, ops)| ops);
+        let groups = stored.chain(held);
+        let live = entries
+            .get(self.held.len())
+            .and_then(ops_of)
+            .map_or(0, |ops| job::strokes_using_in(key, [ops]).0);
+        (job::strokes_using_in(key, groups), live)
+    }
+
     /// Removes the files of every fused in-memory entry a project save would
     /// not write: deleted, not the current row and no written entry's parent.
     fn free_unneeded_held(&self) {
-        let kept = job::kept_entries(
-            &self.held,
-            &self.pending_deletes,
-            self.row_parent().as_ref(),
-        );
+        let entries = self.held_and_live();
+        let kept = job::kept_entries(&entries, &self.pending_deletes, self.row_parent().as_ref());
         for (entry, kept) in self.held.iter().zip(kept) {
             if let (false, job::InMemoryKind::Fused(held)) = (kept, &entry.kind) {
                 remove_hold_dir_of(&held.composite);
@@ -1276,6 +2347,7 @@ impl ProjectTab {
         let old_frames = std::mem::take(&mut self.frames);
         let old_excluded = std::mem::take(&mut self.excluded);
         self.frames = order.iter().map(|&i| old_frames[i].clone()).collect();
+        self.kept_frames = None;
         self.excluded = order
             .iter()
             .map(|&i| old_excluded.get(i).copied().unwrap_or(false))
@@ -1363,7 +2435,16 @@ enum AnalyticsSnapshot {
     /// The counts after a finished tile.
     Partial(Vec<u32>),
     /// The finished count, or its error text.
-    Done(Result<Vec<u32>, String>),
+    Done(Result<SharpAreas, String>),
+}
+
+/// Logs the end of a count's thread on every path out of it.
+struct CountEnd(u64);
+
+impl Drop for CountEnd {
+    fn drop(&mut self) {
+        tracing::debug!(generation = self.0, "sharp-areas count ended");
+    }
 }
 
 /// The latest snapshot and the generation it belongs to, parked for settle;
@@ -1381,17 +2462,55 @@ struct AnalyticsState {
     /// The tab being counted, and the frames it was counted over.
     tab: Option<u64>,
     frames: Vec<PathBuf>,
+    /// Whether the count in flight reads through the tab's editor session
+    /// instead of opening the frames itself.
+    sharing: bool,
     control: Option<Arc<job::JobControl>>,
     outcome: AnalyticsOutcome,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Cloned into every count's thread for as long as it runs, so the
+    /// strong count says whether one still does.
+    running: Arc<()>,
+    /// An exact pane read is queued or running; the count waits for it.
+    exact_read_pending: bool,
     /// Finished counts by tab id, with the frames they were counted over.
-    cache: HashMap<u64, (Vec<PathBuf>, Vec<u32>)>,
+    cache: HashMap<u64, (Vec<PathBuf>, SharpAreas)>,
+}
+
+/// Which functions have a chip on the editor bar and the search over them.
+#[derive(Debug, Clone, PartialEq)]
+struct FunctionBarState {
+    /// The pinned functions, in registry order.
+    pinned: Vec<FunctionId>,
+    /// The unpinned function opened from the search; not saved.
+    temporary: Option<FunctionId>,
+    search_open: bool,
+    search_query: String,
+    /// The position in the filtered list the keyboard selection is on; none
+    /// until an arrow key moves it.
+    search_highlight: Option<usize>,
+    /// How many functions the bar holds before the search appears.
+    capacity: usize,
+}
+
+impl Default for FunctionBarState {
+    fn default() -> Self {
+        Self {
+            pinned: FunctionId::ALL.to_vec(),
+            temporary: None,
+            search_open: false,
+            search_query: String::new(),
+            search_highlight: None,
+            capacity: function_bar::PIN_LIMIT,
+        }
+    }
 }
 
 /// The shell's state, carried `Send + Sync` so a worker thread inherits the
 /// seam rather than re-cutting it.
 #[derive(Default)]
 struct ShellState {
+    function_bar: FunctionBarState,
     mode: ShellMode,
     dock_tab: DockTab,
     checkpoints_scroll_y: f32,
@@ -1481,6 +2600,10 @@ struct ShellState {
     images_scroll_y: f32,
     images_viewport_height: f32,
     images_scrollbar_drag: Option<f32>,
+    /// The Input map scrollbar's grab offset within its thumb. The table's
+    /// scroll offset itself lives in the view's `Flickable`, which also
+    /// takes the wheel.
+    input_map_scrollbar_drag: Option<f32>,
     /// A frame-set-changing action waiting on its warning's `Cancel`/confirm
     /// -- raised only once the active tab already carries a checkpoint,
     /// cleared by [`AppController::confirm_frame_change`] or
@@ -1555,6 +2678,8 @@ struct ShellState {
     render: RenderSlot,
     thumbnails: ThumbnailSlot,
     edits: EditSlot,
+    sources: SourceSlot,
+    origin: OriginSlot,
     /// The open export modal, if any -- [`AppController::checkpoint_export_requested`].
     export_dialog: Option<ExportDialog>,
     /// The last confirmed export format and settings, which the next modal
@@ -1568,8 +2693,9 @@ struct ShellState {
     locate: LocateSlot,
     /// The running and queued saves, and what follows the last one.
     save: SaveSlot,
-    /// Background compactions of projects whose tab closed.
-    compactions: Vec<std::thread::JoinHandle<()>>,
+    /// Background compactions of projects whose tab closed, shared with the
+    /// load worker that waits for them before it reads a project.
+    compactions: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     /// The `Composite` pane's rainbow overlay -- window-wide (see
     /// [`OverlayState`]).
     overlay: OverlayState,
@@ -1640,24 +2766,52 @@ struct LoadResult {
     thumbnails: Vec<Preloaded>,
 }
 
-/// One project's thumbnail and frame metadata, read on a load worker.
+/// One project's thumbnail, frame metadata and first-frame geometry
+/// (`entry::tab_geometry`), read on a load worker.
 type Preloaded = (
     Option<Arc<overlay::Thumbnail>>,
     HashMap<PathBuf, images::FrameMeta>,
+    Option<(u32, u32, u32)>,
 );
 
-/// Decodes one thumbnail and reads the frame metadata per project, in
-/// order -- what [`AppController::open_paths`] and
+/// Decodes one thumbnail and reads the frame metadata and first-frame
+/// geometry per opened project, each project on its own thread, returned in
+/// project order -- what [`AppController::open_paths`] and
 /// [`AppController::answer_question`] both run on their own worker thread.
-fn decode_thumbnails(projects: &mut [GuiProject]) -> Vec<Preloaded> {
-    projects
-        .iter_mut()
-        .map(|project| {
-            let frames = entry::project_frames(project);
-            let thumbnail = overlay::render_thumbnail(project, &frames).map(Arc::new);
-            (thumbnail, images::read_metadata(&frames))
-        })
-        .collect()
+/// A capture time the open already read is not read again.
+fn decode_thumbnails(opened: &mut Opened) -> Vec<Preloaded> {
+    let times = &opened.capture_times;
+    // ponytail: one thread per project; bound it by `available_parallelism`
+    // if a folder of very many stacks makes that bite.
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = opened
+            .projects
+            .iter_mut()
+            .map(|project| {
+                scope.spawn(move || {
+                    let frames = entry::project_frames(project);
+                    let thumbnail = overlay::render_thumbnail(project, &frames).map(Arc::new);
+                    let meta = images::read_metadata_with_times(&frames, times);
+                    (thumbnail, meta, entry::tab_geometry(project))
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("a project's preload did not panic"))
+            .collect()
+    })
+}
+
+/// Joins every pending compaction, holding the list while it waits so a
+/// second caller waits behind the first.
+fn join_compactions(compactions: &Mutex<Vec<std::thread::JoinHandle<()>>>) {
+    let mut pending = compactions
+        .lock()
+        .expect("no thread panicked while holding the compactions");
+    for handle in pending.drain(..) {
+        let _ = handle.join();
+    }
 }
 
 /// One additive import's worker result, parked here until
@@ -1670,12 +2824,14 @@ struct ImportSlot {
 }
 
 /// [`AppController::add_frames`]'s worker outcome: the tab it scanned, that
-/// tab's frame list as of the scan's start, and the resolved import.
+/// tab's frame list as of the scan's start, the resolved import and the
+/// metadata of every incoming frame.
 struct ImportScan {
     tab_id: u64,
     frames: Vec<PathBuf>,
     add: Vec<PathBuf>,
     replace: Vec<(usize, PathBuf)>,
+    meta: HashMap<PathBuf, images::FrameMeta>,
 }
 
 /// One `Locate frames…` verification's own in-flight slot -- [`ImportSlot`]'s
@@ -1688,11 +2844,13 @@ struct LocateSlot {
 }
 
 /// [`AppController::locate_frames`]'s worker outcome: what it verified
-/// against, the folder it verified and what `entry::verify_folder` found.
+/// against, the folder it verified, what `entry::verify_folder` found and,
+/// for a tab's verified folder, the metadata of its frames.
 struct LocateScan {
     target: entry::LocateTarget,
     folder: PathBuf,
     result: Result<Vec<PathBuf>, entry::LocateRefused>,
+    meta: HashMap<PathBuf, images::FrameMeta>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1852,6 +3010,14 @@ fn clamp_field_scroll(cursor_x: f32, current_offset: f32, viewport_width: f32) -
     }
 }
 
+/// The Input map scroll offset that draws the scrollbar thumb's top at
+/// `thumb_top`, clamped to `[0, content_height - viewport_height]`.
+fn input_map_scroll_offset(thumb_top: f32, content_height: f32, viewport_height: f32) -> f32 {
+    let viewport_height = viewport_height.max(1.0);
+    (thumb_top * content_height / viewport_height)
+        .clamp(0.0, (content_height - viewport_height).max(0.0))
+}
+
 /// Opens a URL in the system browser.
 type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -1872,6 +3038,28 @@ enum UpdateStatus {
     Failed(String),
 }
 
+/// A sink that may be installed after the workers holding it started.
+type SharedSink = Arc<Mutex<Option<Arc<dyn Fn(ShellEvent) + Send + Sync>>>>;
+
+/// What a worker runs once it has parked its result: sends `event` on the
+/// sink installed by the time it runs, which may be set after the worker
+/// started.
+fn completion_wake(shared: &SharedSink, event: ShellEvent) -> impl Fn() + Send + 'static {
+    let shared = Arc::clone(shared);
+    move || {
+        let sink = shared
+            .lock()
+            .expect("no thread panicked while holding the wake sink")
+            .clone();
+        if let Some(sink) = sink {
+            sink(event.clone());
+        }
+    }
+}
+
+/// The settings panel's placed rows and their content height.
+type SettingsRows = Arc<(Vec<settings_panel::SettingsRow>, f32)>;
+
 /// The plain-Rust controller every Slint callback in the crate forwards to.
 /// No method signature here names a Slint type.
 #[derive(Default)]
@@ -1880,11 +3068,18 @@ pub struct AppController {
     /// An `Arc`, not a `Box`, so [`Self::start_bundle_write`]'s thread can
     /// hold its own clone and call it once the write is done.
     sink: Option<Arc<dyn Fn(ShellEvent) + Send + Sync>>,
+    /// The sink as workers see it: shared with every wake closure, so a
+    /// worker spawned before [`Self::set_sink`] still wakes the sink set later.
+    wake_sink: SharedSink,
     /// Starts the native window move. Called synchronously from the pointer
     /// press, never through the sink: macOS reads the current event, which is
     /// the mouse-down only while the press is still being dispatched.
     native_drag: Option<Arc<dyn Fn(WindowTarget) + Send + Sync>>,
     url_opener: Option<UrlOpener>,
+    /// The scroll-independent part of the last settings panel build: its
+    /// placed rows and their content height. Cleared by every event whose
+    /// push rebuilds those rows.
+    settings_rows: Mutex<Option<SettingsRows>>,
     release_source: Option<ReleaseSourceFactory>,
     updates: UpdateSettings,
     updates_save_error: Option<String>,
@@ -1896,6 +3091,9 @@ pub struct AppController {
     /// live under whatever directory the test handed in, so a test run never
     /// depends on -- or collides with -- a shared directory.
     scratch_root_for_test: Option<PathBuf>,
+    /// Test-only answer to the free-space query that precedes a developed-frame
+    /// store; unset, the operating system answers.
+    free_space_probe_for_test: Option<job::FreeSpaceProbe>,
     /// Test-only override for the resident display tiles' edge, applied to
     /// every edit session opened afterwards.
     resident_tile_size_for_test: Option<u32>,
@@ -1921,8 +3119,8 @@ pub struct AppController {
     /// A literal toolbar/bottom-bar view that [`AppController::job_view`]
     /// returns in place of the active run's, until the next run starts.
     toolbar_preview: Option<JobView>,
-    /// Whether the bottom bar shows the remaining-time estimate.
-    eta_display: bool,
+    /// What [`AppController::job_view_if_changed`] last built a view from.
+    job_view_key: Option<JobViewKey>,
     /// How long every folder or project load waits before it reads anything.
     open_hold: Duration,
     /// How long every Analytics count waits before it reads anything.
@@ -1943,12 +3141,33 @@ pub struct AppController {
     /// Owns the persistent source decoder. It is created with the controller
     /// and never runs on the window thread.
     previews: Option<PreviewWorker>,
-    preview_generation: u64,
     preview_requests: Vec<PreviewRequest>,
+    /// The visible rows then the prefetched rows, cached or not, as of the
+    /// last refresh.
+    preview_window: Vec<PreviewRequest>,
+    /// How many leading entries of `preview_window` are visible rows.
+    preview_visible: usize,
+    /// The work a settled open still owes the window; see
+    /// [`Self::opening_pending`].
+    opening: Option<Opening>,
+    /// When each cached or requested thumbnail was last in the window, in
+    /// refreshes; the least recent is evicted first.
+    preview_shown: HashMap<PreviewRequest, u64>,
+    preview_refreshes: u64,
     preview_budget_bytes: u64,
     preview_cache: HashMap<PreviewRequest, Arc<PreviewPixels>>,
     preview_cache_bytes: u64,
     preview_failures: HashMap<PreviewRequest, String>,
+    /// Makes the listed results' previews, one at a time; present once the
+    /// screen's long edge is known.
+    result_worker: Option<PreviewWorker>,
+    screen_long_edge: Option<u32>,
+    /// The preview the worker was asked for and the stamp it is made for.
+    result_preview_next: Option<(PreviewRequest, Option<u64>)>,
+    /// Tab, listed keys, current row and memory limit as of the last
+    /// refusal for want of memory; the queue stays stopped until one changes.
+    result_preview_bound: Option<(u64, Vec<String>, usize, Option<u64>)>,
+    result_hold_for_test: bool,
     published_preview_bytes: AtomicU64,
     peak_published_preview_bytes: AtomicU64,
     /// What each Performance cap row shows beyond the stored cap: refused
@@ -1978,6 +3197,15 @@ pub struct AppController {
     blender: Option<Blender>,
 }
 
+/// The opened tab and what it showed nothing of yet when its open settled.
+struct Opening {
+    tab: u64,
+    /// No exact pane read has been reported idle since the settle.
+    frame: bool,
+    /// The visible rows' previews that were still to render.
+    previews: Vec<PreviewRequest>,
+}
+
 /// Bounded source-preview state for diagnostics and deterministic tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourcePreviewSnapshot {
@@ -1996,6 +3224,12 @@ pub struct SourcePreviewSnapshot {
     pub outcome_bytes: u64,
     pub peak_outcome_bytes: u64,
     pub owned_bytes: u64,
+    /// Thumbnail renders the worker began since it was created.
+    pub renders_started: u64,
+    /// Thumbnail renders that returned pixels.
+    pub renders_finished: u64,
+    /// Rendered thumbnails discarded before they reached the cache.
+    pub outcomes_dropped: u64,
 }
 
 /// The complete mosaic of a run that landed on `tab_id`: shown until the
@@ -2094,10 +3328,18 @@ pub struct JobView {
     pub toolbar_run_state: String,
     pub stage_word: String,
     pub step_text: String,
-    pub eta_text: String,
     pub bar_tone: String,
     pub fraction: f32,
     pub fuse_enabled: bool,
+}
+
+/// Everything one [`JobView`] is built from.
+#[derive(Debug, PartialEq)]
+struct JobViewKey {
+    run: Option<job::RunState>,
+    progress: Option<job::JobProgress>,
+    fuse_enabled: bool,
+    preview: Option<JobView>,
 }
 
 impl AppController {
@@ -2124,6 +3366,12 @@ impl AppController {
         controller
     }
 
+    /// Test-only: sets `mode` without [`Self::set_mode`]'s check that the
+    /// active tab can edit, so editor-mode input reaches a tab that cannot.
+    pub fn set_mode_for_test(&mut self, mode: ShellMode) {
+        self.state.mode = mode;
+    }
+
     /// Test-only: redirects the window's scratch root, so a test's ledger,
     /// staging and held checkpoints never depend on a directory other tests
     /// -- or a live window -- also write to.
@@ -2131,10 +3379,221 @@ impl AppController {
         self.scratch_root_for_test = Some(root);
     }
 
+    /// Test-only: answers the free-space query before a developed-frame store
+    /// is written with `probe` instead of the operating system.
+    pub fn set_free_space_probe_for_test(&mut self, probe: job::FreeSpaceProbe) {
+        self.free_space_probe_for_test = Some(probe);
+    }
+
+    /// Tells the controller the screen's long edge in physical pixels;
+    /// listed results get previews of half of it.
+    pub fn set_screen_long_edge(&mut self, edge: u32) {
+        if self.screen_long_edge == Some(edge) {
+            return;
+        }
+        self.screen_long_edge = Some(edge);
+        let worker = PreviewWorker::for_results((edge / 2).max(1));
+        worker.set_held(self.result_hold_for_test);
+        worker.set_wake(Arc::new(completion_wake(
+            &self.wake_sink,
+            ShellEvent::SourcePreviewsReady,
+        )));
+        self.result_worker = Some(worker);
+        self.result_preview_next = None;
+        self.refresh_result_previews();
+    }
+
+    /// The active tab's kept preview of listed result `key`.
+    pub fn result_preview(&self, key: &str) -> Option<Arc<PreviewPixels>> {
+        self.state.active()?.result_preview(key).cloned()
+    }
+
+    /// The result whose preview is being made, if any.
+    pub fn result_preview_rendering(&self) -> Option<String> {
+        match &self.result_preview_next.as_ref()?.0.source {
+            PreviewSource::Checkpoint { key, .. } => Some(key.clone()),
+            PreviewSource::Frame(_) => None,
+        }
+    }
+
+    /// Test-only: makes the result preview worker wait before it renders
+    /// while `held` is set.
+    pub fn hold_result_previews_for_test(&mut self, held: bool) {
+        self.result_hold_for_test = held;
+        if let Some(worker) = &self.result_worker {
+            worker.set_held(held);
+        }
+    }
+
+    /// Whether work the user started runs: a fuse, an export, a stacking
+    /// render, a choice's full render or brush work.
+    fn user_work_running(&self) -> bool {
+        self.any_job_running()
+            || self.state.export.in_flight.is_some()
+            || self.state.render.in_flight.is_some()
+            || self.state.sources.choice.is_some()
+            || self
+                .state
+                .active()
+                .and_then(|tab| tab.edit.as_ref())
+                .is_some_and(|edit| !edit.is_settled())
+    }
+
+    /// The preview to make next, nearest the current row first, with its
+    /// stamp and the memory left for it; `None` while user work runs, with
+    /// no screen edge, when every result has one or when the next does not
+    /// fit.
+    fn next_result_preview(&mut self) -> Option<(PreviewRequest, Option<u64>, job::HostBudget)> {
+        self.screen_long_edge?;
+        if self.user_work_running() {
+            return None;
+        }
+        let scratch_root = self.scratch_root();
+        let limit = self.performance.max_host_memory_bytes();
+        let budget = self
+            .frame_set_budget()
+            .reduced_by(self.result_preview_bytes());
+        let tab = self.state.active_mut()?;
+        tab.prune_previews();
+        let (keys, current) = tab.result_order();
+        if self.result_preview_bound == Some((tab.id, keys.clone(), current, limit)) {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&at| (at.abs_diff(current), std::cmp::Reverse(at)));
+        let key = order.into_iter().map(|at| &keys[at]).find(|key| {
+            let stamp = tab.kept_stamp(key);
+            tab.kept(key).is_none()
+                && tab.result_preview(key).is_none()
+                && !tab
+                    .preview_failed
+                    .iter()
+                    .any(|(failed, at)| failed == *key && *at == stamp)
+        })?;
+        let stamp = tab.kept_stamp(key);
+        let source = tab.checkpoint_preview_source(key.clone(), &scratch_root, || {
+            HeldSnapshot(tab.held.clone().into())
+        });
+        let request = PreviewRequest {
+            tab_id: tab.id,
+            source,
+        };
+        Some((request, stamp, budget))
+    }
+
+    /// Hands the worker the next preview to make, or none while user work
+    /// runs, which cancels the one it is making.
+    fn refresh_result_previews(&mut self) {
+        if self.result_worker.is_none() {
+            return;
+        }
+        let next = self.next_result_preview();
+        let worker = self.result_worker.as_ref().expect("checked above");
+        match &next {
+            Some((request, _, budget)) => worker.set_visible(vec![request.clone()], *budget),
+            None => worker.set_visible(Vec::new(), job::HostBudget::explicit(0)),
+        }
+        self.result_preview_next = next.map(|(request, stamp, _)| (request, stamp));
+    }
+
+    /// Bytes the kept result previews of every tab take.
+    fn result_preview_bytes(&self) -> u64 {
+        self.state
+            .projects
+            .iter()
+            .map(ProjectTab::preview_bytes)
+            .sum()
+    }
+
+    /// Takes in the previews the worker finished: a render that still is the
+    /// one asked for is kept, one refused for memory first frees a preview
+    /// farther from the current row, a failed one is recorded.
+    fn settle_result_previews(&mut self) -> bool {
+        let outcomes = self
+            .result_worker
+            .as_ref()
+            .map(PreviewWorker::drain)
+            .unwrap_or_default();
+        let limit = self.performance.max_host_memory_bytes();
+        let mut settled = false;
+        for outcome in outcomes {
+            let Some((_, stamp)) = self
+                .result_preview_next
+                .take_if(|(next, _)| *next == outcome.request)
+            else {
+                continue;
+            };
+            settled = true;
+            let PreviewSource::Checkpoint { key, .. } = outcome.request.source else {
+                continue;
+            };
+            let Some(tab) = self
+                .state
+                .projects
+                .iter_mut()
+                .find(|tab| tab.id == outcome.request.tab_id)
+            else {
+                continue;
+            };
+            match outcome.result {
+                Ok(pixels) if tab.kept_stamp(&key) == stamp => {
+                    tab.result_previews
+                        .push(ResultPreview { key, stamp, pixels });
+                }
+                Ok(_) | Err(PreviewError::Cancelled) => {}
+                Err(PreviewError::OverBudget) => {
+                    let (keys, current) = tab.result_order();
+                    let distance = |key: &str| {
+                        keys.iter()
+                            .position(|listed| listed == key)
+                            .map_or(usize::MAX, |at| at.abs_diff(current))
+                    };
+                    let this = distance(&key);
+                    let farthest = (0..tab.result_previews.len())
+                        .max_by_key(|&at| distance(&tab.result_previews[at].key))
+                        .filter(|&at| distance(&tab.result_previews[at].key) > this);
+                    match farthest {
+                        Some(at) => {
+                            tab.result_previews.remove(at);
+                        }
+                        None => {
+                            self.result_preview_bound = Some((tab.id, keys, current, limit));
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, result = %key, "a result preview could not be made");
+                    tab.preview_failed.push((key, stamp));
+                }
+            }
+        }
+        if settled {
+            self.refresh_result_previews();
+        }
+        settled
+    }
+
+    /// Test-only: makes every checkpoint render worker wait before it
+    /// renders while `held` is set, so a render stays running.
+    pub fn hold_checkpoint_renders_for_test(&mut self, held: bool) {
+        self.state.sources.hold.store(held, Ordering::Release);
+    }
+
     /// Test-only: grids every edit session opened afterwards at `size` px
     /// instead of the default, so a small image's strokes cross tile edges.
     pub fn set_resident_tile_size_for_test(&mut self, size: u32) {
         self.resident_tile_size_for_test = Some(size);
+    }
+
+    /// Test-only: starts the thumbnail decode of tab `index` with `render`,
+    /// which a test can hold back until it has set up what the decode's
+    /// completion must meet.
+    pub fn request_thumbnail_for_test(
+        &mut self,
+        index: usize,
+        render: impl FnOnce() -> Option<overlay::Thumbnail> + Send + 'static,
+    ) {
+        self.request_thumbnail(index, render);
     }
 
     /// Blends live strokes on `blender`'s device from here on, in every
@@ -2159,8 +3618,8 @@ impl AppController {
     }
 
     /// Installs the regions region-render workers have parked, on the tab each
-    /// was queued for -- active or not -- and dispatches what queued behind
-    /// them. Returns `true` once no tab has a region render in flight.
+    /// was queued for -- active or not. Returns `true` once no tab has a
+    /// region render left to install.
     pub fn settle_region_renders(&mut self) -> bool {
         let wake = self.region_render_wake();
         let mut idle = true;
@@ -2169,7 +3628,36 @@ impl AppController {
                 idle &= edit.settle_region_renders(&wake);
             }
         }
+        if idle {
+            self.refresh_result_previews();
+        }
         idle
+    }
+
+    /// Waits up to `bound` for the active tab's worker to park what is
+    /// queued, then installs every parked region as
+    /// [`Self::settle_region_renders`] does. Returns `true` once no tab has a
+    /// region render left to install. A worker slower than `bound` lands its
+    /// batch through its wake.
+    pub fn settle_live_tick(&mut self, bound: Duration) -> bool {
+        if let Some(edit) = self.state.active_mut().and_then(|tab| tab.edit.as_mut()) {
+            edit.wait_for_parks(bound);
+        }
+        let _settle = measurement_scope("gui_region_render_settle");
+        self.settle_region_renders()
+    }
+
+    /// Installs every parked region without waiting. Returns whether any
+    /// tab had a batch parked: the wake of a batch an earlier settle took
+    /// finds none.
+    pub fn install_parked_region_renders(&mut self) -> bool {
+        let mut found = false;
+        for tab in &mut self.state.projects {
+            if let Some(edit) = tab.edit.as_mut() {
+                found |= edit.install_parked();
+            }
+        }
+        found
     }
 
     /// What a region-render worker runs once it has parked a batch: the
@@ -2206,13 +3694,114 @@ impl AppController {
         })
     }
 
+    /// Removes the developed-frame stores and viewed-result renders that
+    /// processes since ended left under the scratch root; returns how many
+    /// directories went.
+    pub fn remove_orphaned_stores(&self) -> usize {
+        let root = self.scratch_root();
+        job::remove_orphaned_developed_dirs(&root.join("developed"))
+            + job::remove_orphaned_developed_dirs(&root.join("views"))
+    }
+
+    /// Removes the developed-frame stores and viewed-result renders this
+    /// process wrote under the scratch root, as the app ends; returns how
+    /// many directories went.
+    pub fn remove_own_stores(&self) -> usize {
+        let (root, pid) = (self.scratch_root(), std::process::id());
+        job::remove_developed_dirs_of(&root.join("developed"), pid)
+            + job::remove_developed_dirs_of(&root.join("views"), pid)
+    }
+
+    /// The active tab's whole-stack reader, once its editor session is open.
+    pub fn shared_frames(&self) -> Option<crate::canvas::SharedFrames> {
+        let edit = self.state.active()?.edit.as_ref()?;
+        Some(Arc::clone(&edit.sources))
+    }
+
+    /// Makes tab `index`'s session reader read the developed frames the tab
+    /// kept, and fills the store with the frames it still lacks on a thread of
+    /// its own, nearest the selected frame first. Nothing is written, and a
+    /// warning says so, when the scratch volume cannot hold them.
+    fn attach_developed_store(&mut self, index: usize) {
+        let Some(tab) = self.state.projects.get_mut(index) else {
+            return;
+        };
+        let Some(reader) = tab.edit.as_ref().map(|edit| Arc::clone(&edit.sources)) else {
+            return;
+        };
+        if !tab
+            .developed
+            .as_ref()
+            .is_some_and(|store| reader.adopt_developed_store(store))
+        {
+            tab.developed = None;
+        }
+        // Only RAW frames are kept developed; other readers serve the editor
+        // from their own cache.
+        if !crate::canvas::is_raw_frame(&reader.frame(0).path) {
+            return;
+        }
+        let bytes = job::developed_fill_bytes(&*reader);
+        if bytes == 0 {
+            return;
+        }
+        let selected = tab.selected;
+        let root = self.scratch_root().join("developed");
+        match job::check_free_space(self.free_space_probe_for_test.as_ref(), &[(&root, bytes)]) {
+            Ok(()) => {
+                let mut order: Vec<usize> = (0..reader.len()).collect();
+                order.sort_by_key(|&frame| frame.abs_diff(selected));
+                job::spawn_developed_fill(&reader, root, order);
+            }
+            Err(job::PipelineError::DiskSpace(short)) => {
+                let Some(short) = short.first() else {
+                    return;
+                };
+                let text = format!(
+                    "{} has {:.1} GB free; keeping this project's RAW frames developed needs \
+                     {:.1} GB. Switching frames develops each one on the way.",
+                    short.path.display(),
+                    short.free as f64 / 1e9,
+                    short.needed as f64 / 1e9
+                );
+                let mut record = Notification::new(
+                    Kind::Warning,
+                    Source::Run,
+                    "Not enough disk space for fast frame switching",
+                    text,
+                );
+                self.fill_project(&mut record, Some(index));
+                self.publish_notification(record);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the free space for the developed frames is unknown");
+            }
+        }
+    }
+
     /// Installs the observer sink. `src/bridge.rs` is the only caller
     /// outside tests; the controller tests install their own sink directly,
     /// since `i_slint_backend_testing::init_no_event_loop()` disables
     /// `slint::invoke_from_event_loop` and the bridge is never exercised by
     /// them.
     pub fn set_sink(&mut self, sink: Arc<dyn Fn(ShellEvent) + Send + Sync>) {
+        *self
+            .wake_sink
+            .lock()
+            .expect("no thread panicked while holding the wake sink") = Some(Arc::clone(&sink));
         self.sink = Some(sink);
+        if let Some(worker) = &self.result_worker {
+            worker.set_wake(Arc::new(completion_wake(
+                &self.wake_sink,
+                ShellEvent::SourcePreviewsReady,
+            )));
+        }
+        if let Some(previews) = &self.previews {
+            previews.set_wake(Arc::new(completion_wake(
+                &self.wake_sink,
+                ShellEvent::SourcePreviewsReady,
+            )));
+        }
     }
 
     /// Installs the hook that starts a native window move for `target`.
@@ -2232,6 +3821,12 @@ impl AppController {
     }
 
     fn emit(&self, event: ShellEvent) {
+        if matches!(
+            event,
+            ShellEvent::SettingsChanged | ShellEvent::ProjectsChanged | ShellEvent::JobChanged
+        ) {
+            self.forget_settings_rows();
+        }
         if let Some(sink) = &self.sink {
             sink(event);
         }
@@ -2256,6 +3851,8 @@ impl AppController {
         }
         if mode != ShellMode::Editor {
             self.discard_live_stroke();
+            self.state.brush.open_flyout = None;
+            self.state.function_bar.search_open = false;
         }
         if self.state.mode != mode {
             self.cancel_frame_drag();
@@ -2264,6 +3861,12 @@ impl AppController {
         self.refresh_source_previews();
         self.emit(ShellEvent::ModeChanged(mode));
         true
+    }
+
+    /// The memory budget a tab's frame sets are opened with: the host-derived
+    /// budget, lowered to the Performance memory limit when one is set.
+    fn frame_set_budget(&self) -> job::HostBudget {
+        job::host_budget().capped_to(self.performance.max_host_memory_bytes())
     }
 
     /// Opens the active tab's edit session over its row's Z-Map and its own
@@ -2279,7 +3882,10 @@ impl AppController {
         if tab.edit.is_some() {
             return SessionOpen::Open;
         }
-        if self.state.edits.opening(tab.id, tab.session_generation) {
+        if self.state.edits.opening(tab.id, tab.session_generation)
+            || self.state.edits.reopening(tab.id, tab.session_generation)
+            || self.state.origin.opening(tab.id, tab.session_generation)
+        {
             return SessionOpen::Opening;
         }
         let (composite, zmap) = match self.active_tab_planes() {
@@ -2293,10 +3899,25 @@ impl AppController {
         // `can_edit` guarantees `tab.frames` equals the fused sources, in
         // the same order, by the time editor mode is entered -- so indexing
         // `registration`'s per-frame transforms by position here matches.
-        let Some((_, registration)) = tab.fused() else {
+        let Some((fused_frames, registration)) = tab.fused() else {
             return SessionOpen::Unavailable;
         };
-        let frames = tab.frames.clone();
+        let memory_cap = self.performance.max_host_memory_bytes();
+        let source = match (&tab.origin, &tab.kept_frames) {
+            (Some(origin), _) if fused_frames == tab.frames => {
+                job::FrameSource::Reader(Arc::clone(origin.sources()))
+            }
+            (None, Some((frames, reader)))
+                if *frames == tab.frames && tab.frames_cap == memory_cap =>
+            {
+                job::FrameSource::Reader(Arc::clone(reader))
+            }
+            _ => job::FrameSource::Open {
+                frames: tab.frames.clone(),
+                budget: self.frame_set_budget(),
+                precision: tab.raw_precision(),
+            },
+        };
         let base_ops = tab.base_ops();
         let chain = tab
             .selected_checkpoint
@@ -2305,32 +3926,97 @@ impl AppController {
             .and_then(|index| checkpoints::stroke_chain(&tab.held, index))
             .unwrap_or_default();
         let (tab_id, generation) = (tab.id, tab.session_generation);
+        // The checkpoints the chain's strokes paint from are rendered before
+        // the chain is replayed.
+        let chain_sources: BTreeSet<String> = chain
+            .iter()
+            .filter_map(|op| match op {
+                job::Op::BrushStroke {
+                    source: job::StrokeSource::Checkpoint(id),
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let held = if chain_sources.is_empty() {
+            Vec::new()
+        } else {
+            tab.held.clone()
+        };
+        let project = match &tab.project {
+            GuiProject::Opened(project) => Some(project.snapshot()),
+            _ => None,
+        };
+        let source_dir = self.scratch_root().join("sources");
+        let develop_root = self.scratch_root().join("developed");
         let tile_size = self
             .resident_tile_size_for_test
             .unwrap_or(job::RESIDENT_TILE_SIZE);
+        let tab = self
+            .state
+            .active_mut()
+            .expect("the active tab was just read");
+        tab.kept_frames = None;
+        if matches!(source, job::FrameSource::Open { .. }) {
+            tab.frames_cap = memory_cap;
+        }
         let slot = &mut self.state.edits;
         slot.in_flight.push((tab_id, generation));
         slot.started = true;
         let parked = Arc::clone(&slot.parked);
+        let first_render = self.state.sources.renders;
+        self.state.sources.renders += chain_sources.len() as u64;
+        let wanted: Vec<(String, PathBuf)> = chain_sources
+            .into_iter()
+            .zip(first_render + 1..)
+            .map(|(id, n)| {
+                (
+                    id,
+                    source_dir.join(format!("{}-{n}.tif", std::process::id())),
+                )
+            })
+            .collect();
+        let wake = completion_wake(&self.wake_sink, ShellEvent::EditSessionReady);
+        let _action = measurement_scope_with_fields(
+            "gui_action_session_open",
+            0,
+            0,
+            chain.len() as u64,
+            0,
+            false,
+            0,
+        );
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let checkpoints = job::render_checkpoint_sources(
+                    &composite,
+                    project.as_ref(),
+                    &held,
+                    wanted,
+                    memory_cap,
+                    &develop_root,
+                );
                 job::open_edit_session(
                     zmap.as_deref(),
                     &composite,
-                    &frames,
+                    source,
                     registration,
                     tile_size,
-                    job::host_budget(),
                     base_ops,
                     chain,
+                    checkpoints,
                 )
-            })
+            }))
             .map_err(|_| "the session worker panicked".to_string())
             .and_then(|opened| opened.map_err(|err| err.to_string()));
-            parked
-                .lock()
-                .expect("no thread panicked while holding the parked sessions")
-                .push((tab_id, generation, result));
+            {
+                let _park = measurement_scope("gui_session_park");
+                parked
+                    .lock()
+                    .expect("no thread panicked while holding the parked sessions")
+                    .push((tab_id, generation, result));
+            }
+            wake();
         });
         SessionOpen::Opening
     }
@@ -2339,8 +4025,9 @@ impl AppController {
     /// lands, with `EditorChanged`, only on a tab that still exists at the
     /// generation it was started for; a failed open is logged and, in the
     /// active tab in editor mode, drops the window to stacking. Returns
-    /// `true` once no session is being opened -- the poll's cue to stop.
+    /// `true` once no session is being opened.
     pub fn settle_edit_session(&mut self) -> bool {
+        self.settle_reopened_frame_sets();
         let parked = std::mem::take(
             &mut *self
                 .state
@@ -2349,6 +4036,8 @@ impl AppController {
                 .lock()
                 .expect("no thread panicked while holding the parked sessions"),
         );
+        let mut installed = Vec::new();
+        let retained_budget = self.frame_set_budget().bytes() / 8;
         for (tab_id, generation, result) in parked {
             let started = (tab_id, generation);
             self.state.edits.in_flight.retain(|open| *open != started);
@@ -2363,7 +4052,10 @@ impl AppController {
             match result {
                 Ok(mut edit) => {
                     edit.set_blender(self.blender.clone());
+                    edit.set_retained_budget(retained_budget);
+                    edit.adopt_checkpoint_sources(std::mem::take(&mut tab.origin_sources));
                     tab.edit = Some(edit);
+                    installed.push(index);
                     self.emit(ShellEvent::EditorChanged);
                 }
                 Err(reason) => {
@@ -2374,19 +4066,614 @@ impl AppController {
                 }
             }
         }
+        for &index in &installed {
+            self.attach_developed_store(index);
+            self.ensure_checkpoint_sources(index);
+        }
+        if !installed.is_empty() {
+            self.sync_analytics_to_active_tab();
+        }
+        self.settle_checkpoint_sources();
+        self.reopen_frame_sets();
         self.state.edits.in_flight.is_empty()
+            && self.state.edits.reopening.is_empty()
+            && self.state.sources.in_flight.is_empty()
     }
 
-    /// Whether an editor session started opening since the last call -- the
-    /// bridge's cue to start polling [`Self::settle_edit_session`].
+    /// Keeps the checkpoint renders of tab `index` equal to the ones wanted
+    /// (see [`ProjectTab::wanted_sources`]), in the session or, with none, in
+    /// the row's own map. The tab's kept pictures stay. For each wanted one
+    /// that is neither rendered, kept, running nor failed it opens the
+    /// composite of a finished fuse as it is, or starts a worker; one choice
+    /// of a result renders at a time, and the newest waits for it. Every
+    /// change of the current row or the wanted renders also steers the
+    /// result previews.
+    fn ensure_checkpoint_sources(&mut self, index: usize) {
+        self.start_checkpoint_sources(index);
+        self.refresh_result_previews();
+    }
+
+    /// [`Self::ensure_checkpoint_sources`] without the preview refresh.
+    fn start_checkpoint_sources(&mut self, index: usize) {
+        let dir = self.scratch_root().join("sources");
+        let develop_root = self.scratch_root().join("developed");
+        let memory_cap = self.performance.max_host_memory_bytes();
+        let Some(tab) = self.state.projects.get_mut(index) else {
+            return;
+        };
+        tab.prune_kept();
+        let wanted = tab.wanted_sources();
+        let strokes = tab.stroke_sources();
+        let listed = tab.listed_source();
+        if let Some(key) = &listed {
+            tab.touch_kept(key);
+        }
+        let (tab_id, generation) = (tab.id, tab.session_generation);
+        let project = match &tab.project {
+            GuiProject::Opened(project) => Some(project.snapshot()),
+            _ => None,
+        };
+        let base = match (&tab.edit, &tab.origin) {
+            (Some(edit), _) => Ok(Arc::clone(&edit.base)),
+            (None, Some(origin)) => Ok(Arc::clone(origin.ancestor())),
+            (None, None) => match tab.row_composite() {
+                Some(composite) => Err(composite),
+                None => return,
+            },
+        };
+        match tab.edit.as_mut() {
+            Some(edit) => edit.retain_checkpoint_sources(&wanted),
+            None => tab.origin_sources.retain(|id, _| wanted.contains(id)),
+        }
+        for key in wanted {
+            let slot = &mut self.state.sources;
+            if tab.checkpoint_sources().contains_key(&key) || slot.knows(tab_id, generation, &key) {
+                continue;
+            }
+            let stamp = tab.kept_stamp(&key);
+            let kept = tab.kept(&key).cloned().or_else(|| {
+                let source = Arc::new(job::open_held_composite(&tab.held_fusion(&key)?).ok()?);
+                tab.keep(&key, stamp, Arc::clone(&source));
+                Some(source)
+            });
+            if let Some(source) = kept {
+                if let Ok(base) = &base {
+                    if source.fits(base) {
+                        match tab.edit.as_mut() {
+                            Some(edit) => edit.share_checkpoint_source(key, source),
+                            None => {
+                                tab.origin_sources.insert(key, source);
+                            }
+                        }
+                    } else {
+                        slot.failed.push((tab_id, generation, key));
+                    }
+                }
+                continue;
+            }
+            if listed.as_deref() == Some(key.as_str()) && !strokes.contains(&key) {
+                if slot.choice.is_some() {
+                    slot.waiting = Some(tab_id);
+                    continue;
+                }
+                slot.choice = Some((tab_id, generation, key.clone()));
+            }
+            slot.renders += 1;
+            slot.in_flight.push((tab_id, generation, key.clone()));
+            self.state.edits.started |= tab.edit.is_some() || tab.origin.is_some();
+            let path = dir.join(format!("{}-{}.tif", std::process::id(), slot.renders));
+            let (held, base) = (tab.held.clone(), base.clone());
+            let (project, parked) = (project.clone(), Arc::clone(&slot.parked));
+            let (develop_root, hold) = (develop_root.clone(), Arc::clone(&slot.hold));
+            let wake = completion_wake(&self.wake_sink, ShellEvent::EditSessionReady);
+            std::thread::spawn(move || {
+                while hold.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _render = measurement_scope("gui_checkpoint_source_render");
+                    let base = match base {
+                        Ok(base) => base,
+                        Err(composite) => job::open_checkpoint_base(&composite)?,
+                    };
+                    job::render_checkpoint_source(
+                        project.as_ref(),
+                        &held,
+                        &key,
+                        &path,
+                        memory_cap,
+                        &develop_root,
+                        &base,
+                    )
+                }))
+                .map_err(|_| "the checkpoint render worker panicked".to_string())
+                .and_then(|rendered| rendered.map_err(|err| err.to_string()));
+                {
+                    let _park = measurement_scope("gui_session_park");
+                    parked
+                        .lock()
+                        .expect("no thread panicked while holding the parked checkpoint renders")
+                        .push((tab_id, generation, key, stamp, result));
+                }
+                wake();
+            });
+        }
+    }
+
+    /// Installs the parked checkpoint renders into the sessions that still
+    /// want them and keeps the picture of each that a choice of a result
+    /// asked for; a failed one is logged and remembered so the press refuses
+    /// it. Then starts the choice that waited for the render slot.
+    fn settle_checkpoint_sources(&mut self) {
+        let parked = std::mem::take(
+            &mut *self
+                .state
+                .sources
+                .parked
+                .lock()
+                .expect("no thread panicked while holding the parked checkpoint renders"),
+        );
+        let mut kept = Vec::new();
+        for (tab_id, generation, key, stamp, result) in parked {
+            let slot = &mut self.state.sources;
+            slot.in_flight
+                .retain(|(tab, started, k)| (*tab, *started, k) != (tab_id, generation, &key));
+            let chosen = slot
+                .choice
+                .take_if(|(tab, started, k)| {
+                    (*tab, *started, k.as_str()) == (tab_id, generation, key.as_str())
+                })
+                .is_some();
+            let Some(index) = self.tab_index(tab_id) else {
+                continue;
+            };
+            let tab = &mut self.state.projects[index];
+            let current = tab.session_generation == generation;
+            match result {
+                Ok(source) => {
+                    let source = Arc::new(source);
+                    if chosen || tab.listed_source().as_deref() == Some(key.as_str()) {
+                        tab.keep(&key, stamp, Arc::clone(&source));
+                        kept.push(index);
+                    }
+                    if current && tab.wanted_sources().contains(&key) {
+                        match tab.edit.as_mut() {
+                            Some(edit) => edit.share_checkpoint_source(key, source),
+                            None => {
+                                tab.origin_sources.insert(key, source);
+                            }
+                        }
+                    }
+                }
+                Err(reason) if current => {
+                    tracing::error!(
+                        error = %reason, checkpoint = %key,
+                        "the checkpoint could not be rendered as a brush source"
+                    );
+                    self.state.sources.failed.push((tab_id, generation, key));
+                }
+                Err(_) => {}
+            }
+        }
+        for index in kept {
+            self.limit_kept_sources(index);
+        }
+        self.refresh_result_previews();
+        if let Some(index) = self
+            .state
+            .sources
+            .waiting
+            .take()
+            .and_then(|tab_id| self.tab_index(tab_id))
+        {
+            self.ensure_checkpoint_sources(index);
+        }
+    }
+
+    /// Drops the least recently shown kept pictures of tab `index`, never one
+    /// still wanted, until the kept files take at most half of the free space
+    /// of the volume they sit on. When the free space is unknown, only the
+    /// wanted ones stay.
+    fn limit_kept_sources(&mut self, index: usize) {
+        let dir = self.scratch_root().join("sources");
+        let probe = self.free_space_probe_for_test.clone();
+        let Some(tab) = self.state.projects.get_mut(index) else {
+            return;
+        };
+        let wanted = tab.wanted_sources();
+        loop {
+            let total: u64 = tab
+                .kept_sources
+                .iter()
+                .map(|kept| kept.source.owned_bytes())
+                .sum();
+            match job::check_free_space(probe.as_ref(), &[(&dir, total.saturating_mul(2))]) {
+                Ok(()) => return,
+                Err(job::PipelineError::DiskSpace(_)) => {
+                    if !tab.evict_kept(&wanted) {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the free space for the kept results is unknown");
+                    while tab.evict_kept(&wanted) {}
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Re-opens the frame set of every tab holding a session or origin
+    /// readers that was opened under a memory limit other than the one in
+    /// force, on a worker each. A tab that is opening a session or readers,
+    /// or already re-opening, waits for the settle that follows.
+    fn reopen_frame_sets(&mut self) {
+        let cap = self.performance.max_host_memory_bytes();
+        let budget = self.frame_set_budget();
+        let slot = &mut self.state.edits;
+        for tab in &mut self.state.projects {
+            let (id, generation) = (tab.id, tab.session_generation);
+            if tab.frames_cap != cap {
+                tab.kept_frames = None;
+            }
+            if (tab.edit.is_none() && tab.origin.is_none())
+                || tab.frames_cap == cap
+                || slot.opening(id, generation)
+                || slot.reopening(id, generation)
+                || self.state.origin.opening(id, generation)
+            {
+                continue;
+            }
+            let frames = if tab.edit.is_some() {
+                tab.frames.clone()
+            } else if let Some((frames, _)) = tab.fused() {
+                frames
+            } else {
+                continue;
+            };
+            tab.frames_cap = cap;
+            let precision = tab.raw_precision();
+            slot.reopening.push((id, generation, cap));
+            slot.started = true;
+            let parked = Arc::clone(&slot.parked_reopens);
+            let wake = completion_wake(&self.wake_sink, ShellEvent::EditSessionReady);
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job::FrameSource::Open {
+                        frames,
+                        budget,
+                        precision,
+                    }
+                    .into_reader()
+                    .map_err(|err| err.to_string())
+                }))
+                .map_err(|_| "the re-open worker panicked".to_string())
+                .and_then(|opened| opened);
+                {
+                    let _park = measurement_scope("gui_session_park");
+                    parked
+                        .lock()
+                        .expect("no thread panicked while holding the parked re-opens")
+                        .push((id, generation, cap, result));
+                }
+                wake();
+            });
+        }
+    }
+
+    /// Installs the re-opened frame sets into the session and origin readers
+    /// of the tabs they were opened for. A result for a tab that is gone, at
+    /// another generation or opened under a limit no longer in force is
+    /// dropped; a refused one leaves the tab on its frames and warns.
+    fn settle_reopened_frame_sets(&mut self) {
+        let parked = std::mem::take(
+            &mut *self
+                .state
+                .edits
+                .parked_reopens
+                .lock()
+                .expect("no thread panicked while holding the parked re-opens"),
+        );
+        let landed = !parked.is_empty();
+        let cap = self.performance.max_host_memory_bytes();
+        let mut swapped = Vec::new();
+        for (tab_id, generation, opened_cap, result) in parked {
+            let reopening = &mut self.state.edits.reopening;
+            if let Some(at) = reopening
+                .iter()
+                .position(|&key| key == (tab_id, generation, opened_cap))
+            {
+                reopening.remove(at);
+            }
+            let Some(index) = self.tab_index(tab_id) else {
+                continue;
+            };
+            let tab = &mut self.state.projects[index];
+            if tab.session_generation != generation || opened_cap != cap {
+                continue;
+            }
+            match result {
+                Ok(reader) => {
+                    if let Some(origin) = &tab.origin {
+                        tab.origin = Some(Arc::new(origin.with_sources(Arc::clone(&reader))));
+                    }
+                    if let Some(edit) = &mut tab.edit {
+                        if let Some(store) = edit.sources.developed_store() {
+                            tab.developed = Some(store);
+                        }
+                        edit.sources = reader;
+                        swapped.push(index);
+                    }
+                }
+                Err(reason) => {
+                    tracing::warn!(error = %reason, "the frame set could not be re-opened");
+                    let (title, text) = match self.performance.max_host_memory.as_ref() {
+                        Some(cap) => (
+                            "Memory limit too small",
+                            format!(
+                                "The memory limit of {} is too small for this project's frames. \
+                                 This project keeps the frames it has open until the limit is raised.",
+                                cap.text
+                            ),
+                        ),
+                        None => (
+                            "Frames not re-opened",
+                            format!(
+                                "The frames could not be re-opened: {reason}. \
+                                 This project keeps the frames it has open."
+                            ),
+                        ),
+                    };
+                    let mut record = Notification::new(Kind::Warning, Source::Run, title, text);
+                    self.fill_project(&mut record, Some(index));
+                    self.publish_notification(record);
+                }
+            }
+        }
+        for index in swapped {
+            self.attach_developed_store(index);
+        }
+        let wants_session = self.state.mode == ShellMode::Editor
+            || self.state.active().is_some_and(ProjectTab::on_ops_row);
+        if landed && wants_session && self.state.active().is_some_and(|tab| tab.edit.is_none()) {
+            self.ensure_edit_session();
+        }
+    }
+
+    /// Whether an editor session started opening since the last call.
     pub fn take_session_started(&mut self) -> bool {
         std::mem::take(&mut self.state.edits.started)
     }
 
-    /// Discards the active tab's own in-progress stroke, if any: restores
-    /// and re-renders the tiles its ticks touched without it, so leaving the
-    /// editor or switching tab mid-drag never leaves a half stroke on a tab
-    /// nobody is drawing on anymore.
+    /// Opens the active tab's origin readers on a worker when the overlay is
+    /// on and a Lighten or Darken stroke is among its strokes, unless they are
+    /// open, opening or failed for the current row and frames. A saved
+    /// op-bearing row's fused ancestor is rendered into the plane cache first
+    /// when it is not there.
+    pub fn ensure_origin_readers(&mut self) {
+        self.start_origin_readers(false);
+    }
+
+    /// [`Self::ensure_origin_readers`]; `picking` asks for the readers for an
+    /// eyedropper read, which needs a session, with the overlay off too.
+    fn start_origin_readers(&mut self, picking: bool) {
+        let Some(tab) = self.state.active() else {
+            return;
+        };
+        let wanted = if picking {
+            tab.edit.is_some()
+        } else {
+            self.state.overlay.on
+        };
+        if !wanted
+            || tab.origin.is_some()
+            || tab.origin_failed
+            || self.state.origin.opening(tab.id, tab.session_generation)
+            || self.state.edits.opening(tab.id, tab.session_generation)
+            || self.state.edits.reopening(tab.id, tab.session_generation)
+            || !tab.overlay_ops().ops.iter().any(|op| {
+                matches!(
+                    op,
+                    job::Op::BrushStroke {
+                        mode: job::BrushMode::Lighten | job::BrushMode::Darken,
+                        ..
+                    }
+                )
+            })
+        {
+            return;
+        }
+        let Some((frames, registration)) = tab.fused() else {
+            return;
+        };
+        let memory_cap = self.performance.max_host_memory_bytes();
+        let source = match &tab.edit {
+            Some(edit) if frames == tab.frames => {
+                job::FrameSource::Reader(Arc::clone(&edit.sources))
+            }
+            Some(_) => {
+                tracing::error!("the origin readers' frames differ from the edit session's");
+                self.state
+                    .active_mut()
+                    .expect("the active tab was just read")
+                    .origin_failed = true;
+                return;
+            }
+            None => match &tab.kept_frames {
+                Some((kept, reader)) if *kept == frames && tab.frames_cap == memory_cap => {
+                    job::FrameSource::Reader(Arc::clone(reader))
+                }
+                _ => job::FrameSource::Open {
+                    frames,
+                    budget: self.frame_set_budget(),
+                    precision: tab.raw_precision(),
+                },
+            },
+        };
+        let (tab_id, generation) = (tab.id, tab.session_generation);
+        let Some(composite) = self.origin_composite() else {
+            return;
+        };
+        let rendering = match &composite {
+            OriginComposite::Render { id, .. } => Some(id.clone()),
+            OriginComposite::Cached(_) => None,
+        };
+        let tab = self
+            .state
+            .active_mut()
+            .expect("the active tab was just read");
+        tab.kept_frames = None;
+        if matches!(source, job::FrameSource::Open { .. }) {
+            tab.frames_cap = memory_cap;
+        }
+        let slot = &mut self.state.origin;
+        slot.in_flight.push((tab_id, generation, rendering));
+        slot.started = true;
+        let parked = Arc::clone(&slot.parked);
+        let wake = completion_wake(&self.wake_sink, ShellEvent::OriginReadersReady);
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let composite = match composite {
+                    OriginComposite::Cached(path) => path,
+                    OriginComposite::Render {
+                        project,
+                        scratch_root,
+                        id,
+                    } => {
+                        job::render_checkpoint_planes(&project, &scratch_root, &id, memory_cap)
+                            .map_err(|err| err.to_string())?
+                            .0
+                    }
+                };
+                job::OriginReaders::open(&composite, source, registration)
+                    .map_err(|err| err.to_string())
+            }))
+            .map_err(|_| "the origin worker panicked".to_string())
+            .and_then(|opened| opened)
+            .map(Arc::new);
+            {
+                let _park = measurement_scope("gui_origin_park");
+                parked
+                    .lock()
+                    .expect("no thread panicked while holding the parked origin readers")
+                    .push((tab_id, generation, result));
+            }
+            wake();
+        });
+    }
+
+    /// The composite the active tab's strokes were drawn over: its row's
+    /// planes when they carry no strokes, else the fused ancestor's, cached or
+    /// to be rendered. `None` while the planes are not ready, or while a
+    /// render of the ancestor already writes the cache.
+    fn origin_composite(&mut self) -> Option<OriginComposite> {
+        let scratch_root = self.scratch_root();
+        let tab = self.state.active()?;
+        if tab.base_ops().is_empty() {
+            return match self.active_tab_planes() {
+                TabPlanes::Ready(composite, _) => Some(OriginComposite::Cached(composite)),
+                TabPlanes::Pending | TabPlanes::None => None,
+            };
+        }
+        let GuiProject::Opened(project) = &tab.project else {
+            return None;
+        };
+        let ancestor = project
+            .history()
+            .ancestors(&tab.plane_key()?)
+            .ok()?
+            .into_iter()
+            .find(|checkpoint| checkpoint.ops.is_empty())?
+            .id
+            .clone();
+        match job::cached_checkpoint_planes(project, &scratch_root, &ancestor) {
+            Ok(job::CheckpointPlanes::Ready(composite, _)) => {
+                Some(OriginComposite::Cached(composite))
+            }
+            Ok(job::CheckpointPlanes::NeedsRender) => {
+                // Two writers of one checkpoint's planes share a partial file.
+                let rendered_elsewhere = self
+                    .state
+                    .render
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(_, id)| *id == ancestor)
+                    || self.state.origin.rendering().contains(&ancestor);
+                (!rendered_elsewhere).then(|| OriginComposite::Render {
+                    project: project.snapshot(),
+                    scratch_root,
+                    id: ancestor,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the origin readers' composite could not be located");
+                None
+            }
+        }
+    }
+
+    /// Installs the parked origin readers without waiting on a worker. They
+    /// land only on a tab that still exists at the generation they were
+    /// started for; a failed open is logged once and not retried until the
+    /// row or frames change. Returns `true` once none is being opened.
+    pub fn settle_origin_readers(&mut self) -> bool {
+        let parked = std::mem::take(
+            &mut *self
+                .state
+                .origin
+                .parked
+                .lock()
+                .expect("no thread panicked while holding the parked origin readers"),
+        );
+        let scratch_root = self.scratch_root();
+        for (tab_id, generation, result) in parked {
+            let mut rendered = None;
+            self.state.origin.in_flight.retain(|(tab, started, id)| {
+                let ours = (*tab, *started) == (tab_id, generation);
+                if ours {
+                    rendered.clone_from(id);
+                }
+                !ours
+            });
+            let Some(index) = self.tab_index(tab_id) else {
+                continue;
+            };
+            let tab = &mut self.state.projects[index];
+            if tab.session_generation != generation {
+                continue;
+            }
+            match result {
+                Ok(readers) => {
+                    if let Some(id) = &rendered {
+                        tab.note_viewed(&scratch_root, id);
+                    }
+                    tab.origin = Some(readers);
+                    self.ensure_checkpoint_sources(index);
+                }
+                Err(reason) => {
+                    tracing::warn!(error = %reason, "the origin readers could not be opened");
+                    tab.origin_failed = true;
+                }
+            }
+        }
+        let wants_session = self.state.mode == ShellMode::Editor
+            || self.state.active().is_some_and(ProjectTab::on_ops_row);
+        if wants_session && self.state.active().is_some_and(|tab| tab.edit.is_none()) {
+            self.ensure_edit_session();
+        }
+        self.reopen_frame_sets();
+        self.state.origin.in_flight.is_empty()
+    }
+
+    /// Whether origin readers started opening since the last call.
+    pub fn take_origin_started(&mut self) -> bool {
+        std::mem::take(&mut self.state.origin.started)
+    }
+
+    /// Discards the active tab's own in-progress stroke, if any: puts the
+    /// pre-stroke samples back over every resident tile its ticks touched,
+    /// blending nothing, so leaving the editor or switching tab mid-drag never
+    /// leaves a half stroke on a tab nobody is drawing on anymore.
     fn discard_live_stroke(&mut self) {
         let wake = self.region_render_wake();
         let Some(tab) = self.state.active_mut() else {
@@ -2396,7 +4683,8 @@ impl AppController {
             return;
         };
         if let Some(stroke) = edit.stroke.take() {
-            edit.end_drag(&stroke.tick_rects, Vec::new(), &wake);
+            let tiles = edit.tiles.tile_rects(&stroke.tick_rects);
+            edit.end_drag(&tiles, Vec::new(), stroke.id(), false, &wake);
         }
     }
 
@@ -2405,6 +4693,13 @@ impl AppController {
     /// run settling, a project opening, a frame-set change).
     pub fn editor_enabled(&self) -> bool {
         self.state.active().is_some_and(ProjectTab::can_edit)
+    }
+
+    /// The snapshot every editor function's availability is computed from.
+    pub fn editor_state(&self) -> crate::function_registry::EditorState {
+        crate::function_registry::EditorState {
+            can_edit: self.editor_enabled(),
+        }
     }
 
     /// The active tab's live edit state, once its worker has opened and
@@ -2417,6 +4712,12 @@ impl AppController {
     /// pends through.
     pub fn edit_session_mut(&mut self) -> Option<&mut job::EditState> {
         self.state.active_mut()?.edit.as_mut()
+    }
+
+    /// The frame reader the active tab keeps for its next session or origin
+    /// readers while neither is open.
+    pub fn kept_frame_reader(&self) -> Option<&job::SharedFrames> {
+        Some(&self.state.active()?.kept_frames.as_ref()?.1)
     }
 
     /// The active tab's edited view for the renderer's overlay -- `None`
@@ -2438,9 +4739,18 @@ impl AppController {
     /// resolves to a fuse whose Z-Map did not fail to read. The bottom bar
     /// greys the controls otherwise.
     pub fn overlay_available(&self) -> bool {
-        self.state.active().is_some_and(|tab| {
-            tab.fused().is_some() && !matches!(tab.row_planes, Some(RowPlanes::Ready(_, None)))
-        })
+        self.state
+            .active()
+            .is_some_and(|tab| Self::overlay_sources(tab).is_some())
+    }
+
+    /// The source count of `tab`'s selected fuse, `None` when the overlay
+    /// cannot be drawn for it (see [`Self::overlay_available`]).
+    fn overlay_sources(tab: &ProjectTab) -> Option<usize> {
+        if matches!(tab.row_planes, Some(RowPlanes::Ready(_, None))) {
+            return None;
+        }
+        tab.fused_source_count()
     }
 
     /// Turns the `Composite` pane's rainbow overlay on or off.
@@ -2460,13 +4770,18 @@ impl AppController {
     /// table spans that fuse's sources; the ops are the strokes the image
     /// shows, the one being dragged included.
     pub fn overlay_draw(&self) -> Option<OverlayDraw> {
-        if !self.state.overlay.on || !self.overlay_available() {
+        if !self.state.overlay.on {
             return None;
         }
         let tab = self.state.active()?;
-        let sources = tab.fused()?.0.len();
+        let sources = Self::overlay_sources(tab)?;
         let mut draw = OverlayDraw::for_opacity(sources as u32, self.state.overlay.opacity);
-        draw.ops = tab.overlay_ops().into();
+        let shared = tab.overlay_ops();
+        draw.ops = shared.ops;
+        draw.checkpoint_colors = shared.checkpoint_colors;
+        draw.ops_key = shared.key;
+        draw.origin = tab.origin.clone().map(SharedOrigin);
+        draw.checkpoint_sources = SharedCheckpointSources(tab.checkpoint_sources().clone());
         Some(draw)
     }
 
@@ -2500,6 +4815,22 @@ impl AppController {
         u16::try_from(self.state.active()?.selected).ok()
     }
 
+    /// What the next stroke paints from: the chosen checkpoint once the
+    /// session holds its render, else the selected frame. `None` while the
+    /// chosen checkpoint renders or could not be rendered.
+    pub fn stroke_source(&self) -> Option<job::StrokeSource> {
+        match self.source_checkpoint() {
+            Some(key) => self
+                .state
+                .active()?
+                .edit
+                .as_ref()?
+                .has_checkpoint_source(&key)
+                .then_some(job::StrokeSource::Checkpoint(key)),
+            None => self.brush_source().map(job::StrokeSource::Frame),
+        }
+    }
+
     pub fn select_dock_tab(&mut self, tab: DockTab) {
         self.state.dock_tab = tab;
         self.emit(ShellEvent::DockTabSelected(tab));
@@ -2519,16 +4850,12 @@ impl AppController {
         };
         let selected = tab.selected_checkpoint.as_deref();
         let pending = &tab.pending_deletes;
-        let content_height =
-            checkpoints::build_model(&saved, &tab.held, pending, today, selected, 0.0)
-                .content_height;
-        let scroll_y = settings_panel::clamp_panel_scroll(
+        let mut model = checkpoints::build_model(&saved, &tab.held, pending, today, selected, 0.0);
+        model.scroll_y = settings_panel::clamp_panel_scroll(
             self.state.checkpoints_scroll_y,
-            content_height,
+            model.content_height,
             viewport_height,
         );
-        let mut model =
-            checkpoints::build_model(&saved, &tab.held, pending, today, selected, scroll_y);
         if let Some((key, generation)) = &tab.fresh_checkpoint {
             for entry in &mut model.entries {
                 if entry.id.as_ref() == Some(key) {
@@ -2540,11 +4867,12 @@ impl AppController {
     }
 
     /// Restores flat entry `index` of [`Self::checkpoints_panel`]: it becomes
-    /// the current row and live a copy of it. While live holds ops the restore
-    /// waits on [`Self::pending_restore_copy`]'s answer, the current row
-    /// included. A no-op on a separator, past the
-    /// end, while a dialog is open, and on the current row when live has no
-    /// ops (unless its planes were refused).
+    /// the current row and live a copy of it. Ends stacking's view of a
+    /// Results row. While live holds ops the restore waits on
+    /// [`Self::pending_restore_copy`]'s answer, the current row included. A
+    /// no-op on a separator, past the end and while a dialog is open; on the
+    /// current row with no ops in live (unless its planes were refused) it
+    /// only ends the view.
     pub fn select_checkpoint_row(&mut self, index: usize) {
         if self.modal_open() || self.active_history_frozen() {
             return;
@@ -2578,6 +4906,7 @@ impl AppController {
         {
             return;
         }
+        let _action = measurement_scope("gui_action_row_switch");
         self.restore_row(id);
     }
 
@@ -2593,6 +4922,7 @@ impl AppController {
         let dropped_session = tab.drop_session();
         tab.selected_checkpoint = Some(key);
         tab.free_unneeded_held();
+        tab.prune_source_checkpoint();
         let on_ops_row = tab.on_ops_row();
         if !unchanged || matches!(tab.row_planes, Some(RowPlanes::Refused(_))) {
             tab.row_planes = None;
@@ -2601,16 +4931,41 @@ impl AppController {
         if editing || on_ops_row {
             self.ensure_edit_session();
         }
+        if let Some(index) = self.state.active {
+            self.ensure_checkpoint_sources(index);
+        }
         self.emit(ShellEvent::CheckpointsChanged);
         if dropped_session {
             self.emit(ShellEvent::EditorChanged);
         }
     }
 
+    /// Whether nothing runs in the background that a picture waits for: no
+    /// job, load, save, export, checkpoint render, session open, source
+    /// render, origin read or thumbnail decode. Applies nothing.
+    pub fn background_idle(&self) -> bool {
+        self.job.control.is_none()
+            && self.state.render.in_flight.is_none()
+            && self.state.edits.in_flight.is_empty()
+            && self.state.edits.reopening.is_empty()
+            && self.state.sources.in_flight.is_empty()
+            && self.state.origin.in_flight.is_empty()
+            && self.state.thumbnails.in_flight == 0
+            && self.state.export.in_flight.is_none()
+            && !self.state.load.in_flight
+            && self.state.save.running.is_none()
+            && self.result_preview_next.is_none()
+    }
+
+    /// How many checkpoint renders run for edit sessions and left-pane
+    /// results.
+    pub fn checkpoint_renders_running(&self) -> usize {
+        self.state.sources.in_flight.len()
+    }
+
     /// Picks up a settled background checkpoint render: the current row's
-    /// planes or its refusal, dropped when the row changed while it ran.
-    /// Returns `false` while the render is still running -- the poll's cue
-    /// to keep going.
+    /// planes or its refusal, dropped when its row changed while it ran.
+    /// Returns `false` while the render is still running.
     pub fn settle_checkpoint_render(&mut self) -> bool {
         let Some(outcome) = self
             .state
@@ -2639,10 +4994,14 @@ impl AppController {
             });
         }
         self.state.canvas_dirty = true;
+        self.refresh_result_previews();
         if self.state.mode == ShellMode::Editor {
             self.leave_editor_if_unfit();
         } else if self.state.active().is_some_and(ProjectTab::on_ops_row) {
             self.ensure_edit_session();
+        }
+        if let Some(index) = self.tab_index(tab_id) {
+            self.ensure_checkpoint_sources(index);
         }
         true
     }
@@ -2662,13 +5021,18 @@ impl AppController {
         slot.in_flight += 1;
         slot.started = true;
         let parked = Arc::clone(&slot.parked);
+        let wake = completion_wake(&self.wake_sink, ShellEvent::ThumbnailsReady);
         std::thread::spawn(move || {
             let picture =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)).unwrap_or(None);
-            parked
-                .lock()
-                .expect("no thread panicked while holding the parked pictures")
-                .push((tab_id, generation, picture));
+            {
+                let _park = measurement_scope("gui_thumbnail_park");
+                parked
+                    .lock()
+                    .expect("no thread panicked while holding the parked pictures")
+                    .push((tab_id, generation, picture));
+            }
+            wake();
         });
     }
 
@@ -2684,7 +5048,7 @@ impl AppController {
             GuiProject::Unsaved(_) => {
                 let first = tab.frames.first().cloned();
                 self.request_thumbnail(index, move || {
-                    overlay::render_thumbnail_from_frame(&first?)
+                    overlay::render_thumbnail_from_frame(&first?, None)
                 });
             }
         }
@@ -2693,8 +5057,7 @@ impl AppController {
     /// Applies the decoded pictures workers have parked: a picture lands only
     /// on a tab that still exists and whose newest request it answers; a
     /// failed decode keeps the previous picture and is not retried. Returns
-    /// `true` once no decode is in flight -- the poll's cue to stop. Never
-    /// waits on a worker.
+    /// `true` once no decode is in flight. Never waits on a worker.
     pub fn settle_thumbnails(&mut self) -> bool {
         let parked = std::mem::take(
             &mut *self
@@ -2721,14 +5084,12 @@ impl AppController {
         self.state.thumbnails.in_flight == 0
     }
 
-    /// Whether a picture decode started since the last call -- the bridge's
-    /// cue to start polling [`Self::settle_thumbnails`].
+    /// Whether a picture decode started since the last call.
     pub fn take_thumbnails_started(&mut self) -> bool {
         std::mem::take(&mut self.state.thumbnails.started)
     }
 
-    /// Whether a checkpoint render started since the last call -- the
-    /// bridge's cue to start polling [`Self::settle_checkpoint_render`].
+    /// Whether a checkpoint render started since the last call.
     pub fn take_render_started(&mut self) -> bool {
         std::mem::take(&mut self.state.render.started)
     }
@@ -2793,7 +5154,17 @@ impl AppController {
     /// waiting for Keep or Discard, closes it at once. Otherwise raises
     /// [`Self::pending_quit_copy`] and touches no tab. A no-op while a close,
     /// fuse or restore question is open or a `Save all and quit` is writing.
+    /// While a confirmed export is writing the close is held until
+    /// [`Self::settle_export`] finishes it.
     pub fn window_close(&mut self) {
+        if self.state.export.quit_waiting {
+            return;
+        }
+        if self.state.export.in_flight.is_some() {
+            self.state.export.quit_waiting = true;
+            self.emit(ShellEvent::ProjectsChanged);
+            return;
+        }
         if self.state.pending_close.is_some()
             || self.state.save.then == AfterSave::Quit
             || self.state.pending_fuse.is_some()
@@ -2973,22 +5344,29 @@ impl AppController {
         let (options, metadata) = (choice.options(), choice.metadata_options());
         self.state.export.in_flight = Some(tab_id);
         self.apply_analytics_priority();
+        self.refresh_result_previews();
         self.state.export.started = true;
         self.state.export.outcome = Arc::new(Mutex::new(None));
         let outcome = Arc::clone(&self.state.export.outcome);
+        let develop_root = self.scratch_root().join("developed");
+        let wake = completion_wake(&self.wake_sink, ShellEvent::ExportReady);
         std::thread::spawn(move || {
             let result = job::export_outcome(std::panic::catch_unwind(|| {
-                job::export_position(source, &path, &options, &metadata)
+                job::export_position(source, &path, &options, &metadata, &develop_root)
             }));
-            *outcome
-                .lock()
-                .expect("no thread panicked while holding the export outcome") = Some(result);
+            {
+                let _park = measurement_scope("gui_export_park");
+                *outcome
+                    .lock()
+                    .expect("no thread panicked while holding the export outcome") = Some(result);
+            }
+            wake();
         });
     }
 
     /// Picks up a settled export worker: closes the modal on success, or
     /// moves it into its refused state with the cause. `false` while still
-    /// writing -- the poll's cue to keep going.
+    /// writing.
     pub fn settle_export(&mut self) -> bool {
         let Some(outcome) = self
             .state
@@ -3001,7 +5379,10 @@ impl AppController {
             return self.state.export.in_flight.is_none();
         };
         self.state.export.in_flight = None;
+        let quit_waiting = std::mem::take(&mut self.state.export.quit_waiting);
         self.apply_analytics_priority();
+        self.refresh_result_previews();
+        let written = outcome.is_ok();
         match outcome {
             Ok(()) => {
                 if let Some(dialog) = self.state.export_dialog.take() {
@@ -3015,11 +5396,13 @@ impl AppController {
             }
         }
         self.emit(ShellEvent::CheckpointExportRequested);
+        if quit_waiting && written {
+            self.window_close();
+        }
         true
     }
 
-    /// Whether an export write started since the last call -- the bridge's
-    /// cue to start polling [`Self::settle_export`].
+    /// Whether an export write started since the last call.
     pub fn take_export_started(&mut self) -> bool {
         std::mem::take(&mut self.state.export.started)
     }
@@ -3178,6 +5561,11 @@ impl AppController {
         }
     }
 
+    /// Whether a close is held back until the export in flight has settled.
+    pub fn close_waits_for_export(&self) -> bool {
+        self.state.export.quit_waiting
+    }
+
     /// A pane can leave the main window only while both panes are docked.
     pub fn undock_enabled(&self, _pane: PaneSource) -> bool {
         self.state.detached.is_none()
@@ -3249,7 +5637,12 @@ impl AppController {
     /// Applies `event` ([`Self::apply_action`]) and raises
     /// [`ShellEvent::Input`].
     fn emit_action(&mut self, event: ActionEvent) {
-        self.job.last_canvas_action = Some(Instant::now());
+        let acted = Instant::now();
+        self.job.last_canvas_action = Some(acted);
+        if let Some(previews) = &self.previews {
+            previews.hold_until(acted + job::INTERACTION_QUIET);
+        }
+        self.apply_analytics_priority();
         if let Some(control) = &self.job.control {
             control.set_admission_cap(Some(job::interactive_cap()));
         }
@@ -3267,20 +5660,32 @@ impl AppController {
             ActionEvent::Fired {
                 action: Action::ZoomAtCursor,
                 steps,
-            } => self.zoom_wheel(steps),
+            } => {
+                let _scope = measurement_scope("gui_action_zoom");
+                self.zoom_wheel(steps);
+            }
             ActionEvent::Fired {
                 action: Action::PanHorizontal,
                 steps,
-            } => self.pan_viewport(steps, 0.0),
+            } => {
+                let _scope = measurement_scope("gui_action_pan");
+                self.pan_viewport(steps, 0.0);
+            }
             ActionEvent::Update {
                 action: Action::Pan,
                 dx,
                 dy,
-            } => self.pan_viewport(dx, dy),
+            } => {
+                let _scope = measurement_scope("gui_action_pan");
+                self.pan_viewport(dx, dy);
+            }
             ActionEvent::Fired {
                 action: Action::StepSourceFrame,
                 steps,
-            } => self.step_source_frame(steps),
+            } => {
+                let _scope = measurement_scope("gui_action_source_step");
+                self.step_source_rows(steps);
+            }
             ActionEvent::Fired {
                 action: Action::BrushSize,
                 steps,
@@ -3301,6 +5706,35 @@ impl AppController {
                 action: Action::PickSourceUnderPointer,
                 ..
             } => self.pick_source_under_pointer(),
+            ActionEvent::Fired {
+                action: Action::ToggleBrushPreview,
+                ..
+            } => self.toggle_brush_preview(),
+            ActionEvent::Fired {
+                action: Action::OpenFunctionSearch,
+                ..
+            } if !(self.calculator_open()
+                || self.analytics_open()
+                || self.function_search_open()) =>
+            {
+                self.open_function_search()
+            }
+            ActionEvent::Fired {
+                action: Action::BrushModeNormal,
+                ..
+            } => self.set_brush_mode(job::BrushMode::Normal),
+            ActionEvent::Fired {
+                action: Action::BrushModeLighten,
+                ..
+            } => self.set_brush_mode(job::BrushMode::Lighten),
+            ActionEvent::Fired {
+                action: Action::BrushModeDarken,
+                ..
+            } => self.set_brush_mode(job::BrushMode::Darken),
+            ActionEvent::Fired {
+                action: Action::BrushModeDetail,
+                ..
+            } => self.set_brush_mode(job::BrushMode::Detail),
             ActionEvent::Start {
                 action: Action::Paint,
                 x,
@@ -3373,36 +5807,84 @@ impl AppController {
         }
     }
 
-    /// `Ctrl + Wheel` over the canvas, or a plain wheel over the `Images`
-    /// list ([`Self::images_list_wheel`]): steps the left pane's selected
-    /// frame, clamped to the frame list. In editor mode this is also the
-    /// brush source, which reads `tab.selected` directly
-    /// ([`AppController::brush_source`]).
-    fn step_source_frame(&mut self, steps: f32) {
-        // Negated: scrolling toward the user (positive `steps`) steps to an
-        // earlier frame, matching how the `Images` list itself scrolls.
-        let detents = self.wheel_detents(Action::StepSourceFrame, -steps);
-        if detents == 0 {
-            return;
-        }
-        let Some(tab) = self.state.active() else {
+    /// `Ctrl + Wheel` over the canvas: steps the brush source through the
+    /// selectable rows of the `Images` list, as the arrow keys and the list
+    /// wheel do (see [`Self::select_adjacent_image_row`]), clamped at the
+    /// list's ends. A no-op with no row on screen.
+    fn step_source_rows(&mut self, steps: f32) {
+        let panel = self.images_panel();
+        let Some(from) = self.current_image_row(&panel) else {
             return;
         };
-        let len = tab.frames.len();
-        if len == 0 {
-            return;
+        // Negated: scrolling toward the user (positive `steps`) steps to an
+        // earlier row, matching how the `Images` list itself scrolls.
+        let detents = self.wheel_detents(Action::StepSourceFrame, -steps);
+        if detents != 0 {
+            self.step_image_rows(&panel, from, detents);
         }
-        let next = (tab.selected as i32 + detents).clamp(0, len as i32 - 1) as usize;
-        self.select_frame(next);
     }
 
-    /// A plain wheel over the `Images` list: the same effect `Ctrl + Wheel`
-    /// over the canvas has (`step_source_frame`) -- not gated on `Ctrl`,
-    /// `legend` or `mutable`, so it works identically in stacking and editor
-    /// mode.
-    pub fn images_list_wheel(&mut self, steps: f32) {
-        self.step_source_frame(steps);
-        self.keep_selected_image_visible();
+    /// A plain wheel over row `row` of the `Images` list: steps the source
+    /// through the selectable rows in list order (see
+    /// [`Self::select_adjacent_image_row`]) and returns `true`. Returns
+    /// `false` and leaves the wheel to the list's own scrolling when the row
+    /// is a heading or the hidden line, or no selectable row lies in the
+    /// wheel's direction.
+    pub fn images_list_wheel(&mut self, row: usize, steps: f32) -> bool {
+        if steps == 0.0 {
+            return false;
+        }
+        let panel = self.images_panel();
+        let over_source = panel.rows.get(row).is_some_and(|row| {
+            matches!(
+                row.kind,
+                images::RowKind::Frame | images::RowKind::Checkpoint
+            )
+        });
+        // Positive `steps` steps to an earlier row (see `step_source_rows`).
+        let step = if steps > 0.0 { -1 } else { 1 };
+        let Some(from) = self.current_image_row(&panel) else {
+            return false;
+        };
+        if !over_source || panel.next_selectable(from, step).is_none() {
+            return false;
+        }
+        let detents = self.wheel_detents(Action::StepSourceFrame, -steps);
+        self.step_image_rows(&panel, from, detents);
+        true
+    }
+
+    /// The row of `panel` holding the brush source: the selected checkpoint
+    /// or frame, else the selected frame's row; `None` while a collapsed
+    /// group hides it.
+    fn current_image_row(&self, panel: &images::ImagesModel) -> Option<usize> {
+        panel
+            .rows
+            .iter()
+            .position(|row| row.selected)
+            .or_else(|| panel.row_of_frame(self.state.active()?.selected))
+    }
+
+    /// Moves the brush source `detents` selectable rows from row `from`
+    /// (negative up), stopping at the list's end, and scrolls the landed row
+    /// into view. A landed checkpoint row is chosen as a click does.
+    fn step_image_rows(&mut self, panel: &images::ImagesModel, from: usize, detents: i32) {
+        let step = detents.signum() as isize;
+        let mut at = from;
+        for _ in 0..detents.unsigned_abs() {
+            match panel.next_selectable(at, step) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        let row = panel.rows[at].clone();
+        let (top, height) = (row.top, row.height);
+        if at != from {
+            self.select_row(row);
+        }
+        // Choosing a frame or checkpoint row moves only `selected` flags, so
+        // `panel`'s geometry and preview rows still hold.
+        self.scroll_rows_into_view(panel, top, height);
     }
 
     /// The active tab's fused image's shorter side -- `Size`'s ceiling.
@@ -3419,6 +5901,9 @@ impl AppController {
     /// `Shift + Wheel` in editor mode: one detent multiplies or divides
     /// `Size` by `2^(1/4)`, clamped to `1..=ceiling`.
     fn adjust_brush_size(&mut self, steps: f32) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
         let detents = self.wheel_detents(Action::BrushSize, steps);
         if detents == 0 {
             return;
@@ -3426,17 +5911,22 @@ impl AppController {
         let ceiling = self.brush_size_ceiling();
         let factor = 2f32.powf(0.25 * detents as f32);
         self.state.brush.size = (self.state.brush.size * factor).clamp(1.0, ceiling as f32);
+        self.save_editor();
         self.emit(ShellEvent::EditorChanged);
     }
 
     /// The `BrushSoftness` wheel action: one detent moves `Soft` by 5 points,
     /// clamped to `0..=100`.
     fn adjust_brush_softness(&mut self, steps: f32) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
         let detents = self.wheel_detents(Action::BrushSoftness, steps);
         if detents == 0 {
             return;
         }
         self.state.brush.soft = (self.state.brush.soft + 5.0 * detents as f32).clamp(0.0, 100.0);
+        self.save_editor();
         self.emit(ShellEvent::EditorChanged);
     }
 
@@ -3450,6 +5940,10 @@ impl AppController {
             size_fraction: fraction_from_size(size, ceiling),
             soft: self.state.brush.soft,
             soft_fraction: self.state.brush.soft / 100.0,
+            mode: self.state.brush.mode,
+            opacity: self.state.brush.opacity,
+            opacity_fraction: self.state.brush.opacity / 100.0,
+            preview: self.state.brush.preview,
             picking: self.state.brush.picking,
             can_undo: self.edit_session().is_some_and(job::EditState::can_undo),
             can_redo: self.edit_session().is_some_and(job::EditState::can_redo),
@@ -3478,11 +5972,25 @@ impl AppController {
         let hovered = picking
             .then(|| {
                 let (pane, local) = self.anchor_pane();
-                self.source_index_at(pane, local)
+                self.source_index_at(pane, local).ok().flatten()
             })
-            .flatten()
-            .filter(|&source| source != job::NO_SOURCE);
-        let source = hovered.unwrap_or_else(|| u16::try_from(tab.selected).unwrap_or(u16::MAX));
+            .flatten();
+        let chosen = || {
+            self.source_checkpoint()
+                .and_then(|key| tab.checkpoint_colour(&key))
+                .unwrap_or_else(|| {
+                    job::source_color(u16::try_from(tab.selected).unwrap_or(u16::MAX), sources)
+                })
+        };
+        let pick_color = match hovered {
+            Some(job::StrokeSource::Frame(n)) if n != job::NO_SOURCE => {
+                job::source_color(n, sources)
+            }
+            Some(job::StrokeSource::Checkpoint(key)) if tab.lists_checkpoint(&key) => {
+                tab.checkpoint_colour(&key).unwrap_or_else(chosen)
+            }
+            _ => chosen(),
+        };
         let (active_pane, local) = self.anchor_pane();
         let source_point = viewport.to_source_in(local, self.pane_rect(active_pane)?);
         Some(BrushCursorView {
@@ -3490,15 +5998,83 @@ impl AppController {
             ring_commands: paths.ring,
             core_commands: paths.core,
             picking,
-            pick_color: job::source_color(source, sources),
+            pick_color,
             frame_position: viewport.from_source_in(source_point, left),
             composite_position: viewport.from_source_in(source_point, right),
+            mode_tag: if picking {
+                ""
+            } else {
+                match self.state.brush.mode {
+                    job::BrushMode::Normal => "N",
+                    job::BrushMode::Lighten => "L",
+                    job::BrushMode::Darken => "D",
+                    job::BrushMode::Detail => "T",
+                }
+            },
+            tag_origin: paths.tag_origin,
+            checkpoint_colour: self
+                .source_checkpoint()
+                .and_then(|key| tab.checkpoint_colour(&key)),
         })
+    }
+
+    /// The brush the preview layer would draw: the one-point stroke a press
+    /// at the cursor's anchor would record. `None` with the preview off,
+    /// outside the editor, while [`Self::brush_cursor_view`] is `None` or
+    /// picking (the pipette armed or `Alt` held), and while the anchor's
+    /// source point is off the image. During a live stroke it is the press's
+    /// own spec, held from the press until the stroke's first painted region
+    /// shows on the Composite and `None` from then until the release.
+    pub fn brush_preview_spec(&self) -> Option<brush::BrushPreviewSpec> {
+        if !self.state.brush.preview || self.mode() != ShellMode::Editor {
+            return None;
+        }
+        if self.brush_cursor_view()?.picking {
+            return None;
+        }
+        let tab = self.state.active()?;
+        let edit = tab.edit.as_ref()?;
+        if let Some(stroke) = &edit.stroke {
+            return stroke.held_preview();
+        }
+        let (pane, local) = self.anchor_pane();
+        let point = tab
+            .viewport
+            .as_ref()?
+            .to_source_in(local, self.pane_rect(pane)?);
+        let (radius, softness) = self.brush_radius_softness();
+        let (mode, opacity) = self.brush_mode_opacity();
+        let info = edit.info();
+        press_preview(
+            (info.width(), info.height()),
+            point,
+            radius,
+            softness,
+            mode,
+            opacity,
+        )
+    }
+
+    /// The Composite now shows the resident tiles as of `generation`: a live
+    /// stroke's held preview ends once this reaches the generation its first
+    /// painted region was installed at.
+    pub fn composite_published(&mut self, generation: u64) {
+        if let Some(stroke) = self
+            .state
+            .active_mut()
+            .and_then(|tab| tab.edit.as_mut())
+            .and_then(|edit| edit.stroke.as_mut())
+        {
+            stroke.composite_published(generation);
+        }
     }
 
     /// The slider's own callback: `fraction` is `0.0..=1.0` along the
     /// logarithmic track.
     pub fn set_brush_size_fraction(&mut self, fraction: f32) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
         let ceiling = self.brush_size_ceiling();
         self.state.brush.size = size_from_fraction(fraction, ceiling);
         self.emit(ShellEvent::EditorChanged);
@@ -3507,14 +6083,536 @@ impl AppController {
     /// The slider's own callback: `fraction` is `0.0..=1.0` along the linear
     /// track.
     pub fn set_brush_softness_fraction(&mut self, fraction: f32) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
         self.state.brush.soft = fraction.clamp(0.0, 1.0) * 100.0;
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// The opacity slider's own callback: `fraction` is `0.0..=1.0` along
+    /// the track and lands on a whole percentage of at least 1, so the
+    /// stroke it freezes is never fully transparent.
+    pub fn set_brush_opacity_fraction(&mut self, fraction: f32) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
+        self.state.brush.opacity = (fraction * 100.0).round().clamp(1.0, 100.0);
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Picks the brush's blend mode.
+    pub fn set_brush_mode(&mut self, mode: job::BrushMode) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
+        self.state.brush.mode = mode;
+        self.save_editor();
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Saves the brush settings. The sliders call it when a drag ends, so a
+    /// drag writes the file once rather than once per frame.
+    pub fn commit_brush_settings(&mut self) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
+        self.save_editor();
+    }
+
+    /// Opens `id`'s flyout, closes it when it is the one open, or switches
+    /// from another function's. A muted function's flyout opens too, to show
+    /// its reason.
+    pub fn toggle_function_flyout(&mut self, id: FunctionId) {
+        let open = &mut self.state.brush.open_flyout;
+        *open = (*open != Some(id)).then_some(id);
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Closes the open flyout; nothing else changes.
+    pub fn close_function_flyout(&mut self) {
+        if self.state.brush.open_flyout.take().is_some() {
+            self.emit(ShellEvent::EditorChanged);
+        }
+    }
+
+    /// Whether the brush circle previews the stroke's result.
+    pub fn brush_preview(&self) -> bool {
+        self.state.brush.preview
+    }
+
+    /// Flips the brush preview for every tab and saves it.
+    pub fn toggle_brush_preview(&mut self) {
+        if !self.function_available(FunctionId::BRUSH) {
+            return;
+        }
+        self.state.brush.preview = !self.state.brush.preview;
+        self.save_editor();
         self.emit(ShellEvent::EditorChanged);
     }
 
     /// Toggles the pipette's armed state.
     pub fn toggle_pipette(&mut self) {
+        if !self.function_available(FunctionId::Pipette) {
+            return;
+        }
         self.state.brush.picking = !self.state.brush.picking;
         self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// A click on `id`'s chip body. On the tool in use it toggles that
+    /// function's flyout; on another function it makes it the tool (Brush
+    /// disarms the pipette, Pipette arms it) and leaves the open flyout as
+    /// it is. Refused for an unavailable function.
+    pub fn select_function(&mut self, id: FunctionId) {
+        if !self.function_available(id) {
+            return;
+        }
+        if id == self.selected_function() {
+            self.toggle_function_flyout(id);
+            return;
+        }
+        self.state.brush.picking = id == FunctionId::Pipette;
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// The tool in use.
+    fn selected_function(&self) -> FunctionId {
+        if self.state.brush.picking {
+            FunctionId::Pipette
+        } else {
+            FunctionId::BRUSH
+        }
+    }
+
+    /// Whether `id` can be selected and its settings edited now.
+    fn function_available(&self, id: FunctionId) -> bool {
+        id.entry().availability(&self.editor_state()) == Availability::Available
+    }
+
+    /// The saved values of `id`'s settings, keyed by setting id; empty for a
+    /// function without settings.
+    fn function_values(&self, id: FunctionId) -> ParamValues {
+        match id {
+            FunctionId::BRUSH => {
+                let brush = &self.state.brush;
+                ParamValues::from([
+                    ("size".to_string(), ParamValue::Float(f64::from(brush.size))),
+                    (
+                        "softness".to_string(),
+                        ParamValue::Float(f64::from(brush.soft)),
+                    ),
+                    (
+                        "opacity".to_string(),
+                        ParamValue::Float(f64::from(brush.opacity)),
+                    ),
+                    (
+                        "mode".to_string(),
+                        ParamValue::Enum(brush_mode_id(brush.mode).to_string()),
+                    ),
+                    ("preview".to_string(), ParamValue::Bool(brush.preview)),
+                ])
+            }
+            FunctionId::Pipette => ParamValues::new(),
+        }
+    }
+
+    /// `id`'s settings as the flyout draws them: Brush's Size runs over 1 to
+    /// the fused image's shorter side, as the toolbar slider does, and shows
+    /// the size the toolbar shows. With nothing fused the declared range
+    /// stays.
+    fn function_view(&self, id: FunctionId) -> (Vec<settings_panel::ParamDesc>, ParamValues) {
+        let mut descs = id.entry().settings();
+        let mut values = self.function_values(id);
+        let ceiling = self.brush_size_ceiling();
+        if id == FunctionId::BRUSH && ceiling > 1 {
+            for desc in descs.iter_mut().filter(|d| d.id == "size") {
+                if let settings_panel::ParamKind::Float { max, .. } = &mut desc.kind {
+                    *max = f64::from(ceiling);
+                }
+            }
+            if let Some(ParamValue::Float(size)) = values.get_mut("size") {
+                *size = size.clamp(1.0, f64::from(ceiling));
+            }
+        }
+        (descs, values)
+    }
+
+    /// `id`'s chip; `open` is whether its flyout is showing.
+    pub fn function_chip(&self, id: FunctionId, open: bool) -> ChipModel {
+        let entry = id.entry();
+        function_bar::chip_model(
+            entry,
+            entry.availability(&self.editor_state()),
+            &self.function_view(id).1,
+            self.selected_function(),
+            open,
+        )
+    }
+
+    /// The pinned functions' chips in registry order, then the temporary
+    /// one; `open` follows the open flyout. While the search is unavailable
+    /// every function has a chip. A temporary chip beside a full set of pins
+    /// drops every chip's value text.
+    pub fn function_chips(&self) -> Vec<ChipModel> {
+        let bar = &self.state.function_bar;
+        let (pinned, temporary) = if self.function_search_available() {
+            (&bar.pinned[..], bar.temporary)
+        } else {
+            (&FunctionId::ALL[..], None)
+        };
+        let full = function_bar::full_bar(pinned.len(), temporary.is_some());
+        pinned
+            .iter()
+            .map(|&id| (id, false))
+            .chain(temporary.map(|id| (id, true)))
+            .map(|(id, temporary)| {
+                let chip = self.function_chip(id, self.state.brush.open_flyout == Some(id));
+                ChipModel {
+                    temporary,
+                    value_text: if full { None } else { chip.value_text },
+                    ..chip
+                }
+            })
+            .collect()
+    }
+
+    /// Whether more functions are registered than the bar holds, so the
+    /// search, its field and the pin controls are shown.
+    pub fn function_search_available(&self) -> bool {
+        FunctionId::ALL.len() > self.state.function_bar.capacity
+    }
+
+    /// Sets how many functions the bar holds before the search appears;
+    /// the pin limit is unchanged.
+    pub fn set_function_bar_capacity(&mut self, capacity: usize) {
+        self.state.function_bar.capacity = capacity;
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Pins exactly `ids` (kept in registry order). A temporary function
+    /// that becomes pinned stops being temporary.
+    pub fn set_pinned_functions(&mut self, ids: &[FunctionId]) {
+        self.apply_pins(ids);
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    fn apply_pins(&mut self, ids: &[FunctionId]) {
+        let bar = &mut self.state.function_bar;
+        bar.pinned = FunctionId::ALL
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .collect();
+        if bar.temporary.is_some_and(|id| bar.pinned.contains(&id)) {
+            bar.temporary = None;
+        }
+    }
+
+    /// Pins `id` when unpinned and the bar has room, unpins it when pinned,
+    /// and saves the pins. Unpinning the tool in use leaves its chip as the
+    /// temporary one. The search stays open.
+    pub fn toggle_function_pin(&mut self, id: FunctionId) {
+        let bar = &self.state.function_bar;
+        let Some(pins) = function_bar::toggle_pin(&bar.pinned, id) else {
+            return;
+        };
+        let unpinned_in_use = bar.pinned.contains(&id) && id == self.selected_function();
+        self.apply_pins(&pins);
+        if unpinned_in_use {
+            self.state.function_bar.temporary = Some(id);
+        }
+        self.save_function_pins();
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// The search list's footer text and its note at the pin limit.
+    pub fn function_search_footer(&self) -> (String, Option<&'static str>) {
+        function_bar::pin_footer(self.state.function_bar.pinned.len())
+    }
+
+    /// Whether the function search is open.
+    pub fn function_search_open(&self) -> bool {
+        self.state.function_bar.search_open
+    }
+
+    /// Opens the function search with an empty query, closing the open
+    /// flyout, the calculator and Analytics. Does nothing outside the editor
+    /// or while the search is unavailable.
+    pub fn open_function_search(&mut self) {
+        if self.state.mode != ShellMode::Editor || !self.function_search_available() {
+            return;
+        }
+        self.state.brush.open_flyout = None;
+        self.close_calculator();
+        self.close_analytics();
+        let bar = &mut self.state.function_bar;
+        bar.search_open = true;
+        bar.search_query.clear();
+        bar.search_highlight = None;
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Closes the function search; a no-op while closed.
+    pub fn close_function_search(&mut self) {
+        if std::mem::take(&mut self.state.function_bar.search_open) {
+            self.emit(ShellEvent::EditorChanged);
+        }
+    }
+
+    /// The text typed into the function search.
+    pub fn function_search_query(&self) -> &str {
+        &self.state.function_bar.search_query
+    }
+
+    /// The search query became `query`.
+    pub fn function_search_edited(&mut self, query: &str) {
+        let bar = &mut self.state.function_bar;
+        bar.search_query = query.to_string();
+        bar.search_highlight = None;
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Moves the keyboard selection `delta` rows through the filtered list,
+    /// stopping at its ends; the first move from no selection lands on the
+    /// first row. Does nothing while the search is closed or matches nothing.
+    pub fn function_search_move_highlight(&mut self, delta: i32) {
+        if !self.state.function_bar.search_open {
+            return;
+        }
+        let Some(last) = self.function_search_ids().len().checked_sub(1) else {
+            return;
+        };
+        let bar = &mut self.state.function_bar;
+        let next = bar
+            .search_highlight
+            .map_or(0, |at| at.saturating_add_signed(delta as isize).min(last));
+        if bar.search_highlight.replace(next) != Some(next) {
+            self.emit(ShellEvent::EditorChanged);
+        }
+    }
+
+    /// Opens the selected row of the open search as a click on it does, or
+    /// the first match with no row selected. Does nothing while the search is
+    /// closed or matches nothing.
+    pub fn function_search_accept(&mut self) {
+        if !self.state.function_bar.search_open {
+            return;
+        }
+        let at = self.state.function_bar.search_highlight.unwrap_or(0);
+        if let Some(&id) = self.function_search_ids().get(at) {
+            self.function_search_chosen(id);
+        }
+    }
+
+    /// The caps of the trigger that opens the search, empty while unbound.
+    pub fn function_search_key_caps(&self) -> Vec<String> {
+        self.state
+            .input
+            .table
+            .editor_trigger(Action::OpenFunctionSearch)
+            .map(|trigger| crate::input_map::key_caps(&trigger))
+            .unwrap_or_default()
+    }
+
+    /// The ids of the rows matching the query, in list order.
+    fn function_search_ids(&self) -> Vec<FunctionId> {
+        self.function_search_groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .map(|row| row.id)
+            .collect()
+    }
+
+    /// The registered functions matching the search query, grouped.
+    pub fn function_search_groups(&self) -> Vec<SearchGroup> {
+        let state = self.editor_state();
+        let pins = &self.state.function_bar.pinned;
+        let rows = FunctionId::ALL
+            .into_iter()
+            .map(|id| {
+                let entry = id.entry();
+                let chip = self.function_chip(id, false);
+                let reason = match entry.availability(&state) {
+                    Availability::Available => None,
+                    Availability::Unavailable { reason, .. } => Some(reason),
+                };
+                let key_caps = entry
+                    .key(&self.state.input.table)
+                    .map(|trigger| crate::input_map::key_caps(&trigger))
+                    .unwrap_or_default();
+                let row = SearchRow {
+                    id,
+                    label: chip.label,
+                    icon: chip.icon,
+                    dot_diameter: chip.dot_diameter,
+                    key_caps,
+                    reason,
+                    muted: chip.muted,
+                    pinned: pins.contains(&id),
+                    pin_enabled: function_bar::pin_enabled(pins, id),
+                    highlighted: false,
+                };
+                (entry.group, row)
+            })
+            .collect();
+        let mut groups = function_bar::search_groups(rows, &self.state.function_bar.search_query);
+        if let Some(at) = self.state.function_bar.search_highlight
+            && let Some(row) = groups.iter_mut().flat_map(|g| g.rows.iter_mut()).nth(at)
+        {
+            row.highlighted = true;
+        }
+        groups
+    }
+
+    /// The search chose `id`: the search closes and `id`'s flyout opens,
+    /// under its pinned chip or under a temporary chip that replaces any
+    /// other. The tool in use stays; a muted function's flyout shows its
+    /// reason.
+    pub fn function_search_chosen(&mut self, id: FunctionId) {
+        let bar = &mut self.state.function_bar;
+        bar.search_open = false;
+        if !bar.pinned.contains(&id) {
+            bar.temporary = Some(id);
+        }
+        self.state.brush.open_flyout = Some(id);
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// The open flyout, if any.
+    pub fn open_flyout(&self) -> Option<FlyoutModel> {
+        self.state
+            .brush
+            .open_flyout
+            .map(|id| self.function_flyout(id))
+    }
+
+    /// The open flyout's function and descriptor of `setting`, or `None`
+    /// with no flyout open, the function unavailable or no such setting.
+    fn open_flyout_setting(
+        &self,
+        setting: &str,
+    ) -> Option<(FunctionId, settings_panel::ParamDesc)> {
+        let id = self.state.brush.open_flyout?;
+        if !self.function_available(id) {
+            return None;
+        }
+        let desc = self
+            .function_view(id)
+            .0
+            .into_iter()
+            .find(|d| d.id == setting)?;
+        Some((id, desc))
+    }
+
+    /// A slider of the open flyout moved to `fraction` along its track.
+    pub fn flyout_fraction_changed(&mut self, setting: &str, fraction: f32) {
+        let Some((id, desc)) = self.open_flyout_setting(setting) else {
+            return;
+        };
+        if !matches!(
+            desc.kind,
+            settings_panel::ParamKind::Float { .. } | settings_panel::ParamKind::Int { .. }
+        ) {
+            return;
+        }
+        let value = settings_panel::slider_value(fraction, &desc.kind);
+        self.set_function_value(id, setting, &value);
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// A slider of the open flyout was released: saves the function's
+    /// settings once rather than once per drag frame.
+    pub fn flyout_committed(&mut self, setting: &str) {
+        if self.open_flyout_setting(setting).is_some() {
+            self.save_editor();
+        }
+    }
+
+    /// A button group of the open flyout chose the variant labelled `label`.
+    pub fn flyout_choice_selected(&mut self, setting: &str, label: &str) {
+        let Some((id, desc)) = self.open_flyout_setting(setting) else {
+            return;
+        };
+        let settings_panel::ParamKind::Enum { variants } = &desc.kind else {
+            return;
+        };
+        let Some(variant) = variants.iter().find(|v| v.label == label) else {
+            return;
+        };
+        self.set_function_value(id, setting, &ParamValue::Enum(variant.id.clone()));
+        self.save_editor();
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// A switch of the open flyout was flipped.
+    pub fn flyout_toggled(&mut self, setting: &str) {
+        let Some((id, desc)) = self.open_flyout_setting(setting) else {
+            return;
+        };
+        if desc.kind != settings_panel::ParamKind::Bool {
+            return;
+        }
+        let on = self
+            .function_values(id)
+            .get(setting)
+            .and_then(ParamValue::as_bool)
+            .unwrap_or_default();
+        self.set_function_value(id, setting, &ParamValue::Bool(!on));
+        self.save_editor();
+        self.emit(ShellEvent::EditorChanged);
+    }
+
+    /// Writes one saved value of `id`'s settings into the state the keys and
+    /// the wheel write; a value of the wrong shape or an unknown setting is
+    /// ignored.
+    fn set_function_value(&mut self, id: FunctionId, setting: &str, value: &ParamValue) {
+        match id {
+            FunctionId::BRUSH => {
+                let brush = &mut self.state.brush;
+                match setting {
+                    "size" => {
+                        if let Some(size) = value.as_f64() {
+                            brush.size = size as f32;
+                        }
+                    }
+                    "softness" => {
+                        if let Some(soft) = value.as_f64() {
+                            brush.soft = soft as f32;
+                        }
+                    }
+                    "opacity" => {
+                        if let Some(opacity) = value.as_f64() {
+                            brush.opacity = opacity as f32;
+                        }
+                    }
+                    "mode" => {
+                        if let Some(mode) = value.as_enum().and_then(brush_mode_from_id) {
+                            brush.mode = mode;
+                        }
+                    }
+                    "preview" => {
+                        if let Some(preview) = value.as_bool() {
+                            brush.preview = preview;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            FunctionId::Pipette => {}
+        }
+    }
+
+    /// `id`'s flyout: its settings, key and, while unavailable, the notice.
+    pub fn function_flyout(&self, id: FunctionId) -> FlyoutModel {
+        let entry = id.entry();
+        let (descs, values) = self.function_view(id);
+        function_bar::flyout_model(
+            entry,
+            entry.availability(&self.editor_state()),
+            &self.state.input.table,
+            &descs,
+            &values,
+        )
     }
 
     /// The brush's radius and softness in the storage units core's retouch
@@ -3524,6 +6622,12 @@ impl AppController {
         let ceiling = self.brush_size_ceiling();
         let size = self.state.brush.size.clamp(1.0, ceiling as f32);
         (size / 2.0, self.state.brush.soft / 100.0)
+    }
+
+    /// The brush's blend mode and opacity in the storage units core's
+    /// retouch ops take (`opacity` as a fraction of one).
+    fn brush_mode_opacity(&self) -> (job::BrushMode, f32) {
+        (self.state.brush.mode, self.state.brush.opacity / 100.0)
     }
 
     /// `Ctrl + Z`: steps the active tab's pending strokes back one op and
@@ -3564,23 +6668,12 @@ impl AppController {
             return;
         };
         if let Some(region) = region {
-            // Undo rebuilds the region from the base and the ops still
-            // applied; redo blends the redone op over what is there.
-            let (pre, ops) = if redo {
-                (
-                    job::PreImage::Current,
-                    edit.ops().last().cloned().into_iter().collect(),
-                )
+            let _action = measurement_scope(if redo {
+                "gui_action_redo"
             } else {
-                (job::PreImage::Base, edit.stack_ops())
-            };
-            let region_render = job::RegionRender {
-                region,
-                pre,
-                ops,
-                ends_drag: false,
-            };
-            edit.queue_region_render(region_render, &wake);
+                "gui_action_undo"
+            });
+            edit.queue_undo_or_redo(region, redo, &wake);
         }
         if tab.unsaved() != was_unsaved {
             self.emit(ShellEvent::ProjectsChanged);
@@ -3588,42 +6681,106 @@ impl AppController {
         self.emit(ShellEvent::EditorChanged);
     }
 
-    /// The frame the overlay shows under `local` (pane-local coordinates):
-    /// the latest stroke covering the pixel by more than half, else the
-    /// stored Z-Map's index. `None` off the image or with nothing to read;
-    /// callers decide what `NO_SOURCE` means to them.
-    fn source_index_at(&self, pane: PaneSource, local: (f32, f32)) -> Option<u16> {
-        let tab = self.state.active()?;
-        let viewport = tab.viewport.as_ref()?;
-        let (sx, sy) = viewport.to_source_in(local, self.pane_rect(pane)?);
+    /// The source the overlay shows under `local` (pane-local coordinates):
+    /// the latest stroke covering the pixel by more than half (a frame or a
+    /// checkpoint, hidden-but-kept ones included), else the stored Z-Map's
+    /// frame. `None` off the image or with nothing to read; callers decide
+    /// what `NO_SOURCE` and an unlisted checkpoint mean to them.
+    fn source_index_at(
+        &self,
+        pane: PaneSource,
+        local: (f32, f32),
+    ) -> Result<Option<job::StrokeSource>, job::RetouchError> {
+        let Some(tab) = self.state.active() else {
+            return Ok(None);
+        };
+        let (Some(viewport), Some(rect), Some(edit)) = (
+            tab.viewport.as_ref(),
+            self.pane_rect(pane),
+            tab.edit.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let (sx, sy) = viewport.to_source_in(local, rect);
+        let info = edit.info();
         if sx < 0.0 || sy < 0.0 {
-            return None;
+            return Ok(None);
         }
         let (x, y) = (sx.floor() as u32, sy.floor() as u32);
-        let edit = tab.edit.as_ref()?;
-        let info = edit.info();
         if x >= info.width() || y >= info.height() {
-            return None;
+            return Ok(None);
         }
-        job::top_source(&edit.drawn_ops(), info, x, y).or_else(|| edit.stored_source(x, y))
+        let ops = edit.drawn_ops();
+        let pixel = job::Rect {
+            x,
+            y,
+            width: 1,
+            height: 1,
+        };
+        let conditions = if job::needs_mode_conditions(&ops, info, pixel) {
+            let renders = tab.checkpoint_sources();
+            let unrendered = ops.iter().any(|op| {
+                matches!(op, job::Op::BrushStroke {
+                    source: job::StrokeSource::Checkpoint(id),
+                    ..
+                } if !renders.contains_key(id))
+                    && job::footprint(op, info)
+                        .is_ok_and(|fp| fp.is_some_and(|fp| fp.intersect(pixel).is_some()))
+            });
+            match (&tab.origin, tab.origin_failed) {
+                (Some(origin), false) if !unrendered => {
+                    origin.conditions(&ops, info, pixel, std::num::NonZeroU32::MIN, renders)?
+                }
+                _ => return Ok(None),
+            }
+        } else {
+            job::ModeConditions::default()
+        };
+        let top = job::top_source(&ops, info, x, y, &conditions, &|id| {
+            tab.checkpoint_colour(id)
+        })
+        .cloned();
+        Ok(top.or_else(|| edit.stored_source(x, y).map(job::StrokeSource::Frame)))
     }
 
-    /// `Alt + click`, or the armed pipette's `Start`: reads the frame the
+    /// `Alt + click`, or the armed pipette's `Start`: reads the source the
     /// overlay shows under `local` (pane-local coordinates) and makes it the
-    /// brush source.
-    /// `NO_SOURCE` and a point off the image leave the source unchanged.
+    /// brush source: a frame, or a listed checkpoint as a click on its row
+    /// does. `NO_SOURCE`, a hidden-but-kept checkpoint and a point off the
+    /// image leave the source unchanged.
     fn pick_source_at(&mut self, pane: PaneSource, local: (f32, f32)) {
-        let Some(source) = self.source_index_at(pane, local) else {
-            return;
+        self.start_origin_readers(true);
+        let source = match self.source_index_at(pane, local) {
+            Ok(Some(source)) => source,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "the frame under the pointer could not be read");
+                if let Some(tab) = self.state.active_mut() {
+                    tab.origin_failed = true;
+                }
+                return;
+            }
         };
-        if source == job::NO_SOURCE {
-            return;
+        match source {
+            job::StrokeSource::Frame(job::NO_SOURCE) => {}
+            job::StrokeSource::Frame(frame) => self.select_frame(usize::from(frame)),
+            job::StrokeSource::Checkpoint(key) => {
+                if self
+                    .state
+                    .active()
+                    .is_some_and(|tab| tab.lists_checkpoint(&key))
+                {
+                    self.choose_checkpoint_source(key);
+                }
+            }
         }
-        self.select_frame(source as usize);
     }
 
     /// `Alt + click`: picks without arming the pipette.
     fn pick_source_under_pointer(&mut self) {
+        if self.state.mode == ShellMode::Editor && !self.function_available(FunctionId::Pipette) {
+            return;
+        }
         let (pane, local) = self.anchor_pane();
         self.pick_source_at(pane, local);
     }
@@ -3636,6 +6793,13 @@ impl AppController {
     /// softness for the stroke. Both panes share one viewport, so the stroke
     /// is the same whichever pane the press lands in.
     fn paint_start(&mut self, x: f32, y: f32) {
+        if self.state.brush.open_flyout.is_some() {
+            self.close_function_flyout();
+            return;
+        }
+        if !self.function_available(self.selected_function()) {
+            return;
+        }
         if self.state.brush.picking {
             let (pane, local) = self.anchor_pane();
             self.pick_source_at(pane, local);
@@ -3656,10 +6820,11 @@ impl AppController {
         let Some(rect) = self.pane_rect(pane) else {
             return;
         };
-        let Some(source) = self.brush_source() else {
+        let Some(source) = self.stroke_source() else {
             return;
         };
         let (radius, softness) = self.brush_radius_softness();
+        let (mode, opacity) = self.brush_mode_opacity();
         let Some(tab) = self.state.active_mut() else {
             return;
         };
@@ -3670,13 +6835,28 @@ impl AppController {
         let Some(edit) = tab.edit.as_mut() else {
             return;
         };
-        edit.stroke = Some(brush::LiveStroke::new(
-            source,
+        let info = edit.info();
+        let preview = press_preview(
+            (info.width(), info.height()),
+            (sx, sy),
             radius,
             softness,
-            sx as f32 - 0.5,
-            sy as f32 - 0.5,
-        ));
+            mode,
+            opacity,
+        );
+        edit.stroke = Some(
+            brush::LiveStroke::new(
+                source,
+                radius,
+                softness,
+                mode,
+                opacity,
+                sx as f32 - 0.5,
+                sy as f32 - 0.5,
+            )
+            .with_preview(preview),
+        );
+        self.refresh_result_previews();
     }
 
     /// `Paint`'s `Update`: integrates a screen-space delta into the live
@@ -3698,60 +6878,57 @@ impl AppController {
 
     /// Called by every repaint before it reads anything else: takes the
     /// active tab's live stroke's newest segment, if any, and queues exactly
-    /// that segment's footprint for rendering into the resident tiles -- the
-    /// whole path so far blended over the pre-stroke samples -- one tick per
-    /// repaint, never per motion event. A no-op with no live stroke or no
-    /// motion since the last flush.
-    pub fn flush_live_stroke(&mut self) {
+    /// that segment's footprint for rendering into the resident tiles: the
+    /// path so far blended over the pre-stroke samples, from the segments that
+    /// reach the footprint. A tick no worker has taken folds into the next
+    /// one, so the ticks queued behind a busy worker render as one pass. One
+    /// tick per repaint, never per motion event. A no-op with no live stroke
+    /// or no motion since the last flush. Returns whether a tick was queued.
+    pub fn flush_live_stroke(&mut self) -> bool {
         let wake = self.region_render_wake();
         let Some(tab) = self.state.active_mut() else {
-            return;
+            return false;
         };
         let Some(edit) = tab.edit.as_mut() else {
-            return;
+            return false;
         };
+        let info = edit.info();
         let Some(stroke) = edit.stroke.as_mut() else {
-            return;
+            return false;
         };
         let Some(segment) = stroke.take_segment() else {
-            return;
+            return false;
         };
-        let (source_id, radius, softness) = (stroke.source(), stroke.radius(), stroke.softness());
         let op = job::Op::BrushStroke {
-            source_id,
+            source: stroke.source().clone(),
             path: segment,
-            radius,
-            softness,
+            radius: stroke.radius(),
+            softness: stroke.softness(),
+            mode: stroke.mode(),
+            opacity: stroke.opacity(),
         };
-        let so_far = job::Op::BrushStroke {
-            source_id,
-            path: stroke.path_so_far(),
-            radius,
-            softness,
-        };
-        let region = job::footprint(&op, edit.info())
+        let region = job::footprint(&op, info)
             .expect("a live stroke's own points are pre-clamped to what validate accepts");
         let Some(region) = region else {
-            return;
+            return false;
         };
-        let region_render = job::RegionRender {
-            region,
-            pre: job::PreImage::Snapshot,
-            ops: vec![so_far],
-            ends_drag: false,
+        let fields = EditSpanFields {
+            stroke: stroke.id(),
+            segment: stroke.segments_taken(),
+            area: u64::from(region.width) * u64::from(region.height),
+            ..EditSpanFields::default()
         };
-        edit.queue_region_render(region_render, &wake);
-        edit.stroke
-            .as_mut()
-            .expect("the stroke that produced this tick is still live")
-            .tick_rects
-            .push(region);
+        stroke.tick_rects.push(region);
+        let _segment = measurement_scope_with_edit("gui_stroke_segment", fields);
+        edit.queue_live_tick(region, fields, &wake);
+        true
     }
 
     /// `Paint`'s `End`: flushes remaining motion, then appends the stroke's
-    /// resampled path unless its footprint is empty or off-image. Re-renders
-    /// every resident tile the ticks or the appended stroke touched from its
-    /// pre-stroke samples with the resampled path blended over them.
+    /// rounded trace unless its footprint is empty or off-image. The ticks have
+    /// already rendered that path over every pixel it changes, so the release
+    /// only drops the pre-stroke samples once they are installed; a press with
+    /// no motion, which no tick painted, renders its own footprint.
     fn paint_end(&mut self) {
         self.flush_live_stroke();
         let wake = self.region_render_wake();
@@ -3765,26 +6942,33 @@ impl AppController {
         let Some(stroke) = edit.stroke.take() else {
             return;
         };
-        let op = job::Op::BrushStroke {
-            source_id: stroke.source(),
-            path: stroke.finish(),
-            radius: stroke.radius(),
-            softness: stroke.softness(),
-        };
+        let stroke_id = stroke.id();
+        let _release = measurement_scope_with_edit(
+            "gui_stroke_release",
+            EditSpanFields {
+                stroke: stroke_id,
+                segment: stroke.segments_taken(),
+                ..EditSpanFields::default()
+            },
+        );
+        let op = stroke.whole_op();
         let has_footprint = job::footprint(&op, edit.info()).ok().flatten().is_some();
-        let mut touched = stroke.tick_rects;
         if !has_footprint {
-            edit.end_drag(&touched, Vec::new(), &wake);
+            edit.end_drag(&[], Vec::new(), stroke_id, false, &wake);
             return;
         }
         let region = edit
             .append(op.clone())
             .expect("a live stroke's own points are pre-clamped to what validate accepts");
+        edit.note_landed(stroke_id, stroke.path_so_far().len());
         // Only the stroke that lights the unsaved mark changes what the tab
         // strip and the project card show.
         let lit = !was_unsaved;
-        touched.extend(region);
-        edit.end_drag(&touched, vec![op], &wake);
+        if stroke.tick_rects.is_empty() {
+            edit.end_drag(region.as_slice(), vec![op], stroke_id, true, &wake);
+        } else {
+            edit.end_drag(&[], Vec::new(), stroke_id, true, &wake);
+        }
         if lit {
             self.emit(ShellEvent::ProjectsChanged);
         }
@@ -4146,11 +7330,23 @@ impl AppController {
     /// ends any live drag. While the canvas is blocked, `Down` starts no
     /// drag and fires no click, but `Up` still ends whatever drag was
     /// already live, so nothing sticks on once the modal opened mid-stroke.
-    pub fn pointer(&mut self, kind: PointerKind, button: Button, x: f32, y: f32, mods: Modifiers) {
-        self.pointer_for(None, kind, button, x, y, mods);
+    ///
+    /// Returns whether a repaint has anything new to show: always for `Down`
+    /// and `Up`, and for a `Move` only when it changed an input the brush
+    /// cursor reads (position, pane, `Alt`) in the editor.
+    pub fn pointer(
+        &mut self,
+        kind: PointerKind,
+        button: Button,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+    ) -> bool {
+        self.pointer_for(None, kind, button, x, y, mods)
     }
 
-    /// Pointer input from a pane with its own local coordinate origin.
+    /// Pointer input from a pane with its own local coordinate origin;
+    /// returns as [`Self::pointer`] does.
     pub fn pointer_for_pane(
         &mut self,
         pane: PaneSource,
@@ -4159,8 +7355,8 @@ impl AppController {
         x: f32,
         y: f32,
         mods: Modifiers,
-    ) {
-        self.pointer_for(Some(pane), kind, button, x, y, mods);
+    ) -> bool {
+        self.pointer_for(Some(pane), kind, button, x, y, mods)
     }
 
     fn pointer_for(
@@ -4171,11 +7367,13 @@ impl AppController {
         x: f32,
         y: f32,
         mods: Modifiers,
-    ) {
+    ) -> bool {
+        let anchor_moved =
+            self.state.input.last_pointer != (x, y) || self.state.input.explicit_pane != pane;
         self.state.input.last_pointer = (x, y);
         self.state.input.explicit_pane = pane;
         if self.canvas_blocked() && kind != PointerKind::Up {
-            return;
+            return kind != PointerKind::Move;
         }
         match kind {
             PointerKind::Down => {
@@ -4192,7 +7390,7 @@ impl AppController {
                         pane,
                     });
                     self.emit_action(ActionEvent::Start { action, x, y });
-                    return;
+                    return true;
                 }
                 let click_trigger = Trigger::Click { button, mods };
                 if let Some(action) = self
@@ -4203,6 +7401,7 @@ impl AppController {
                 {
                     self.emit_action(ActionEvent::Fired { action, steps: 0.0 });
                 }
+                true
             }
             PointerKind::Up => {
                 if self
@@ -4217,13 +7416,21 @@ impl AppController {
                         action: drag.action,
                     });
                 }
+                true
             }
             // Slint's `pointer-event` fires with `PointerEventKind::Move` on
             // every mouse movement over the `TouchArea`, *before* `moved` --
             // including the first movement of a drag. It carries no motion
             // of its own; `pointer_moved` is the real motion source, so a
-            // live drag must not end here.
-            PointerKind::Move => self.state.input.alt_held = mods.alt,
+            // live drag must not end here. Only the editor's brush cursor
+            // reads the position, the pane and `Alt`.
+            PointerKind::Move => {
+                let alt_changed =
+                    std::mem::replace(&mut self.state.input.alt_held, mods.alt) != mods.alt;
+                self.state.mode == ShellMode::Editor
+                    && self.state.active().is_some()
+                    && (anchor_moved || alt_changed)
+            }
         }
     }
 
@@ -4267,13 +7474,15 @@ impl AppController {
     /// resolves no row of its own; any other press looks up
     /// `Trigger::Key { key, mods }` -- a release resolves nothing. `text` is
     /// lowercased before the lookup: `Trigger::Key`'s `key` is always the
-    /// unshifted character, and Slint reports `"Z"` for `Ctrl+Shift+Z`.
+    /// unshifted character, and Slint reports `"Z"` for `Ctrl+Shift+Z`. No
+    /// press resolves while the canvas is blocked or the function search is
+    /// open.
     pub fn key(&mut self, pressed: bool, text: &str, mods: Modifiers) {
         if text == " " {
             self.set_space_held(pressed);
             return;
         }
-        if !pressed || self.canvas_blocked() {
+        if !pressed || self.canvas_blocked() || self.function_search_open() {
             return;
         }
         let lowered = text.to_lowercase();
@@ -4301,8 +7510,11 @@ impl AppController {
         self.state.input.alt_held = false;
     }
 
-    pub fn input_rows(&self) -> Vec<InputRowView> {
-        self.state.input.table.display_rows()
+    pub fn input_groups(&self) -> Vec<InputGroupView> {
+        self.state
+            .input
+            .table
+            .display_groups(self.function_search_available())
     }
 
     /// The Input map's provenance line and its refusal lines; the built-in
@@ -4365,7 +7577,6 @@ impl AppController {
         if self.state.load.in_flight {
             return None;
         }
-        self.join_compactions();
         let target = match entry::classify(paths) {
             Ok(target) => target,
             Err(err) => {
@@ -4379,8 +7590,11 @@ impl AppController {
         let sink = self.sink.clone();
         let outcome_slot = Arc::clone(&self.state.load.outcome);
         let hold = self.open_hold;
+        let compactions = Arc::clone(&self.state.compactions);
         Some(std::thread::spawn(move || {
             std::thread::sleep(hold);
+            // A closed tab's project may still be rewriting its file.
+            join_compactions(&compactions);
             let mut last_tick: Option<Instant> = None;
             let mut outcome = entry::open(target, |frames_read, frame_total| {
                 let done = frame_total > 0 && frames_read == frame_total;
@@ -4401,7 +7615,7 @@ impl AppController {
             // opening the reference stack's 44.8 MP first frame measured
             // ~5s synchronously.
             let thumbnails = match &mut outcome {
-                OpenOutcome::Opened(opened) => decode_thumbnails(&mut opened.projects),
+                OpenOutcome::Opened(opened) => decode_thumbnails(opened),
                 OpenOutcome::Question(..) | OpenOutcome::Mismatch(_) | OpenOutcome::Refused(_) => {
                     Vec::new()
                 }
@@ -4440,7 +7654,47 @@ impl AppController {
             .expect("no thread panicked while holding the load outcome")
             .take()?;
         self.state.load.in_flight = false;
-        Some(self.resolve_open(result.outcome, result.thumbnails))
+        let outcome = self.resolve_open(result.outcome, result.thumbnails);
+        self.opening = match (&outcome, self.state.active()) {
+            (OpenOutcome::Opened(_), Some(tab)) if !self.any_job_running() => Some(Opening {
+                tab: tab.id,
+                frame: true,
+                previews: self.preview_window[..self.preview_visible]
+                    .iter()
+                    .filter(|request| self.preview_requests.contains(request))
+                    .cloned()
+                    .collect(),
+            }),
+            _ => None,
+        };
+        Some(outcome)
+    }
+
+    /// Whether the last settled open still waits on the opened tab's first
+    /// frame or on a preview that was visible when it settled and still is.
+    /// Ends for good once neither is pending, the tab is no longer active, or
+    /// a job is running.
+    pub fn opening_pending(&self) -> bool {
+        let Some(opening) = &self.opening else {
+            return false;
+        };
+        if self.any_job_running() || self.state.active().map(|tab| tab.id) != Some(opening.tab) {
+            return false;
+        }
+        let visible = &self.preview_window[..self.preview_visible];
+        opening.frame
+            || opening
+                .previews
+                .iter()
+                .any(|request| visible.contains(request) && self.preview_requests.contains(request))
+    }
+
+    /// Forgets an opening that has nothing left pending, so later reads or
+    /// scrolling never bring it back.
+    fn end_settled_opening(&mut self) {
+        if !self.opening_pending() {
+            self.opening = None;
+        }
     }
 
     /// Answers the one pending grouping question, decoding the answer's own
@@ -4466,7 +7720,7 @@ impl AppController {
         let outcome_slot = Arc::clone(&self.state.load.outcome);
         Some(std::thread::spawn(move || {
             let mut opened = entry::answer_question(&proposal, answer);
-            let thumbnails = decode_thumbnails(&mut opened.projects);
+            let thumbnails = decode_thumbnails(&mut opened);
             *outcome_slot
                 .lock()
                 .expect("no thread panicked while holding the load outcome") = Some(LoadResult {
@@ -4524,6 +7778,7 @@ impl AppController {
                 OpenOutcome::Opened(Opened {
                     projects: Vec::new(),
                     skipped,
+                    capture_times: HashMap::new(),
                 })
             }
             OpenOutcome::Question(question, proposal) => {
@@ -4571,6 +7826,7 @@ impl AppController {
             Opened {
                 projects: vec![project],
                 skipped: Vec::new(),
+                capture_times: HashMap::new(),
             },
             Vec::new(),
         );
@@ -4650,13 +7906,13 @@ impl AppController {
                 };
                 let preloaded = thumbnails.next();
                 let decode = preloaded.is_none();
-                let (picture, meta) = match preloaded {
-                    Some((decoded, meta)) => (decoded, Some(meta)),
-                    None => (None, None),
+                let (picture, meta, geometry) = match preloaded {
+                    Some((decoded, meta, geometry)) => (decoded, Some(meta), Some(geometry)),
+                    None => (None, None, None),
                 };
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
-                let mut tab = ProjectTab::new(project, id, picture, meta);
+                let mut tab = ProjectTab::new(project, id, picture, meta, geometry);
                 if let Some((missing, total, accepted_mismatch, file_name)) = missing {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::SourcesMissing,
@@ -4685,7 +7941,7 @@ impl AppController {
         self.settle_tab_scroll();
         self.state.settings_scroll_y = 0.0;
         self.settle_settings_scroll();
-        self.invalidate_source_previews();
+        self.frames_changed(|_| false);
         // `ProjectsChanged` alone: its own push already rebuilds the panel
         // for the newly active tab (`push_projects`, `src/bridge.rs`) --
         // a second `SettingsChanged` here would schedule a second, redundant
@@ -4947,13 +8203,15 @@ impl AppController {
         if let Some(path) = compact_path {
             self.state
                 .compactions
+                .lock()
+                .expect("no thread panicked while holding the compactions")
                 .push(std::thread::spawn(move || job::compact_quietly(&path)));
         }
         self.leave_editor_if_unfit();
         if closed_was_active {
             self.keep_selected_image_visible();
-            self.refresh_source_previews();
         }
+        self.refresh_source_previews();
         // A close renumbers every later tab down by one, so an index-shaped
         // owner marker can end up comparing equal to a *different* tab --
         // force a reload rather than trust the comparison.
@@ -5084,6 +8342,7 @@ impl AppController {
         if self.state.overlay_open {
             self.close_calculator();
             self.close_analytics();
+            self.close_function_search();
         }
         self.state.overlay_survives_load = self.state.overlay_open && self.load_in_flight();
         self.notifications
@@ -5116,6 +8375,7 @@ impl AppController {
         }
         self.close_projects_overlay();
         self.close_analytics();
+        self.close_function_search();
         self.notifications.close_center();
         self.state.calculator_open = true;
         self.emit(ShellEvent::CalculatorChanged);
@@ -5137,6 +8397,21 @@ impl AppController {
     /// What the Analytics overlay shows.
     pub fn analytics_view(&self) -> &AnalyticsView {
         &self.state.analytics.view
+    }
+
+    /// The frame position the Analytics overlay marks: the active tab's
+    /// selected frame, while the overlay lists that tab's two or more rows and
+    /// no checkpoint stands in for the frame on the left.
+    pub fn analytics_selected_frame(&self) -> Option<usize> {
+        let tab = self.state.active()?;
+        if self.state.analytics.tab != Some(tab.id) {
+            return None;
+        }
+        let rows = match &self.state.analytics.view {
+            AnalyticsView::Counting(rows) | AnalyticsView::Rows(rows, _) => rows.len(),
+            _ => return None,
+        };
+        (rows >= 2 && tab.selected < rows && tab.listed_source().is_none()).then_some(tab.selected)
     }
 
     /// Makes every Analytics count wait `hold` before it reads anything.
@@ -5185,6 +8460,7 @@ impl AppController {
         }
         self.close_projects_overlay();
         self.close_calculator();
+        self.close_function_search();
         self.notifications.close_center();
         if matches!(self.state.analytics.view, AnalyticsView::Failed(_)) {
             self.stop_analytics_count();
@@ -5237,18 +8513,37 @@ impl AppController {
                 AnalyticsSnapshot::Partial(counts) => AnalyticsView::Counting(
                     analytics::build_rows(&analytics.frames, &counts, RowValue::Partial),
                 ),
-                AnalyticsSnapshot::Done(Ok(counts)) => {
-                    let rows = analytics::build_rows(&analytics.frames, &counts, RowValue::Final);
+                AnalyticsSnapshot::Done(Ok(areas)) => {
+                    let view = analytics::finished_view(&analytics.frames, &areas);
                     if let Some(tab) = analytics.tab {
                         analytics
                             .cache
-                            .insert(tab, (analytics.frames.clone(), counts));
+                            .insert(tab, (analytics.frames.clone(), areas));
                     }
-                    AnalyticsView::Rows(rows)
+                    view
                 }
                 AnalyticsSnapshot::Done(Err(message)) => AnalyticsView::Failed(message),
             };
         self.emit(ShellEvent::AnalyticsChanged);
+    }
+
+    /// Abandons the count in flight and waits, a few seconds at most, for
+    /// its threads to end, so none still reads frames or drives the
+    /// graphics device while the process tears down.
+    pub fn stop_background_work(&mut self) {
+        self.stop_analytics_count();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.state.analytics.running) > 1 {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    generation = self.state.analytics.generation,
+                    threads = Arc::strong_count(&self.state.analytics.running) - 1,
+                    "the sharp-areas count was still running at exit"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Abandons the count in flight; a result it parks later is dropped.
@@ -5264,6 +8559,9 @@ impl AppController {
 
     /// Sets how hard the live count works. Open: all workers, one while a
     /// stacking or export job runs. Closed: one worker, held while a job runs.
+    /// Held as well while an exact pane read is pending and until
+    /// [`job::INTERACTION_QUIET`] after the last canvas action; that hold
+    /// ends by itself.
     fn apply_analytics_priority(&self) {
         let analytics = &self.state.analytics;
         let Some(control) = &analytics.control else {
@@ -5271,25 +8569,83 @@ impl AppController {
         };
         let job_running = self.job.control.is_some() || self.state.export.in_flight.is_some();
         control.set_admission_cap((!analytics.open || job_running).then_some(1));
-        control.set_held(!analytics.open && job_running);
+        control.set_held((!analytics.open && job_running) || analytics.exact_read_pending);
+        if let Some(acted) = self.job.last_canvas_action {
+            control.hold_until(acted + job::INTERACTION_QUIET);
+        }
+    }
+
+    /// Tells the count whether an exact pane read is pending: while one is,
+    /// the count starts no further work, so the read has the cores to itself.
+    /// The first report of none pending after an open settled, whether the
+    /// frame was shown or its read failed, ends the open's wait for it.
+    pub fn set_exact_read_pending(&mut self, pending: bool) {
+        if !pending && let Some(opening) = &mut self.opening {
+            opening.frame = false;
+            self.end_settled_opening();
+        }
+        if self.state.analytics.exact_read_pending != pending {
+            self.state.analytics.exact_read_pending = pending;
+            self.apply_analytics_priority();
+        }
+    }
+
+    /// Whether the live count is held as of `now`; `None` without one.
+    pub fn analytics_held_at_for_test(&self, now: Instant) -> Option<bool> {
+        let control = self.state.analytics.control.as_ref()?;
+        Some(control.held_at(now))
+    }
+
+    /// Whether the thumbnail worker is held as of `now`; `None` without one.
+    pub fn previews_held_at_for_test(&self, now: Instant) -> Option<bool> {
+        Some(self.previews.as_ref()?.held_at(now))
+    }
+
+    /// Tab `id`'s session reader when a count may read through it: a RAW
+    /// project developed at the default precision. The count then scores the
+    /// half-precision develop the editor shows, so on a near-tie tile it can
+    /// name another frame than a count that opens the frames itself.
+    fn analytics_session_reader(&self, id: u64) -> Option<crate::canvas::SharedFrames> {
+        let tab = self.state.projects.iter().find(|tab| tab.id == id)?;
+        let reader = &tab.edit.as_ref()?.sources;
+        (reader.develop_counts().is_some() && tab.raw_precision() == job::RawPrecision::default())
+            .then(|| Arc::clone(reader))
     }
 
     /// Starts a count over `frames` of tab `id`, abandoning the one in flight.
-    fn start_analytics_count(&mut self, id: u64, frames: Vec<PathBuf>) {
+    /// It reads through `session` when given.
+    fn start_analytics_count(
+        &mut self,
+        id: u64,
+        frames: Vec<PathBuf>,
+        session: Option<crate::canvas::SharedFrames>,
+    ) {
         let sink = self.sink.clone();
         let hold = self.analytics_hold;
         let tile_pause = self.analytics_tile_pause;
         let tile_size = self.analytics_tile_size;
+        let backend = focusforge_gpu::harness::sharpness_backend_for(
+            !self.performance.gpu,
+            self.performance.max_vram_bytes(),
+        );
+        let scratch = self.scratch_root().join("developed");
         self.stop_analytics_count();
         let analytics = &mut self.state.analytics;
         analytics.tab = Some(id);
         analytics.frames = frames.clone();
+        analytics.sharing = session.is_some();
         analytics.view = AnalyticsView::Counting(analytics::pending_rows(&frames));
         let control = job::JobControl::new();
         analytics.control = Some(Arc::clone(&control));
         let generation = analytics.generation;
         let slot = Arc::clone(&analytics.outcome);
-        analytics.worker = Some(std::thread::spawn(move || {
+        let running = Arc::clone(&analytics.running);
+        // The develop pass sizes its workers from the cap set here.
+        self.apply_analytics_priority();
+        self.state.analytics.worker = Some(std::thread::spawn(move || {
+            let _running = running;
+            tracing::debug!(generation, "sharp-areas count started");
+            let _ended = CountEnd(generation);
             std::thread::sleep(hold);
             // Parks `snapshot` over an unsettled one, unless a newer count
             // already parked; the event is sent only when the slot was empty,
@@ -5313,18 +8669,24 @@ impl AppController {
             };
             // A stopped count parks nothing, so it cannot replace the
             // snapshot of the count that superseded it.
-            let result =
-                match analytics::count_frames(&frames, tile_size, &*control, &mut |counts| {
+            let result = match analytics::count_frames(
+                &frames,
+                session.as_deref(),
+                &scratch,
+                tile_size,
+                &*control,
+                &mut |counts| {
                     park(AnalyticsSnapshot::Partial(counts.to_vec()));
                     std::thread::sleep(tile_pause);
-                }) {
-                    Ok(counts) => Ok(counts),
-                    Err(CountError::Failed(message)) => Err(message),
-                    Err(CountError::Stopped) => return,
-                };
+                },
+                backend,
+            ) {
+                Ok(areas) => Ok(areas),
+                Err(CountError::Failed(message)) => Err(message),
+                Err(CountError::Stopped) => return,
+            };
             park(AnalyticsSnapshot::Done(result));
         }));
-        self.apply_analytics_priority();
         self.emit(ShellEvent::AnalyticsChanged);
     }
 
@@ -5345,6 +8707,7 @@ impl AppController {
             }
             return;
         };
+        let session = self.analytics_session_reader(id);
         let analytics = &mut self.state.analytics;
         let known = analytics.tab == Some(id) && analytics.frames == frames;
         if known
@@ -5352,23 +8715,25 @@ impl AppController {
                 analytics.view,
                 AnalyticsView::Counting(_) | AnalyticsView::Failed(_)
             )
+            && (analytics.sharing || session.is_none())
         {
-            // The count in flight (or its failure) stands.
-        } else if let Some((_, counts)) = analytics
+            // The count in flight (or its failure) stands, unless a session
+            // opened since it started that it can read through.
+        } else if let Some((_, areas)) = analytics
             .cache
             .get(&id)
             .filter(|(counted, _)| *counted == frames)
         {
-            let rows = analytics::build_rows(&frames, counts, RowValue::Final);
+            let view = analytics::finished_view(&frames, areas);
             self.stop_analytics_count();
             let analytics = &mut self.state.analytics;
             analytics.tab = Some(id);
             analytics.frames = frames;
-            analytics.view = AnalyticsView::Rows(rows);
+            analytics.view = view;
             self.emit(ShellEvent::AnalyticsChanged);
         } else {
             analytics.cache.remove(&id);
-            self.start_analytics_count(id, frames);
+            self.start_analytics_count(id, frames, session);
         }
         self.apply_analytics_priority();
     }
@@ -5417,6 +8782,14 @@ impl AppController {
             }
             if self.state.analytics.open {
                 self.close_analytics();
+                return ChromeKey::Consumed;
+            }
+            if self.state.function_bar.search_open {
+                self.close_function_search();
+                return ChromeKey::Consumed;
+            }
+            if self.state.brush.open_flyout.is_some() {
+                self.close_function_flyout();
                 return ChromeKey::Consumed;
             }
             return ChromeKey::None;
@@ -5667,12 +9040,19 @@ impl AppController {
         let outcome_slot = Arc::clone(&self.state.locate.outcome);
         Some(std::thread::spawn(move || {
             let result = entry::verify_folder(&sources, &folder);
+            let meta = match &result {
+                Ok(paths) if matches!(target, entry::LocateTarget::Tab(_)) => {
+                    images::read_metadata(paths)
+                }
+                _ => HashMap::new(),
+            };
             *outcome_slot
                 .lock()
                 .expect("no thread panicked while holding the locate outcome") = Some(LocateScan {
                 target,
                 folder,
                 result,
+                meta,
             });
             if let Some(sink) = &sink {
                 sink(ShellEvent::LocateReady);
@@ -5711,6 +9091,7 @@ impl AppController {
                                     Opened {
                                         projects: vec![project],
                                         skipped: Vec::new(),
+                                        capture_times: HashMap::new(),
                                     },
                                     Vec::new(),
                                 );
@@ -5735,15 +9116,20 @@ impl AppController {
                         if let GuiProject::Opened(project) = &mut tab.project {
                             project.relocate_sources(scan.folder);
                         }
-                        tab.meta.extend(images::read_metadata(&paths));
+                        tab.meta.extend(scan.meta);
                         tab.excluded = vec![false; paths.len()];
                         tab.frames = paths;
+                        tab.kept_frames = None;
                         tab.selected = images::first_included(&tab.excluded);
                         tab.failure = None;
+                        let listed: HashSet<PathBuf> = tab.frames.iter().cloned().collect();
                         if matches!(&self.state.sources_notice, Some(n) if n.tab_id == id) {
                             self.state.sources_notice = None;
                         }
-                        self.invalidate_source_previews();
+                        self.frames_changed(|request| {
+                            request.tab_id == id
+                                && matches!(&request.source, PreviewSource::Frame(path) if !listed.contains(path))
+                        });
                         self.emit(ShellEvent::OverlayChanged);
                     }
                     if matches!(&self.state.export_dialog, Some(d) if d.tab_id == id && matches!(d.stage, ExportStage::Refused { .. }))
@@ -5876,33 +9262,31 @@ impl AppController {
     // section per family, one field per `ParamDesc`" true by construction
     // rather than by an incremental patch that could drift from it. --
 
-    /// Builds the whole panel: Prepare, Fuse, Align, Finish, in that order, each
+    /// Builds the whole panel: Prepare, Align, Fuse, Finish, in that order, each
     /// section's rows flattened from `AlgorithmRef::params()`'s own
     /// declaration order. With no tab active ("+" selected) the panel still
     /// renders -- the default algorithm of each family, with no explicit
     /// values and no `StackContext`, so an `auto` parameter reads as
     /// `pending` rather than as a user's choice.
     pub fn settings_panel(&self) -> PanelModel {
-        let viewport_height = self.state.settings_viewport_height;
-        let active = self
-            .state
-            .active()
-            .map(|tab| settings_panel::ActiveTabParams {
-                ctx: tab.ctx.as_ref(),
-                errors: &tab.errors,
-                menu_open: tab.menu_open.as_deref(),
-                expanded: &tab.expanded,
-                fuse_id: &tab.fuse_id,
-                fuse_values: &tab.fuse_values,
-                align_id: &tab.align_id,
-                align_values: &tab.align_values,
-                project_values: &tab.project_values,
-                remembered: &tab.remembered,
-            });
-        let mut rows = settings_panel::build_rows(active);
-        settings_panel::assign_tops(&mut rows);
+        self.forget_settings_rows();
+        self.scrolled_settings_panel()
+    }
 
-        let content_height = settings_panel::content_height(&rows);
+    fn forget_settings_rows(&self) {
+        *self
+            .settings_rows
+            .lock()
+            .expect("no thread panicked while holding the settings rows") = None;
+    }
+
+    /// [`Self::settings_panel`] at the current scroll offset over the rows it
+    /// last built: a scroll moves no row, so only the offset and the sticky
+    /// heading are computed.
+    pub fn scrolled_settings_panel(&self) -> PanelModel {
+        let built = self.settings_rows();
+        let (rows, content_height) = (built.0.clone(), built.1);
+        let viewport_height = self.state.settings_viewport_height;
         let scroll_y = settings_panel::clamp_panel_scroll(
             self.state.settings_scroll_y,
             content_height,
@@ -5918,6 +9302,38 @@ impl AppController {
             scroll_y,
             viewport_height,
         }
+    }
+
+    /// The placed settings rows and their content height, built once per
+    /// change of what they show.
+    fn settings_rows(&self) -> SettingsRows {
+        let mut cached = self
+            .settings_rows
+            .lock()
+            .expect("no thread panicked while holding the settings rows");
+        let built = cached.get_or_insert_with(|| {
+            let _scope = measurement_scope("gui_settings_panel");
+            let active = self
+                .state
+                .active()
+                .map(|tab| settings_panel::ActiveTabParams {
+                    ctx: tab.ctx.as_ref(),
+                    errors: &tab.errors,
+                    menu_open: tab.menu_open.as_deref(),
+                    expanded: &tab.expanded,
+                    fuse_id: &tab.fuse_id,
+                    fuse_values: &tab.fuse_values,
+                    align_id: &tab.align_id,
+                    align_values: &tab.align_values,
+                    project_values: &tab.project_values,
+                    remembered: &tab.remembered,
+                });
+            let mut rows = settings_panel::build_rows(active);
+            settings_panel::assign_tops(&mut rows);
+            let content_height = settings_panel::content_height(&rows);
+            Arc::new((rows, content_height))
+        });
+        Arc::clone(built)
     }
 
     /// Sets one parameter's value directly -- a slider or a toggle, whose
@@ -6114,7 +9530,7 @@ impl AppController {
     /// position, clamped to its current content/viewport. Pushes only
     /// when it moved.
     fn set_settings_scroll(&mut self, offset_px: f32) {
-        let content_height = self.settings_panel().content_height;
+        let content_height = self.settings_rows().1;
         let viewport_height = self.state.settings_viewport_height;
         let offset = settings_panel::clamp_panel_scroll(offset_px, content_height, viewport_height);
         if offset != self.state.settings_scroll_y {
@@ -6127,7 +9543,7 @@ impl AppController {
     /// track-pixel space -- the same two formulas `ff_scrollbar.slint`
     /// draws it with, so a press can tell the thumb from the bare track.
     fn settings_scrollbar_thumb(&self) -> (f32, f32) {
-        let content_height = self.settings_panel().content_height;
+        let content_height = self.settings_rows().1;
         let viewport_height = self.state.settings_viewport_height;
         if content_height <= 0.0 {
             return (0.0, viewport_height);
@@ -6152,7 +9568,7 @@ impl AppController {
                     self.state.scrollbar_drag = Some(mouse_y - thumb_top);
                 } else {
                     let viewport_height = self.state.settings_viewport_height.max(1.0);
-                    let content_height = self.settings_panel().content_height;
+                    let content_height = self.settings_rows().1;
                     let target_top = mouse_y - thumb_height / 2.0;
                     self.set_settings_scroll(target_top * content_height / viewport_height);
                     self.state.scrollbar_drag = Some(thumb_height / 2.0);
@@ -6172,7 +9588,7 @@ impl AppController {
             return;
         };
         let viewport_height = self.state.settings_viewport_height.max(1.0);
-        let content_height = self.settings_panel().content_height;
+        let content_height = self.settings_rows().1;
         let target_top = mouse_y - grab_offset;
         self.set_settings_scroll(target_top * content_height / viewport_height);
     }
@@ -6181,7 +9597,7 @@ impl AppController {
     /// and on every resize; re-clamps the scroll offset.
     pub fn set_settings_viewport_height(&mut self, height: f32) {
         self.state.settings_viewport_height = height.max(0.0);
-        let content_height = self.settings_panel().content_height;
+        let content_height = self.settings_rows().1;
         self.state.settings_scroll_y = settings_panel::clamp_panel_scroll(
             self.state.settings_scroll_y,
             content_height,
@@ -6203,21 +9619,143 @@ impl AppController {
     /// tab active ("+" selected).
     pub fn images_panel(&self) -> images::ImagesModel {
         let legend = self.mode() == ShellMode::Editor;
+        let row_height = self.image_row_height();
         let Some(tab) = self.state.active() else {
-            return images::build_model(&[], &[], None, legend, &HashMap::new());
+            return images::build_model(&[], &[], None, legend, &HashMap::new(), row_height, None);
         };
+        // Stacking lists the Results group once the tab holds a checkpoint
+        // (the current row is always listed).
+        let groups = tab.image_groups();
+        let groups = (legend || !groups.rows.is_empty()).then_some(groups);
+        let source_is_checkpoint = groups.as_ref().is_some_and(|g| g.selected.is_some());
         images::build_model(
             &tab.frames,
             &tab.excluded,
-            Some(tab.selected),
+            (!source_is_checkpoint).then_some(tab.selected),
             legend,
             &tab.meta,
+            row_height,
+            groups.as_ref(),
         )
+    }
+
+    /// The frame shown on row `row` of [`Self::images_panel`]; `None` for a
+    /// group heading, a checkpoint row, the hidden line or past the end.
+    pub fn image_row_frame(&self, row: usize) -> Option<usize> {
+        self.images_panel().rows.get(row)?.frame
+    }
+
+    /// The checkpoint chosen as the brush source, `None` while a frame is.
+    pub fn source_checkpoint(&self) -> Option<String> {
+        if self.mode() != ShellMode::Editor {
+            return None;
+        }
+        self.state.active()?.listed_source()
+    }
+
+    /// Acts on a click on row `index` of [`Self::images_panel`]: a frame row
+    /// selects that frame, a checkpoint row shows it in the left pane (the
+    /// edited checkpoint stays), a group heading folds its group.
+    pub fn select_image_row(&mut self, index: usize) {
+        if let Some(row) = self.images_panel().rows.into_iter().nth(index) {
+            self.select_row(row);
+        }
+    }
+
+    /// Acts on `row` as a click does. Choosing a checkpoint row opens one
+    /// `gui_action_result_choice` span: `first` the row's 0-based place among
+    /// the listed checkpoint rows, `last` the pane showing it (0, the left),
+    /// `count` the checkpoint rows listed, `coalesced` the mode
+    /// (0 stacking, 1 editor).
+    fn select_row(&mut self, row: images::ImageRow) {
+        match row.kind {
+            images::RowKind::Frame => {
+                if let Some(frame) = row.frame {
+                    self.select_frame(frame);
+                }
+            }
+            images::RowKind::Checkpoint => {
+                if let Some(key) = row.key {
+                    let editing = self.mode() == ShellMode::Editor;
+                    let (place, listed) = if timing_enabled() {
+                        let panel = self.images_panel();
+                        let results = panel
+                            .rows
+                            .iter()
+                            .filter(|listed| listed.kind == images::RowKind::Checkpoint);
+                        (
+                            results
+                                .clone()
+                                .position(|listed| listed.key.as_ref() == Some(&key)),
+                            results.count(),
+                        )
+                    } else {
+                        (None, 0)
+                    };
+                    let _scope = measurement_scope_with_fields(
+                        "gui_action_result_choice",
+                        place.unwrap_or(0) as u64,
+                        0,
+                        listed as u64,
+                        u64::from(editing),
+                        false,
+                        0,
+                    );
+                    self.choose_checkpoint_source(key);
+                }
+            }
+            images::RowKind::ResultsHeading => self.toggle_image_group(true),
+            images::RowKind::FramesHeading => self.toggle_image_group(false),
+            images::RowKind::Hidden => {}
+        }
+    }
+
+    /// Chooses listed checkpoint `key` for the left pane and, in the editor,
+    /// as the brush source (the edited checkpoint stays).
+    fn choose_checkpoint_source(&mut self, key: String) {
+        let Some(tab) = self.state.active_mut() else {
+            return;
+        };
+        tab.source_checkpoint = Some(key.clone());
+        let tab_id = tab.id;
+        self.state
+            .sources
+            .failed
+            .retain(|(tab, _, failed)| (*tab, failed) != (tab_id, &key));
+        if let Some(index) = self.state.active {
+            self.ensure_checkpoint_sources(index);
+        }
+        self.refresh_result_previews();
+        self.emit(ShellEvent::ImagesChanged);
+    }
+
+    /// Folds or unfolds the Results (`results`) or Frames group of the
+    /// editor list; the brush source is untouched.
+    fn toggle_image_group(&mut self, results: bool) {
+        let Some(tab) = self.state.active_mut() else {
+            return;
+        };
+        let flag = if results {
+            &mut tab.results_collapsed
+        } else {
+            &mut tab.frames_collapsed
+        };
+        *flag = !*flag;
+        self.set_images_scroll(self.state.images_scroll_y, None);
+        self.refresh_source_previews();
+        self.emit(ShellEvent::ImagesChanged);
     }
 
     /// Queues only the active virtual window. The worker owns all source I/O
     /// and admission; this controller path only replaces immutable identities.
     pub fn refresh_source_previews(&mut self) {
+        self.refresh_source_previews_in(None);
+    }
+
+    /// [`Self::refresh_source_previews`] over `panel`, the model the caller
+    /// already built; `None` builds it when the window needs it.
+    fn refresh_source_previews_in(&mut self, panel: Option<&images::ImagesModel>) {
+        self.refresh_result_previews();
         if self.any_job_running() {
             self.preview_requests.clear();
             self.preview_budget_bytes = 0;
@@ -6226,84 +9764,101 @@ impl AppController {
             }
             return;
         }
-        let requests = if self.source_presentation() == SourcePresentation::List {
-            Vec::new()
+        let (requests, visible) = if self.source_presentation() == SourcePresentation::List {
+            (Vec::new(), 0)
         } else if let Some(tab) = self.state.active() {
-            let height = self.image_row_height();
-            if self.state.images_viewport_height <= 0.0 || height <= 0.0 {
-                Vec::new()
+            if self.state.images_viewport_height <= 0.0 {
+                (Vec::new(), 0)
             } else {
-                let scroll_y = self.images_scroll_y();
-                let first = (scroll_y / height).floor().max(0.0) as usize;
-                let visible_end = ((scroll_y + self.state.images_viewport_height) / height)
-                    .ceil()
-                    .max(1.0) as usize;
-                let count = tab.frames.len();
-                let first = first.min(count);
-                let visible_end = visible_end.min(count);
-                let start = first.saturating_sub(2);
-                let end = visible_end.saturating_add(2).min(count);
+                let built;
+                let panel = match panel {
+                    Some(panel) => panel,
+                    None => {
+                        built = self.images_panel();
+                        &built
+                    }
+                };
+                let visible = self.visible_image_rows(panel);
+                let (first, visible_end) = (visible.start, visible.end);
+                let count = panel.rows.len();
+                let start = first.saturating_sub(PREFETCH_ROWS);
+                let end = visible_end.saturating_add(PREFETCH_ROWS).min(count);
                 // Visible rows render first, top to bottom, then the prefetch
                 // rows above and below.
                 let order = [first..visible_end, start..first, visible_end..end];
-                order
+                let mut held = None;
+                let scratch_root = self.scratch_root();
+                let tagged: Vec<_> = order
                     .into_iter()
-                    .flat_map(|range| &tab.frames[range])
-                    .filter(|path| tab.meta.get(*path).is_some_and(|meta| !meta.unresolved))
-                    .map(|path| PreviewRequest {
-                        tab_id: tab.id,
-                        generation: self.preview_generation,
-                        path: path.clone(),
+                    .enumerate()
+                    .flat_map(|(i, range)| panel.rows[range].iter().map(move |row| (i == 0, row)))
+                    .filter_map(|(visible, row)| {
+                        tab.preview_source(row, &scratch_root, || {
+                            held.get_or_insert_with(|| HeldSnapshot(tab.held.clone().into()))
+                                .clone()
+                        })
+                        .map(|source| (visible, source))
                     })
-                    .collect()
+                    .collect();
+                let visible = tagged.iter().take_while(|(visible, _)| *visible).count();
+                let requests = tagged
+                    .into_iter()
+                    .map(|(_, source)| PreviewRequest {
+                        tab_id: tab.id,
+                        source,
+                    })
+                    .collect();
+                (requests, visible)
             }
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
+        let open: HashSet<u64> = self.state.projects.iter().map(|tab| tab.id).collect();
         self.preview_cache
-            .retain(|request, _| requests.contains(request));
+            .retain(|request, _| open.contains(&request.tab_id));
         self.preview_failures
             .retain(|request, _| requests.contains(request));
+        self.preview_refreshes += 1;
+        for request in &requests {
+            self.preview_shown
+                .insert(request.clone(), self.preview_refreshes);
+        }
+        self.preview_shown.retain(|request, _| {
+            self.preview_cache.contains_key(request) || requests.contains(request)
+        });
         self.preview_cache_bytes = self
             .preview_cache
             .values()
             .map(|pixels| pixels.rgba.len() as u64 * 2)
             .sum();
-        let host_budget = job::host_budget().capped_to(self.performance.max_host_memory_bytes());
-        let budget = host_budget
-            .reduced_by(self.preview_cache_bytes)
-            .reduced_by(self.published_preview_bytes.load(Ordering::Acquire));
-        let remaining = budget.bytes();
-        let pending: Vec<_> = if remaining == 0 {
-            Vec::new()
-        } else {
-            requests
-                .iter()
-                .filter(|request| {
-                    !self.preview_cache.contains_key(*request)
-                        && !self.preview_failures.contains_key(*request)
-                })
-                .cloned()
-                .collect()
+        let pending: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                !self.preview_cache.contains_key(*request)
+                    && !self.preview_failures.contains_key(*request)
+            })
+            .cloned()
+            .collect();
+        self.preview_window = requests;
+        self.preview_visible = visible;
+        let admission_budget = |controller: &Self| {
+            controller
+                .frame_set_budget()
+                .reduced_by(controller.preview_cache_bytes)
+                .reduced_by(controller.result_preview_bytes())
+                .reduced_by(controller.published_preview_bytes.load(Ordering::Acquire))
         };
-        // A batch keeps running when the only change is rows it has finished
-        // leaving the pending list; it keeps the allowance it was admitted with.
-        let unfinished = self.preview_requests.iter().filter(|request| {
-            !self.preview_cache.contains_key(*request)
-                && !self.preview_failures.contains_key(*request)
-        });
-        if unfinished.eq(pending.iter())
-            && (remaining == self.preview_budget_bytes
-                || pending.len() < self.preview_requests.len())
-        {
-            self.preview_requests = pending;
-            return;
+        let mut budget = admission_budget(self);
+        if budget.bytes() == 0 && !pending.is_empty() && self.release_off_window_thumbnails() {
+            budget = admission_budget(self);
         }
-        self.preview_requests = pending;
+        let remaining = budget.bytes();
+        self.preview_requests = if remaining == 0 { Vec::new() } else { pending };
         self.preview_budget_bytes = remaining;
         if let Some(worker) = &self.previews {
             worker.set_visible(self.preview_requests.clone(), budget);
         }
+        self.end_settled_opening();
     }
 
     /// Publishes settled worker outcomes only when their immutable identity
@@ -6332,16 +9887,8 @@ impl AppController {
                             .saturating_add(native)
                             .saturating_add(bytes)
                             > MAX_CACHE_BYTES
-                        {
-                            let Some(key) = self.preview_cache.keys().next().cloned() else {
-                                break;
-                            };
-                            if let Some(removed) = self.preview_cache.remove(&key) {
-                                self.preview_cache_bytes = self
-                                    .preview_cache_bytes
-                                    .saturating_sub(removed.rgba.len() as u64 * 2);
-                            }
-                        }
+                            && self.evict_least_recently_shown()
+                        {}
                         if self
                             .preview_cache_bytes
                             .saturating_add(native)
@@ -6359,6 +9906,11 @@ impl AppController {
                     changed = true;
                 }
                 Err(PreviewError::Cancelled) => {}
+                // The off-screen thumbnails make room and the refresh asks
+                // again with the budget a window-only cache leaves.
+                Err(PreviewError::OverBudget) if self.release_off_window_thumbnails() => {
+                    changed = true;
+                }
                 Err(error) => {
                     self.preview_failures
                         .insert(outcome.request, error.to_string());
@@ -6366,48 +9918,89 @@ impl AppController {
                 }
             }
         }
+        changed |= self.settle_result_previews();
         if changed {
             self.refresh_source_previews();
         }
         changed
     }
 
-    pub fn source_preview(&self, path: &Path) -> Option<&Arc<PreviewPixels>> {
+    /// The source `row`'s thumbnail shows, for [`Self::source_preview`] and
+    /// [`Self::source_preview_state`]; `None` for rows without a thumbnail.
+    pub fn row_preview_source(&self, row: &images::ImageRow) -> Option<PreviewSource> {
+        self.state
+            .active()?
+            .preview_source(row, &self.scratch_root(), HeldSnapshot::default)
+    }
+
+    pub fn source_preview(&self, source: &PreviewSource) -> Option<&Arc<PreviewPixels>> {
         let tab_id = self.state.active()?.id;
         self.preview_cache.get(&PreviewRequest {
             tab_id,
-            generation: self.preview_generation,
-            path: path.to_path_buf(),
+            source: source.clone(),
         })
     }
 
-    /// Whether this model row intersects the current source-list viewport.
-    /// Prefetched pixels remain Rust-side only until their row becomes visible.
-    pub fn source_preview_row_visible(&self, index: usize) -> bool {
-        let height = self.image_row_height();
-        if self.state.images_viewport_height <= 0.0 || height <= 0.0 {
-            return false;
+    /// The rows of `panel` meeting the list viewport: the clamped scroll
+    /// offset to that offset plus the measured viewport height. Requests and
+    /// published pixels both follow it; prefetched pixels stay Rust-side
+    /// until their row is in it.
+    pub fn visible_image_rows(&self, panel: &images::ImagesModel) -> std::ops::Range<usize> {
+        if self.state.images_viewport_height <= 0.0 {
+            return 0..0;
         }
-        let first = (self.state.images_scroll_y / height).floor().max(0.0) as usize;
-        let end = ((self.state.images_scroll_y + self.state.images_viewport_height) / height)
-            .ceil()
-            .max(1.0) as usize;
-        index >= first && index < end
+        let scroll_y = self.images_scroll_y_in(panel.content_height());
+        let viewport_end = scroll_y + self.state.images_viewport_height;
+        let count = panel.rows.len();
+        let first = panel
+            .rows
+            .iter()
+            .position(|row| row.top + row.height > scroll_y)
+            .unwrap_or(count);
+        let end = panel
+            .rows
+            .iter()
+            .position(|row| row.top >= viewport_end)
+            .unwrap_or(count)
+            .max(first);
+        first..end
     }
 
-    pub fn source_preview_state(&self, path: &Path, unresolved: bool) -> &'static str {
+    /// The indices of the rows the list instantiates, in order: the visible
+    /// rows, one row of margin on each side, and the row being dragged, so
+    /// the list's element count stays bounded by its viewport.
+    pub fn published_image_rows(&self, panel: &images::ImagesModel) -> Vec<usize> {
+        let visible = self.visible_image_rows(panel);
+        let count = panel.rows.len();
+        let window = visible.start.saturating_sub(LIST_ROW_MARGIN)
+            ..visible.end.saturating_add(LIST_ROW_MARGIN).min(count);
+        let mut rows: Vec<usize> = window.clone().collect();
+        if let Some(dragged) = self
+            .state
+            .drag_row
+            .and_then(|drag| panel.row_of_frame(drag.from))
+            && dragged < count
+            && !window.contains(&dragged)
+        {
+            rows.push(dragged);
+            rows.sort_unstable();
+        }
+        rows
+    }
+
+    pub fn source_preview_state(&self, source: &PreviewSource, unresolved: bool) -> &'static str {
         if unresolved {
             return "missing";
         }
-        if self.source_preview(path).is_some() {
+        if self.source_preview(source).is_some() {
             return "ready";
         }
         let active = self.state.active().map(|tab| tab.id);
-        if self.preview_failures.keys().any(|request| {
-            Some(request.tab_id) == active
-                && request.generation == self.preview_generation
-                && request.path == path
-        }) {
+        if self
+            .preview_failures
+            .keys()
+            .any(|request| Some(request.tab_id) == active && request.source == *source)
+        {
             return "unavailable";
         }
         "loading"
@@ -6419,12 +10012,7 @@ impl AppController {
             .previews
             .as_ref()
             .map(PreviewWorker::metrics)
-            .unwrap_or(crate::source_previews::PreviewMetrics {
-                active_workers: 0,
-                peak_workers: 0,
-                outcome_bytes: 0,
-                peak_outcome_bytes: 0,
-            });
+            .unwrap_or_default();
         let snapshot = SourcePreviewSnapshot {
             configured_cap: host_budget.bytes(),
             admission_bytes: self.preview_budget_bytes,
@@ -6447,6 +10035,9 @@ impl AppController {
                 .preview_cache_bytes
                 .saturating_add(self.published_preview_bytes.load(Ordering::Acquire))
                 .saturating_add(metrics.outcome_bytes),
+            renders_started: metrics.renders_started,
+            renders_finished: metrics.renders_finished,
+            outcomes_dropped: metrics.outcomes_dropped,
         };
         tracing::debug!(
             configured_cap = snapshot.configured_cap,
@@ -6464,6 +10055,9 @@ impl AppController {
             outcome_bytes = snapshot.outcome_bytes,
             peak_outcome_bytes = snapshot.peak_outcome_bytes,
             owned_bytes = snapshot.owned_bytes,
+            renders_started = snapshot.renders_started,
+            renders_finished = snapshot.renders_finished,
+            outcomes_dropped = snapshot.outcomes_dropped,
             "source preview resources"
         );
         snapshot
@@ -6477,11 +10071,44 @@ impl AppController {
             .fetch_max(bytes, Ordering::AcqRel);
     }
 
-    fn invalidate_source_previews(&mut self) {
+    /// Drops the cached thumbnail outside the request window that was least
+    /// recently in it; `false` when every cached thumbnail is in the window.
+    fn evict_least_recently_shown(&mut self) -> bool {
+        let Some(oldest) = self
+            .preview_cache
+            .keys()
+            .filter(|request| !self.preview_window.contains(request))
+            .min_by_key(|request| self.preview_shown.get(*request).copied().unwrap_or(0))
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(removed) = self.preview_cache.remove(&oldest) {
+            self.preview_cache_bytes = self
+                .preview_cache_bytes
+                .saturating_sub(removed.rgba.len() as u64 * 2);
+        }
+        self.preview_shown.remove(&oldest);
+        true
+    }
+
+    /// Drops every cached thumbnail outside the request window, so the
+    /// retained bytes are what a window-only cache would hold; `false` when
+    /// there was none.
+    fn release_off_window_thumbnails(&mut self) -> bool {
+        let mut released = false;
+        while self.evict_least_recently_shown() {
+            released = true;
+        }
+        released
+    }
+
+    /// Settles the list after a tab's frame list was set or edited, or the
+    /// active tab changed: drops the cached thumbnails `stale` names, keeps
+    /// every other one, and asks again for those that failed.
+    fn frames_changed(&mut self, stale: impl Fn(&PreviewRequest) -> bool) {
         self.cancel_frame_drag();
-        self.preview_generation = self.preview_generation.wrapping_add(1);
-        self.preview_cache.clear();
-        self.preview_cache_bytes = 0;
+        self.preview_cache.retain(|request, _| !stale(request));
         self.preview_failures.clear();
         self.keep_selected_image_visible();
         self.refresh_source_previews();
@@ -6489,9 +10116,7 @@ impl AppController {
     }
 
     fn images_content_height(&self) -> f32 {
-        self.state
-            .active()
-            .map_or(0.0, |tab| tab.frames.len() as f32 * self.image_row_height())
+        self.images_panel().content_height()
     }
 
     fn keep_selected_image_visible(&mut self) {
@@ -6501,19 +10126,29 @@ impl AppController {
         self.keep_image_visible(selected);
     }
 
-    /// Scrolls a valid source row into the source-list viewport without
-    /// changing which source is selected.
+    /// Scrolls the row of frame `index` into the source-list viewport
+    /// without changing which source is selected; a frame hidden by a
+    /// collapsed group or past the list is left alone.
     fn keep_image_visible(&mut self, index: usize) {
-        let Some(frame_count) = self.state.active().map(|tab| tab.frames.len()) else {
-            return;
-        };
         let viewport = self.state.images_viewport_height;
-        if viewport <= 0.0 || index >= frame_count {
+        if viewport <= 0.0 {
             return;
         }
-        let row_height = self.image_row_height();
-        let top = index as f32 * row_height;
-        let bottom = top + row_height;
+        let panel = self.images_panel();
+        let Some(row) = panel.row_of_frame(index).map(|row| &panel.rows[row]) else {
+            return;
+        };
+        self.scroll_rows_into_view(&panel, row.top, row.height);
+    }
+
+    /// Scrolls the source-list viewport the least that shows the span
+    /// `top .. top + height` of `panel`, the current list.
+    fn scroll_rows_into_view(&mut self, panel: &images::ImagesModel, top: f32, height: f32) {
+        let viewport = self.state.images_viewport_height;
+        if viewport <= 0.0 {
+            return;
+        }
+        let bottom = top + height;
         let current = self.state.images_scroll_y;
         let target = if top < current {
             top
@@ -6522,7 +10157,7 @@ impl AppController {
         } else {
             current
         };
-        self.set_images_scroll(target);
+        self.set_images_scroll(target, Some(panel));
     }
 
     fn image_row_height(&self) -> f32 {
@@ -6569,41 +10204,58 @@ impl AppController {
             return;
         }
         tab.selected = index;
+        tab.source_checkpoint = None;
+        if let Some(index) = self.state.active {
+            self.ensure_checkpoint_sources(index);
+        }
         self.emit(ShellEvent::ImagesChanged);
     }
 
-    /// Selects the next resolved source in `direction`, retaining the current
-    /// source when the selection is already at that edge.
-    pub fn select_adjacent_resolved_frame(&mut self, direction: i32) {
-        let step = direction.signum() as isize;
-        let next = {
-            let Some(tab) = self.state.active() else {
-                return;
-            };
-            if step == 0 {
-                None
-            } else {
-                let mut index = tab.selected as isize;
-                loop {
-                    index += step;
-                    if index < 0 || index >= tab.frames.len() as isize {
-                        break None;
-                    }
-                    let index = index as usize;
-                    if tab
-                        .meta
-                        .get(&tab.frames[index])
-                        .is_some_and(|meta| !meta.unresolved)
-                    {
-                        break Some(index);
-                    }
-                }
-            }
+    /// Selects tab frame `index` from the Analytics overlay the way a click on
+    /// its image-list row does, unfolds a folded Frames group that hides it,
+    /// and scrolls the list the least that shows its row. A no-op when the
+    /// overlay's view belongs to another tab or `index` is past the frame
+    /// list's end.
+    pub fn select_analytics_frame(&mut self, index: usize) {
+        let Some(tab) = self.state.active() else {
+            return;
         };
-        if let Some(next) = next {
-            self.select_frame(next);
+        if self.state.analytics.tab != Some(tab.id) || index >= tab.frames.len() {
+            return;
         }
-        self.keep_selected_image_visible();
+        if tab.frames_collapsed && self.images_panel().row_of_frame(index).is_none() {
+            self.toggle_image_group(false);
+        }
+        self.select_frame(index);
+        self.keep_image_visible(index);
+    }
+
+    /// Selects the next resolved source in `direction` (negative up) in list
+    /// order: in the editor the Results group's checkpoint rows come before
+    /// the frames, so stepping up from the first frame lands on the last
+    /// checkpoint row. Headings, the hidden line and unresolved frames are
+    /// skipped; the source is retained at either end of the list.
+    pub fn select_adjacent_image_row(&mut self, direction: i32) {
+        if direction == 0 {
+            return;
+        }
+        let panel = self.images_panel();
+        if let Some(from) = self.current_image_row(&panel) {
+            self.step_image_rows(&panel, from, direction.signum());
+        }
+    }
+
+    /// The active tab's frame list, in order; `None` with no tab.
+    pub fn frame_paths(&self) -> Option<Vec<PathBuf>> {
+        Some(self.state.active()?.frames.clone())
+    }
+
+    /// The active tab's RAW develop precision; half precision with no tab.
+    pub fn raw_precision(&self) -> job::RawPrecision {
+        self.state
+            .active()
+            .map(ProjectTab::raw_precision)
+            .unwrap_or_default()
     }
 
     /// The selected frame's path -- `None` with no tab active or an empty
@@ -6634,12 +10286,79 @@ impl AppController {
         })
     }
 
-    /// The left pane's label: the selected frame's file name, or empty with
-    /// no tab active or nothing selected.
+    /// What the left pane shows: the chosen checkpoint's scratch render (or
+    /// its pending or refused state) while one is chosen, else the selected
+    /// frame. `None` with no tab active or nothing selected.
+    pub fn frame_pane(&self) -> Option<FramePane> {
+        let Some(row) = self.source_row() else {
+            let path = self.selected_frame_path()?;
+            return Some(FramePane::Frame(path, self.selected_frame_view()));
+        };
+        let tab = self.state.active()?;
+        if let Some(source) = tab
+            .checkpoint_sources()
+            .get(&row.key)
+            .or_else(|| tab.kept(&row.key))
+        {
+            return Some(FramePane::Checkpoint(source.path().to_path_buf()));
+        }
+        let failed = self
+            .state
+            .sources
+            .failed
+            .iter()
+            .any(|(id, generation, key)| {
+                (*id, *generation, key.as_str())
+                    == (tab.id, tab.session_generation, row.key.as_str())
+            });
+        if failed {
+            return Some(FramePane::Refused(job::checkpoint_refusal_lines(
+                &checkpoint_pane_label(&row),
+            )));
+        }
+        Some(match (tab.result_preview(&row.key), display_image(tab)) {
+            (Some(pixels), Some(image)) => FramePane::Preview {
+                pixels: Arc::clone(pixels),
+                extent: (image.width, image.height),
+            },
+            _ => FramePane::Rendering,
+        })
+    }
+
+    /// The chosen checkpoint's Results row, while it is listed.
+    fn source_row(&self) -> Option<images::ResultRow> {
+        let groups = self.state.active()?.image_groups();
+        let key = groups.selected?;
+        groups.rows.into_iter().find(|row| row.key == key)
+    }
+
+    /// The left pane's label: `Checkpoint · [<name> · ]<method> <time>[ · N
+    /// strokes]` while a checkpoint is chosen, else the selected
+    /// frame's file name; empty with no tab active or nothing selected.
     pub fn frame_pane_label(&self) -> String {
+        if let Some(row) = self.source_row() {
+            return checkpoint_pane_label(&row);
+        }
         self.selected_frame_path()
             .map(|path| images::file_name(&path))
             .unwrap_or_default()
+    }
+
+    /// The mark ahead of the left pane label: the checkpoint icon in the
+    /// checkpoint's colour, or for a chosen frame a square in the colour the
+    /// overlay and the pipette swatch use for it. `None` with no tab active
+    /// or nothing selected.
+    pub fn frame_pane_label_mark(&self) -> Option<LabelMark> {
+        if let Some(row) = self.source_row() {
+            return Some(LabelMark::Icon(row.colour));
+        }
+        self.selected_frame_path()?;
+        let tab = self.state.active()?;
+        let source = u16::try_from(tab.selected).unwrap_or(u16::MAX);
+        Some(LabelMark::Swatch(job::source_color(
+            source,
+            tab.frames.len().max(1) as u32,
+        )))
     }
 
     /// Adds `paths` to the active tab: hashes on a worker thread, then
@@ -6688,6 +10407,12 @@ impl AppController {
         let outcome_slot = Arc::clone(&self.state.import.outcome);
         Ok(Some(std::thread::spawn(move || {
             let (add, replace) = entry::diff_import(&frames, incoming);
+            let incoming: Vec<PathBuf> = add
+                .iter()
+                .chain(replace.iter().map(|(_, path)| path))
+                .cloned()
+                .collect();
+            let meta = images::read_metadata(&incoming);
             *outcome_slot
                 .lock()
                 .expect("no thread panicked while holding the import outcome") = Some(ImportScan {
@@ -6695,6 +10420,7 @@ impl AppController {
                 frames,
                 add,
                 replace,
+                meta,
             });
             if let Some(sink) = &sink {
                 sink(ShellEvent::ImportReady);
@@ -6740,6 +10466,10 @@ impl AppController {
         {
             return;
         }
+        let tab = &mut self.state.projects[index];
+        for (path, meta) in scan.meta {
+            tab.meta.entry(path).or_insert(meta);
+        }
         let plan = ImportPlan {
             add: scan.add,
             replace: scan.replace,
@@ -6777,11 +10507,12 @@ impl AppController {
             }
         }
         tab.frames.extend_from_slice(&plan.add);
+        tab.kept_frames = None;
         tab.excluded
             .extend(std::iter::repeat_n(false, plan.add.len()));
         tab.frame_sort = None;
         tab.read_missing_meta();
-        self.invalidate_source_previews();
+        self.frames_changed(|_| false);
     }
 
     /// Removes the frame at `index` -- immediately, before the first
@@ -6813,7 +10544,11 @@ impl AppController {
         if index >= tab.frames.len() {
             return;
         }
-        tab.frames.remove(index);
+        let removed = PreviewRequest {
+            tab_id: tab.id,
+            source: PreviewSource::Frame(tab.frames.remove(index)),
+        };
+        tab.kept_frames = None;
         if index < tab.excluded.len() {
             tab.excluded.remove(index);
         }
@@ -6822,7 +10557,7 @@ impl AppController {
         } else {
             tab.selected.min(tab.frames.len().saturating_sub(1))
         };
-        self.invalidate_source_previews();
+        self.frames_changed(|request| *request == removed);
     }
 
     /// Drags the frame at `from` to `to` -- the manual order, which clears
@@ -6891,11 +10626,12 @@ impl AppController {
         self.state.images_sort_menu_open
     }
 
-    /// The row currently being dragged, if any -- the origin slot's own
-    /// placeholder styling and the floating copy [`Self::drag_offset`]
-    /// positions both render against it.
+    /// The [`Self::images_panel`] row currently being dragged, if any -- the
+    /// origin slot's own placeholder styling and the floating copy
+    /// [`Self::drag_offset`] positions both render against it.
     pub fn dragging_row(&self) -> Option<usize> {
-        self.state.drag_row.map(|drag| drag.from)
+        let drag = self.state.drag_row?;
+        self.images_panel().row_of_frame(drag.from)
     }
 
     /// A moved drag keeps its panel-wide capture through a zero offset. A
@@ -6921,13 +10657,14 @@ impl AppController {
         (drag.current_y - drag.press_y).clamp(-top, max)
     }
 
-    /// The row index a drag would land at if released right now -- the same
-    /// rounding [`Self::frame_drag_pointer`]'s own release arm applies,
-    /// read live off the drag's current position rather than a fresh
-    /// pointer sample. `None` with no drag in progress.
+    /// The [`Self::images_panel`] row a drag would land at if released right
+    /// now -- the same rounding [`Self::frame_drag_pointer`]'s own release
+    /// arm applies, read live off the drag's current position rather than a
+    /// fresh pointer sample. `None` with no drag in progress.
     pub fn drag_target_row(&self) -> Option<usize> {
         let drag = self.state.drag_row?;
-        Some(self.drag_target(&drag, drag.current_y))
+        self.images_panel()
+            .row_of_frame(self.drag_target(&drag, drag.current_y))
     }
 
     /// The filename/image raw pointer stream for the row at `index`: `Down` starts a
@@ -6983,8 +10720,8 @@ impl AppController {
     }
 
     /// Advances a moved source drag while its physical pointer remains in the
-    /// viewport's top or bottom row band. The bridge's existing preview timer
-    /// calls this every 30 ms; a stationary press never reaches this path.
+    /// viewport's top or bottom row band. The bridge calls this every 30 ms
+    /// while a drag is captured; a stationary press never reaches this path.
     pub fn advance_frame_drag_autoscroll(&mut self) -> bool {
         if self.mode() != ShellMode::Stacking || self.job_running() {
             return false;
@@ -7626,6 +11363,7 @@ impl AppController {
             id,
             None,
             Some(tab.meta.clone()),
+            None,
         );
         new_tab.fuse_id = tab.fuse_id.clone();
         new_tab.align_id = tab.align_id.clone();
@@ -7641,26 +11379,53 @@ impl AppController {
         true
     }
 
-    fn set_images_scroll(&mut self, offset_px: f32) {
-        if self.images_viewport_scrolled(offset_px) {
+    /// Moves the `Images` list to `offset_px` over `panel`, the current list;
+    /// `None` builds it.
+    fn set_images_scroll(&mut self, offset_px: f32, panel: Option<&images::ImagesModel>) {
+        if self.mirror_images_scroll(offset_px, panel).0 {
             self.emit(ShellEvent::ImagesScrolled);
         }
     }
 
-    /// Mirrors the `Images` list's own scroll offset, clamped, with no event
-    /// -- the list already shows it. Returns whether the offset moved.
+    /// Mirrors the `Images` list's own scroll offset, clamped. Returns
+    /// whether the offset moved; the panel is republished only when the rows
+    /// the list draws changed, since those are the rows whose pixels it needs.
     pub fn images_viewport_scrolled(&mut self, offset_px: f32) -> bool {
+        let (moved, rows_changed) = self.mirror_images_scroll(offset_px, None);
+        if rows_changed {
+            self.emit(ShellEvent::ImagesScrolled);
+        }
+        moved
+    }
+
+    /// Stores the clamped `offset_px` and re-queues the previews over
+    /// `panel`, the current list (`None` builds it); returns `(offset moved,
+    /// visible rows changed)`.
+    fn mirror_images_scroll(
+        &mut self,
+        offset_px: f32,
+        panel: Option<&images::ImagesModel>,
+    ) -> (bool, bool) {
+        let built;
+        let panel = match panel {
+            Some(panel) => panel,
+            None => {
+                built = self.images_panel();
+                &built
+            }
+        };
+        let before = self.visible_image_rows(panel);
         let offset = settings_panel::clamp_panel_scroll(
             offset_px,
-            self.images_content_height(),
+            panel.content_height(),
             self.state.images_viewport_height,
         );
         let moved = offset != self.state.images_scroll_y;
         self.state.images_scroll_y = offset;
         if moved {
-            self.refresh_source_previews();
+            self.refresh_source_previews_in(Some(panel));
         }
-        moved
+        (moved, self.visible_image_rows(panel) != before)
     }
 
     /// The `Images` panel scrollbar thumb's current `(top, height)` in
@@ -7688,7 +11453,7 @@ impl AppController {
                     let viewport_height = self.state.images_viewport_height.max(1.0);
                     let content_height = self.images_content_height();
                     let target_top = mouse_y - thumb_height / 2.0;
-                    self.set_images_scroll(target_top * content_height / viewport_height);
+                    self.set_images_scroll(target_top * content_height / viewport_height, None);
                     self.state.images_scrollbar_drag = Some(thumb_height / 2.0);
                 }
             }
@@ -7706,23 +11471,87 @@ impl AppController {
         let viewport_height = self.state.images_viewport_height.max(1.0);
         let content_height = self.images_content_height();
         let target_top = mouse_y - grab_offset;
-        self.set_images_scroll(target_top * content_height / viewport_height);
+        self.set_images_scroll(target_top * content_height / viewport_height, None);
+    }
+
+    /// A press on the Input map scrollbar, given the table's current
+    /// `content_y` (minus the scroll offset) and its content and viewport
+    /// heights. A press on the thumb grabs it where it is drawn; a press on
+    /// the bare track centres the thumb there and returns the new scroll
+    /// offset. A table that fits its viewport draws no thumb and takes no
+    /// press.
+    pub fn input_map_scrollbar_pointer(
+        &mut self,
+        kind: PointerKind,
+        mouse_y: f32,
+        content_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    ) -> Option<f32> {
+        match kind {
+            PointerKind::Down if content_height > viewport_height => {
+                let offset = -content_y;
+                let thumb_top = offset * viewport_height / content_height;
+                let thumb_height = (viewport_height * viewport_height / content_height).max(16.0);
+                if mouse_y >= thumb_top && mouse_y < thumb_top + thumb_height {
+                    self.state.input_map_scrollbar_drag = Some(mouse_y - thumb_top);
+                    return None;
+                }
+                self.state.input_map_scrollbar_drag = Some(thumb_height / 2.0);
+                let target = input_map_scroll_offset(
+                    mouse_y - thumb_height / 2.0,
+                    content_height,
+                    viewport_height,
+                );
+                (target != offset).then_some(target)
+            }
+            PointerKind::Down | PointerKind::Up => {
+                self.state.input_map_scrollbar_drag = None;
+                None
+            }
+            PointerKind::Move => None,
+        }
+    }
+
+    /// The live Input map scrollbar drag: the scroll offset that puts the
+    /// thumb under the pointer at its grab point, or `None` with no grab.
+    pub fn input_map_scrollbar_dragged(
+        &mut self,
+        mouse_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    ) -> Option<f32> {
+        if content_height <= viewport_height {
+            self.state.input_map_scrollbar_drag = None;
+        }
+        let grab = self.state.input_map_scrollbar_drag?;
+        Some(input_map_scroll_offset(
+            mouse_y - grab,
+            content_height,
+            viewport_height,
+        ))
     }
 
     /// The `Images` panel viewport's measured height -- pushed on install
     /// and on every resize; re-clamps the scroll offset.
     pub fn set_images_viewport_height(&mut self, height: f32) {
         self.state.images_viewport_height = height.max(0.0);
-        self.images_viewport_scrolled(self.state.images_scroll_y);
+        self.mirror_images_scroll(self.state.images_scroll_y, None);
         self.refresh_source_previews();
         self.emit(ShellEvent::ImagesScrolled);
     }
 
     /// The `Images` list's scroll offset, clamped to the active tab's rows.
     pub fn images_scroll_y(&self) -> f32 {
+        self.images_scroll_y_in(self.images_content_height())
+    }
+
+    /// [`Self::images_scroll_y`] for a list `content_height` tall, so a caller
+    /// holding the model does not build it again.
+    pub fn images_scroll_y_in(&self, content_height: f32) -> f32 {
         settings_panel::clamp_panel_scroll(
             self.state.images_scroll_y,
-            self.images_content_height(),
+            content_height,
             self.state.images_viewport_height,
         )
     }
@@ -7911,9 +11740,11 @@ impl AppController {
             align_lax: true,
             crop: settings_panel::project_flag(&tab.project_values, "auto-crop"),
             equalize: settings_panel::equalization_settings(&tab.fuse_id, &tab.project_values),
+            defects: settings_panel::defect_settings(&tab.fuse_id, &tab.project_values),
             gpu: self.performance.gpu,
             max_host_memory: self.performance.max_host_memory_bytes(),
             max_vram: self.performance.max_vram_bytes(),
+            raw_precision: tab.raw_precision(),
         })
     }
 
@@ -8042,6 +11873,7 @@ impl AppController {
                 self.host_notes.rejected = None;
                 self.save_performance();
                 self.refresh_source_previews();
+                self.reopen_frame_sets();
             }
             Err(_) => self.host_notes.rejected = Some(text.to_string()),
         }
@@ -8080,6 +11912,19 @@ impl AppController {
     /// Installs the settings loaded at startup.
     pub fn install_performance(&mut self, settings: PerformanceSettings) {
         self.performance = settings;
+    }
+
+    /// Installs the `[editor]` settings loaded at startup. `size` is kept as
+    /// saved: the active image's ceiling clamps it only where it is read.
+    pub fn install_editor(&mut self, settings: EditorSettings) {
+        for id in FunctionId::ALL {
+            let Some(values) = settings.functions.get(&id.to_string()) else {
+                continue;
+            };
+            for (setting, value) in values {
+                self.set_function_value(id, setting, value);
+            }
+        }
     }
 
     pub fn install_appearance(&mut self, settings: AppearanceSettings) {
@@ -8188,7 +12033,7 @@ impl AppController {
         // A row's pixel geometry changes with its presentation.  A drag is
         // only meaningful in the geometry in which it began.
         self.cancel_frame_drag();
-        self.set_images_scroll(self.state.images_scroll_y);
+        self.set_images_scroll(self.state.images_scroll_y, None);
         self.keep_selected_image_visible();
         self.save_appearance();
         self.refresh_source_previews();
@@ -8242,6 +12087,33 @@ impl AppController {
             && let Err(e) = performance_settings::save(dir, &self.performance)
         {
             tracing::warn!(error = %e, "the performance settings could not be saved");
+        }
+    }
+
+    /// Saves the brush settings when a config directory is installed; a
+    /// failed save is logged, never an error.
+    fn save_editor(&self) {
+        let settings = EditorSettings {
+            functions: [(
+                FunctionId::BRUSH.to_string(),
+                self.function_values(FunctionId::BRUSH),
+            )]
+            .into(),
+        };
+        if let Some(dir) = &self.state.config_dir
+            && let Err(e) = editor_settings::save(dir, &settings)
+        {
+            tracing::warn!(error = %e, "the editor settings could not be saved");
+        }
+    }
+
+    /// Saves the pinned functions when a config directory is installed; a
+    /// failed save is logged, never an error.
+    fn save_function_pins(&self) {
+        if let Some(dir) = &self.state.config_dir
+            && let Err(e) = function_bar_settings::save(dir, &self.state.function_bar.pinned)
+        {
+            tracing::warn!(error = %e, "the pinned functions could not be saved");
         }
     }
 
@@ -8558,6 +12430,7 @@ impl AppController {
                 return false;
             }
         };
+        self.release_off_window_thumbnails();
         let retained_preview_bytes = self
             .preview_cache_bytes
             .saturating_add(self.published_preview_bytes.load(Ordering::Acquire));
@@ -8587,7 +12460,9 @@ impl AppController {
             self.heat_ramp,
         ));
         self.job.control = Some(Arc::clone(&control));
+        self.opening = None;
         self.apply_analytics_priority();
+        self.refresh_result_previews();
         self.job.observer = Some(Arc::clone(&observer));
         self.job.frames = request.frames.clone();
         self.job.tab_id = self.state.projects.get(tab_index).map(|tab| tab.id);
@@ -8649,6 +12524,16 @@ impl AppController {
     /// When the visible toast closes; `None` with no toast or while paused.
     pub fn toast_deadline(&self) -> Option<Instant> {
         self.notifications.deadline()
+    }
+
+    /// The records published so far, the visible toast and its deadline: a
+    /// toast or notification view built for one key holds until it changes.
+    pub fn toast_key(&self) -> (u64, Option<u64>, Option<Instant>) {
+        (
+            self.notifications.published(),
+            self.notifications.visible().map(|n| n.id),
+            self.notifications.deadline(),
+        )
     }
 
     /// Closes the visible toast once its own deadline has passed.
@@ -8805,6 +12690,44 @@ impl AppController {
     /// run, empty rather than another tab's numbers with no active tab or
     /// with the active tab not the one actually running.
     pub fn job_view(&self) -> JobView {
+        self.job_view_with(self.active_progress())
+    }
+
+    /// [`Self::job_view`], built only when the active tab's run, its
+    /// progress, the fuse control or the toolbar preview differ from what the
+    /// last call built from; `None` when none did.
+    pub fn job_view_if_changed(&mut self) -> Option<JobView> {
+        let progress = self.active_progress();
+        let fuse_enabled = self.fuse_enabled();
+        let run = self.state.active().map(|tab| &tab.run);
+        let unchanged = self.job_view_key.as_ref().is_some_and(|key| {
+            key.run.as_ref() == run
+                && key.progress == progress
+                && key.fuse_enabled == fuse_enabled
+                && key.preview == self.toolbar_preview
+        });
+        if unchanged {
+            return None;
+        }
+        self.job_view_key = Some(JobViewKey {
+            run: run.cloned(),
+            progress,
+            fuse_enabled,
+            preview: self.toolbar_preview.clone(),
+        });
+        Some(self.job_view_with(progress))
+    }
+
+    /// The active tab's progress snapshot while its run is the live one.
+    fn active_progress(&self) -> Option<job::JobProgress> {
+        if self.state.active != self.running_tab() {
+            return None;
+        }
+        let _read = measurement_scope("gui_job_progress_read");
+        self.job.observer.as_ref().and_then(|o| o.last_progress())
+    }
+
+    fn job_view_with(&self, progress: Option<job::JobProgress>) -> JobView {
         if let Some(preview) = &self.toolbar_preview {
             return JobView {
                 fuse_enabled: self.fuse_enabled(),
@@ -8816,16 +12739,10 @@ impl AppController {
             .active()
             .map(|tab| tab.run.clone())
             .unwrap_or_default();
-        let progress = if self.state.active == self.running_tab() {
-            self.job.observer.as_ref().and_then(|o| o.last_progress())
-        } else {
-            None
-        };
         JobView {
             toolbar_run_state: job::toolbar_run_state(&run).to_string(),
             stage_word: job::stage_word(&run, progress.as_ref()),
             step_text: job::progress_text(&run, progress.as_ref()),
-            eta_text: job::eta_text(&run, progress.as_ref(), self.eta_display),
             bar_tone: job::bar_tone(&run).to_string(),
             fraction: job::bar_fraction(progress.as_ref()),
             fuse_enabled: self.fuse_enabled(),
@@ -8921,56 +12838,36 @@ impl AppController {
         Some(view)
     }
 
-    /// Shows or hides the remaining-time estimate in [`Self::job_view`] and
-    /// in any toolbar preview set afterwards. Hidden by default.
-    pub fn set_eta_display(&mut self, shown: bool) {
-        self.eta_display = shown;
-    }
-
     /// Holds a literal transport view -- `state` is one of `idle`, `running`,
     /// `paused`, `cancelling` or `failed` -- that [`Self::job_view`] returns
     /// until the next run starts; `fuse_enabled` still follows the active
     /// tab. An unknown `state` gets the idle numbers and labels but keeps
     /// its own string as `toolbar_run_state`, so callers validate first.
     pub fn set_toolbar_preview(&mut self, state: &str) {
-        let (run, stage_word, step_text, fraction, tone, eta) = match state {
+        let (run, stage_word, step_text, fraction, tone) = match state {
             "running" => (
                 job::RunState::Running,
                 "Aligning",
                 "42 of 61",
                 0.62,
                 "running",
-                "ETA 1:12",
             ),
-            "paused" => (job::RunState::Paused, "Paused", "", 0.62, "held", "ETA —"),
-            "cancelling" => (
-                job::RunState::Cancelling,
-                "Cancelling",
-                "",
-                0.0,
-                "held",
-                "ETA —",
-            ),
+            "paused" => (job::RunState::Paused, "Paused", "", 0.62, "held"),
+            "cancelling" => (job::RunState::Cancelling, "Cancelling", "", 0.0, "held"),
             "failed" => (
                 job::RunState::Failed(String::new()),
                 "Failed",
                 "",
                 0.28,
                 "failed",
-                "ETA —",
             ),
-            _ => (job::RunState::Idle, "", "", 0.0, "held", ""),
+            _ => (job::RunState::Idle, "", "", 0.0, "held"),
         };
         self.toolbar_preview = Some(JobView {
             state: run,
             toolbar_run_state: state.to_string(),
             stage_word: stage_word.to_string(),
             step_text: step_text.to_string(),
-            eta_text: if self.eta_display {
-                eta.to_string()
-            } else {
-                String::new()
-            },
             bar_tone: tone.to_string(),
             fraction,
             fuse_enabled: self.fuse_enabled(),
@@ -9041,6 +12938,7 @@ impl AppController {
         self.landing = Landing::after(run_tab_id, &settled.state, &observer, Instant::now());
         self.job.control = None;
         self.apply_analytics_priority();
+        self.refresh_result_previews();
         // With the owning tab gone (closed mid-run), this writes nothing --
         // no tab gains a checkpoint, and no outcome lands on whichever tab
         // happens to be active now.
@@ -9181,8 +13079,13 @@ impl AppController {
         tab.frame_sort = None;
         tab.read_missing_meta();
         tab.drop_session();
+        tab.kept_frames = None;
         tab.failure = None;
         let planes = (held.composite.clone(), held.zmap.clone());
+        let clip_source = held
+            .sources
+            .first()
+            .map(|first| (first.clone(), held.registration.gains().to_vec()));
         tab.compressing
             .push((planes.0.clone(), job::spawn_compression(planes.0.clone())));
         tab.selected_checkpoint = Some(checkpoints::held_key(tab.held.len()));
@@ -9192,6 +13095,7 @@ impl AppController {
             parent,
         });
         tab.free_unneeded_held();
+        tab.prune_source_checkpoint();
         // The new checkpoint's own extent may differ from what the viewport
         // was fitted to (a first fuse's crop, a re-fuse over a changed frame
         // set) -- refit on the next `fit_if_unfitted` rather than keep
@@ -9201,7 +13105,10 @@ impl AppController {
         self.enter_editor_if_viewing(index);
         let composite = planes.0.clone();
         self.request_thumbnail(index, move || {
-            overlay::render_thumbnail_from_frame(&composite)
+            let clip_source = clip_source
+                .as_ref()
+                .map(|(first, gains)| (first.as_path(), gains.as_slice()));
+            overlay::render_thumbnail_from_frame(&composite, clip_source)
         });
         planes
     }
@@ -9334,6 +13241,7 @@ impl AppController {
     fn active_tab_planes(&mut self) -> TabPlanes {
         let scratch_root = self.scratch_root();
         let render_free = self.state.render.in_flight.is_none();
+        let origin_rendering = self.state.origin.rendering();
         let Some(tab) = self.state.active_mut() else {
             return TabPlanes::None;
         };
@@ -9388,36 +13296,59 @@ impl AppController {
                 TabPlanes::None
             }
             Ok(job::CheckpointPlanes::NeedsRender) => {
-                if render_free {
-                    let project_path = project.path().to_path_buf();
+                if render_free && !origin_rendering.contains(&key) {
+                    let project = project.snapshot();
                     tab.row_planes = Some(RowPlanes::Pending);
                     let tab_id = tab.id;
-                    self.start_checkpoint_render(tab_id, key, project_path, scratch_root);
+                    self.start_saved_render(tab_id, key, project, scratch_root);
                 }
                 TabPlanes::Pending
             }
         }
     }
 
-    /// Renders `key` of the project at `project_path` on a spawned worker,
-    /// parking the result for [`Self::settle_checkpoint_render`].
+    /// [`Self::start_checkpoint_render`] of saved row `key` of the project at
+    /// `project`, through the plane cache under `scratch_root`.
+    fn start_saved_render(
+        &mut self,
+        tab_id: u64,
+        key: String,
+        project: ProjectSnapshot,
+        scratch_root: PathBuf,
+    ) {
+        self.start_checkpoint_render(tab_id, key.clone(), move |memory_cap| {
+            job::render_checkpoint_planes(&project, &scratch_root, &key, memory_cap)
+        });
+    }
+
+    /// Runs `render` for row `key` of tab `tab_id` on a spawned worker under
+    /// the memory limit, parking the result for
+    /// [`Self::settle_checkpoint_render`].
     fn start_checkpoint_render(
         &mut self,
         tab_id: u64,
         key: String,
-        project_path: PathBuf,
-        scratch_root: PathBuf,
+        render: impl FnOnce(Option<u64>) -> Result<(PathBuf, Option<PathBuf>), job::PlaneCacheError>
+        + Send
+        + 'static,
     ) {
-        self.state.render.in_flight = Some((tab_id, key.clone()));
+        self.state.render.in_flight = Some((tab_id, key));
+        self.refresh_result_previews();
         self.state.render.started = true;
+        let memory_cap = self.performance.max_host_memory_bytes();
         let outcome = Arc::clone(&self.state.render.outcome);
+        let wake = completion_wake(&self.wake_sink, ShellEvent::CheckpointRenderReady);
         std::thread::spawn(move || {
-            let result = job::render_outcome(std::panic::catch_unwind(|| {
-                job::render_checkpoint_planes(&project_path, &scratch_root, &key)
-            }));
-            *outcome
-                .lock()
-                .expect("no thread panicked while holding the render outcome") = Some(result);
+            let result = job::render_outcome(std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| render(memory_cap)),
+            ));
+            {
+                let _park = measurement_scope("gui_checkpoint_render_park");
+                *outcome
+                    .lock()
+                    .expect("no thread panicked while holding the render outcome") = Some(result);
+            }
+            wake();
         });
     }
 
@@ -9525,6 +13456,7 @@ impl AppController {
             parent: Some(parent),
         });
         tab.selected_checkpoint = Some(checkpoints::held_key(tab.held.len() - 1));
+        tab.prune_source_checkpoint();
         tab.row_planes = shown;
         self.mark_fresh_checkpoint(index);
         self.emit(ShellEvent::CheckpointsChanged);
@@ -9552,6 +13484,8 @@ impl AppController {
             Some(index) => job::ParentRef::Entry(index),
             None => job::ParentRef::Saved(id.to_string()),
         });
+        tab.prune_source_checkpoint();
+        self.refresh_result_previews();
         self.emit(ShellEvent::CheckpointsChanged);
         true
     }
@@ -9588,13 +13522,15 @@ impl AppController {
             .iter()
             .find(|entry| entry.id.as_deref() == Some(key.as_str()))?;
         let others = panel.row_count - 1;
-        let body = if others == 1 {
+        let untouched = if others == 1 {
             "The other checkpoint is untouched, and the stack is not fused again.".to_string()
         } else {
             format!(
                 "The other {others} checkpoints are untouched, and the stack is not fused again."
             )
         };
+        let (stored, live) = self.state.active()?.strokes_using(key);
+        let body = used_checkpoint_body(stored, live, &untouched).unwrap_or(untouched);
         Some((format!("{} · {}", row.algorithm, row.time_text), body))
     }
 
@@ -9730,9 +13666,11 @@ impl AppController {
         let worker = std::thread::spawn(move || {
             let mut held = held;
             job::attach_compressed(&mut held, compressing);
-            let result =
+            let result = {
+                let _write = measurement_scope("gui_save_write");
                 job::save_in_memory(&path, &held, &deletes, worker_keep.as_ref(), onto_existing)
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| err.to_string())
+            };
             *outcome
                 .lock()
                 .expect("no thread panicked while holding the save outcome") = Some(result);
@@ -9824,18 +13762,45 @@ impl AppController {
         }
     }
 
-    /// Waits for the background compactions of closed tabs.
-    fn join_compactions(&mut self) {
-        for handle in self.state.compactions.drain(..) {
-            let _ = handle.join();
-        }
+    /// Hands the session a background compaction to wait for, as closing a
+    /// saved tab does.
+    pub fn hold_compaction_for_test(&mut self, handle: std::thread::JoinHandle<()>) {
+        self.state
+            .compactions
+            .lock()
+            .expect("no thread panicked while holding the compactions")
+            .push(handle);
+    }
+
+    /// The frame metadata and thumbnail the tab at `index` holds.
+    pub fn tab_reads_for_test(
+        &self,
+        index: usize,
+    ) -> (
+        &HashMap<PathBuf, images::FrameMeta>,
+        Option<&overlay::Thumbnail>,
+    ) {
+        let tab = &self.state.projects[index];
+        (&tab.meta, tab.thumbnail.as_deref())
+    }
+
+    /// The stack context and source-frame size the tab at `index` holds.
+    pub fn tab_geometry_for_test(
+        &self,
+        index: usize,
+    ) -> (Option<StackContext>, Option<(u32, u32)>) {
+        let tab = &self.state.projects[index];
+        (
+            tab.ctx,
+            tab.image.as_ref().map(|image| (image.width, image.height)),
+        )
     }
 
     /// Waits for the compactions of closed tabs, then compacts every open
     /// project that is mostly dead data. The end of a session calls it, so
     /// the process never exits mid-compaction.
     pub fn finish_compactions(&mut self) {
-        self.join_compactions();
+        join_compactions(&self.state.compactions);
         for tab in &self.state.projects {
             if let GuiProject::Opened(project) = &tab.project {
                 job::compact_quietly(project.path());
@@ -9903,6 +13868,12 @@ impl AppController {
         if let Some(index) = index {
             let keep = running.keep;
             let tab = &mut self.state.projects[index];
+            // A held row's `held:` key never equals the saved id selected
+            // below, so its base's planes are cleared.
+            let shown = tab.selected_checkpoint.clone().zip(match &tab.project {
+                GuiProject::Opened(opened) => Some(opened.path().to_path_buf()),
+                _ => None,
+            });
             let next = tab
                 .selected_checkpoint
                 .as_deref()
@@ -9912,13 +13883,73 @@ impl AppController {
             {
                 tab.fresh_checkpoint = Some((saved, generation));
             }
+            tab.source_checkpoint = tab
+                .source_checkpoint
+                .as_deref()
+                .and_then(|row| tab.saved_row_key(row, &ids, keep.as_ref()));
             tab.selected_checkpoint =
                 next.or_else(|| project.history().visible().first().map(|c| c.id.clone()));
-            tab.row_planes = None;
+            let still_shown = shown.is_some_and(|(row, path)| {
+                tab.selected_checkpoint.as_ref() == Some(&row) && path == project.path()
+            });
+            if !still_shown {
+                tab.row_planes = None;
+            }
+            let mut project = project;
+            if let GuiProject::Opened(replaced) = &tab.project
+                && replaced.path() == project.path()
+            {
+                project.carry_session_state(replaced);
+            }
             tab.project = GuiProject::Opened(Box::new(project));
             tab.title = entry::tab_title(&tab.project);
+            let saved: Vec<Option<String>> = (0..tab.held.len())
+                .map(|entry| tab.saved_row_key(&checkpoints::held_key(entry), &ids, keep.as_ref()))
+                .collect();
+            if let Some(edit) = tab.edit.as_mut() {
+                edit.rewrite_checkpoint_sources(|source| {
+                    let written = saved.get(checkpoints::held_index(source)?);
+                    Some(
+                        written
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_else(|| job::GONE_KEY.to_string()),
+                    )
+                });
+            }
+            tab.kept_sources.retain_mut(|kept| {
+                let Some(entry) = checkpoints::held_index(&kept.key) else {
+                    return true;
+                };
+                // A fused row's composite goes with the save; the next visit
+                // of its saved id renders once.
+                match saved.get(entry).cloned().flatten() {
+                    Some(id) if kept.source.owned_bytes() > 0 => {
+                        kept.key = id;
+                        kept.stamp = None;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            tab.result_previews.retain_mut(|preview| {
+                let Some(entry) = checkpoints::held_index(&preview.key) else {
+                    return true;
+                };
+                match saved.get(entry).cloned().flatten() {
+                    Some(id) => {
+                        preview.key = id;
+                        preview.stamp = None;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            tab.preview_failed.clear();
             remove_in_memory(&tab.held);
             tab.held.clear();
+            self.ensure_checkpoint_sources(index);
+            let tab = &mut self.state.projects[index];
             tab.compressing.clear();
             tab.pending_deletes.clear();
             if tab.edit.is_none() {
@@ -9980,11 +14011,19 @@ impl AppController {
             self.active_tab_planes()
         };
         match planes {
-            TabPlanes::Ready(composite, zmap) => crate::canvas::CanvasFeed::Load {
-                tab,
-                composite,
-                zmap,
-            },
+            TabPlanes::Ready(composite, zmap) => {
+                let clip_source = self.state.active().and_then(ProjectTab::fused).and_then(
+                    |(sources, registration)| {
+                        Some((sources.into_iter().next()?, registration.gains().to_vec()))
+                    },
+                );
+                crate::canvas::CanvasFeed::Load {
+                    tab,
+                    composite,
+                    zmap,
+                    clip_source,
+                }
+            }
             TabPlanes::Pending if loaded == Some(tab) => crate::canvas::CanvasFeed::Keep,
             TabPlanes::Pending | TabPlanes::None => crate::canvas::CanvasFeed::Clear,
         }
@@ -10121,18 +14160,42 @@ impl AppController {
     }
 
     /// `bundle::write` refuses an existing path unless forced, so every
-    /// destination change re-derives whether that is the state to show.
-    fn set_diagnostics_destination(&mut self, path: PathBuf) {
-        self.state.diagnostics.status = if path.exists() {
-            DiagnosticsStatus::ExistingFile
-        } else {
-            DiagnosticsStatus::Idle
-        };
+    /// destination change asks again whether it exists. A spawned thread
+    /// answers through the sink, since a stat can block on a network path.
+    /// Until the answer lands the status is `Idle`, and a write started in
+    /// that gap is refused instead of overwriting an existing file.
+    fn set_diagnostics_destination(&mut self, path: PathBuf) -> std::thread::JoinHandle<()> {
+        self.state.diagnostics.status = DiagnosticsStatus::Idle;
+        self.state.diagnostics.destination_generation += 1;
+        let generation = self.state.diagnostics.destination_generation;
+        let sink = self.sink.clone();
+        let checked = path.clone();
         self.state.diagnostics.destination = path;
+        std::thread::spawn(move || {
+            let exists = checked.exists();
+            if let Some(sink) = sink {
+                sink(ShellEvent::DiagnosticsDestinationChecked { generation, exists });
+            }
+        })
     }
 
-    pub fn set_destination(&mut self, text: &str) {
-        self.set_diagnostics_destination(PathBuf::from(text));
+    pub fn set_destination(&mut self, text: &str) -> std::thread::JoinHandle<()> {
+        self.set_diagnostics_destination(PathBuf::from(text))
+    }
+
+    /// Stores an existence check's answer, called once
+    /// [`ShellEvent::DiagnosticsDestinationChecked`] arrives. Drops an
+    /// answer for an earlier destination, and one landing after a write
+    /// started.
+    pub fn finish_destination_check(&mut self, generation: u64, exists: bool) {
+        if generation != self.state.diagnostics.destination_generation
+            || self.state.diagnostics.status != DiagnosticsStatus::Idle
+        {
+            return;
+        }
+        if exists {
+            self.state.diagnostics.status = DiagnosticsStatus::ExistingFile;
+        }
     }
 
     /// Sets the choice and starts the rescan its new value needs, so no
@@ -10969,14 +15032,33 @@ fn export_source_for(tab: &ProjectTab) -> Option<job::ExportSource> {
         .filter(|edit| edit.op_count() > 0 || info.live)
     {
         let (sources, registration) = tab.fused()?;
-        return Some(job::ExportSource::Pending(job::PendingState {
-            composite: edit.composite.clone(),
-            ops: edit.stack_ops(),
-            sources,
-            registration,
-            reference: info.reference,
-            description: info.description,
-        }));
+        let ops = edit.stack_ops();
+        let names_checkpoint = ops.iter().any(|op| {
+            matches!(
+                op,
+                job::Op::BrushStroke {
+                    source: job::StrokeSource::Checkpoint(_),
+                    ..
+                }
+            )
+        });
+        let project = match &tab.project {
+            GuiProject::Opened(project) if names_checkpoint => Some(project.snapshot()),
+            _ => None,
+        };
+        return Some(job::ExportSource::Pending {
+            state: job::PendingState {
+                composite: edit.composite.clone(),
+                ops,
+                sources,
+                registration,
+                reference: info.reference,
+                description: info.description,
+                held: tab.held.clone(),
+                raw_precision: tab.raw_precision(),
+            },
+            project,
+        });
     }
     if info.live {
         return None;
@@ -10992,7 +15074,7 @@ fn export_source_for(tab: &ProjectTab) -> Option<job::ExportSource> {
         return None;
     };
     Some(job::ExportSource::Saved {
-        project_path: project.path().to_path_buf(),
+        project: project.snapshot(),
         id: key.to_string(),
     })
 }
@@ -11110,8 +15192,9 @@ fn unsaved_ops<'a>(ops: impl IntoIterator<Item = &'a job::Op>) -> String {
 }
 
 /// An open card's second meta line: `phase_line` (already rendered, e.g.
-/// `"aligning, 3 of 8"` or `"fusing"`) while a run is live against this tab,
-/// otherwise the checkpoint count -- `"no checkpoint yet"` at zero.
+/// `"aligning, 3 of 8"` or `"fusing, 12 of 64 tiles"`) while a run is live
+/// against this tab, otherwise the checkpoint count -- `"no checkpoint yet"`
+/// at zero.
 fn open_card_meta(frame_count: u32, checkpoints: usize, phase_line: Option<&str>) -> String {
     let frames = frame_word(frame_count as usize);
     if let Some(phase) = phase_line {
@@ -11136,7 +15219,21 @@ mod tests {
 
     use super::{AppController, OpenOutcome, plain_cause};
     use crate::appearance_settings::{AppearanceSettings, SourcePresentation};
-    use crate::source_previews::{PreviewError, PreviewPixels, PreviewReservation, PreviewWorker};
+    use crate::source_previews::{
+        PreviewError, PreviewPixels, PreviewRequest, PreviewReservation, PreviewSource,
+        PreviewWorker,
+    };
+
+    fn frame_source(path: &Path) -> PreviewSource {
+        PreviewSource::Frame(path.to_path_buf())
+    }
+
+    fn frame_path(request: &PreviewRequest) -> &Path {
+        match &request.source {
+            PreviewSource::Frame(path) => path,
+            PreviewSource::Checkpoint { key, .. } => panic!("checkpoint request {key}"),
+        }
+    }
 
     fn install_blocked_preview_worker(
         controller: &mut AppController,
@@ -11153,8 +15250,11 @@ mod tests {
         let release_rx = Arc::new(Mutex::new(release_rx));
         let (completed_tx, completed_rx) = mpsc::channel();
         controller.previews = Some(PreviewWorker::new_with_renderer(Arc::new(
-            move |path, _, _| {
-                if path != blocked_path {
+            move |source, _, _| {
+                let PreviewSource::Frame(path) = source else {
+                    return Err(PreviewError::Cancelled);
+                };
+                if *path != blocked_path {
                     return Err(PreviewError::Cancelled);
                 }
                 started_tx.send(path.to_path_buf()).unwrap();
@@ -11203,7 +15303,7 @@ mod tests {
         controller
             .preview_cache
             .keys()
-            .any(|request| request.path == source)
+            .any(|request| frame_path(request) == source)
     }
 
     fn seal_project_with_sources(dir: &Path, sources: &[PathBuf]) -> PathBuf {
@@ -11324,7 +15424,7 @@ mod tests {
         );
         wait_for_preview_quiescence(&mut controller);
         assert_eq!(controller.source_preview_snapshot().cache_entries, 0);
-        assert!(controller.source_preview(&source).is_none());
+        assert!(controller.source_preview(&frame_source(&source)).is_none());
         assert!(!cache_has_source(&controller, &source));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -11374,7 +15474,7 @@ mod tests {
             controller
                 .preview_requests
                 .iter()
-                .map(|request| request.path.clone())
+                .map(|request| frame_path(request).to_path_buf())
                 .collect::<Vec<_>>(),
             [3, 1, 2, 4, 5].map(|index| frames[index].clone()),
             "the visible row is first, then the rows above, then the rows below"
@@ -11387,8 +15487,7 @@ mod tests {
 
         let request = |index: usize| super::PreviewRequest {
             tab_id,
-            generation: controller.preview_generation,
-            path: frames[index].clone(),
+            source: frame_source(&frames[index]),
         };
         let finished = request(3);
         controller.preview_cache.insert(
@@ -11421,7 +15520,7 @@ mod tests {
             worker
                 .drain()
                 .iter()
-                .any(|outcome| outcome.request.path == frames[1] && outcome.result.is_ok()),
+                .any(|outcome| frame_path(&outcome.request) == frames[1] && outcome.result.is_ok()),
             "the render that was in flight is published, not cancelled"
         );
 
@@ -11443,7 +15542,7 @@ mod tests {
             worker
                 .drain()
                 .iter()
-                .all(|outcome| outcome.request.path != frames[1]),
+                .all(|outcome| frame_path(&outcome.request) != frames[1]),
             "a scroll that leaves the row cancels its render"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -11512,7 +15611,7 @@ mod tests {
         wait_for_preview_quiescence(&mut controller);
 
         assert!(!cache_has_source(&controller, &source));
-        assert!(controller.source_preview(&source).is_none());
+        assert!(controller.source_preview(&frame_source(&source)).is_none());
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
     }
@@ -11573,8 +15672,14 @@ mod tests {
         wait_for_preview_quiescence(&mut controller);
 
         assert!(!cache_has_source(&controller, &old_source));
-        assert!(controller.source_preview(&old_source).is_none());
-        assert_eq!(controller.images_panel().rows[0].path, new_source);
+        assert!(
+            controller
+                .source_preview(&frame_source(&old_source))
+                .is_none()
+        );
+        let panel = controller.images_panel();
+        let row = panel.row_of_frame(0).expect("frame 0 is listed");
+        assert_eq!(panel.rows[row].path, new_source);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -11714,6 +15819,7 @@ mod landing_tests {
                 tiles: Arc::clone(&tiles),
             });
         }
+        observer.previews_delivered();
         observer
     }
 

@@ -33,21 +33,26 @@
 - Long brackets of high-resolution frames run on an ordinary computer: the whole stack never has to fit in memory, only one frame's working memory does (see [What your computer needs](#what-your-computer-needs))
 - Shot handheld, or your lens breathes while focusing? Frames are lined up first and the edges trimmed to what every shot covers
 - Flickering light or exposure drift between shots is evened out
+- Defective sensor pixels are replaced from their neighbours before stacking: hot pixels are found automatically, any other pixel through a mask file; `focusforge-cli hot-pixels` lists the hot ones
 - Three methods to choose from: Details as the all-rounder, Soft transitions for gentler blends between frames, Focus map for the most coherent source map to pick from
 - Plan a bracket before shooting: the step calculator turns lens or objective, magnification, overlap and depth range into a focus step, frame count, duration and disk need, in the window or with `focusforge-cli step-plan`
-- See which frames hold the sharpest areas: the Analytics overlay and `focusforge-cli sharp-areas` count them per image
+- See which frames hold the sharpest areas: the Analytics overlay and `focusforge-cli sharp-areas` count them per image; the command also reports how far neighbouring frames overlap, so a gap between focus steps shows; the Analytics overlay draws the same overlap as a bar
+- Write a sharpness map per frame, and for a finished image, on one scale with `focusforge-cli sharpness-map`, to compare how sharp each is
 - Fast on a graphics card, the same result without one; the window also starts where only a software renderer is available
 - RAW stacks keep highlights above white until the final image is written
 
 **Fixing what the stack got wrong**
 - Halos, ghosting or a misplaced bristle? Brush in the right frame by hand with a soft brush
+- The function bar holds Brush and Pipette; each opens a flyout with its settings (Size, Softness, Opacity, Mode, Preview), kept between sessions; keys 1-4 switch the mode
+- A brush preview shows the stroke before you paint it, for the chosen source frame, size, softness, mode and opacity; switch it with the Preview switch in the Brush flyout or `p`
 - A colour overlay shows which shot every part of the image came from, so you know where to paint from
 - Unlimited undo, and every version of the edit kept: go back, try another direction, export any of them
 
 **Working through a whole session**
 - Use the desktop app, or script the same steps from the command line
-- Pause, cancel and pick up long runs later without starting over
-- See how long a run will take before it starts: `focusforge-cli stack --dry-run` prints a predicted duration
+- Pause, cancel and pick up long runs later without starting over; a program can cancel a run with a file and follow its progress in another
+- Stack or edit the selected photos straight from Lightroom Classic or darktable and get the result back in the catalogue (see [Host integration](#host-integration))
+- Check a run before it starts: `focusforge-cli stack --dry-run` shows the resolved settings and the projects it would write
 - Save your favourite settings as presets; re-run only the one stack you want to tweak
 - A summary after each batch shows which stacks worked, so nothing goes missing quietly
 - Problems and notices collect in one place, and reach you as a system notification while you're in another app
@@ -68,7 +73,7 @@ Windows: run the matching `.msi` from [Releases](https://github.com/jjjsood/Focu
 
 ## What your computer needs
 
-What a run needs depends on the kind and size of the frames, not on how many there are, and it is the **free** RAM that counts: about 4 GB for TIFF, 5 GB for JPEG, 8 to 15 GB for camera RAW. A graphics card is optional and the result is the same without one.
+It is the **free** RAM that counts, not the RAM installed. For stacks up to about 26 megapixels plan on 5 GB free; larger frames and more frames need more. The least that works for each kind of frame is in [How much free RAM a stack needs](docs/free-ram.md). A graphics card is optional and the result is the same without one.
 
 The [installation chapter](docs/getting-started.md#what-your-computer-needs) lists what else a computer needs.
 
@@ -77,7 +82,8 @@ The [installation chapter](docs/getting-started.md#what-your-computer-needs) lis
 ### Build
 
 Rust, toolchain pinned to `1.95.0` (`rust-toolchain.toml`, picked up
-automatically by `rustup`). `crates/ui` and `crates/gui` link Slint with
+automatically by `rustup`). The UI crates (`crates/ui`, `crates/ui-comparison`,
+`crates/ui-theme-sheet`) and `crates/gui` link Slint with
 `renderer-femtovg-wgpu`, which has a hard dependency on fontconfig; on
 Debian/Ubuntu-family hosts install the dev package before building:
 
@@ -93,14 +99,6 @@ Produces `target/release/focusforge-cli` and `target/release/focusforge-gui`,
 with the GPU-accelerated fusion path compiled in by default. Pass
 `--no-default-features` to exclude it; without it, `stack` always runs on the
 CPU and `--cpu` does not exist as a flag.
-
-### Inspect a stack
-
-```bash
-target/release/focusforge-cli info path/to/frames/
-```
-
-Prints one block per frame and a summary with the frame count and whether all frames share one layout. `info` also reads a `.ffp` project; add `--json` for machine-readable output.
 
 ### Stack a folder
 
@@ -131,6 +129,22 @@ target/release/focusforge-gui --open path/to/frames/
 
 Opens the same folder into a window instead of the command line, one tab
 per detected stack. See [`docs/guide/gui.md`](docs/guide/gui.md).
+
+## Host integration
+
+An optional plug-in for Lightroom Classic and a script for darktable are in
+[`integrations/`](integrations/). Install steps and settings are in
+[Use FocusForge from Lightroom Classic and darktable](docs/reference/host-integration.md).
+
+The installers and the `focusforge-cli` archives contain neither plug-in; they ship with
+the source. To build and run the checks without the Lightroom Classic plug-in, set
+`FOCUSFORGE_WITHOUT_LIGHTROOM=1`:
+
+```sh
+FOCUSFORGE_WITHOUT_LIGHTROOM=1 tools/check-all.sh
+```
+
+Deleting `integrations/lightroom/` has the same effect; the darktable checks and the shared suite still run.
 
 ## Network use
 

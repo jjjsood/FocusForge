@@ -32,8 +32,10 @@ Each row below stands for one frame:
 - **The capture time** recorded by the camera, as a time of day. Frames
   without a recorded time show "—".
 
-The list is in fuse order: the first row is the first frame FocusForge
-fuses.
+The frames are listed in fuse order: the top one is the first frame
+FocusForge fuses. Once the project has a
+[checkpoint](../glossary.md#checkpoint), a **Results** group appears above
+them (see [Look at an earlier result](#look-at-an-earlier-result)).
 
 > **Note:** A row whose file is no longer on disk is greyed out and cannot
 > be selected. In the presentations with pictures it reads "Source missing".
@@ -45,12 +47,49 @@ Click a row. The **Frame** pane on the left of the canvas shows that frame,
 and its label changes to the file name. The selected row is tinted in its
 own colour.
 
-Other ways to move through the frames:
+Other ways to step through the list, results included:
 
 - With the list focused (click a row first), press **Up** or **Down**.
 - Scroll the mouse wheel over a row of the list.
 - Over the canvas, **Ctrl + scroll wheel** steps to the previous or next
-  frame.
+  row.
+
+## Look at an earlier result
+
+The **Results** group lists your checkpoints that line up pixel for pixel with
+the current one, with the same [labels and "hidden" line](retouch.md#paint-from-an-earlier-result)
+as in the editor.
+
+1. Click a result, or step onto it with **Up** or **Down**. The **Frame**
+   pane on the left shows it, and its label reads "Checkpoint · " with the
+   method and the time. Resting the pointer on the row reads "Show on the
+   left".
+2. To see a frame again, click a frame.
+
+![The window in stacking: the left pane, labelled Checkpoint · Details and a time, shows an earlier result; the Composite pane on the right shows the retouched checkpoint selected in CHECKPOINTS, with a painted stroke the left picture lacks. In the dock the second of two rows under Results is selected, with the tooltip Show on the left.](../assets/manual/images-panel/images-stacking-result.png)
+
+*An earlier result on the left, the selected checkpoint on the right.*
+
+A result often appears soft first and turns sharp a moment later, when its
+full picture has loaded; your zoom and position stay as they are. Sometimes,
+for example just after you open a project, the pane is empty for a moment
+instead. Results you have already looked at stay ready for a quick revisit
+while the project's tab is open. FocusForge keeps temporary files for them in
+the [Scratch folder](settings-window.md#storage). If the pane reads "Cannot
+show this checkpoint:" instead, see
+[Troubleshooting](../troubleshooting.md#cannot-show-this-checkpoint).
+
+This only changes what you see. The **Composite** pane keeps showing the
+checkpoint selected in **CHECKPOINTS**, and **Export image** and the editor
+keep working on it. A click in **CHECKPOINTS** leaves the result on the left.
+To work on the other result, click it in **CHECKPOINTS** (see
+[Go back to a checkpoint](history.md#go-back-to-a-checkpoint)).
+
+The result stays on the left in the editor, where the brush paints from it
+(see [Paint from an earlier result](retouch.md#paint-from-an-earlier-result)).
+
+Click the **Results** heading, or the frames heading below it, to fold or
+unfold that group.
 
 ## Leave a frame out of the next fuse
 
@@ -216,18 +255,24 @@ editor's frame list follows it too. See
 
 ## In the editor
 
-![The dock in the editor: the CHECKPOINTS list, then the header 8 frames and the eight frames in the List presentation, each with its number 1 to 8 at the right end; 04.tif is selected.](../assets/manual/images-panel/images-editor-legend.png)
+![The dock in the editor: the CHECKPOINTS list, then the Results group with one row, Details with the BASE label, then the header 8 frames and the eight frames in the List presentation, each with its number 1 to 8 at the right end; 04.tif is selected.](../assets/manual/images-panel/images-editor-legend.png)
 
-*In the editor the list becomes a read-only legend.*
+*In the editor the list becomes a legend with a Results group above it.*
 
 When you switch to **EDITOR**, the **Images** and **Settings** tabs give way
-to a read-only version of the list:
+to a version of the list for choosing what the brush paints from:
 
-- The header reads only the number of frames, for example "8 frames".
-- Each row shows the frame's number in the stack (1, 2, 3 …) instead of its
-  capture time. The colours match the Z-Map, so this list doubles as the
+- The **Results** group comes first. It lists the earlier results that line up
+  with the one you are editing, as rows of method and time. Clicking one shows
+  it on the left and picks it as the brush source; it does not change the
+  checkpoint you are editing. See
+  [Paint from an earlier result](retouch.md#paint-from-an-earlier-result).
+- The frames follow under a header that reads only the number of frames, for
+  example "8 frames".
+- Each frame row shows the frame's number in the stack (1, 2, 3 …) instead of
+  its capture time. The colours match the Z-Map, so this list doubles as the
   legend for the overlay and the brush.
-- Clicking a row still selects that frame: it becomes the frame the brush
+- Clicking a frame row selects that frame: it becomes the frame the brush
   paints from. See [Retouching](retouch.md).
 - There is no **Add images**, no **Sort**, no eye and no trash can, and rows
   cannot be dragged.

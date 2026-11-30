@@ -698,15 +698,19 @@ fn check_supported_samples(
 /// only once every band is written, removed on any error. `metadata_options`
 /// resolves the reference frame's EXIF, ICC, XMP and IPTC into the file; a
 /// damaged or missing block is named in the returned [`MetadataOutcome`],
-/// never fatal. An unedited checkpoint reads no source frame for pixels.
+/// never fatal. An unedited checkpoint reads no source frame for pixels; an
+/// edited RAW one develops each frame its strokes read once, into a scratch
+/// store under `develop_root` that is removed when the render ends.
 pub fn export_checkpoint(
     project: &mut Project,
     id: &str,
     path: &Path,
     options: &ExportOptions,
     metadata_options: &MetadataOptions,
+    develop_root: Option<&Path>,
 ) -> Result<MetadataOutcome, ProjectError> {
-    let image = CheckpointImage::prepare(project, id)?;
+    let image = CheckpointImage::prepare(project, id)?
+        .with_develop_root(develop_root.map(Path::to_path_buf));
     let record = project.fuse_state(id)?;
     let frame = record.align.as_ref().map_or(0, |a| a.reference);
     let frame_path = project.source_path(&record.sources[frame]);
@@ -748,20 +752,25 @@ pub fn export_held(
 
 /// [`export_checkpoint`] for a [`PendingState`], strokes not yet saved: the
 /// same render, validation, metadata resolution and `.partial` discipline
-/// through the one shared `encode` path, with no project read or written.
-/// A missing source is [`ProjectError::ExportSourcesUnavailable`].
+/// through the one shared `encode` path. `project` is read, never written, and
+/// only for a stroke painted from a checkpoint, which needs it. A missing
+/// source is [`ProjectError::ExportSourcesUnavailable`]. Stroke frames
+/// develop under `develop_root` as in [`export_checkpoint`].
 pub fn export_pending(
     state: &PendingState,
+    project: Option<&mut Project>,
     path: &Path,
     options: &ExportOptions,
     metadata_options: &MetadataOptions,
+    develop_root: Option<&Path>,
 ) -> Result<MetadataOutcome, ProjectError> {
-    let image = CheckpointImage::prepare_pending(state)?;
+    let image = CheckpointImage::prepare_pending(state, project.as_deref())?
+        .with_develop_root(develop_root.map(Path::to_path_buf));
     let frame = state.reference;
     let frame_path = state.sources[frame].clone();
     encode(
         &image,
-        None,
+        project,
         frame,
         &frame_path,
         &state.sources[0],
@@ -1575,6 +1584,50 @@ mod tests {
 
         assert_eq!(&out[0..2], &[0xFF, 0xD8], "missing SOI marker");
         assert_eq!(&out[out.len() - 2..], &[0xFF, 0xD9], "missing EOI marker");
+    }
+
+    #[test]
+    fn jpeg_row_source_encodes_the_same_bytes_as_the_crates_own_encode() {
+        use jpeg_encoder::ColorType;
+
+        // Width 37 and height 21 are not multiples of 16, so the encoder
+        // pads the last MCU by re-requesting the last row and repeating the
+        // last sample of each row.
+        let (width, height) = (37usize, 21usize);
+        for (spp, color) in [(1usize, ColorType::Luma), (3, ColorType::Rgb)] {
+            let samples: Vec<u8> = (0..width * height * spp)
+                .map(|i| {
+                    let pixel = i / spp;
+                    match pixel {
+                        0 => 0,
+                        p if p == width * height - 1 => 255,
+                        _ => (pixel.wrapping_mul(2654435761) >> 7) as u8 ^ (i % spp * 40) as u8,
+                    }
+                })
+                .collect();
+            for factor in [SamplingFactor::F_1_1, SamplingFactor::F_2_2] {
+                let mut expected: Vec<u8> = Vec::new();
+                let mut encoder = Encoder::new(&mut expected, 90);
+                encoder.set_sampling_factor(factor);
+                encoder
+                    .encode(&samples, width as u16, height as u16, color)
+                    .unwrap();
+
+                let (tx, rx) = mpsc::channel();
+                let row_bytes = width * spp;
+                for rows in samples.chunks(row_bytes).collect::<Vec<_>>().chunks(5) {
+                    tx.send(rows.concat()).unwrap();
+                }
+                drop(tx);
+                let source = JpegRowSource::new(rx, width as u32, height as u32, spp as u32);
+                let mut actual: Vec<u8> = Vec::new();
+                let mut encoder = Encoder::new(&mut actual, 90);
+                encoder.set_sampling_factor(factor);
+                encoder.encode_image(source).unwrap();
+
+                assert!(actual == expected, "spp {spp}, sampling {factor:?}");
+            }
+        }
     }
 
     #[test]

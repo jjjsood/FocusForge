@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use slint::ComponentHandle;
@@ -20,24 +20,27 @@ use winit::window::WindowId;
 
 use crate::analytics::{AnalyticsView, RowValue};
 use crate::appearance_settings::SourcePresentation;
+use crate::brush::BrushPreviewSpec;
 use crate::canvas::{
     CanvasFeed, EditedView, OverlayDraw, Pane, PaneJob, PaneSource, Preparer, RepaintGate,
     truncate_pane_label, truncate_tail,
 };
+use crate::comparison::{self, ComparisonWindow};
 use crate::controller::{
-    AppController, ChromeKey, DockTab, GroupingQuestion, GuardSecondary, JobView, LocateTarget,
-    OpenAs, OpenOutcome, RefusalAction, SaveAsk, SettingsSection, ShellEvent, ShellMode,
-    StoragePath, WindowChromeIntent, WindowTarget,
+    AppController, ChromeKey, DockTab, FramePane, GroupingQuestion, GuardSecondary, JobView,
+    LabelMark, LocateTarget, OpenAs, OpenOutcome, RefusalAction, SaveAsk, SettingsSection,
+    ShellEvent, ShellMode, StoragePath, WindowChromeIntent, WindowTarget,
 };
 use crate::diagnostics::{
-    DiagnosticsStatus, InputBatch, InputSurface, finish_input_batches, input_trace_incomplete,
-    record_coalesced_input, record_destroyed_window, record_input, record_shared_input,
-    take_published_input,
+    DiagnosticsStatus, DiagnosticsView, InputBatch, InputSurface, finish_input_batches,
+    input_trace_incomplete, record_coalesced_input, record_destroyed_window, record_input,
+    record_shared_input, take_published_input,
 };
 use crate::diagnostics::{
-    TimingCounter, measurement_scope, measurement_scope_with_fields, record_timing,
+    EditSpanFields, TimingCounter, measurement_scope, measurement_scope_with_edit,
+    measurement_scope_with_fields, record_timing,
 };
-use crate::gpu_canvas::CanvasRenderer;
+use crate::gpu_canvas::{CanvasRenderer, InstallResult};
 use crate::input_map::{Button, Modifiers, PointerKind};
 use crate::job;
 use crate::notifications::Kind;
@@ -47,11 +50,13 @@ use crate::settings_panel::{HeadingState, PanelModel, RowKind};
 use crate::viewport::{PaneDraw, PaneRect};
 use focusforge_ui::{
     AboutState, AnalyticsRowView, AppWindow, CalculatorFieldView,
-    CheckpointEntryView as GeneratedCheckpointEntry, ComparisonWindow, ExportRowView,
-    FFManifestRow, ImageRowView as GeneratedImageRow, NotificationRowView, PerformanceCap,
+    CheckpointEntryView as GeneratedCheckpointEntry, CheckpointStickyView, ExportRowView,
+    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView,
+    ImageRowView as GeneratedImageRow, NotificationRowView, OverlapSegmentView, PerformanceCap,
     PerformanceState, ProjectCardView as GeneratedProjectCard, ProjectTabView,
-    RecentRowView as GeneratedRecentRow, SectionHeadView, SettingsRow as GeneratedSettingsRow,
-    StageTile, StoragePathState, StorageState, SummaryCell, Theme, UpdateControlsState,
+    RecentRowView as GeneratedRecentRow, SearchGroupView, SearchRowView, SectionHeadView,
+    SettingsRow as GeneratedSettingsRow, StoragePathState, StorageState, SummaryCell, Theme,
+    UpdateControlsState,
 };
 
 /// `slint::platform::PointerEventButton` -> `input_map::Button` -- the only
@@ -89,9 +94,9 @@ pub struct Installed {
     /// toast opens and dropped -- deactivating it -- the moment a new
     /// failure replaces it.
     pub toast_timer: Rc<RefCell<Option<slint::Timer>>>,
-    /// Polls completed source previews; worker admission and source reads stay
-    /// off the event loop.
-    pub preview_timer: slint::Timer,
+    /// Advances a captured frame drag's autoscroll every 30 ms; stopped while
+    /// no drag is captured.
+    pub preview_timer: Rc<slint::Timer>,
 }
 
 /// The single open renderer, and which tab's planes it holds -- `None`
@@ -112,9 +117,39 @@ pub struct Canvas {
     /// The frame that last failed to open; not retried until the selection
     /// moves off it.
     failed_frame: Option<PathBuf>,
+    /// The reduced picture standing in the left pane while its full picture
+    /// loads; never part of the renderer, so no sample is read from it.
+    preview: Option<ShownPreview>,
+}
+
+/// A result's preview as the left pane shows it.
+struct ShownPreview {
+    pixels: Arc<crate::source_previews::PreviewPixels>,
+    image: slint::Image,
+    /// The result's full width and height the preview is stretched over.
+    extent: (u32, u32),
+    /// The checkpoint path opened after the preview; any other path, or a
+    /// failed open, retires the preview.
+    followed_by: Option<PathBuf>,
 }
 
 impl Canvas {
+    /// [`CanvasRenderer::brush_preview_layer`] on this canvas's renderer;
+    /// `None` without one.
+    fn brush_preview_layer(
+        &mut self,
+        spec: &BrushPreviewSpec,
+        draw: &PaneDraw,
+    ) -> Option<(slint::Image, (f32, f32, f32, f32))> {
+        self.renderer.as_mut()?.brush_preview_layer(spec, draw)
+    }
+
+    /// The renderer, once a device is attached or a project's planes are
+    /// loaded.
+    pub fn renderer(&self) -> Option<&CanvasRenderer> {
+        self.renderer.as_ref()
+    }
+
     /// Whether no exact pane read is queued, running or waiting to be taken;
     /// `true` without a preparer.
     pub fn exact_idle(&self) -> bool {
@@ -154,8 +189,8 @@ impl Canvas {
     /// Attaches Slint's device and queue after rendering setup.
     pub fn attach_device(
         &mut self,
-        device: slint::wgpu_29::wgpu::Device,
-        queue: slint::wgpu_29::wgpu::Queue,
+        device: slint::wgpu_30::wgpu::Device,
+        queue: slint::wgpu_30::wgpu::Queue,
     ) {
         self.renderer_mut().attach_device(device, queue);
     }
@@ -173,11 +208,18 @@ impl Canvas {
     /// crashing the window over. `tab` is recorded even when the open
     /// fails, so an unreadable plane file is not retried on every gesture.
     /// Reuses the renderer's own frame half, which may hold the tab's frame.
-    fn load(&mut self, tab: usize, composite: &Path, zmap: Option<&Path>) {
+    fn load(
+        &mut self,
+        tab: usize,
+        composite: &Path,
+        zmap: Option<&Path>,
+        clip_source: Option<(&Path, &[u32])>,
+    ) {
         self.tab = Some(tab);
         let renderer = self.renderer_mut();
-        if let Err(err) = renderer.set_planes(composite, zmap) {
-            tracing::error!("failed to open the project's planes: {err}");
+        match renderer.set_planes(composite, zmap) {
+            Ok(()) => renderer.set_clip_source(clip_source),
+            Err(err) => tracing::error!("failed to open the project's planes: {err}"),
         }
     }
 
@@ -215,11 +257,122 @@ impl Canvas {
         }
     }
 
+    /// Records the frame list a JPEG or RAW frame of the next
+    /// [`Self::set_frame`] is read through; empty for a frame that is neither.
+    pub fn set_frame_stack(&mut self, paths: &[PathBuf]) {
+        self.renderer_mut().set_frame_stack(paths);
+    }
+
+    /// Records the tab's whole-stack reader the next [`Self::set_frame`] of a
+    /// listed RAW frame reads through; `None` without an editor session.
+    pub fn set_frame_shared(&mut self, shared: Option<crate::canvas::SharedFrames>) {
+        self.renderer_mut().set_frame_shared(shared);
+    }
+
+    /// Starts the worker that reads the panes' samples; `wake` runs on it each
+    /// time a result is ready.
+    pub fn attach_preparer(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.preparer = Some(Preparer::new(wake));
+    }
+
+    /// Sets the develop precision of the next [`Self::set_frame`]'s RAW
+    /// frame; a change drops the open frame, so the same-path shortcut of
+    /// [`Self::set_frame`] cannot keep a handle of the other width.
+    pub fn set_frame_precision(&mut self, precision: job::RawPrecision) {
+        self.renderer_mut().set_frame_precision(precision);
+    }
+
+    /// Shows what the controller says the left pane holds: a frame or the
+    /// checkpoint's render, the refusal lines of an unrenderable checkpoint,
+    /// a result's preview while its render loads, or nothing while it renders
+    /// without one. A checkpoint render that fails to open is refused as the
+    /// checkpoint `label` names.
+    pub fn show_frame_pane(&mut self, pane: Option<FramePane>, label: &str) {
+        match pane {
+            Some(FramePane::Preview { pixels, extent }) => {
+                self.set_frame(None, None);
+                self.show_preview(pixels, extent);
+            }
+            Some(FramePane::Checkpoint(path)) => {
+                if let Some(preview) = self.preview.as_mut() {
+                    match &preview.followed_by {
+                        None => preview.followed_by = Some(path.clone()),
+                        Some(first) if *first == path => {}
+                        Some(_) => self.preview = None,
+                    }
+                }
+                self.set_frame(Some(&path), None);
+                if self.failed_frame.as_deref() == Some(path.as_path()) {
+                    self.frame_refusal = job::checkpoint_refusal_lines(label);
+                    self.preview = None;
+                }
+            }
+            other => {
+                self.preview = None;
+                match other {
+                    Some(FramePane::Frame(path, view)) => self.set_frame(Some(&path), view),
+                    Some(FramePane::Refused(lines)) => self.refuse_frame(lines),
+                    _ => self.set_frame(None, None),
+                }
+            }
+        }
+    }
+
+    /// Keeps `pixels` as the left pane's stand-in picture over `extent`; the
+    /// same pixels shown again change nothing.
+    fn show_preview(
+        &mut self,
+        pixels: Arc<crate::source_previews::PreviewPixels>,
+        extent: (u32, u32),
+    ) {
+        if let Some(shown) = self.preview.as_mut()
+            && Arc::ptr_eq(&shown.pixels, &pixels)
+        {
+            shown.extent = extent;
+            return;
+        }
+        let _publish =
+            measurement_scope_with_edit("gui_frame_pane_publish", EditSpanFields::default());
+        let _preview = measurement_scope("gui_publish_preview");
+        let _upload = measurement_scope("gui_publish_upload");
+        let image = source_preview_image(Some(&pixels));
+        self.preview = Some(ShownPreview {
+            pixels,
+            image,
+            extent,
+            followed_by: None,
+        });
+    }
+
+    /// The left pane's backdrop: the renderer's own once it holds one, else
+    /// the preview stretched over its result's full extent under `draw`.
+    pub fn frame_backdrop_placement(
+        &self,
+        draw: &PaneDraw,
+    ) -> Option<(slint::Image, (f32, f32, f32, f32))> {
+        self.renderer
+            .as_ref()
+            .and_then(|renderer| renderer.backdrop_placement(Pane::Frame, draw))
+            .or_else(|| {
+                let shown = self.preview.as_ref()?;
+                Some((
+                    shown.image.clone(),
+                    draw.place((0, 0, shown.extent.0, shown.extent.1)),
+                ))
+            })
+    }
+
+    /// Drops whatever frame was open and shows `lines` in its place.
+    pub fn refuse_frame(&mut self, lines: Vec<String>) {
+        self.set_frame(None, None);
+        self.frame_refusal = lines;
+    }
+
     /// Hands the worker one request for every pane whose texture does not
     /// yet show its draw; a request still pending is replaced by it. Each
     /// pane's backdrop read is queued behind it, once per content change;
     /// `None` for a backdrop draw skips that pane's.
-    fn request_reads(
+    pub fn request_reads(
         &mut self,
         frame: Option<&PaneDraw>,
         plane: Option<&PaneDraw>,
@@ -231,11 +384,18 @@ impl Canvas {
         else {
             return;
         };
-        let jobs: Vec<PaneJob> = frame
-            .and_then(|draw| renderer.request_frame(draw))
+        if preparer.patches_idle() {
+            renderer.drop_queued_patches();
+        }
+        let frame_job = frame.and_then(|draw| renderer.request_frame(draw));
+        let frame_rests = frame.is_some() && frame_job.is_none();
+        let (strips, jobs): (Vec<PaneJob>, Vec<PaneJob>) = frame_job
             .into_iter()
             .chain(plane.and_then(|draw| renderer.request_planes(draw, generation, overlay)))
-            .collect();
+            .partition(|job| job.patch.is_some());
+        for strip in strips {
+            preparer.submit_patch(strip);
+        }
         if !jobs.is_empty() {
             preparer.submit(jobs);
         }
@@ -251,45 +411,103 @@ impl Canvas {
         if !backdrop_jobs.is_empty() {
             preparer.submit_backdrop(backdrop_jobs);
         }
+        if let Some(draw) = frame.filter(|_| frame_rests && preparer.exact_idle()) {
+            renderer.warm_frame_neighbours();
+            renderer.advise_frame_neighbours(draw);
+        }
+    }
+
+    /// Patches the regions installed into `controller`'s tiles since the last
+    /// call into the Composite in place, and returns the edit generation it
+    /// now shows; `None` when the pane cannot take them in place and a
+    /// whole-view read must follow ([`CanvasRenderer::publish_installed`]).
+    fn publish_installs(
+        &mut self,
+        controller: &mut AppController,
+        overlay: Option<&OverlayDraw>,
+    ) -> Option<u64> {
+        let regions = controller.take_rendered_regions();
+        let view = controller.edited_view()?;
+        let installed = self.renderer.as_mut()?.publish_installed(
+            &regions,
+            view.tiles.generation(),
+            overlay,
+            &view,
+        )?;
+        match installed {
+            InstallResult::Shown(generation) => Some(generation),
+            InstallResult::Patch(job) => {
+                if let Some(preparer) = &self.preparer {
+                    preparer.submit_patch(*job);
+                }
+                None
+            }
+        }
     }
 
     /// Renders whatever the worker completed into the panes' textures, the
-    /// live `edited` session applied over the sealed reads; `false` when
-    /// nothing had completed.
-    fn publish_prepared(&mut self, edited: Option<&EditedView>) -> bool {
-        let Some(done) = self.preparer.as_ref().and_then(Preparer::take) else {
-            return false;
-        };
+    /// live `edited` session applied over the sealed reads. A frame whose
+    /// read failed is dropped and refused as a frame that cannot open is
+    /// ([`job::frame_refusal_lines`]). `None` when nothing had completed;
+    /// otherwise the newest edit generation an exact Composite read of this
+    /// batch put on the Composite, if any.
+    pub fn publish_prepared(&mut self, edited: Option<&EditedView>) -> Option<Option<u64>> {
+        let failed = self
+            .preparer
+            .as_ref()
+            .map(Preparer::take_failed_frame_reads)
+            .unwrap_or_default();
+        let mut refused = false;
         if let Some(renderer) = self.renderer.as_mut() {
-            for prepared in &done {
-                let stamp = prepared.job.stamp;
-                let _scope = measurement_scope_with_fields(
-                    if prepared.job.backdrop {
-                        "gui_canvas_backdrop_publish"
-                    } else {
-                        "gui_canvas_publish"
+            for stamp in failed {
+                if let Some(path) = renderer.frame_read_failed(stamp) {
+                    self.preview = None;
+                    self.frame_refusal = job::frame_refusal_lines(&path);
+                    self.failed_frame = Some(path);
+                    refused = true;
+                }
+            }
+        }
+        let Some(mut done) = self.preparer.as_ref().and_then(Preparer::take) else {
+            return refused.then_some(None);
+        };
+        let mut composite = None;
+        if let Some(renderer) = self.renderer.as_mut() {
+            for prepared in &mut done {
+                let kind = match (prepared.job.pane, prepared.job.backdrop) {
+                    (_, true) => "gui_canvas_backdrop_publish",
+                    (crate::canvas::Pane::Frame, false) => "gui_frame_pane_publish",
+                    (crate::canvas::Pane::Composite, false) => "gui_canvas_publish",
+                };
+                let _scope = measurement_scope_with_edit(
+                    kind,
+                    EditSpanFields {
+                        generation: prepared.job.state.generation.unwrap_or(0),
+                        ..EditSpanFields::default()
                     },
-                    stamp,
-                    stamp,
-                    1,
-                    0,
-                    false,
-                    0,
                 );
-                renderer.publish_edited(
+                let shown = renderer.publish_for_generation(
                     &prepared.job,
-                    &prepared.samples,
-                    &prepared.indices,
+                    &mut prepared.samples,
+                    &prepared.colors,
                     edited,
                 );
+                if prepared.job.pane == crate::canvas::Pane::Frame
+                    && renderer.frame_path().is_some()
+                {
+                    self.preview = None;
+                }
+                composite = composite.max(shown);
             }
         }
         if let Some(preparer) = self.preparer.as_ref() {
             preparer.recycle(done);
         }
-        true
+        Some(composite)
     }
 }
+
+type CompletionHandler = Rc<dyn Fn(ShellEvent)>;
 
 thread_local! {
     /// What the worker's wake runs on the event loop: publish, then show.
@@ -300,60 +518,108 @@ thread_local! {
     /// What a region-render worker's wake runs on the event loop: install the
     /// rendered regions, then repaint.
     static REGION_RENDER_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// What a checkpoint-render, edit-session or origin-readers worker's wake
+    /// runs on the event loop: settle that completion, then repaint.
+    static COMPLETION_HANDLER: RefCell<Option<CompletionHandler>> = const { RefCell::new(None) };
     /// The one optional detached pane. The source textures stay in `Canvas`;
     /// this window only binds the matching image on the shared device.
     static COMPARISON_WINDOW: RefCell<Option<Rc<ComparisonWindow>>> = const { RefCell::new(None) };
 }
 
-/// Shows the loading indicator while a load or a save is running, worded
+/// Shows the loading indicator while a load or a save is running, or a
+/// settled open still waits on its first frame or visible previews, worded
 /// for a save whenever one is.
 pub fn push_busy(app: &AppWindow, controller: &AppController) {
     let saving = controller.save_in_flight();
     app.set_load_caption(if saving { "Saving…" } else { "Loading…" }.into());
-    app.set_load_active(controller.load_in_flight() || saving);
+    app.set_load_active(controller.load_in_flight() || saving || controller.opening_pending());
 }
 
-/// Fills the Input map tab: its rows, its provenance line and the lines
-/// naming a refused `[input]` table.
+/// Fills the Input map tab: its grouped rows, its provenance line and the
+/// lines naming a refused `[input]` table.
 pub fn push_input_map_view(app: &AppWindow, controller: &AppController) {
-    let rows: Vec<crate::InputRow> = controller
-        .input_rows()
+    let groups: Vec<crate::InputGroup> = controller
+        .input_groups()
         .into_iter()
-        .map(|r| crate::InputRow {
-            input: r.input.into(),
-            stacking: r.stacking.into(),
-            editor: r.editor.into(),
+        .map(|g| {
+            let rows: Vec<crate::InputRow> = g
+                .rows
+                .into_iter()
+                .map(|r| crate::InputRow {
+                    input: r.input.into(),
+                    stacking: r.stacking.into(),
+                    editor: r.editor.into(),
+                })
+                .collect();
+            crate::InputGroup {
+                heading: g.heading.into(),
+                rows: Rc::new(slint::VecModel::from(rows)).into(),
+            }
         })
         .collect();
-    app.set_input_rows(Rc::new(slint::VecModel::from(rows)).into());
+    app.set_input_groups(Rc::new(slint::VecModel::from(groups)).into());
     let (source, problems) = controller.input_source();
     app.set_input_source(source.into());
     let problems: Vec<slint::SharedString> = problems.into_iter().map(Into::into).collect();
     app.set_input_problems(Rc::new(slint::VecModel::from(problems)).into());
 }
 
+/// Records that the Composite shows edit `generation` and tells the controller.
+fn mark_composite_shown(controller: &mut AppController, generation: u64) {
+    drop(measurement_scope_with_edit(
+        "gui_composite_shown",
+        EditSpanFields {
+            generation,
+            ..EditSpanFields::default()
+        },
+    ));
+    controller.composite_published(generation);
+}
+
 /// Publishes the worker's completed reads and shows every pane where the
 /// controller's current view puts it.
-fn publish_completed(
+pub fn publish_completed(
     app: &AppWindow,
     controller: &Arc<Mutex<AppController>>,
     canvas: &Rc<RefCell<Canvas>>,
 ) {
     let (frame_draw, plane_draw) = {
-        let controller = controller.lock().unwrap();
-        if !canvas
-            .borrow_mut()
-            .publish_prepared(controller.edited_view().as_ref())
-        {
+        let mut controller = controller.lock().unwrap();
+        let mut canvas = canvas.borrow_mut();
+        let Some(composite) = canvas.publish_prepared(controller.edited_view().as_ref()) else {
             return;
+        };
+        let overlay = controller.overlay_draw();
+        let installed = canvas.publish_installs(&mut controller, overlay.as_ref());
+        if let Some(generation) = installed.or(composite) {
+            mark_composite_shown(&mut controller, generation);
         }
+        controller.set_exact_read_pending(!canvas.exact_idle());
+        push_busy(app, &controller);
         (controller.frame_draw(), controller.plane_draw())
     };
+    if let Some(lines) = changed_lines(
+        app.get_frame_message_lines(),
+        canvas.borrow().frame_refusal(),
+    ) {
+        app.set_frame_message_lines(lines);
+    }
     show_panes(app, &canvas.borrow(), frame_draw, plane_draw);
     push_stage_view_after_draw(app, controller, &canvas.borrow(), plane_draw);
     show_comparison_pane(app, controller, &canvas.borrow(), frame_draw, plane_draw);
-    // The textures were rendered into in place; Slint sees no property change.
+    push_brush_preview(app, controller, canvas);
+    request_redraw_all(app);
+}
+
+/// Redraws the main window and the detached comparison window, both bound to
+/// textures that were rendered into in place; Slint sees no property change.
+fn request_redraw_all(app: &AppWindow) {
     app.window().request_redraw();
+    COMPARISON_WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            window.window().request_redraw();
+        }
+    });
 }
 
 /// Sets each pane's source and placement from the texture it already holds,
@@ -372,7 +638,9 @@ fn show_panes(
     });
     match frame {
         Some((draw, (image, dst))) => {
-            app.set_frame_source(image);
+            set_image_if_changed(&app.get_frame_source(), image, |image| {
+                app.set_frame_source(image)
+            });
             app.set_frame_image_x(dst.0);
             app.set_frame_image_y(dst.1);
             app.set_frame_image_w(dst.2);
@@ -384,7 +652,9 @@ fn show_panes(
             app.set_pixelated(draw.pixelated);
         }
         None => {
-            app.set_frame_source(slint::Image::default());
+            set_image_if_changed(&app.get_frame_source(), slint::Image::default(), |image| {
+                app.set_frame_source(image)
+            });
             app.set_frame_image_x(0.0);
             app.set_frame_image_y(0.0);
             app.set_frame_image_w(0.0);
@@ -399,9 +669,11 @@ fn show_panes(
     // The backdrop shows wherever it exists, whether or not the exact
     // texture does; only a pane with neither is cleared.
     let (backdrop, rect) = frame_draw
-        .and_then(|draw| renderer?.backdrop_placement(Pane::Frame, &draw))
+        .and_then(|draw| canvas.frame_backdrop_placement(&draw))
         .unwrap_or_default();
-    app.set_frame_backdrop(backdrop);
+    set_image_if_changed(&app.get_frame_backdrop(), backdrop, |image| {
+        app.set_frame_backdrop(image)
+    });
     app.set_frame_backdrop_x(rect.0);
     app.set_frame_backdrop_y(rect.1);
     app.set_frame_backdrop_w(rect.2);
@@ -409,7 +681,9 @@ fn show_panes(
     let (backdrop, rect) = plane_draw
         .and_then(|draw| renderer?.backdrop_placement(Pane::Composite, &draw))
         .unwrap_or_default();
-    app.set_backdrop(backdrop);
+    set_image_if_changed(&app.get_backdrop(), backdrop, |image| {
+        app.set_backdrop(image)
+    });
     app.set_backdrop_x(rect.0);
     app.set_backdrop_y(rect.1);
     app.set_backdrop_w(rect.2);
@@ -421,7 +695,9 @@ fn show_panes(
     });
     match planes {
         Some((draw, (image, dst))) => {
-            app.set_composite_source(image);
+            set_image_if_changed(&app.get_composite_source(), image, |image| {
+                app.set_composite_source(image)
+            });
             app.set_image_x(dst.0);
             app.set_image_y(dst.1);
             app.set_image_w(dst.2);
@@ -433,7 +709,11 @@ fn show_panes(
             app.set_pixelated(draw.pixelated);
         }
         None => {
-            app.set_composite_source(slint::Image::default());
+            set_image_if_changed(
+                &app.get_composite_source(),
+                slint::Image::default(),
+                |image| app.set_composite_source(image),
+            );
             app.set_image_x(0.0);
             app.set_image_y(0.0);
             app.set_image_w(0.0);
@@ -464,11 +744,13 @@ fn show_comparison_pane(
     plane_draw: Option<PaneDraw>,
 ) {
     let cursor_hovered = cursor_hovered(app);
-    let (detached, frame_label, project_loaded, editor_mode, messages, cursor) = {
+    let (detached, frame_label, label_mark, project_loaded, editor_mode, messages, cursor) = {
         let controller = controller.lock().unwrap();
+        let label_mark = controller.frame_pane_label_mark();
         (
             controller.detached_pane(),
-            truncate_pane_label(&controller.frame_pane_label()),
+            pane_label_text(&controller.frame_pane_label(), label_mark),
+            label_mark,
             controller.active_project().is_some(),
             controller.mode() == ShellMode::Editor,
             controller.composite_message_lines(),
@@ -489,6 +771,9 @@ fn show_comparison_pane(
             window.set_cursor_ring_commands(cursor.ring_commands.into());
             window.set_cursor_core_commands(cursor.core_commands.into());
             window.set_cursor_picking(cursor.picking);
+            window.set_cursor_mode_tag(cursor.mode_tag.into());
+            window.set_cursor_tag_origin(cursor.tag_origin);
+            window.set_cursor_checkpoint_source(cursor.checkpoint_colour.is_some());
             window.set_cursor_pick_color(slint::Color::from_rgb_u8(
                 cursor.pick_color[0],
                 cursor.pick_color[1],
@@ -508,15 +793,15 @@ fn show_comparison_pane(
         // The backdrop of whichever pane is detached, placed by that pane's
         // draw; none clears it.
         let (backdrop, rect) = match detached {
-            PaneSource::Frame => {
-                frame_draw.and_then(|draw| renderer?.backdrop_placement(Pane::Frame, &draw))
-            }
+            PaneSource::Frame => frame_draw.and_then(|draw| canvas.frame_backdrop_placement(&draw)),
             PaneSource::Composite => {
                 plane_draw.and_then(|draw| renderer?.backdrop_placement(Pane::Composite, &draw))
             }
         }
         .unwrap_or_default();
-        window.set_backdrop(backdrop);
+        set_image_if_changed(&window.get_backdrop(), backdrop, |image| {
+            window.set_backdrop(image)
+        });
         window.set_backdrop_x(rect.0);
         window.set_backdrop_y(rect.1);
         window.set_backdrop_w(rect.2);
@@ -524,13 +809,22 @@ fn show_comparison_pane(
         match detached {
             PaneSource::Frame => {
                 window.set_pane_label(frame_label.into());
+                window.set_pane_label_icon(matches!(label_mark, Some(LabelMark::Icon(_))));
+                window.set_pane_label_swatch(matches!(label_mark, Some(LabelMark::Swatch(_))));
+                window.set_pane_label_icon_color(label_mark_color(label_mark));
                 window.set_bar_title("FocusForge — Frame".into());
-                window.set_message_lines(string_model(canvas.frame_refusal()));
+                if let Some(lines) =
+                    changed_lines(window.get_message_lines(), canvas.frame_refusal())
+                {
+                    window.set_message_lines(lines);
+                }
                 match frame_draw
                     .and_then(|draw| Some((draw, renderer?.placement(Pane::Frame, &draw)?)))
                 {
                     Some((draw, (image, dst))) => {
-                        window.set_source(image);
+                        set_image_if_changed(&window.get_source(), image, |image| {
+                            window.set_source(image)
+                        });
                         window.set_image_x(dst.0);
                         window.set_image_y(dst.1);
                         window.set_image_w(dst.2);
@@ -542,7 +836,11 @@ fn show_comparison_pane(
                         window.set_pixelated(draw.pixelated);
                     }
                     None => {
-                        window.set_source(slint::Image::default());
+                        set_image_if_changed(
+                            &window.get_source(),
+                            slint::Image::default(),
+                            |image| window.set_source(image),
+                        );
                         window.set_crop_x(0.0);
                         window.set_crop_y(0.0);
                         window.set_crop_w(0.0);
@@ -551,13 +849,19 @@ fn show_comparison_pane(
                 }
             }
             PaneSource::Composite => {
+                window.set_pane_label_icon(false);
+                window.set_pane_label_swatch(false);
                 window.set_bar_title("FocusForge — Composite".into());
-                window.set_message_lines(string_model(&messages));
+                if let Some(lines) = changed_lines(window.get_message_lines(), &messages) {
+                    window.set_message_lines(lines);
+                }
                 match plane_draw
                     .and_then(|draw| Some((draw, renderer?.placement(Pane::Composite, &draw)?)))
                 {
                     Some((draw, (image, dst))) => {
-                        window.set_source(image);
+                        set_image_if_changed(&window.get_source(), image, |image| {
+                            window.set_source(image)
+                        });
                         window.set_image_x(dst.0);
                         window.set_image_y(dst.1);
                         window.set_image_w(dst.2);
@@ -569,7 +873,11 @@ fn show_comparison_pane(
                         window.set_pixelated(draw.pixelated);
                     }
                     None => {
-                        window.set_source(slint::Image::default());
+                        set_image_if_changed(
+                            &window.get_source(),
+                            slint::Image::default(),
+                            |image| window.set_source(image),
+                        );
                         window.set_crop_x(0.0);
                         window.set_crop_y(0.0);
                         window.set_crop_w(0.0);
@@ -578,8 +886,31 @@ fn show_comparison_pane(
                 }
             }
         }
-        window.window().request_redraw();
     });
+}
+
+/// The left pane label as the window shows it: a frame's file name is cut to
+/// the pill, a checkpoint label (with its icon) is left whole for the pill to
+/// elide.
+fn pane_label_text(label: &str, mark: Option<LabelMark>) -> String {
+    if matches!(mark, Some(LabelMark::Icon(_))) {
+        label.to_string()
+    } else {
+        truncate_pane_label(label)
+    }
+}
+
+fn label_mark_color(mark: Option<LabelMark>) -> slint::Color {
+    let Some(LabelMark::Icon([r, g, b]) | LabelMark::Swatch([r, g, b])) = mark else {
+        return slint::Color::default();
+    };
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
+fn set_frame_label_mark(app: &AppWindow, mark: Option<LabelMark>) {
+    app.set_frame_label_icon(matches!(mark, Some(LabelMark::Icon(_))));
+    app.set_frame_label_swatch(matches!(mark, Some(LabelMark::Swatch(_))));
+    app.set_frame_label_icon_color(label_mark_color(mark));
 }
 
 /// A fresh model for `lines`, or `None` when `current` already holds them:
@@ -600,6 +931,35 @@ fn changed_lines(
     Some(slint::ModelRc::new(slint::VecModel::from(lines)))
 }
 
+/// Hands `new` to `set` unless the property already shows it, and says
+/// whether it did. A wgpu-texture image never compares equal to itself, so
+/// setting it marks the window dirty and costs a frame even for the same
+/// texture; two empty images and two clones of one texture count as equal.
+fn set_image_if_changed(
+    current: &slint::Image,
+    new: slint::Image,
+    set: impl FnOnce(slint::Image),
+) -> bool {
+    let (held, wanted) = (current.size(), new.size());
+    let unchanged =
+        (held.width == 0 && held.height == 0 && wanted.width == 0 && wanted.height == 0)
+            || matches!(
+                (current.to_wgpu_30_texture(), new.to_wgpu_30_texture()),
+                (Some(held), Some(wanted)) if held == wanted
+            )
+            || *current == new;
+    if !unchanged {
+        set(new);
+    }
+    !unchanged
+}
+
+/// How long a repaint waits for the worker to park the live tick it just
+/// queued before the frame begins. A tick takes the worker 0.36 ms at the
+/// median and 0.49 ms at the 95th percentile (64 px brush on an 8192 x 5464
+/// image); a slower worker lands its tick through its wake.
+const LIVE_TICK_SETTLE_BOUND: Duration = Duration::from_millis(2);
+
 /// Reconciles the open renderer cell with the active tab
 /// ([`AppController::canvas_feed`]) and the selected frame, then places both
 /// panes from the textures they hold, scaled and offset to the new view, plus
@@ -611,7 +971,12 @@ pub fn repaint(
     controller: &Arc<Mutex<AppController>>,
     canvas: &Rc<RefCell<Canvas>>,
 ) {
-    controller.lock().unwrap().flush_live_stroke();
+    {
+        let mut controller = controller.lock().unwrap();
+        if controller.flush_live_stroke() {
+            controller.settle_live_tick(LIVE_TICK_SETTLE_BOUND);
+        }
+    }
     let _repaint = measurement_scope("gui_repaint");
     let _publication = take_published_input(InputSurface::Canvas).map(|batch| {
         measurement_scope_with_fields(
@@ -624,27 +989,14 @@ pub fn repaint(
             batch.publication,
         )
     });
-    let (feed, render_started, session_started, message_lines) = {
+    let (feed, message_lines) = {
         let loaded = canvas.borrow().tab();
         let mut controller = controller.lock().unwrap();
         controller.fit_if_unfitted();
         let feed = controller.canvas_feed(loaded);
-        (
-            feed,
-            controller.take_render_started(),
-            controller.take_session_started(),
-            controller.composite_message_lines(),
-        )
+        controller.ensure_origin_readers();
+        (feed, controller.composite_message_lines())
     };
-    if render_started {
-        poll_checkpoint_render(app.as_weak(), controller.clone(), canvas.clone());
-    }
-    if session_started {
-        poll_edit_session(app.as_weak(), controller.clone(), canvas.clone());
-    }
-    if controller.lock().unwrap().take_thumbnails_started() {
-        poll_thumbnails(app.as_weak(), controller.clone());
-    }
     if let Some(lines) = changed_lines(app.get_composite_message_lines(), &message_lines) {
         app.set_composite_message_lines(lines);
     }
@@ -655,13 +1007,24 @@ pub fn repaint(
             tab,
             composite,
             zmap,
-        } => canvas.borrow_mut().load(tab, &composite, zmap.as_deref()),
+            clip_source,
+        } => canvas.borrow_mut().load(
+            tab,
+            &composite,
+            zmap.as_deref(),
+            clip_source
+                .as_ref()
+                .map(|(first, gains)| (first.as_path(), gains.as_slice())),
+        ),
     }
 
     let (
-        frame_path,
-        frame_view,
+        frame_pane,
+        frame_stack,
+        frame_shared,
+        frame_precision,
         frame_label,
+        frame_label_mark,
         frame_draw,
         plane_draw,
         readout,
@@ -671,24 +1034,41 @@ pub fn repaint(
     ) = {
         let controller = controller.lock().unwrap();
         (
-            controller.selected_frame_path(),
-            controller.selected_frame_view(),
+            controller.frame_pane(),
+            controller
+                .selected_frame_path()
+                .filter(|path| {
+                    crate::canvas::is_jpeg_frame(path) || crate::canvas::is_raw_frame(path)
+                })
+                .and_then(|_| controller.frame_paths())
+                .unwrap_or_default(),
+            controller.shared_frames(),
+            controller.raw_precision(),
             controller.frame_pane_label(),
+            controller.frame_pane_label_mark(),
             controller.frame_draw(),
             controller.plane_draw(),
             controller.zoom_readout(),
             controller.active_project().is_some(),
             controller.edited_view().map(|view| view.tiles.generation()),
-            controller.overlay_draw(),
+            {
+                let _overlay = measurement_scope("gui_overlay_draw");
+                controller.overlay_draw()
+            },
         )
     };
-    canvas
-        .borrow_mut()
-        .set_frame(frame_path.as_deref(), frame_view);
+    {
+        let mut canvas = canvas.borrow_mut();
+        canvas.set_frame_stack(&frame_stack);
+        canvas.set_frame_shared(frame_shared);
+        canvas.set_frame_precision(frame_precision);
+        canvas.show_frame_pane(frame_pane, &frame_label);
+    }
 
     app.set_zoom_readout(readout.into());
     app.set_project_loaded(project_loaded);
-    app.set_frame_label(truncate_pane_label(&frame_label).into());
+    app.set_frame_label(pane_label_text(&frame_label, frame_label_mark).into());
+    set_frame_label_mark(app, frame_label_mark);
     if let Some(lines) = changed_lines(
         app.get_frame_message_lines(),
         canvas.borrow().frame_refusal(),
@@ -709,6 +1089,16 @@ pub fn repaint(
                 .flatten(),
         )
     };
+    {
+        let mut controller = controller.lock().unwrap();
+        let installed = canvas
+            .borrow_mut()
+            .publish_installs(&mut controller, overlay.as_ref());
+        if let Some(generation) = installed {
+            mark_composite_shown(&mut controller, generation);
+            request_redraw_all(app);
+        }
+    }
     canvas.borrow_mut().request_reads(
         frame_draw.as_ref(),
         plane_draw.as_ref(),
@@ -716,9 +1106,82 @@ pub fn repaint(
         generation,
         overlay.as_ref(),
     );
+    let exact_pending = !canvas.borrow().exact_idle();
+    {
+        let mut controller = controller.lock().unwrap();
+        controller.set_exact_read_pending(exact_pending);
+        push_busy(app, &controller);
+    }
     show_panes(app, &canvas.borrow(), frame_draw, plane_draw);
     push_stage_view_after_draw(app, controller, &canvas.borrow(), plane_draw);
     show_comparison_pane(app, controller, &canvas.borrow(), frame_draw, plane_draw);
+    push_brush_preview(app, controller, canvas);
+}
+
+/// Draws the brush preview layer under the controller's current spec and
+/// shows it on the composite cursor. The rectangle is converted from the
+/// composite pane's coordinates into the cursor square's own.
+fn push_brush_preview(
+    app: &AppWindow,
+    controller: &Arc<Mutex<AppController>>,
+    canvas: &Rc<RefCell<Canvas>>,
+) {
+    let (spec, draw, cursor, detached) = {
+        let controller = controller.lock().unwrap();
+        (
+            controller.brush_preview_spec(),
+            controller.plane_draw(),
+            controller.brush_cursor_view(),
+            controller.detached_pane(),
+        )
+    };
+    let layer = (|| {
+        let (image, (x, y, width, height)) =
+            canvas.borrow_mut().brush_preview_layer(&spec?, &draw?)?;
+        let cursor = cursor?;
+        let origin = (
+            cursor.composite_position.0 - cursor.extent / 2.0,
+            cursor.composite_position.1 - cursor.extent / 2.0,
+        );
+        Some((image, (x - origin.0, y - origin.1, width, height)))
+    })();
+    let window = COMPARISON_WINDOW.with(|slot| slot.borrow().clone());
+    show_brush_preview(app, window.as_deref(), detached, layer);
+}
+
+/// Puts `layer` -- the image and its rectangle in the cursor square's own
+/// coordinates -- on the composite pane's cursor, or clears it: in the main
+/// window, or in the comparison window while the composite is detached. A
+/// detached frame pane's cursor never carries it.
+pub fn show_brush_preview(
+    app: &AppWindow,
+    window: Option<&ComparisonWindow>,
+    detached: Option<PaneSource>,
+    layer: Option<(slint::Image, (f32, f32, f32, f32))>,
+) {
+    let composite_detached = detached == Some(PaneSource::Composite);
+    let (main, side) = match layer {
+        Some(layer) if composite_detached => (None, Some(layer)),
+        layer => (layer, None),
+    };
+    let (image, (x, y, width, height)) = main.unwrap_or_default();
+    set_image_if_changed(&app.get_cursor_preview(), image, |image| {
+        app.set_cursor_preview(image)
+    });
+    app.set_cursor_preview_x(x);
+    app.set_cursor_preview_y(y);
+    app.set_cursor_preview_width(width);
+    app.set_cursor_preview_height(height);
+    if let Some(window) = window {
+        let (image, (x, y, width, height)) = side.unwrap_or_default();
+        set_image_if_changed(&window.get_cursor_preview(), image, |image| {
+            window.set_cursor_preview(image)
+        });
+        window.set_cursor_preview_x(x);
+        window.set_cursor_preview_y(y);
+        window.set_cursor_preview_width(width);
+        window.set_cursor_preview_height(height);
+    }
 }
 
 /// Emits the final pending input batch before diagnostics closes its trace.
@@ -736,79 +1199,16 @@ pub fn finish_input_trace() {
     }
 }
 
+/// Stamps the start of one frame's render in the trace; free without trace
+/// accounting. With [`record_frame_rendered`] it splits a frame interval into
+/// the render and the wait before the next one.
+pub fn record_frame_begin() {
+    let _scope = measurement_scope("gui_frame_begin");
+}
+
 /// Stamps one rendered frame in the trace; free without trace accounting.
 pub fn record_frame_rendered() {
     let _scope = measurement_scope("gui_frame_rendered");
-}
-
-/// Polls [`AppController::settle_checkpoint_render`] every [`job::POLL`]
-/// until the background render settles, then repaints -- the render's
-/// worker cannot reach the canvas.
-fn poll_checkpoint_render(
-    app_weak: slint::Weak<AppWindow>,
-    controller: Arc<Mutex<AppController>>,
-    canvas: Rc<RefCell<Canvas>>,
-) {
-    slint::Timer::single_shot(job::POLL, move || {
-        let Some(app) = app_weak.upgrade() else {
-            return;
-        };
-        if controller.lock().unwrap().settle_checkpoint_render() {
-            repaint(&app, &controller, &canvas);
-        } else {
-            poll_checkpoint_render(app_weak, controller, canvas);
-        }
-    });
-}
-
-/// Polls [`AppController::settle_edit_session`] every [`job::POLL`] until no
-/// editor session is being opened, then repaints -- the worker cannot reach
-/// the canvas, and an installed session changes what the panes show.
-fn poll_edit_session(
-    app_weak: slint::Weak<AppWindow>,
-    controller: Arc<Mutex<AppController>>,
-    canvas: Rc<RefCell<Canvas>>,
-) {
-    slint::Timer::single_shot(job::POLL, move || {
-        let Some(app) = app_weak.upgrade() else {
-            return;
-        };
-        if controller.lock().unwrap().settle_edit_session() {
-            repaint(&app, &controller, &canvas);
-        } else {
-            poll_edit_session(app_weak, controller, canvas);
-        }
-    });
-}
-
-/// Polls [`AppController::settle_thumbnails`] every [`job::POLL`] until no
-/// picture decode is in flight; the pictures reach the cards through the
-/// `OverlayChanged` event the settle emits.
-fn poll_thumbnails(app_weak: slint::Weak<AppWindow>, controller: Arc<Mutex<AppController>>) {
-    slint::Timer::single_shot(job::POLL, move || {
-        if app_weak.upgrade().is_none() {
-            return;
-        }
-        if !controller.lock().unwrap().settle_thumbnails() {
-            poll_thumbnails(app_weak, controller);
-        }
-    });
-}
-
-/// Polls [`AppController::settle_export`] every [`job::POLL`] until the
-/// background export write settles, then pushes the modal's own state --
-/// [`poll_checkpoint_render`]'s twin for [`job::export_position`].
-fn poll_export(app_weak: slint::Weak<AppWindow>, controller: Arc<Mutex<AppController>>) {
-    slint::Timer::single_shot(job::POLL, move || {
-        let Some(app) = app_weak.upgrade() else {
-            return;
-        };
-        if controller.lock().unwrap().settle_export() {
-            push_export_dialog(&app, &controller.lock().unwrap());
-        } else {
-            poll_export(app_weak, controller);
-        }
-    });
 }
 
 fn terminal_input_scope(kind: &'static str, batch: InputBatch) {
@@ -836,6 +1236,7 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::DockTabSelected(_)
         | ShellEvent::DiagnosticsWriteFinished(_)
         | ShellEvent::DiagnosticsScanFinished { .. }
+        | ShellEvent::DiagnosticsDestinationChecked { .. }
         | ShellEvent::UpdateChecked(_)
         | ShellEvent::UpdateCheckedNow(_)
         | ShellEvent::JobChanged
@@ -844,6 +1245,11 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::ImportReady
         | ShellEvent::SaveReady
         | ShellEvent::RegionRenderReady
+        | ShellEvent::EditSessionReady
+        | ShellEvent::OriginReadersReady
+        | ShellEvent::CheckpointRenderReady
+        | ShellEvent::ThumbnailsReady
+        | ShellEvent::ExportReady
         | ShellEvent::CheckpointsChanged => InputSurface::Other,
         ShellEvent::ProjectsChanged
         | ShellEvent::TabScrollChanged
@@ -857,7 +1263,9 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::AnalyticsReady
         | ShellEvent::GalleryScrolled => InputSurface::Gallery,
         ShellEvent::SettingsChanged | ShellEvent::SettingsScrolled => InputSurface::Settings,
-        ShellEvent::ImagesChanged | ShellEvent::ImagesScrolled => InputSurface::Images,
+        ShellEvent::ImagesChanged
+        | ShellEvent::ImagesScrolled
+        | ShellEvent::SourcePreviewsReady => InputSurface::Images,
         ShellEvent::EditorChanged => InputSurface::Other,
         ShellEvent::WindowMinimizeRequested
         | ShellEvent::WindowCloseRequested
@@ -909,6 +1317,20 @@ fn close_refusal_dialog(
 
 fn record_gallery_input() {
     record_surface_input(InputSurface::Gallery);
+}
+
+/// Shortest gap between two coalesced pointer stamps.
+const POINTER_STAMP_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Stamps a window pointer event. A coalesced event inside
+/// `POINTER_STAMP_INTERVAL` of the last stamp leaves no span, so a continuous
+/// hover costs at most ten spans a second whatever the pointer's report rate.
+fn stamp_pointer(last: &mut Option<Instant>, now: Instant, coalesce: bool) {
+    if coalesce && last.is_some_and(|at| now.duration_since(at) < POINTER_STAMP_INTERVAL) {
+        return;
+    }
+    *last = Some(now);
+    let _scope = measurement_scope("gui_pointer");
 }
 
 fn record_surface_input(surface: InputSurface) {
@@ -1014,12 +1436,15 @@ fn dispatch_shared(
 /// [`dispatch`] for pointer events: `mutate` runs at once, the repaint is
 /// deferred to one zero-delay timer, so every pointer event delivered before
 /// it fires shares one repaint and a drag costs one per event-loop turn.
+/// `mutate` returns whether the event changed anything a repaint shows; one
+/// that did not schedules none, and its input closes on its own unless a
+/// repaint is already pending to carry it.
 fn dispatch_coalesced(
     controller: &Arc<Mutex<AppController>>,
     canvas: &Rc<RefCell<Canvas>>,
     app_weak: &slint::Weak<AppWindow>,
     gate: &Rc<RepaintGate>,
-    mutate: impl FnOnce(&mut AppController),
+    mutate: impl FnOnce(&mut AppController) -> bool,
 ) {
     let sequence = record_input(InputSurface::Canvas);
     let _input = measurement_scope_with_fields(
@@ -1031,7 +1456,13 @@ fn dispatch_coalesced(
         input_trace_incomplete(),
         0,
     );
-    mutate(&mut controller.lock().unwrap());
+    let changed = mutate(&mut controller.lock().unwrap());
+    if !changed && !gate.pending() {
+        if let Some(batch) = take_published_input(InputSurface::Canvas) {
+            terminal_input_scope("gui_input_unchanged", batch);
+        }
+        return;
+    }
     if !gate.request() {
         record_coalesced_input(InputSurface::Canvas);
         return;
@@ -1145,7 +1576,7 @@ fn open_comparison(
 ) -> Result<(), slint::PlatformError> {
     let window = Rc::new(ComparisonWindow::new()?);
     window
-        .global::<Theme>()
+        .global::<comparison::Theme>()
         .set_reduce_motion(controller.lock().unwrap().reduce_motion());
     window.on_dock_requested({
         let app_weak = app.as_weak();
@@ -1366,6 +1797,7 @@ fn install_comparison_input(
             dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel_for_pane(pane, delta_x, delta_y, x, y, mods);
+                true
             });
         }
     });
@@ -1382,7 +1814,7 @@ fn install_comparison_input(
                     2 => PointerKind::Move,
                     _ => PointerKind::Up,
                 };
-                controller.pointer_for_pane(pane, kind, button(btn), x, y, mods);
+                controller.pointer_for_pane(pane, kind, button(btn), x, y, mods)
             });
         }
     });
@@ -1394,6 +1826,7 @@ fn install_comparison_input(
         move |x, y| {
             dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
                 controller.pointer_moved_for_pane(pane, x, y);
+                true
             });
         }
     });
@@ -1449,9 +1882,24 @@ pub fn push_diagnostics_view(app: &AppWindow, controller: &Arc<Mutex<AppControll
         })
         .collect();
     app.set_diagnostics_rows(Rc::new(slint::VecModel::from(rows)).into());
-    app.set_diagnostics_note(view.note.unwrap_or_default().into());
+    app.set_diagnostics_note(view.note.as_deref().unwrap_or_default().into());
     app.set_diagnostics_include_minidumps(view.include_minidumps);
-    app.set_diagnostics_destination(view.destination.into());
+    app.set_diagnostics_loading(view.loading);
+    app.set_diagnostics_manifest_scroll_offset(view.manifest_scroll_offset);
+    app.set_diagnostics_manifest_content_height(view.manifest_content_height);
+    set_diagnostics_destination_fields(app, &view);
+}
+
+/// Pushes the destination field and the footer it drives, leaving the
+/// manifest rows model in place: a keystroke or a cursor move changes
+/// nothing else.
+fn push_diagnostics_destination(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
+    let view = controller.lock().unwrap().diagnostics_view();
+    set_diagnostics_destination_fields(app, &view);
+}
+
+fn set_diagnostics_destination_fields(app: &AppWindow, view: &DiagnosticsView) {
+    app.set_diagnostics_destination(view.destination.as_str().into());
     let status = match view.status {
         DiagnosticsStatus::Idle => "idle",
         DiagnosticsStatus::ExistingFile => "existing-file",
@@ -1460,12 +1908,9 @@ pub fn push_diagnostics_view(app: &AppWindow, controller: &Arc<Mutex<AppControll
         DiagnosticsStatus::Failed => "failed",
     };
     app.set_diagnostics_status(status.into());
-    app.set_diagnostics_message(view.message.into());
-    app.set_diagnostics_primary_label(view.primary_label.into());
+    app.set_diagnostics_message(view.message.as_str().into());
+    app.set_diagnostics_primary_label(view.primary_label.as_str().into());
     app.set_diagnostics_busy(view.busy);
-    app.set_diagnostics_loading(view.loading);
-    app.set_diagnostics_manifest_scroll_offset(view.manifest_scroll_offset);
-    app.set_diagnostics_manifest_content_height(view.manifest_content_height);
     app.set_diagnostics_destination_scroll_offset(view.destination_scroll_offset);
 }
 
@@ -1676,7 +2121,10 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
             run_mark_icon: t.run_mark_icon.into(),
         })
         .collect();
-    app.set_project_tabs(std::rc::Rc::new(slint::VecModel::from(tabs)).into());
+    let updates = sync_rows(app.get_project_tabs(), tabs, |model| {
+        app.set_project_tabs(model)
+    });
+    record_timing(TimingCounter::RowUpdates, updates as u64);
 }
 
 /// Pushes the tab strip's scroll offset, overflow layout and two arrow
@@ -1780,7 +2228,7 @@ fn dispatch_notifications(
 
 fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let (shown, wait, banners) = {
-        let mut controller = controller.lock().unwrap();
+        let mut controller = lock_job_tick(controller);
         let now = Instant::now();
         controller.expire_toast(now);
         let banners = controller.take_native_notifications();
@@ -1813,12 +2261,15 @@ fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
         None => app.set_toast_open(false),
     }
     {
-        let controller = controller.lock().unwrap();
+        let controller = lock_job_tick(controller);
         app.set_notifications_unread(
             i32::try_from(controller.unread_notifications()).unwrap_or(i32::MAX),
         );
-        app.set_notification_center_open(controller.notification_center_open());
-        push_notification_rows(app, &controller);
+        let center_open = controller.notification_center_open();
+        app.set_notification_center_open(center_open);
+        if center_open {
+            push_notification_rows(app, &controller);
+        }
     }
     let Some(toast_timer) = TOAST_SLOT.with(|slot| slot.borrow().upgrade()) else {
         return;
@@ -1854,20 +2305,14 @@ pub fn push_job(app: &AppWindow, view: &JobView) {
     app.set_step_text(view.step_text.as_str().into());
     app.set_bar_fraction(view.fraction);
     app.set_bar_tone(view.bar_tone.as_str().into());
-    app.set_eta_text(view.eta_text.as_str().into());
     app.set_fuse_enabled(view.fuse_enabled);
 }
 
-/// The sharpness ramp the theme's colour tokens define.
-pub fn heat_ramp(theme: &Theme<'_>) -> job::HeatRamp {
-    let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
-    job::HeatRamp::new([
-        rgb(theme.get_surface_canvas()),
-        rgb(theme.get_accent_subtle()),
-        rgb(theme.get_accent_pressed()),
-        rgb(theme.get_accent_default()),
-        rgb(theme.get_text_primary()),
-    ])
+/// The sharpness ramp from the theme's five colour tokens, darkest stop
+/// first: canvas surface, subtle accent, pressed accent, default accent,
+/// primary text.
+pub fn heat_ramp(stops: [slint::Color; 5]) -> job::HeatRamp {
+    job::HeatRamp::new(stops.map(|c| [c.red(), c.green(), c.blue()]))
 }
 
 /// [`push_stage_view`] once `show_panes` has run: a Composite pane that now
@@ -1903,12 +2348,25 @@ struct StageProps {
     source: slint::Image,
     heat: slint::Image,
     rect: (f32, f32, f32, f32),
-    tiles: Vec<StageTile>,
+    tiles: Vec<TileRect>,
 }
 
-/// Sets `$props` on `$target`, a window with the `stage-*` properties.
+/// One stage-view tile; each window's generated `StageTile` is built from it.
+/// `key` is the tile's place in the image, which a zoom or pan does not move.
+#[derive(Clone)]
+struct TileRect {
+    key: job::Rect,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    front: bool,
+}
+
+/// Sets `$props` on `$target`, a window with the `stage-*` properties, whose
+/// tile type is the generated `StageTile` named by the path `$tile`.
 macro_rules! apply_stage {
-    ($target:expr, $props:expr) => {{
+    ($target:expr, $props:expr, $($tile:ident)::+) => {{
         let (t, p) = (&$target, &$props);
         t.set_stage_card_title(p.card.0.into());
         t.set_stage_card_body(p.card.1.into());
@@ -1917,13 +2375,30 @@ macro_rules! apply_stage {
         t.set_stage_inset_visible(p.inset_visible);
         t.set_stage_mosaic_fading(p.mosaic_fading);
         t.set_stage_inset_fading(p.inset_fading);
-        t.set_stage_source(p.source.clone());
-        t.set_stage_heat(p.heat.clone());
+        set_image_if_changed(&t.get_stage_source(), p.source.clone(), |image| t.set_stage_source(image));
+        set_image_if_changed(&t.get_stage_heat(), p.heat.clone(), |image| t.set_stage_heat(image));
         t.set_stage_image_x(p.rect.0);
         t.set_stage_image_y(p.rect.1);
         t.set_stage_image_w(p.rect.2);
         t.set_stage_image_h(p.rect.3);
-        t.set_stage_tiles(slint::ModelRc::new(slint::VecModel::from(p.tiles.clone())));
+        let tiles: Vec<(job::Rect, $($tile)::+)> = p
+            .tiles
+            .iter()
+            .map(|r| {
+                let tile = $($tile)::+ {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                    front: r.front,
+                };
+                (r.key, tile)
+            })
+            .collect();
+        let updates = sync_keyed_rows(t.get_stage_tiles(), tiles, |model| {
+            t.set_stage_tiles(model)
+        });
+        record_timing(TimingCounter::RowUpdates, updates as u64);
     }};
 }
 
@@ -1960,7 +2435,8 @@ fn stage_props(controller: &AppController) -> StageProps {
                         let r = mark.rect;
                         let x0 = scale(r.x, x, w, extent.width);
                         let y0 = scale(r.y, y, h, extent.height);
-                        StageTile {
+                        TileRect {
+                            key: r,
                             x: x0,
                             y: y0,
                             width: scale(r.x + r.width, x, w, extent.width) - x0,
@@ -1987,17 +2463,64 @@ fn stage_props(controller: &AppController) -> StageProps {
 /// Pushes the live run's stage view and the Composite pane's label to the
 /// docked window and, while the Composite pane is detached, to its window.
 pub fn push_stage_view(app: &AppWindow, controller: &AppController) {
+    let _push = measurement_scope("gui_stage_view_push");
     let props = stage_props(controller);
     app.set_composite_label(props.label.as_str().into());
-    apply_stage!(app, props);
+    apply_stage!(app, props, focusforge_ui::StageTile);
     if controller.detached_pane() == Some(PaneSource::Composite) {
         COMPARISON_WINDOW.with(|slot| {
             if let Some(window) = slot.borrow().as_ref() {
                 window.set_pane_label(props.label.as_str().into());
-                apply_stage!(window, props);
+                apply_stage!(window, props, comparison::StageTile);
             }
         });
     }
+}
+
+/// What the job poll timer did on this thread since the last
+/// [`take_job_tick_counts`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobTickCounts {
+    /// Controller lock takes by the tick and its toast refresh.
+    pub locks: u64,
+    /// Toast refreshes the tick started.
+    pub toast_refreshes: u64,
+    /// Ticks that pushed the settings, images, Performance and Storage
+    /// views of a landed run.
+    pub landing_pushes: u64,
+}
+
+thread_local! {
+    static JOB_TICK_COUNTS: Cell<JobTickCounts> = const {
+        Cell::new(JobTickCounts {
+            locks: 0,
+            toast_refreshes: 0,
+            landing_pushes: 0,
+        })
+    };
+}
+
+/// Returns this thread's [`JobTickCounts`] and resets them.
+#[doc(hidden)]
+pub fn take_job_tick_counts() -> JobTickCounts {
+    JOB_TICK_COUNTS.with(Cell::take)
+}
+
+fn count_job_tick(bump: impl FnOnce(&mut JobTickCounts)) {
+    JOB_TICK_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        bump(&mut counts);
+        cell.set(counts);
+    });
+}
+
+/// Locks the controller for the job tick, counting the take and measuring
+/// the wait for it.
+fn lock_job_tick(controller: &Arc<Mutex<AppController>>) -> MutexGuard<'_, AppController> {
+    count_job_tick(|counts| counts.locks += 1);
+    let _wait = measurement_scope("gui_job_tick_lock");
+    controller.lock().unwrap()
 }
 
 /// Installs a repeating timer, on the window's own clock ([`job::POLL`]),
@@ -2016,6 +2539,8 @@ fn start_job_timer(
 ) {
     let timer = slint::Timer::default();
     let timer_slot = job_timer.clone();
+    let last_toast = Cell::new(None);
+    let was_live = Cell::new(true);
     timer.start(slint::TimerMode::Repeated, job::POLL, move || {
         let _poll = measurement_scope("gui_job_poll");
         let Some(app) = app_weak.upgrade() else {
@@ -2023,45 +2548,51 @@ fn start_job_timer(
         };
         record_timing(TimingCounter::JobPolls, 1);
         let exact_idle = canvas.borrow().exact_idle();
-        controller
-            .lock()
-            .unwrap()
-            .relax_admission(exact_idle, Instant::now());
-        let settled = controller.lock().unwrap().settle_job();
+        lock_job_tick(&controller).relax_admission(exact_idle, Instant::now());
+        let settled = lock_job_tick(&controller).settle_job();
         if settled.is_some() {
             push_projects(&app, &controller);
             repaint(&app, &controller, &canvas);
         }
-        push_toast(&app, &controller, &toast_timer);
-        let view = controller.lock().unwrap().job_view();
-        let live = controller.lock().unwrap().work_pending();
-        push_job(&app, &view);
+        let (view, toast) = {
+            let mut controller = lock_job_tick(&controller);
+            (controller.job_view_if_changed(), controller.toast_key())
+        };
+        // A toast that expires meanwhile is closed by its own timer.
+        if last_toast.replace(Some(toast)) != Some(toast) {
+            count_job_tick(|counts| counts.toast_refreshes += 1);
+            push_toast(&app, &controller, &toast_timer);
+        }
+        let live = lock_job_tick(&controller).work_pending();
+        if let Some(view) = view {
+            push_job(&app, &view);
+        }
         // Checked before the push: the tick that finds the inset's time up
         // drops it, clears it from the pane and may stop the timer.
-        let inset_pending = controller.lock().unwrap().inset_pending(Instant::now());
-        push_stage_view(&app, &controller.lock().unwrap());
-        push_projects_overlay(&app, &controller.lock().unwrap());
-        push_divergence(&app, &controller.lock().unwrap());
-        if !live {
+        let inset_pending = lock_job_tick(&controller).inset_pending(Instant::now());
+        push_stage_view(&app, &lock_job_tick(&controller));
+        push_projects_overlay(&app, &lock_job_tick(&controller));
+        push_divergence(&app, &lock_job_tick(&controller));
+        // Once per landing: a queued run that goes live re-arms it.
+        if was_live.replace(live) && !live {
+            count_job_tick(|counts| counts.landing_pushes += 1);
             // The run just settled -- the moment the images/settings panels'
             // own whole-panel disable must lift again.
-            let controller = controller.lock().unwrap();
-            push_settings_panel(&app, &controller);
-            push_images_panel(&app, &controller);
-        }
-        if !live
-            && app.get_settings_open()
-            && app.get_settings_section().as_str() == SettingsSection::Performance.slug()
-        {
-            // The finished run's backend line replaces the one on show.
-            push_performance_view(&app, &controller);
-        }
-        if !live
-            && app.get_settings_open()
-            && app.get_settings_section().as_str() == SettingsSection::Storage.slug()
-        {
-            // The finished run lifts the clear's refusal.
-            push_storage_view(&app, &controller);
+            {
+                let controller = lock_job_tick(&controller);
+                push_settings_panel(&app, &controller);
+                push_images_panel(&app, &controller);
+            }
+            if app.get_settings_open() {
+                let section = app.get_settings_section();
+                if section.as_str() == SettingsSection::Performance.slug() {
+                    // The finished run's backend line replaces the one on show.
+                    push_performance_view(&app, &controller);
+                } else if section.as_str() == SettingsSection::Storage.slug() {
+                    // The finished run lifts the clear's refusal.
+                    push_storage_view(&app, &controller);
+                }
+            }
         }
         if !live
             && !inset_pending
@@ -2188,6 +2719,90 @@ fn sync_rows<T: Clone + PartialEq + 'static>(
     updates
 }
 
+/// A `VecModel` that remembers each row's key.
+struct KeyedRows<K, T> {
+    keys: RefCell<Vec<K>>,
+    rows: slint::VecModel<T>,
+}
+
+impl<K: 'static, T: Clone + 'static> slint::Model for KeyedRows<K, T> {
+    type Data = T;
+
+    fn row_count(&self) -> usize {
+        self.rows.row_count()
+    }
+
+    fn row_data(&self, row: usize) -> Option<T> {
+        self.rows.row_data(row)
+    }
+
+    fn set_row_data(&self, row: usize, data: T) {
+        self.rows.set_row_data(row, data);
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        self.rows.model_tracker()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// [`sync_rows`] for rows with an identity: a row whose key left the list is
+/// removed and a row with a new key is inserted where it belongs, so the rows
+/// after it keep their element trees instead of each taking its neighbour's
+/// content. Row order equals `rows`. Returns removals plus insertions plus
+/// rows set.
+fn sync_keyed_rows<K: PartialEq + 'static, T: Clone + PartialEq + 'static>(
+    existing: slint::ModelRc<T>,
+    rows: Vec<(K, T)>,
+    install: impl FnOnce(slint::ModelRc<T>),
+) -> usize {
+    let Some(model) = existing.as_any().downcast_ref::<KeyedRows<K, T>>() else {
+        let count = rows.len();
+        let (keys, rows): (Vec<K>, Vec<T>) = rows.into_iter().unzip();
+        install(
+            Rc::new(KeyedRows {
+                keys: RefCell::new(keys),
+                rows: slint::VecModel::from(rows),
+            })
+            .into(),
+        );
+        return count;
+    };
+    let mut keys = model.keys.borrow_mut();
+    let len = rows.len();
+    let mut updates = 0;
+    for (i, (key, row)) in rows.into_iter().enumerate() {
+        // Every row before `i` is settled, so `keys` holds at least `i` keys.
+        match keys[i..].iter().position(|k| *k == key) {
+            Some(stale) => {
+                for _ in 0..stale {
+                    keys.remove(i);
+                    model.rows.remove(i);
+                }
+                updates += stale;
+                if model.rows.row_data(i).as_ref() != Some(&row) {
+                    model.rows.set_row_data(i, row);
+                    updates += 1;
+                }
+            }
+            None => {
+                keys.insert(i, key);
+                model.rows.insert(i, row);
+                updates += 1;
+            }
+        }
+    }
+    while model.rows.row_count() > len {
+        model.rows.remove(model.rows.row_count() - 1);
+        updates += 1;
+    }
+    keys.truncate(len);
+    updates
+}
+
 fn sync_image_rows(
     existing: slint::ModelRc<GeneratedImageRow>,
     rows: Vec<GeneratedImageRow>,
@@ -2211,7 +2826,15 @@ fn sync_image_rows(
             model.push(row);
             updates += 1;
         } else if let Some(previous) = model.row_data(index)
-            && (previous.chip != row.chip
+            && (previous.kind != row.kind
+                || previous.method != row.method
+                || previous.strokes != row.strokes
+                || previous.badges.iter().ne(row.badges.iter())
+                || previous.collapsed != row.collapsed
+                || previous.top != row.top
+                || previous.height != row.height
+                || previous.index != row.index
+                || previous.chip != row.chip
                 || previous.name != row.name
                 || previous.time_text != row.time_text
                 || previous.capture_stamp != row.capture_stamp
@@ -2336,18 +2959,23 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
     prune_source_preview_images();
     app.set_editor_enabled(controller.editor_enabled());
     let panel = controller.images_panel();
+    let visible_rows = controller.visible_image_rows(&panel);
+    let published = controller.published_image_rows(&panel);
     let name_max = image_row_name_max_chars(controller.source_presentation());
     let mut native_previews = std::collections::HashSet::new();
     let mut native_preview_bytes = 0_u64;
-    let rows: Vec<GeneratedImageRow> = panel
-        .rows
-        .iter()
-        .enumerate()
+    let rows: Vec<GeneratedImageRow> = published
+        .into_iter()
+        .map(|index| (index, &panel.rows[index]))
         .map(|(index, row)| {
-            let visible = controller.source_preview_row_visible(index);
-            let preview = visible
-                .then(|| controller.source_preview(&row.path))
+            let frame = row.kind == crate::images::RowKind::Frame;
+            let source = visible_rows
+                .contains(&index)
+                .then(|| controller.row_preview_source(row))
                 .flatten();
+            let preview = source
+                .as_ref()
+                .and_then(|source| controller.source_preview(source));
             if let Some(pixels) = preview
                 && native_previews.insert(Arc::as_ptr(pixels))
             {
@@ -2355,9 +2983,39 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                     native_preview_bytes.saturating_add(pixels.rgba.len() as u64);
             }
             GeneratedImageRow {
+                kind: match row.kind {
+                    crate::images::RowKind::Frame => "frame",
+                    crate::images::RowKind::Checkpoint => "checkpoint",
+                    crate::images::RowKind::Hidden => "hidden",
+                    crate::images::RowKind::ResultsHeading
+                    | crate::images::RowKind::FramesHeading => "heading",
+                }
+                .into(),
+                method: row.method.clone().into(),
+                strokes: row.strokes.clone().into(),
+                badges: slint::ModelRc::new(slint::VecModel::from(
+                    row.badges
+                        .iter()
+                        .map(|badge| badge.as_str().into())
+                        .collect::<Vec<slint::SharedString>>(),
+                )),
+                collapsed: row.collapsed,
+                top: row.top,
+                height: row.height,
+                index: index as i32,
                 chip: slint::Color::from_rgb_u8(row.chip[0], row.chip[1], row.chip[2]),
-                name: truncate_tail(&row.name, name_max).into(),
-                full_name: row.name.clone().into(),
+                name: if frame {
+                    truncate_tail(&row.name, name_max)
+                } else {
+                    row.name.clone()
+                }
+                .into(),
+                full_name: if frame {
+                    row.name.clone()
+                } else {
+                    String::new()
+                }
+                .into(),
                 time_text: row.trailing_text.clone().into(),
                 capture_stamp: row.capture_stamp.clone().into(),
                 excluded: row.excluded,
@@ -2367,8 +3025,8 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                 focused: false,
                 job_disabled: false,
                 preview: source_preview_image(preview),
-                preview_state: if visible {
-                    controller.source_preview_state(&row.path, row.unresolved)
+                preview_state: if let Some(source) = &source {
+                    controller.source_preview_state(source, row.unresolved)
                 } else if row.unresolved {
                     "missing"
                 } else {
@@ -2383,8 +3041,9 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
     });
     controller.set_published_preview_bytes(native_preview_bytes);
     record_timing(TimingCounter::RowUpdates, updates as u64);
+    app.set_images_content_height(panel.content_height());
+    app.set_images_list_viewport_y(-controller.images_scroll_y_in(panel.content_height()));
     app.set_images_header_text(panel.header_text.into());
-    app.set_images_list_viewport_y(-controller.images_scroll_y());
     let sort = match controller.frame_sort() {
         Some(crate::images::FrameSort::Name) => "name",
         Some(crate::images::FrameSort::CaptureTime) => "capture-time",
@@ -2467,58 +3126,210 @@ fn prune_source_preview_images() {
 /// Pushes the `Checkpoints` panel's whole state -- [`push_images_panel`]'s
 /// twin.
 pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
+    let _scope = measurement_scope("gui_checkpoint_rows");
     app.set_checkpoint_export_enabled(controller.export_enabled());
     let panel = controller.checkpoints_panel();
     let flash = controller.take_checkpoint_flash();
-    let rows: Vec<GeneratedCheckpointEntry> = panel
+    // The fresh mark is part of a row's key: a row that loses it to a newer
+    // row gets a new delegate, so its tint stops as the new row's starts.
+    let rows: Vec<_> = panel
         .entries
         .iter()
-        .map(|entry| GeneratedCheckpointEntry {
-            kind: if entry.separator_label.is_some() {
-                "separator".into()
-            } else {
-                "row".into()
-            },
-            label: entry.separator_label.clone().unwrap_or_default().into(),
-            algorithm: entry.algorithm.clone().into(),
-            time_text: entry.time_text.clone().into(),
-            top: entry.top,
-            selected: entry.selected,
-            flash: flash.is_some() && entry.fresh == flash,
-            deletable: panel.row_count > 1,
-            // No next separator sticks solid once reached; a value far
-            // past any real content height so the "pushed out" comparison
-            // never trips.
-            next_separator_top: entry.next_separator_top.unwrap_or(1.0e7),
+        .map(|entry| {
+            let id = entry.id.clone().or_else(|| entry.separator_label.clone());
+            let key = (id, entry.fresh);
+            let row = GeneratedCheckpointEntry {
+                kind: if entry.separator_label.is_some() {
+                    "separator".into()
+                } else {
+                    "row".into()
+                },
+                label: entry.separator_label.clone().unwrap_or_default().into(),
+                algorithm: entry.algorithm.clone().into(),
+                time_text: entry.time_text.clone().into(),
+                top: entry.top,
+                selected: entry.selected,
+                flash: flash.is_some() && entry.fresh == flash,
+                deletable: panel.row_count > 1,
+            };
+            (key, row)
         })
         .collect();
-    let existing = app.get_checkpoint_rows();
-    if existing.row_count() == rows.len() {
-        for (i, row) in rows.into_iter().enumerate() {
-            existing.set_row_data(i, row);
+    let updates = sync_keyed_rows(app.get_checkpoint_rows(), rows, |model| {
+        app.set_checkpoint_rows(model)
+    });
+    record_timing(TimingCounter::RowUpdates, updates as u64);
+    // The separator whose band holds the offset stays pinned at the list's
+    // top until the next separator's `top` reaches it, then slides out.
+    let scroll_y = panel.scroll_y;
+    let sticky = panel.entries.iter().find(|entry| {
+        entry.separator_label.is_some()
+            && entry.top <= scroll_y
+            && entry.next_separator_top.is_none_or(|next| scroll_y < next)
+    });
+    app.set_checkpoint_sticky(sticky.map_or_else(CheckpointStickyView::default, |entry| {
+        CheckpointStickyView {
+            label: entry.separator_label.clone().unwrap_or_default().into(),
+            y: entry.next_separator_top.map_or(0.0, |next| {
+                (next - scroll_y - crate::checkpoints::SEPARATOR_HEIGHT).min(0.0)
+            }),
+            shown: true,
         }
-    } else {
-        app.set_checkpoint_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
-    }
+    }));
     app.set_checkpoint_content_height(panel.content_height);
     app.set_checkpoint_scroll_y(panel.scroll_y);
 }
 
-/// Pushes the editor toolbar's own state -- `AppController::brush_toolbar_view`
-/// -- the one place `ShellEvent::EditorChanged` is performed. Numeric
-/// readouts are formatted here, never in `.slint`.
+/// The glyph the registry's icon `name` names; blank for a name with no
+/// bundled glyph.
+fn function_icon(name: &str) -> slint::Image {
+    let svg: &[u8] = match name {
+        "pipette" => include_bytes!("../../../assets/icons/pipette.svg"),
+        _ => return slint::Image::default(),
+    };
+    slint::Image::load_from_svg_data(svg).expect("a bundled glyph is valid SVG")
+}
+
+/// Pushes the editor toolbar's own state -- one chip per editor function
+/// and the undo, redo and save enablement -- the one place
+/// `ShellEvent::EditorChanged` is performed.
 pub fn push_editor_toolbar(app: &AppWindow, controller: &AppController) {
+    let chips = controller
+        .function_chips()
+        .into_iter()
+        .map(|chip| FunctionChipView {
+            id: chip.id.to_string().into(),
+            label: chip.label.into(),
+            icon: chip.icon.map(function_icon).unwrap_or_default(),
+            show_dot: chip.dot_diameter.is_some(),
+            dot_diameter: chip.dot_diameter.unwrap_or_default(),
+            value_text: chip.value_text.unwrap_or_default().into(),
+            active: chip.active,
+            muted: chip.muted,
+            open: chip.open,
+            temporary: chip.temporary,
+        })
+        .collect();
+    sync_rows(app.get_function_chips(), chips, |model| {
+        app.set_function_chips(model)
+    });
+    push_function_flyout(app, controller);
+    push_function_search(app, controller);
     let view = controller.brush_toolbar_view();
-    app.set_brush_size_text(format!("{:.0}", view.size).into());
-    app.set_brush_size_fraction(view.size_fraction);
-    app.set_brush_size_ceiling(view.size_ceiling as i32);
-    app.set_brush_soft_text(format!("{:.0}%", view.soft).into());
-    app.set_brush_soft_fraction(view.soft_fraction);
-    app.set_brush_picking(view.picking);
     app.set_can_undo(view.can_undo);
     app.set_can_redo(view.can_redo);
     app.set_can_save_checkpoint(view.can_save_checkpoint);
     push_overlay_controls(app, controller);
+}
+
+/// Pushes the function search: whether it is available and open, its rows
+/// grouped under upper-case headings, and the line shown when a query matches
+/// nothing.
+fn push_function_search(app: &AppWindow, controller: &AppController) {
+    let available = controller.function_search_available();
+    if app.get_function_search_available() != available {
+        app.set_function_search_available(available);
+        push_input_map_view(app, controller);
+    }
+    app.set_function_search_key_caps(
+        Rc::new(slint::VecModel::from(
+            controller
+                .function_search_key_caps()
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    app.set_function_search_open(controller.function_search_open());
+    let groups = controller.function_search_groups();
+    let query = controller.function_search_query().trim();
+    let empty_text = if groups.is_empty() && !query.is_empty() {
+        format!("No functions match \u{201c}{query}\u{201d}")
+    } else {
+        String::new()
+    };
+    app.set_function_search_empty_text(empty_text.into());
+    let (footer, note) = controller.function_search_footer();
+    app.set_function_search_footer_text(footer.into());
+    app.set_function_search_footer_note(note.unwrap_or_default().into());
+    let groups = groups
+        .into_iter()
+        .map(|group| SearchGroupView {
+            label: group.label.to_uppercase().into(),
+            rows: Rc::new(slint::VecModel::from(
+                group
+                    .rows
+                    .into_iter()
+                    .map(|row| SearchRowView {
+                        id: row.id.to_string().into(),
+                        label: row.label.into(),
+                        icon: row.icon.map(function_icon).unwrap_or_default(),
+                        show_dot: row.dot_diameter.is_some(),
+                        dot_diameter: row.dot_diameter.unwrap_or_default(),
+                        key_caps: Rc::new(slint::VecModel::from(
+                            row.key_caps
+                                .into_iter()
+                                .map(slint::SharedString::from)
+                                .collect::<Vec<_>>(),
+                        ))
+                        .into(),
+                        reason: row.reason.unwrap_or_default().into(),
+                        muted: row.muted,
+                        pinned: row.pinned,
+                        pin_enabled: row.pin_enabled,
+                        highlighted: row.highlighted,
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+            .into(),
+        })
+        .collect();
+    sync_rows(app.get_function_search_groups(), groups, |model| {
+        app.set_function_search_groups(model)
+    });
+}
+
+/// Pushes the open function flyout, or clears it when none is open. The rows
+/// go through `sync_rows` so a slider being dragged keeps its element.
+fn push_function_flyout(app: &AppWindow, controller: &AppController) {
+    let flyout = controller.open_flyout();
+    app.set_function_flyout_open(flyout.is_some());
+    let Some(flyout) = flyout else {
+        app.set_flyout_rows(Rc::new(slint::VecModel::default()).into());
+        return;
+    };
+    app.set_flyout_title(flyout.title.into());
+    let caps: Vec<slint::SharedString> = flyout.key_caps.into_iter().map(Into::into).collect();
+    app.set_flyout_key_caps(Rc::new(slint::VecModel::from(caps)).into());
+    app.set_flyout_how_to(flyout.how_to.unwrap_or_default().into());
+    let (reason, remedy) = flyout.notice.unwrap_or_default();
+    app.set_flyout_notice_reason(reason.into());
+    app.set_flyout_notice_remedy(remedy.into());
+    app.set_flyout_locked(flyout.locked);
+    let rows = flyout
+        .rows
+        .into_iter()
+        .map(|row| GeneratedFlyoutRow {
+            kind: row.kind.into(),
+            id: row.id.into(),
+            label: row.label.into(),
+            value_text: row.value_text.into(),
+            fraction: row.fraction,
+            choices: Rc::new(slint::VecModel::from(
+                row.choices
+                    .into_iter()
+                    .map(slint::SharedString::from)
+                    .collect::<Vec<_>>(),
+            ))
+            .into(),
+            selected: row.selected.into(),
+            on: row.on,
+        })
+        .collect();
+    sync_rows(app.get_flyout_rows(), rows, |model| {
+        app.set_flyout_rows(model)
+    });
 }
 
 /// Pushes the bottom bar's overlay controls: state, opacity readout and
@@ -2544,6 +3355,9 @@ fn push_brush_cursor(app: &AppWindow, controller: &AppController) {
     app.set_cursor_ring_commands(view.ring_commands.into());
     app.set_cursor_core_commands(view.core_commands.into());
     app.set_cursor_picking(view.picking);
+    app.set_cursor_mode_tag(view.mode_tag.into());
+    app.set_cursor_tag_origin(view.tag_origin);
+    app.set_cursor_checkpoint_source(view.checkpoint_colour.is_some());
     app.set_cursor_pick_color(slint::Color::from_rgb_u8(
         view.pick_color[0],
         view.pick_color[1],
@@ -2603,16 +3417,23 @@ fn thumbnail_image(thumbnail: Option<&Arc<Thumbnail>>, cached: &PictureCache) ->
 
 /// Pushes the step calculator's open flag, entries and read-outs.
 pub fn push_calculator(app: &AppWindow, controller: &AppController) {
+    let _scope = measurement_scope("gui_calculator");
+    // Opening emits `CalculatorChanged`, which pushes the whole view, so a
+    // closed calculator needs nothing beyond its open flag.
+    let open = controller.calculator_open();
+    app.set_calculator_open(open);
+    if !open {
+        return;
+    }
     let view = controller.calculator_view();
-    let cells = |pairs: Vec<(String, String)>| {
-        let cells: Vec<SummaryCell> = pairs
+    let cells = |pairs: Vec<(String, String)>| -> Vec<SummaryCell> {
+        pairs
             .into_iter()
             .map(|(caption, value)| SummaryCell {
                 caption: caption.into(),
                 value: value.into(),
             })
-            .collect();
-        slint::ModelRc::new(slint::VecModel::from(cells))
+            .collect()
     };
     let fields: Vec<CalculatorFieldView> = view
         .fields
@@ -2627,14 +3448,21 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
             None => CalculatorFieldView::default(),
         })
         .collect();
-    app.set_calculator_open(controller.calculator_open());
     app.set_calculator_objective(view.objective);
     let labels: Vec<slint::SharedString> = view.optics_labels.into_iter().map(Into::into).collect();
-    app.set_calculator_optics_labels(slint::ModelRc::new(slint::VecModel::from(labels)));
+    let updates = sync_rows(app.get_calculator_optics_labels(), labels, |model| {
+        app.set_calculator_optics_labels(model)
+    }) + sync_rows(app.get_calculator_fields(), fields, |model| {
+        app.set_calculator_fields(model)
+    }) + sync_rows(app.get_calculator_entered(), cells(view.entered), |model| {
+        app.set_calculator_entered(model)
+    }) + sync_rows(
+        app.get_calculator_calculated(),
+        cells(view.calculated),
+        |model| app.set_calculator_calculated(model),
+    );
+    record_timing(TimingCounter::RowUpdates, updates as u64);
     app.set_calculator_optics_selected(view.optics_selected.into());
-    app.set_calculator_fields(slint::ModelRc::new(slint::VecModel::from(fields)));
-    app.set_calculator_entered(cells(view.entered));
-    app.set_calculator_calculated(cells(view.calculated));
     app.set_calculator_step(view.step.into());
     app.set_calculator_depth_of_field(view.depth_of_field.into());
     app.set_calculator_frames(view.frames.into());
@@ -2655,8 +3483,9 @@ pub fn push_overlays(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     push_analytics(app, &controller);
 }
 
-/// Pushes the Analytics overlay's open flag and state; the rows go through
-/// `sync_rows`, so a row that did not change keeps its element tree.
+/// Pushes the Analytics overlay's open flag and state; the rows and overlap
+/// segments go through `sync_rows`, so one that did not change keeps its
+/// element tree.
 pub fn push_analytics(app: &AppWindow, controller: &AppController) {
     app.set_analytics_open(controller.analytics_open());
     let row_views = |rows: &[crate::analytics::AnalyticsRow]| -> Vec<AnalyticsRowView> {
@@ -2676,17 +3505,72 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
             })
             .collect()
     };
-    let (state, rows, error) = match controller.analytics_view() {
-        AnalyticsView::Waiting => ("waiting", Vec::new(), ""),
-        AnalyticsView::Counting(rows) => ("counting", row_views(rows), ""),
-        AnalyticsView::Rows(rows) => ("rows", row_views(rows), ""),
-        AnalyticsView::Failed(message) => ("failed", Vec::new(), message.as_str()),
+    let segment_views = |segments: &[crate::analytics::OverlapSegment]| -> Vec<OverlapSegmentView> {
+        segments
+            .iter()
+            .map(|segment| OverlapSegmentView {
+                scale: segment.scale,
+                has_data: segment.has_data,
+                dimmed: segment.dimmed,
+                percent: segment.percent.as_str().into(),
+                tooltip: segment.tooltip.as_str().into(),
+            })
+            .collect()
+    };
+    let boundary_tooltips = |rows: &[crate::analytics::AnalyticsRow]| -> Vec<slint::SharedString> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let name = truncate_tail(&row.name, ANALYTICS_NAME_MAX_CHARS);
+                format!("Image {} · {name}", i + 1).into()
+            })
+            .collect()
+    };
+    let (state, rows, segments, tooltips, error) = match controller.analytics_view() {
+        AnalyticsView::Waiting => ("waiting", Vec::new(), Vec::new(), Vec::new(), ""),
+        AnalyticsView::Counting(rows) => (
+            "counting",
+            row_views(rows),
+            vec![OverlapSegmentView::default(); rows.len().saturating_sub(1)],
+            Vec::new(),
+            "",
+        ),
+        AnalyticsView::Rows(rows, segments) => (
+            "rows",
+            row_views(rows),
+            segment_views(segments),
+            boundary_tooltips(rows),
+            "",
+        ),
+        AnalyticsView::Failed(message) => (
+            "failed",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            message.as_str(),
+        ),
     };
     app.set_analytics_state(state.into());
     app.set_analytics_error(error.into());
     sync_rows(app.get_analytics_rows(), rows, |model| {
         app.set_analytics_rows(model);
     });
+    sync_rows(app.get_analytics_segments(), segments, |model| {
+        app.set_analytics_segments(model);
+    });
+    sync_rows(app.get_analytics_boundary_tooltips(), tooltips, |model| {
+        app.set_analytics_boundary_tooltips(model);
+    });
+    push_analytics_selection(app, controller);
+}
+
+/// Pushes the frame the Analytics overlay marks, `-1` for none, without
+/// touching its rows or segments.
+fn push_analytics_selection(app: &AppWindow, controller: &AppController) {
+    let selected = controller
+        .analytics_selected_frame()
+        .map_or(-1, |index| i32::try_from(index).unwrap_or(i32::MAX));
+    app.set_analytics_selected_frame(selected);
 }
 
 /// Pushes the projects overlay's whole state -- the one place
@@ -2773,7 +3657,9 @@ fn push_question(app: &AppWindow, question: &GroupingQuestion) {
 /// route to a file-manager drop. Buffers every `WindowEvent::DroppedFile`
 /// and flushes the buffer into one
 /// `open_paths` call in `about_to_wait`: one gesture is one open, whether it
-/// delivered one folder path or three file paths.
+/// delivered one folder path or three file paths. It also tells the
+/// controller the long edge of the screen the window is on, whenever the
+/// window is resized, rescaled or moved.
 pub struct DropHandler {
     controller: Arc<Mutex<AppController>>,
     canvas: Rc<RefCell<Canvas>>,
@@ -2784,6 +3670,7 @@ pub struct DropHandler {
     /// drop's toast and a blocked add's toast never close each other's
     /// auto-dismiss timer early.
     toast_timer: Rc<RefCell<Option<slint::Timer>>>,
+    last_pointer_stamp: Option<Instant>,
 }
 
 impl DropHandler {
@@ -2805,8 +3692,16 @@ impl DropHandler {
             pending: Vec::new(),
             load_timer: Rc::new(RefCell::new(None)),
             toast_timer,
+            last_pointer_stamp: None,
         }
     }
+}
+
+/// The long edge, in physical pixels, of the screen `window` is on; `None`
+/// while the platform does not name one.
+fn screen_long_edge(window: &winit::window::Window) -> Option<u32> {
+    let size = window.current_monitor()?.size();
+    Some(size.width.max(size.height)).filter(|edge| *edge > 0)
 }
 
 impl CustomApplicationHandler for DropHandler {
@@ -2814,15 +3709,31 @@ impl CustomApplicationHandler for DropHandler {
         &mut self,
         _event_loop: &ActiveEventLoop,
         window_id: WindowId,
-        _winit_window: Option<&winit::window::Window>,
+        winit_window: Option<&winit::window::Window>,
         _slint_window: Option<&slint::Window>,
         event: &winit::event::WindowEvent,
     ) -> EventResult {
         use winit::event::WindowEvent;
         let focused = match event {
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Moved(_) => {
+                if let Some(edge) = winit_window.and_then(screen_long_edge) {
+                    self.controller.lock().unwrap().set_screen_long_edge(edge);
+                }
+                None
+            }
             WindowEvent::DroppedFile(path) => {
                 record_gallery_input();
                 self.pending.push(path.clone());
+                None
+            }
+            WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. } => {
+                stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), true);
+                None
+            }
+            WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. } => {
+                stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), false);
                 None
             }
             WindowEvent::Focused(focused) => Some(*focused),
@@ -3131,34 +4042,19 @@ pub fn install(
     toast_timer: Rc<RefCell<Option<slint::Timer>>>,
 ) -> Installed {
     TOAST_SLOT.with(|slot| *slot.borrow_mut() = Rc::downgrade(&toast_timer));
-    controller
-        .lock()
-        .unwrap()
-        .set_heat_ramp(heat_ramp(&app.global::<Theme>()));
+    controller.lock().unwrap().set_heat_ramp({
+        let theme = app.global::<Theme>();
+        heat_ramp([
+            theme.get_surface_canvas(),
+            theme.get_accent_subtle(),
+            theme.get_accent_pressed(),
+            theme.get_accent_default(),
+            theme.get_text_primary(),
+        ])
+    });
     let job_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
     let load_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
-    let preview_timer = slint::Timer::default();
-    {
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        preview_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(30),
-            move || {
-                let mut controller_guard = controller.lock().unwrap();
-                let previews_changed = controller_guard.poll_source_previews();
-                let drag_scrolled = controller_guard.advance_frame_drag_autoscroll();
-                let changed = previews_changed || drag_scrolled;
-                if previews_changed {
-                    let _ = controller_guard.source_preview_snapshot();
-                }
-                drop(controller_guard);
-                if changed && let Some(app) = app_weak.upgrade() {
-                    push_images_panel(&app, &controller.lock().unwrap());
-                }
-            },
-        );
-    }
+    let preview_timer = Rc::new(slint::Timer::default());
 
     {
         let app_weak = app.as_weak();
@@ -3213,13 +4109,13 @@ pub fn install(
             }));
         });
         // Errors are ignored like the sink's: no event loop, nobody to wake.
-        canvas.borrow_mut().preparer = Some(Preparer::new(|| {
+        canvas.borrow_mut().attach_preparer(|| {
             let _ = slint::invoke_from_event_loop(|| {
                 if let Some(handler) = PREPARED_HANDLER.with(|slot| slot.borrow().clone()) {
                     handler();
                 }
             });
-        }));
+        });
     }
 
     {
@@ -3243,12 +4139,46 @@ pub fn install(
         REGION_RENDER_HANDLER.with(|slot| {
             *slot.borrow_mut() = Some(Rc::new(move || {
                 if let Some(app) = app_weak.upgrade() {
-                    {
+                    let installed = {
                         let _settle = measurement_scope("gui_region_render_settle");
-                        controller.lock().unwrap().settle_region_renders();
+                        controller.lock().unwrap().install_parked_region_renders()
+                    };
+                    // A tick the repaint already settled leaves nothing to show.
+                    if installed {
+                        repaint(&app, &controller, &canvas);
                     }
-                    repaint(&app, &controller, &canvas);
                 }
+            }));
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        COMPLETION_HANDLER.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move |event| {
+                let Some(app) = app_weak.upgrade() else {
+                    return;
+                };
+                {
+                    let mut controller = controller.lock().unwrap();
+                    match event {
+                        ShellEvent::EditSessionReady => {
+                            let _settle = measurement_scope("gui_session_settle");
+                            controller.settle_edit_session();
+                        }
+                        ShellEvent::OriginReadersReady => {
+                            let _settle = measurement_scope("gui_origin_settle");
+                            controller.settle_origin_readers();
+                        }
+                        _ => {
+                            let _settle = measurement_scope("gui_checkpoint_render_settle");
+                            controller.settle_checkpoint_render();
+                        }
+                    }
+                }
+                repaint(&app, &controller, &canvas);
             }));
         });
     }
@@ -3307,6 +4237,7 @@ pub fn install(
                     || controller.pending_restore_copy().is_some()
                     || controller.pending_fuse_copy().is_some()
                     || controller.pending_checkpoint_delete_copy().is_some()
+                    || controller.close_waits_for_export()
             };
             if let Some(app) = app_weak.upgrade() {
                 repaint(&app, &controller, &canvas);
@@ -3330,7 +4261,6 @@ pub fn install(
                 ShellMode::Stacking
             };
             controller.lock().unwrap().set_mode(mode);
-            // Arms the poll of a session or render the switch started.
             if let Some(app) = app_weak.upgrade() {
                 repaint(&app, &controller, &canvas);
             }
@@ -3373,18 +4303,14 @@ pub fn install(
             let request = controller.lock().unwrap().export_destination_request();
             let (controller, app_weak) = (controller.clone(), app_weak.clone());
             let finish = move |chosen: Option<(u64, job::ExportFormat, PathBuf)>| {
-                let started = {
-                    let mut controller = controller.lock().unwrap();
-                    if let Some((tab_id, format, path)) = chosen {
-                        controller.export_destination_chosen(tab_id, format, path);
-                    }
-                    controller.take_export_started()
-                };
+                if let Some((tab_id, format, path)) = chosen {
+                    controller
+                        .lock()
+                        .unwrap()
+                        .export_destination_chosen(tab_id, format, path);
+                }
                 if let Some(app) = app_weak.upgrade() {
                     push_export_dialog(&app, &controller.lock().unwrap());
-                }
-                if started {
-                    poll_export(app_weak, controller);
                 }
             };
             match request {
@@ -3441,18 +4367,92 @@ pub fn install(
     });
     // The editor toolbar: each callback is a single forward into the
     // controller method already driving the matching input-map row.
-    app.on_brush_size_fraction_changed({
+    app.on_function_selected({
         let controller = controller.clone();
-        move |fraction| controller.lock().unwrap().set_brush_size_fraction(fraction)
+        move |id| {
+            if let Ok(id) = id.parse() {
+                controller.lock().unwrap().select_function(id);
+            }
+        }
     });
-    app.on_brush_softness_fraction_changed({
+    app.on_function_flyout_toggled({
         let controller = controller.clone();
-        move |fraction| {
+        move |id| {
+            if let Ok(id) = id.parse() {
+                controller.lock().unwrap().toggle_function_flyout(id);
+            }
+        }
+    });
+    app.on_function_search_requested({
+        let controller = controller.clone();
+        move || controller.lock().unwrap().open_function_search()
+    });
+    app.on_function_search_edited({
+        let controller = controller.clone();
+        move |query| controller.lock().unwrap().function_search_edited(&query)
+    });
+    app.on_function_search_chosen({
+        let controller = controller.clone();
+        move |id| {
+            if let Ok(id) = id.parse() {
+                controller.lock().unwrap().function_search_chosen(id);
+            }
+        }
+    });
+    app.on_function_search_pin_toggled({
+        let controller = controller.clone();
+        move |id| {
+            if let Ok(id) = id.parse() {
+                controller.lock().unwrap().toggle_function_pin(id);
+            }
+        }
+    });
+    app.on_function_search_highlight_moved({
+        let controller = controller.clone();
+        move |delta| {
             controller
                 .lock()
                 .unwrap()
-                .set_brush_softness_fraction(fraction)
+                .function_search_move_highlight(delta)
         }
+    });
+    app.on_function_search_accepted({
+        let controller = controller.clone();
+        move || controller.lock().unwrap().function_search_accept()
+    });
+    app.on_function_search_dismissed({
+        let controller = controller.clone();
+        move || controller.lock().unwrap().close_function_search()
+    });
+    app.on_function_flyout_dismissed({
+        let controller = controller.clone();
+        move || controller.lock().unwrap().close_function_flyout()
+    });
+    app.on_flyout_fraction_changed({
+        let controller = controller.clone();
+        move |setting, f| {
+            controller
+                .lock()
+                .unwrap()
+                .flyout_fraction_changed(&setting, f)
+        }
+    });
+    app.on_flyout_committed({
+        let controller = controller.clone();
+        move |setting| controller.lock().unwrap().flyout_committed(&setting)
+    });
+    app.on_flyout_choice_selected({
+        let controller = controller.clone();
+        move |setting, label| {
+            controller
+                .lock()
+                .unwrap()
+                .flyout_choice_selected(&setting, &label)
+        }
+    });
+    app.on_flyout_setting_toggled({
+        let controller = controller.clone();
+        move |setting| controller.lock().unwrap().flyout_toggled(&setting)
     });
     // The bottom bar's overlay controls: both change what the `Composite`
     // pane's next repaint blends in, so both go through `dispatch`.
@@ -3475,10 +4475,6 @@ pub fn install(
                 controller.set_overlay_opacity_fraction(fraction);
             });
         }
-    });
-    app.on_pipette_toggled({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().toggle_pipette()
     });
     app.on_undo_requested({
         let controller = controller.clone();
@@ -3610,6 +4606,7 @@ pub fn install(
             dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel(delta_x, delta_y, x, y, mods);
+                true
             });
         }
     });
@@ -3632,7 +4629,7 @@ pub fn install(
                     2 => PointerKind::Move,
                     _ => PointerKind::Up,
                 };
-                controller.pointer(kind, button(btn), x, y, mods);
+                controller.pointer(kind, button(btn), x, y, mods)
             });
         }
     });
@@ -3648,6 +4645,7 @@ pub fn install(
                 &pointer_repaint,
                 |controller| {
                     controller.pointer_moved(x, y);
+                    true
                 },
             );
         }
@@ -3903,6 +4901,7 @@ pub fn install(
             };
             controller.lock().unwrap().select_settings_section(parsed);
             if let Some(app) = app_weak.upgrade() {
+                app.set_input_map_viewport_y(0.0);
                 app.set_settings_section(parsed.slug().into());
                 push_performance_view(&app, &controller);
                 push_storage_view(&app, &controller);
@@ -3965,7 +4964,7 @@ pub fn install(
             }
             COMPARISON_WINDOW.with(|slot| {
                 if let Some(window) = slot.borrow().as_ref() {
-                    window.global::<Theme>().set_reduce_motion(on);
+                    window.global::<comparison::Theme>().set_reduce_motion(on);
                 }
             });
         }
@@ -4145,9 +5144,11 @@ pub fn install(
         let app_weak = app.as_weak();
         move |text| {
             record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().set_destination(text.as_str());
+            // Detached: the existence check's answer reaches the window
+            // through the sink.
+            let _ = controller.lock().unwrap().set_destination(text.as_str());
             if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_view(&app, &controller);
+                push_diagnostics_destination(&app, &controller);
                 direct_publication_scope(InputSurface::Other);
             }
         }
@@ -4162,8 +5163,45 @@ pub fn install(
                 .unwrap()
                 .diagnostics_destination_cursor_moved(cursor_x, viewport_width);
             if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_view(&app, &controller);
+                push_diagnostics_destination(&app, &controller);
                 direct_publication_scope(InputSurface::Other);
+            }
+        }
+    });
+    app.on_input_map_scrollbar_pointer({
+        let controller = controller.clone();
+        let app_weak = app.as_weak();
+        move |kind, y, content_y, content_height, viewport_height| {
+            let kind = match kind {
+                0 => PointerKind::Down,
+                2 => PointerKind::Move,
+                _ => PointerKind::Up,
+            };
+            record_settings_input();
+            let offset = controller.lock().unwrap().input_map_scrollbar_pointer(
+                kind,
+                y,
+                content_y,
+                content_height,
+                viewport_height,
+            );
+            if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
+                app.set_input_map_viewport_y(-offset);
+            }
+        }
+    });
+    app.on_input_map_scrollbar_dragged({
+        let controller = controller.clone();
+        let app_weak = app.as_weak();
+        move |y, content_height, viewport_height| {
+            record_settings_input();
+            let offset = controller.lock().unwrap().input_map_scrollbar_dragged(
+                y,
+                content_height,
+                viewport_height,
+            );
+            if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
+                app.set_input_map_viewport_y(-offset);
             }
         }
     });
@@ -4590,17 +5628,21 @@ pub fn install(
             }
         }
     });
-    // A plain wheel over the `Images` list steps the selected/brush-source
-    // frame -- the same effect `Ctrl + Wheel` over the canvas has, so this
-    // also needs a repaint.
+    // A plain wheel over an `Images` row steps the source row, which also
+    // needs a repaint; a refused wheel is the list's own scroll and gets none.
     app.on_images_frame_wheel({
         let controller = controller.clone();
         let canvas = canvas.clone();
         let app_weak = app.as_weak();
-        move |delta| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.images_list_wheel(delta);
-            });
+        move |row, delta| {
+            let used = controller
+                .lock()
+                .unwrap()
+                .images_list_wheel(row as usize, delta);
+            if used {
+                dispatch(&controller, &canvas, &app_weak, |_| {});
+            }
+            used
         }
     });
     app.on_images_scrollbar_pointer({
@@ -4768,7 +5810,10 @@ pub fn install(
         let controller = controller.clone();
         move |i| {
             record_images_input();
-            controller.lock().unwrap().toggle_frame_excluded(i as usize)
+            let mut controller = controller.lock().unwrap();
+            if let Some(frame) = controller.image_row_frame(i as usize) {
+                controller.toggle_frame_excluded(frame);
+            }
         }
     });
     app.on_images_frame_selected({
@@ -4777,7 +5822,20 @@ pub fn install(
         let app_weak = app.as_weak();
         move |i| {
             dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_frame(i as usize);
+                controller.select_image_row(i as usize);
+            });
+        }
+    });
+    app.on_analytics_frame_chosen({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |i| {
+            let Ok(index) = usize::try_from(i) else {
+                return;
+            };
+            dispatch(&controller, &canvas, &app_weak, |controller| {
+                controller.select_analytics_frame(index);
             });
         }
     });
@@ -4788,7 +5846,7 @@ pub fn install(
         move |delta| {
             record_images_input();
             dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_adjacent_resolved_frame(delta);
+                controller.select_adjacent_image_row(delta);
             });
         }
     });
@@ -4798,7 +5856,9 @@ pub fn install(
         let app_weak = app.as_weak();
         move |i| {
             dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.remove_frame(i as usize);
+                if let Some(frame) = controller.image_row_frame(i as usize) {
+                    controller.remove_frame(frame);
+                }
             });
         }
     });
@@ -5163,6 +6223,7 @@ pub fn install(
     app.on_images_frame_drag_pointer({
         let controller = controller.clone();
         let app_weak = app.as_weak();
+        let preview_timer = preview_timer.clone();
         move |i, kind, y| {
             record_images_input();
             let kind = match kind {
@@ -5170,9 +6231,17 @@ pub fn install(
                 2 => PointerKind::Move,
                 _ => PointerKind::Up,
             };
-            {
+            let captured = {
                 let mut controller = controller.lock().unwrap();
-                controller.frame_drag_pointer(i as usize, kind, y);
+                if let Some(frame) = controller.image_row_frame(i as usize) {
+                    controller.frame_drag_pointer(frame, kind, y);
+                }
+                controller.drag_capture_active()
+            };
+            if !captured {
+                preview_timer.stop();
+            } else if !preview_timer.running() {
+                start_drag_autoscroll(&preview_timer, &app_weak, &controller);
             }
             if let Some(app) = app_weak.upgrade() {
                 push_images_panel(&app, &controller.lock().unwrap());
@@ -5180,11 +6249,70 @@ pub fn install(
         }
     });
 
+    // Whatever a worker parked before the sink existed has no wake coming.
+    {
+        let mut controller = controller.lock().unwrap();
+        controller.settle_edit_session();
+        controller.settle_origin_readers();
+        controller.settle_checkpoint_render();
+        controller.settle_thumbnails();
+        controller.settle_export();
+    }
+    settle_source_previews(app, &controller);
+
     Installed {
         controller,
         job_timer,
         toast_timer,
         preview_timer,
+    }
+}
+
+/// Starts `timer` on the frame-drag autoscroll cadence. It stops itself once
+/// no drag is captured.
+fn start_drag_autoscroll(
+    timer: &Rc<slint::Timer>,
+    app_weak: &slint::Weak<AppWindow>,
+    controller: &Arc<Mutex<AppController>>,
+) {
+    let (timer_weak, app_weak, controller) =
+        (Rc::downgrade(timer), app_weak.clone(), controller.clone());
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(30),
+        move || {
+            let (scrolled, captured) = {
+                let _lock = measurement_scope("gui_timer_lock");
+                let mut controller = controller.lock().unwrap();
+                (
+                    controller.advance_frame_drag_autoscroll(),
+                    controller.drag_capture_active(),
+                )
+            };
+            if scrolled && let Some(app) = app_weak.upgrade() {
+                push_images_panel(&app, &controller.lock().unwrap());
+            }
+            if !captured && let Some(timer) = timer_weak.upgrade() {
+                timer.stop();
+            }
+        },
+    );
+}
+
+/// Applies the source-preview outcomes the worker parked, refreshes the
+/// loading indicator, and pushes the images panel when a row changed.
+pub fn settle_source_previews(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
+    let changed = {
+        let mut controller = controller.lock().unwrap();
+        let changed = controller.poll_source_previews();
+        if changed {
+            let _ = controller.source_preview_snapshot();
+        }
+        push_busy(app, &controller);
+        changed
+    };
+    if changed {
+        push_images_panel(app, &controller.lock().unwrap());
     }
 }
 
@@ -5252,33 +6380,38 @@ fn export_edit(
     }
 }
 
-fn string_model(items: &[String]) -> slint::ModelRc<slint::SharedString> {
-    let items: Vec<slint::SharedString> = items.iter().map(|s| s.as_str().into()).collect();
-    slint::ModelRc::new(slint::VecModel::from(items))
-}
-
 /// Pushes the export modal's format control, settings group and `Metadata`
 /// switch. `pub` so the startup preview shares it.
 pub fn push_export_view(app: &AppWindow, view: &crate::export_settings::ExportView) {
-    app.set_export_format_segments(string_model(&view.segments));
+    let _scope = measurement_scope("gui_export_view");
+    app.set_export_format_segments(retained_strings(
+        Some(app.get_export_format_segments()),
+        &view.segments,
+    ));
     app.set_export_format_selected(view.selected.as_str().into());
     app.set_export_settings_heading(view.heading.as_str().into());
     app.set_export_settings_note(view.note.as_str().into());
+    let existing = app.get_export_rows();
     let rows: Vec<ExportRowView> = view
         .rows
         .iter()
-        .map(|row| ExportRowView {
-            id: row.id.as_str().into(),
-            label: row.label.as_str().into(),
-            value_text: row.value_text.as_str().into(),
-            fraction: row.fraction,
-            choices: string_model(&row.choices),
-            choice_ids: string_model(&row.choice_ids),
-            selected: row.selected.as_str().into(),
-            open: row.menu_open,
+        .enumerate()
+        .map(|(i, row)| {
+            let live = existing.row_data(i);
+            ExportRowView {
+                id: row.id.as_str().into(),
+                label: row.label.as_str().into(),
+                value_text: row.value_text.as_str().into(),
+                fraction: row.fraction,
+                choices: retained_strings(live.as_ref().map(|r| r.choices.clone()), &row.choices),
+                choice_ids: retained_strings(live.map(|r| r.choice_ids), &row.choice_ids),
+                selected: row.selected.as_str().into(),
+                open: row.menu_open,
+            }
         })
         .collect();
-    app.set_export_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let updates = sync_rows(existing, rows, |model| app.set_export_rows(model));
+    record_timing(TimingCounter::RowUpdates, updates as u64);
     app.set_export_open_menu(
         view.rows
             .iter()
@@ -5296,7 +6429,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
     match event {
         // `minimized`/`maximized` are native-window state, reached through
         // the runtime `Window` API rather than as generated root-property
-        // accessors (`i-slint-core` 1.17.1's `Window` runtime API).
+        // accessors (`i-slint-core` 1.19.1's `Window` runtime API).
         ShellEvent::WindowMinimizeRequested => app.window().set_minimized(true),
         ShellEvent::WindowMaximizeToggled(maximized) => {
             app.window().set_maximized(maximized);
@@ -5330,7 +6463,9 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             }
             // The legend replaces the ordinary `Images` list only in editor
             // mode -- the list's own shape follows the mode switch.
-            push_images_panel(app, &controller.lock().unwrap());
+            let controller = controller.lock().unwrap();
+            push_images_panel(app, &controller);
+            push_analytics_selection(app, &controller);
         }
         ShellEvent::DockTabSelected(tab) => {
             let tab = match tab {
@@ -5369,6 +6504,13 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
                 .finish_manifest_scan(generation, scan);
             push_diagnostics_view(app, controller);
         }
+        ShellEvent::DiagnosticsDestinationChecked { generation, exists } => {
+            controller
+                .lock()
+                .unwrap()
+                .finish_destination_check(generation, exists);
+            push_diagnostics_destination(app, controller);
+        }
         ShellEvent::UpdateChecked(outcome) => {
             controller.lock().unwrap().finish_update_check(outcome);
             refresh_toast(app, controller);
@@ -5395,7 +6537,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         }
         ShellEvent::SettingsChanged => push_settings_panel(app, &controller.lock().unwrap()),
         ShellEvent::SettingsScrolled => {
-            push_settings_scroll(app, &controller.lock().unwrap().settings_panel());
+            push_settings_scroll(app, &controller.lock().unwrap().scrolled_settings_panel());
         }
         ShellEvent::JobChanged => {
             let controller = controller.lock().unwrap();
@@ -5414,6 +6556,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::ImagesChanged => {
             let controller = controller.lock().unwrap();
             push_images_panel(app, &controller);
+            push_analytics_selection(app, &controller);
         }
         ShellEvent::ImagesScrolled => {
             let controller = controller.lock().unwrap();
@@ -5423,6 +6566,8 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             let mut controller = controller.lock().unwrap();
             push_checkpoint_panel(app, &mut controller);
             app.set_projects_save_enabled(controller.save_enabled());
+            push_images_panel(app, &controller);
+            push_analytics_selection(app, &controller);
         }
         ShellEvent::EditorChanged => {
             let controller = controller.lock().unwrap();
@@ -5488,6 +6633,27 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
                 handler();
             }
         }
+        // A checkpoint-render, edit-session or origin-readers worker parked its
+        // result; the handler installed with the window settles it and
+        // repaints.
+        ShellEvent::EditSessionReady
+        | ShellEvent::OriginReadersReady
+        | ShellEvent::CheckpointRenderReady => {
+            if let Some(handler) = COMPLETION_HANDLER.with(|slot| slot.borrow().clone()) {
+                handler(event);
+            }
+        }
+        // The settle emits `OverlayChanged` itself, which pushes the cards.
+        ShellEvent::ThumbnailsReady => {
+            let _settle = measurement_scope("gui_thumbnail_settle");
+            controller.lock().unwrap().settle_thumbnails();
+        }
+        ShellEvent::ExportReady => {
+            let _settle = measurement_scope("gui_export_settle");
+            controller.lock().unwrap().settle_export();
+            push_export_dialog(app, &controller.lock().unwrap());
+        }
+        ShellEvent::SourcePreviewsReady => settle_source_previews(app, controller),
         ShellEvent::AnalyticsReady => {
             let mut controller = controller.lock().unwrap();
             controller.settle_analytics();
@@ -5507,19 +6673,13 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         // the refusal dialog through `settle_locate`'s own
         // `refuse_message`, which raises its own `EntryRefused` event.
         ShellEvent::LocateReady => {
-            let started = {
-                let mut controller = controller.lock().unwrap();
-                controller.settle_locate();
-                push_projects_overlay(app, &controller);
-                push_project_dialogs(app, &controller);
-                // A refused export waiting on this same verification may
-                // have just been retried (`AppController::retry_export`).
-                push_export_dialog(app, &controller);
-                controller.take_export_started()
-            };
-            if started {
-                poll_export(app.as_weak(), controller.clone());
-            }
+            let mut controller = controller.lock().unwrap();
+            controller.settle_locate();
+            push_projects_overlay(app, &controller);
+            push_project_dialogs(app, &controller);
+            // A refused export waiting on this same verification may
+            // have just been retried (`AppController::retry_export`).
+            push_export_dialog(app, &controller);
         }
     }
 }
@@ -5568,6 +6728,178 @@ mod tests {
         let _ = super::source_preview_image(None);
 
         assert!(super::SOURCE_PREVIEW_IMAGES.with(|cache| cache.borrow().is_empty()));
+    }
+
+    /// Syncs `(key, value)` rows into a model of the values; returns the update count.
+    fn keyed_sync(model: &mut slint::ModelRc<u32>, rows: &[(u32, u32)]) -> usize {
+        super::sync_keyed_rows(model.clone(), rows.to_vec(), |fresh| *model = fresh)
+    }
+
+    fn values(model: &slint::ModelRc<u32>) -> Vec<u32> {
+        use slint::Model as _;
+        model.iter().collect()
+    }
+
+    #[test]
+    fn keyed_rows_update_only_the_rows_that_left_or_changed() {
+        let rows: Vec<(u32, u32)> = (0..6).map(|key| (key, key * 10)).collect();
+        let mut model = slint::ModelRc::default();
+        assert_eq!(keyed_sync(&mut model, &rows), 6, "the first fill");
+        let installed = model.clone();
+        assert_eq!(keyed_sync(&mut model, &rows), 0, "an unchanged list");
+
+        let mut fewer = rows.clone();
+        fewer.remove(2);
+        assert_eq!(keyed_sync(&mut model, &fewer), 1, "a middle row left");
+        assert!(model == installed, "a row leaving keeps the model");
+        assert_eq!(values(&model), [0, 10, 30, 40, 50]);
+
+        fewer[3].1 = 99;
+        assert_eq!(keyed_sync(&mut model, &fewer), 1, "one row changed");
+        assert!(model == installed, "a changed row keeps the model");
+        assert_eq!(values(&model), [0, 10, 30, 99, 50]);
+    }
+
+    #[test]
+    fn keyed_rows_follow_any_new_list() {
+        let list =
+            |keys: &[u32]| -> Vec<(u32, u32)> { keys.iter().map(|&key| (key, key * 10)).collect() };
+        let mut model = slint::ModelRc::default();
+        keyed_sync(&mut model, &list(&[0, 1, 2, 3, 4, 5]));
+        let installed = model.clone();
+
+        let steps: [(&[u32], Option<usize>); 4] = [
+            (&[1, 2, 9, 3, 4], Some(3)),
+            (&[4, 3, 9, 2, 1], None),
+            (&[7, 8], None),
+            (&[], None),
+        ];
+        for (keys, updates) in steps {
+            let rows = list(keys);
+            let count = keyed_sync(&mut model, &rows);
+            if let Some(updates) = updates {
+                assert_eq!(
+                    count, updates,
+                    "{keys:?}: a removal, an insertion, a removal"
+                );
+            }
+            assert_eq!(
+                values(&model),
+                keys.iter().map(|k| k * 10).collect::<Vec<_>>()
+            );
+            assert_eq!(keyed_sync(&mut model, &rows), 0, "{keys:?} again");
+            assert!(model == installed, "{keys:?}: the model is kept");
+        }
+    }
+
+    #[test]
+    fn image_is_set_only_when_it_changes() {
+        let sets = |current: &slint::Image, new: &slint::Image| {
+            let mut called = false;
+            let reported = super::set_image_if_changed(current, new.clone(), |_| called = true);
+            assert_eq!(reported, called, "the result says whether `set` ran");
+            called
+        };
+        let preview = |rgba: u8| {
+            Arc::new(crate::source_previews::PreviewPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![rgba, 0, 0, 255],
+            })
+        };
+        let (first, second) = (preview(1), preview(2));
+        let (cached, other) = (
+            super::source_preview_image(Some(&first)),
+            super::source_preview_image(Some(&second)),
+        );
+        let empty = slint::Image::default();
+
+        assert!(!sets(&empty, &slint::Image::default()), "two empty images");
+        assert!(
+            !sets(&cached, &super::source_preview_image(Some(&first))),
+            "the same cached embedded image"
+        );
+        assert!(sets(&cached, &other), "another embedded image");
+        assert!(sets(&empty, &cached), "empty to an image");
+        assert!(sets(&cached, &empty), "an image to empty");
+
+        let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+            return;
+        };
+        let image = |width, height| {
+            let texture =
+                focusforge_gpu::display::DisplayTexture::new(shared.device(), width, height);
+            slint::Image::try_from(texture.texture().clone()).expect("the texture imports")
+        };
+        let wide = image(3, 5);
+        assert!(!sets(&wide, &wide.clone()), "two clones of one texture");
+        assert!(
+            sets(&wide, &image(3, 5)),
+            "another texture of the same size"
+        );
+        assert!(sets(&wide, &image(4, 4)), "a texture of another size");
+        assert!(sets(&empty, &wide), "empty to a texture");
+        assert!(sets(&wide, &empty), "a texture to empty");
+    }
+
+    #[test]
+    fn window_pointer_events_are_stamped_and_coalesced() {
+        use super::stamp_pointer;
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "FOCUSFORGE_GUI_POINTER_STAMP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(
+                std::env::current_exe().expect("the test binary has a path"),
+            )
+            .args([
+                "--exact",
+                "bridge::tests::window_pointer_events_are_stamped_and_coalesced",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("the isolated accounting test starts");
+            assert!(
+                status.success(),
+                "the isolated accounting test passes: {status}"
+            );
+            return;
+        }
+
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut last = None;
+        stamp_pointer(&mut last, at(0), false);
+        assert!(
+            timing_snapshot().is_none(),
+            "a pointer stamp records nothing while accounting is off"
+        );
+
+        enable_trace_accounting();
+        let admitted = || timing_snapshot().expect("accounting is on").gui_admitted;
+        let mut last = None;
+        let start = admitted();
+        for step in 0..30 {
+            stamp_pointer(&mut last, at(10 * step), true);
+        }
+        assert_eq!(
+            admitted() - start,
+            3,
+            "30 moves over 290 ms, one per 100 ms"
+        );
+
+        let start = admitted();
+        stamp_pointer(&mut last, at(299), true);
+        assert_eq!(admitted() - start, 0, "99 ms after the last stamp");
+        stamp_pointer(&mut last, at(300), true);
+        assert_eq!(admitted() - start, 1, "100 ms after the last stamp");
+        stamp_pointer(&mut last, at(301), false);
+        assert_eq!(
+            admitted() - start,
+            2,
+            "an uncoalesced event right after a stamp"
+        );
     }
 
     #[test]
@@ -6053,6 +7385,58 @@ mod tests {
     }
 
     #[test]
+    fn detached_pane_keeps_unchanged_message_lines() {
+        use slint::Model as _;
+
+        const NAME: &str = "bridge::tests::detached_pane_keeps_unchanged_message_lines";
+        if runs_in_child(NAME) {
+            return;
+        }
+        let rig = DragRig::new();
+        let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames");
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            if let Some(load) = controller.open_paths(&[frames]) {
+                load.join().expect("the load worker did not panic");
+            }
+            controller.settle_open().expect("the fixture load settles");
+            controller.undock_requested(PaneSource::Composite);
+        }
+        super::open_comparison(
+            &rig.app,
+            PaneSource::Composite,
+            &rig.controller,
+            &rig.canvas,
+        )
+        .expect("the detached window opens on the testing backend");
+        let window = super::COMPARISON_WINDOW
+            .with(|slot| slot.borrow().as_ref().cloned())
+            .expect("the detached window is kept");
+        let repaint = || super::repaint(&rig.app, &rig.controller, &rig.canvas);
+
+        repaint();
+        let (lines, tiles) = (window.get_message_lines(), window.get_stage_tiles());
+        repaint();
+        assert!(
+            window.get_message_lines() == lines,
+            "unchanged lines keep their model"
+        );
+        assert!(
+            window.get_stage_tiles() == tiles,
+            "unchanged stage tiles keep their model"
+        );
+
+        let stale = slint::ModelRc::new(slint::VecModel::from(vec!["stale".into()]));
+        window.set_message_lines(stale.clone());
+        repaint();
+        assert!(
+            window.get_message_lines() != stale && window.get_message_lines().row_count() == 0,
+            "other lines replace the model"
+        );
+        super::hide_comparison();
+    }
+
+    #[test]
     fn detached_window_follows_reduced_motion() {
         const NAME: &str = "bridge::tests::detached_window_follows_reduced_motion";
         if runs_in_child(NAME) {
@@ -6074,19 +7458,33 @@ mod tests {
         let detached = super::COMPARISON_WINDOW
             .with(|slot| slot.borrow().as_ref().cloned())
             .expect("the detached window is kept");
-        let fade = || detached.global::<super::Theme>().get_motion_fast();
+        let fade = || {
+            detached
+                .global::<super::comparison::Theme>()
+                .get_motion_fast()
+        };
         assert!(
-            detached.global::<super::Theme>().get_reduce_motion(),
+            detached
+                .global::<super::comparison::Theme>()
+                .get_reduce_motion(),
             "a window opened under reduced motion starts with it"
         );
         assert_eq!(fade(), 0);
 
         rig.app.invoke_appearance_reduce_motion_toggled(false);
-        assert!(!detached.global::<super::Theme>().get_reduce_motion());
+        assert!(
+            !detached
+                .global::<super::comparison::Theme>()
+                .get_reduce_motion()
+        );
         assert_eq!(fade(), 150);
 
         rig.app.invoke_appearance_reduce_motion_toggled(true);
-        assert!(detached.global::<super::Theme>().get_reduce_motion());
+        assert!(
+            detached
+                .global::<super::comparison::Theme>()
+                .get_reduce_motion()
+        );
         assert!(rig.app.global::<super::Theme>().get_reduce_motion());
         assert!(rig.controller.lock().unwrap().reduce_motion());
         super::hide_comparison();
