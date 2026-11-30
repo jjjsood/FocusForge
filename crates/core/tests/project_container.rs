@@ -782,6 +782,7 @@ fn compressed_composite_is_appended_without_the_tiff() {
 }
 
 /// The eight `fixtures/mantis-512` frames, the sources a seal records.
+#[cfg(unix)]
 fn mantis_sources() -> Vec<PathBuf> {
     (0..8)
         .map(|i| {

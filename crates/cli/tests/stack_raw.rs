@@ -13,13 +13,15 @@ use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
 use focusforge_core::algorithm::TileReader;
-use focusforge_core::io::{RawPrecision, RawStack, Rect, TiffStack};
+#[cfg(unix)]
+use focusforge_core::io::RawPrecision;
+use focusforge_core::io::{RawStack, Rect, TiffStack};
+#[cfg(unix)]
 use focusforge_core::project::Project;
 use raw_dng::{DngSpec, write_dng};
 
 /// A little-endian classic TIFF with its `DateTime` value (tag 306, the export
 /// time) zeroed, so two exports made a second apart compare equal.
-#[cfg(unix)]
 fn without_date_time(mut tiff: Vec<u8>) -> Vec<u8> {
     let u16_at = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().expect("u16"));
     let u32_at =

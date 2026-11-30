@@ -2164,7 +2164,7 @@ fn install_save_folder(args: &Args) -> Result<(), String> {
         })
         .map_err(|cause| {
             format!(
-                "--save-folder expects an existing folder you can write to, got {spec:?}: {cause}"
+                "--save-folder expects an existing folder you can write to, got \"{spec}\": {cause}"
             )
         })?;
     picker::set_save_folder(dir);

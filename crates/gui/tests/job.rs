@@ -10974,13 +10974,15 @@ fn job_view_is_rebuilt_only_on_change() {
         "resuming changes the run state"
     );
     let start = Instant::now();
-    while controller.job_view().fraction <= held.fraction {
+    // The bar restarts from zero at a stage change, and a pause pressed late
+    // in a stage is held at its end, so progress is a change, not a rise.
+    while controller.job_view().fraction == held.fraction {
         assert!(start.elapsed() < Duration::from_secs(60), "no progress");
         std::thread::sleep(Duration::from_millis(5));
     }
     controller.pause_or_resume();
     let advanced = job_view_once_still(&mut controller);
-    assert!(advanced.fraction > held.fraction, "progress advanced");
+    assert_ne!(advanced.fraction, held.fraction, "progress moved");
     assert_eq!(advanced, controller.job_view(), "advanced progress");
     assert_eq!(controller.job_view_if_changed(), None);
 

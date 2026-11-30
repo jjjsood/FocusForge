@@ -89,6 +89,7 @@ impl std::hash::Hash for PlaneCache {
 
 /// What a preview shows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreviewSource {
     /// An original source frame.
     Frame(PathBuf),

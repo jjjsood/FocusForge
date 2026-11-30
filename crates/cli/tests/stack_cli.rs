@@ -2256,12 +2256,15 @@ fn progress_file_refuses_unusable_path() {
     let frames = common::fixtures_dir().join("mantis-64").join("frames");
     let spelled_through_sub = |name: &str| cwd.join("sub").join("..").join(name);
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases: Vec<(&str, PathBuf)> = vec![
         ("missing parent", cwd.join("no-such-dir").join("p.ndjson")),
         ("the --status path", spelled_through_sub("status.ndjson")),
         ("the --cancel-file path", spelled_through_sub("stop")),
     ];
+    #[cfg(unix)]
     let readonly = common::readonly_dir("progress_file_readonly", 0o555, |_| {});
+    #[cfg(unix)]
     if let Some(dir) = &readonly {
         cases.push(("unwritable directory", dir.join("p.ndjson")));
     }

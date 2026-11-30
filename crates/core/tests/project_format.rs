@@ -1468,6 +1468,7 @@ fn multithreaded_blobs_round_trip() {
 }
 
 /// A held fused checkpoint over `planes`, 1000 x 700, with `ready` as its compressed composite.
+#[cfg(unix)]
 fn held_over(
     planes: &common::staged::StagedPlanes,
     sources: &[PathBuf],
