@@ -40,8 +40,11 @@ make_root() {  # make_root <root> -- full synthetic tree, copied gate, shim PATH
   echo 'print("plugin suite")' >"$root/integrations/lightroom/test/plugin_suite.lua"
   echo 'local x = 1' >"$root/$LR/Plugin.lua"
   echo 'local y = 2' >"$root/$DT/main.lua"
+  # A wrapper, not a symlink: on Windows a linked tool cannot load its DLLs from here
+  # and fails without a message.
   for tool in dirname grep cmp uname; do
-    ln -s "$(command -v "$tool")" "$bin/$tool"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "$tool")" >"$bin/$tool"
+    chmod +x "$bin/$tool"
   done
   for tool in lua5.1 lua5.4 luac5.1 luac5.4; do
     shim "$bin" "$tool"

@@ -10977,7 +10977,14 @@ fn job_view_is_rebuilt_only_on_change() {
     // The bar restarts from zero at a stage change, and a pause pressed late
     // in a stage is held at its end, so progress is a change, not a rise.
     while controller.job_view().fraction == held.fraction {
-        assert!(start.elapsed() < Duration::from_secs(60), "no progress");
+        if start.elapsed() >= Duration::from_secs(60) {
+            let now = controller.job_view();
+            let settled = controller.settle_job().is_some();
+            panic!(
+                "no progress: held {held:?}, now {now:?}, settled {settled}, then {:?}",
+                controller.job_view()
+            );
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     controller.pause_or_resume();
