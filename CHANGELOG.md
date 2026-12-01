@@ -6,6 +6,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - A plug-in for Lightroom Classic and a script for darktable, in the `integrations` folder of the source code, send the selected photos to FocusForge to stack them or open them in the editor, and bring the result back into the catalogue. The Lightroom Classic plug-in has been run on Windows only.
