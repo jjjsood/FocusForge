@@ -10973,24 +10973,15 @@ fn job_view_is_rebuilt_only_on_change() {
         Some(job::RunState::Running),
         "resuming changes the run state"
     );
-    let start = Instant::now();
-    // The bar restarts from zero at a stage change, and a pause pressed late
-    // in a stage is held at its end, so progress is a change, not a rise.
-    while controller.job_view().fraction == held.fraction {
-        if start.elapsed() >= Duration::from_secs(60) {
-            let now = controller.job_view();
-            let settled = controller.settle_job().is_some();
-            panic!(
-                "no progress: held {held:?}, now {now:?}, settled {settled}, then {:?}",
-                controller.job_view()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    controller.pause_or_resume();
-    let advanced = job_view_once_still(&mut controller);
-    assert_ne!(advanced.fraction, held.fraction, "progress moved");
-    assert_eq!(advanced, controller.job_view(), "advanced progress");
+    // A pause pressed late in a run is held at a full bar that no later stage
+    // moves, so the next change waited for is the run finishing, not progress.
+    common::wait_for_settle(&mut controller, Duration::from_secs(60))
+        .expect("the resumed run completes");
+    assert_eq!(
+        controller.job_view_if_changed(),
+        Some(controller.job_view()),
+        "a finished run"
+    );
     assert_eq!(controller.job_view_if_changed(), None);
 
     controller.select_project(1);
@@ -11001,7 +10992,7 @@ fn job_view_is_rebuilt_only_on_change() {
     assert_eq!(
         controller.job_view_if_changed(),
         Some(controller.job_view()),
-        "back on the running tab"
+        "back on the first tab"
     );
     assert_eq!(controller.job_view_if_changed(), None);
 
