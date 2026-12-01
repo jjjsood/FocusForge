@@ -710,18 +710,25 @@ mod unix_signals {
         let dir = tmp_dir("job_cli_second_sigint");
         let output = dir.join("mantis-512.ffp");
         let mantis = mantis_512_dir();
-        let mut child = spawn_piped(
-            &dir,
-            &interruptible_stack_args(
+        let mut child = bin()
+            .args(interruptible_stack_args(
                 mantis.to_str().unwrap(),
                 output.parent().unwrap().to_str().unwrap(),
-            ),
-        );
+            ))
+            .current_dir(&*dir)
+            .env("FF_HOLD_CANCELLED", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn");
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
         let _first = read_work_line(&mut stderr, "fuse ");
 
         send(child.id(), "-INT");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The cancel notice shows the first interrupt was taken, and the
+        // held process cannot end before the second one arrives.
+        let notice = read_work_line(&mut stderr, "cancelled -- ");
+        assert!(!notice.is_empty(), "the run ended without a cancel notice");
         send(child.id(), "-INT");
 
         let status = child.wait().expect("child must exit");

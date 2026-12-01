@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -1146,6 +1146,34 @@ impl CompositeStage {
     }
 }
 
+/// Test-only: holds a run before it aligns and then at each aligned frame it
+/// shows, until a pass is granted for that point, so the stage view can be
+/// read there.
+#[derive(Debug, Default)]
+pub struct AlignHold {
+    passes: AtomicUsize,
+    reached: AtomicUsize,
+}
+
+impl AlignHold {
+    /// Lets the run past one hold point.
+    pub fn pass(&self) {
+        self.passes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Lets the run past every hold point from here on.
+    pub fn open(&self) {
+        self.passes.store(usize::MAX, Ordering::SeqCst);
+    }
+
+    fn wait(&self) {
+        let point = self.reached.fetch_add(1, Ordering::SeqCst);
+        while self.passes.load(Ordering::SeqCst) <= point {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
 /// The GUI's [`StageObserver`]: no terminal, no signal -- `paused` parks on
 /// a condvar until [`GuiObserver::resume`] or the control itself is
 /// cancelled, and every tick is stashed for `AppController::job_view` to
@@ -1163,6 +1191,8 @@ pub struct GuiObserver {
     /// Where the align backend names the adapter once a level opens it; unset
     /// for a run with no accelerator on offer.
     align_adapter: OnceLock<&'static OnceLock<String>>,
+    /// Test-only hold on the align stage.
+    align_hold: OnceLock<Arc<AlignHold>>,
     /// Why the align stage reran on the CPU, when it did.
     rerun_reason: Mutex<Option<String>>,
     kinds: PreviewKinds,
@@ -1191,6 +1221,7 @@ impl GuiObserver {
             backend_line: Mutex::new(None),
             notices: Mutex::new(Vec::new()),
             align_adapter: OnceLock::new(),
+            align_hold: OnceLock::new(),
             rerun_reason: Mutex::new(None),
             fusion_ended: OnceLock::new(),
         }
@@ -1229,6 +1260,16 @@ impl GuiObserver {
             .lock()
             .expect("no thread panicked while holding the rerun lock")
             .clone()
+    }
+
+    pub(crate) fn set_align_hold(&self, hold: Arc<AlignHold>) {
+        let _ = self.align_hold.set(hold);
+    }
+
+    fn wait_at_align_hold(&self) {
+        if let Some(hold) = self.align_hold.get() {
+            hold.wait();
+        }
     }
 
     fn set_align_adapter(&self, adapter: &'static OnceLock<String>) {
@@ -1411,6 +1452,15 @@ impl StageObserver for GuiObserver {
             develop_done: 0,
             develop_total,
         };
+        if matches!(
+            stage,
+            RunStage::Align {
+                source: AlignSource::Computed,
+                ..
+            }
+        ) {
+            self.wait_at_align_hold();
+        }
         match stage {
             RunStage::Develop { frames } => self.tick(&snapshot(JobStage::Develop, 0, frames)),
             RunStage::Prepare { units, .. } => self.tick(&snapshot(JobStage::Prepare, units, 0)),
@@ -1441,6 +1491,8 @@ impl StageObserver for GuiObserver {
                     rgba: preview.rgba.clone(),
                 };
                 images.aligned = Some((frame, Arc::new(pixels), preview.extent));
+                drop(images);
+                self.wait_at_align_hold();
             }
             PreviewKind::Composite => {
                 images.pending = Some(CompositeStage::new(preview, images.composite.as_ref()));

@@ -7470,6 +7470,16 @@ fn wait_for_pane(
     }
 }
 
+/// An aligned frame is in the pane.
+fn aligned_frame(view: &Option<job::StageView>) -> bool {
+    matches!(view, Some(job::StageView::Picture(image)) if image.frame.is_some())
+}
+
+/// A result with tiles still to fuse is in the pane.
+fn growing(view: &Option<job::StageView>) -> bool {
+    matches!(view, Some(job::StageView::Picture(image)) if image.frame.is_none() && unfused(image) > 0)
+}
+
 /// A view in a few words; the pixels stay out of failure messages.
 fn describe(view: &Option<job::StageView>) -> String {
     match view {
@@ -7583,6 +7593,8 @@ fn stage_view_follows_the_running_stage() {
     // Aligning: real alignment, one aligned frame after another.
     let mut controller =
         common::controller_with_frames_from("mantis-512", "stage_follows_align", 2);
+    let hold = Arc::new(job::AlignHold::default());
+    controller.hold_alignment_for_test(Arc::clone(&hold));
     assert!(controller.start_fuse());
     let first = controller.stage_view(Instant::now());
     assert!(
@@ -7590,7 +7602,11 @@ fn stage_view_follows_the_running_stage() {
         "before the first aligned frame the pane reads Preparing: {}",
         describe(&first)
     );
-    let seen = watch_pane(&mut controller, Duration::from_secs(300));
+    hold.pass();
+    let held = wait_for_pane(&controller, aligned_frame);
+    hold.open();
+    let mut seen = vec![held];
+    seen.extend(watch_pane(&mut controller, Duration::from_secs(300)));
     let ranks = image_stages(&seen);
     assert!(
         ranks.windows(2).all(|pair| pair[0] <= pair[1]),
@@ -7620,6 +7636,7 @@ fn stage_view_follows_the_running_stage() {
         OpenOutcome::Opened(_)
     ));
     controller.select_project(0);
+    controller.hold_fuse_after_for_test(Some(1));
     assert!(controller.start_fuse());
     controller.select_project(1);
     assert!(
@@ -7627,7 +7644,10 @@ fn stage_view_follows_the_running_stage() {
         "another active tab shows no stage view"
     );
     controller.select_project(0);
-    let seen = watch_pane(&mut controller, Duration::from_secs(300));
+    let held = wait_for_pane(&controller, growing);
+    controller.hold_fuse_after_for_test(None);
+    let mut seen = vec![held];
+    seen.extend(watch_pane(&mut controller, Duration::from_secs(300)));
     let fusing: Vec<&job::StageImage> = images(&seen)
         .into_iter()
         .filter(|image| image.frame.is_none() && !image.tiles.is_empty())
@@ -7717,22 +7737,23 @@ fn stage_view_clears_when_the_result_lands() {
 #[test]
 fn stage_view_clears_on_cancel_and_failure() {
     let far = || Instant::now() + Duration::from_secs(60);
-    let growing = |view: &Option<job::StageView>| matches!(view, Some(job::StageView::Picture(image)) if image.frame.is_none() && unfused(image) > 0);
 
     // Cancel during alignment, with an aligned frame on screen.
     let mut controller = common::controller_with_frames_from("mantis-512", "stage_cancel_align", 2);
+    let hold = Arc::new(job::AlignHold::default());
+    controller.hold_alignment_for_test(Arc::clone(&hold));
     assert!(controller.start_fuse());
-    wait_for_pane(
-        &controller,
-        |view| matches!(view, Some(job::StageView::Picture(image)) if image.frame.is_some()),
-    );
+    hold.pass();
+    wait_for_pane(&controller, aligned_frame);
     controller.cancel_fuse();
+    hold.open();
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     assert!(controller.stage_view(far()).is_none());
     assert!(!controller.composite_ready());
 
     // Cancel during fusion of a first run, with the result half grown.
     let mut controller = common::tiled_controller("stage_cancel_fuse", 2);
+    controller.hold_fuse_after_for_test(Some(1));
     assert!(controller.start_fuse());
     wait_for_pane(&controller, growing);
     controller.cancel_fuse();
@@ -7755,6 +7776,7 @@ fn stage_view_clears_on_cancel_and_failure() {
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     let checkpoints = controller.checkpoint_count();
     assert_eq!(checkpoints, Some(1));
+    controller.hold_fuse_after_for_test(Some(1));
     assert!(controller.start_fuse());
     wait_for_pane(&controller, growing);
     controller.cancel_fuse();

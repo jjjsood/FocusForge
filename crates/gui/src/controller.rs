@@ -3112,6 +3112,10 @@ pub struct AppController {
     slow_run: Option<(usize, Duration)>,
     /// Runs started so far, counted after the budget refusal.
     runs_started: usize,
+    /// Test-only hold the next runs wait at while aligning.
+    align_hold_for_test: Option<Arc<job::AlignHold>>,
+    /// Test-only count of fuse units after which a run holds.
+    fuse_hold_for_test: Option<usize>,
     /// The colours the stage view paints sharpness with.
     heat_ramp: job::HeatRamp,
     /// What the last run left in the pane until its composite is drawn.
@@ -8245,6 +8249,22 @@ impl AppController {
         self.runs_started = 0;
     }
 
+    /// Test-only: makes every fuse run started after this call wait at
+    /// `hold` while it aligns.
+    pub fn hold_alignment_for_test(&mut self, hold: Arc<job::AlignHold>) {
+        self.align_hold_for_test = Some(hold);
+    }
+
+    /// Test-only: holds the fuse stage of the current run and of later ones
+    /// once `units` units have started; `None` releases them. Pause, resume
+    /// and cancel act on a held run, and its output is unchanged.
+    pub fn hold_fuse_after_for_test(&mut self, units: Option<usize>) {
+        self.fuse_hold_for_test = units;
+        if let Some(control) = &self.job.control {
+            control.set_unit_limit(units.unwrap_or(usize::MAX));
+        }
+    }
+
     /// Makes every folder or project load wait `hold` before it reads
     /// anything, keeping [`Self::load_in_flight`] true meanwhile.
     pub fn set_open_hold(&mut self, hold: Duration) {
@@ -12454,11 +12474,17 @@ impl AppController {
         {
             control.set_min_running(floor);
         }
+        if let Some(units) = self.fuse_hold_for_test {
+            control.set_unit_limit(units);
+        }
         self.landing = None;
         let observer = Arc::new(job::GuiObserver::with_previews(
             self.preview_kinds(),
             self.heat_ramp,
         ));
+        if let Some(hold) = &self.align_hold_for_test {
+            observer.set_align_hold(Arc::clone(hold));
+        }
         self.job.control = Some(Arc::clone(&control));
         self.opening = None;
         self.apply_analytics_priority();

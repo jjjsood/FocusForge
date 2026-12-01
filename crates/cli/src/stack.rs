@@ -1418,6 +1418,11 @@ fn run_group(
             );
             eprintln!("{notice}");
             tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "{notice}");
+            // Test-only, debug builds: keeps a cancelled run alive so a test
+            // can send its second interrupt while the process still exists.
+            if cfg!(debug_assertions) && std::env::var_os("FF_HOLD_CANCELLED").is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
             cancelled(&status, start)
         }
         Ok(focusforge_core::pipeline::FuseOutcome::Completed(report)) => {

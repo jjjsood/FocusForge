@@ -99,6 +99,10 @@ pub struct JobControl {
     /// Nanoseconds after `epoch` until which the control is held, whatever
     /// [`Self::set_held`] says.
     hold_until_nanos: AtomicU64,
+    /// Fuse-stage admissions allowed in all; [`NO_CAP`] when unlimited.
+    unit_limit: AtomicUsize,
+    /// Fuse-stage admissions granted so far.
+    admitted: AtomicUsize,
 }
 
 impl JobControl {
@@ -126,6 +130,8 @@ impl JobControl {
             held: AtomicBool::new(false),
             min_running_nanos: AtomicU64::new(0),
             hold_until_nanos: AtomicU64::new(0),
+            unit_limit: AtomicUsize::new(NO_CAP),
+            admitted: AtomicUsize::new(0),
         })
     }
 
@@ -174,6 +180,14 @@ impl JobControl {
     pub fn set_min_running(&self, floor: Duration) {
         let nanos = u64::try_from(floor.as_nanos()).unwrap_or(u64::MAX);
         self.min_running_nanos.store(nanos, Ordering::SeqCst);
+    }
+
+    /// Holds the fuse stage once `limit` units have been admitted:
+    /// [`TileControl::should_stop`] waits in short slices before letting a
+    /// further one start, and returns at once on a pause or cancel; work
+    /// already begun finishes. The output is unchanged. `usize::MAX` lifts it.
+    pub fn set_unit_limit(&self, limit: usize) {
+        self.unit_limit.store(limit, Ordering::SeqCst);
     }
 
     /// The live admission cap; `usize::MAX` when none is set.
@@ -335,10 +349,20 @@ impl TileControl for JobControl {
                 continue;
             }
             let short = floor.saturating_sub(self.running_now());
-            if short.is_zero() {
+            if !short.is_zero() {
+                std::thread::sleep(short.min(SLICE));
+                continue;
+            }
+            let limit = self.unit_limit.load(Ordering::SeqCst);
+            let admit = |n: usize| (n < limit).then(|| n.saturating_add(1));
+            if self
+                .admitted
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, admit)
+                .is_ok()
+            {
                 return false;
             }
-            std::thread::sleep(short.min(SLICE));
+            std::thread::sleep(SLICE);
         }
     }
 
@@ -388,6 +412,26 @@ mod tests {
             control.held_at(deadline),
             "the flag holds past the deadline"
         );
+    }
+
+    #[test]
+    fn a_unit_limit_holds_further_admissions_until_it_lifts() {
+        let control = JobControl::new();
+        control.set_unit_limit(1);
+        assert!(!control.should_stop(), "the first unit is admitted");
+        let (sent, received) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&control);
+        let second = std::thread::spawn(move || sent.send(waiter.should_stop()));
+        assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+        control.set_unit_limit(usize::MAX);
+        assert_eq!(received.recv(), Ok(false));
+        second
+            .join()
+            .expect("the waiter ends")
+            .expect("the result is received");
+        control.set_unit_limit(0);
+        control.cancel();
+        assert!(control.should_stop(), "a cancel ends the wait");
     }
 
     #[test]
