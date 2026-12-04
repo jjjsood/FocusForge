@@ -495,7 +495,10 @@ impl PreviewState {
 #[derive(Debug, thiserror::Error)]
 enum PreviewError {
     #[error("{}: {source}", .path.display())]
-    Frame { path: PathBuf, source: FrameError },
+    Frame {
+        path: PathBuf,
+        source: Box<FrameError>,
+    },
     #[error(
         "{}: {width} x {height} with {samples} samples per pixel, unlike the stack",
         .path.display()
@@ -1134,7 +1137,10 @@ fn fold_batches(
         while let Some(path) = waiting.pop_front() {
             let opened = match open_frame_set(std::slice::from_ref(&path), budget) {
                 Ok(opened) => opened,
-                Err(source) => return Err(PreviewError::Frame { path, source }),
+                Err(source) => {
+                    let source = Box::new(source);
+                    return Err(PreviewError::Frame { path, source });
+                }
             };
             let (width, height) = opened.reader.dimensions();
             let samples = opened.reader.frame(0).samples_per_pixel;
@@ -2779,6 +2785,22 @@ mod tests {
             ["A frame could not be aligned", "Preview is slower now"]
         );
         assert_eq!(again[0].frame.as_deref(), Some("g.tif"));
+
+        // Each dropped preview's worker still removes its folder, which would
+        // race the removal of `dir`.
+        drop(live);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for root in ["live", "second", "third"] {
+            let root = dir.path().join(root);
+            while std::fs::read_dir(&root)
+                .expect("the preview root")
+                .next()
+                .is_some()
+            {
+                assert!(Instant::now() < deadline, "a preview folder stayed");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]
@@ -3798,6 +3820,16 @@ mod tests {
         }
     }
 
+    /// Ends `preview` and waits for its worker to remove its folder, which
+    /// would otherwise race the removal of the temporary folder around it.
+    fn ended(preview: LivePreview) {
+        let LivePreview {
+            batches, worker, ..
+        } = preview;
+        drop(batches);
+        worker.join().expect("the worker ends");
+    }
+
     #[test]
     fn live_preview_push_returns_before_the_fold_and_queued_batches_share_a_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -3832,6 +3864,7 @@ mod tests {
             (7, 3),
             "one batch, one write when the queue runs dry"
         );
+        ended(preview);
     }
 
     #[test]
@@ -3872,6 +3905,7 @@ mod tests {
             ],
             "only the two newest pairs stay"
         );
+        ended(preview);
     }
 
     #[test]
@@ -3959,11 +3993,7 @@ mod tests {
             "the planted pair and pair 2 are gone, pairs 3 and 4 stay"
         );
 
-        let LivePreview {
-            batches, worker, ..
-        } = preview;
-        drop(batches);
-        worker.join().expect("the worker ends");
+        ended(preview);
         assert!(!folder.exists(), "a dropped preview leaves no folder");
     }
 
@@ -4000,6 +4030,7 @@ mod tests {
             assert!(before.composite.exists() && before.zmap.exists(), "{bad:?}");
             preview.push(vec![next.clone()]);
             assert!(!preview.busy(), "{bad:?}: nothing more is folded");
+            ended(preview);
         }
     }
 

@@ -8,11 +8,8 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Output;
 
 use focusforge_capture::sequencer::SEQUENCER_PARAMS;
 use focusforge_core::params::ParamValue;
@@ -272,6 +269,11 @@ fn capture_run_refuses_a_bad_backend_and_missing_frames() {
 #[cfg(unix)]
 #[test]
 fn capture_run_interrupt_exits_130_and_the_resume_line_finishes_the_series() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     let out = common::tmp_dir("capture_run_sigint");
     let args = series(
         &out,
