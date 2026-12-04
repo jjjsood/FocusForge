@@ -402,13 +402,13 @@ impl Viewport {
     }
 
     /// Percent with one decimal only when the value is not whole --
-    /// `100 %`, `12.5 %`, `500 %`.
+    /// `100%`, `12.5%`, `500%`.
     pub fn readout(&self) -> String {
         let pct = self.scale * 100.0;
         if (pct - pct.round()).abs() < 1e-6 {
-            format!("{} %", pct.round() as i64)
+            format!("{}%", pct.round() as i64)
         } else {
-            format!("{pct:.1} %")
+            format!("{pct:.1}%")
         }
     }
 

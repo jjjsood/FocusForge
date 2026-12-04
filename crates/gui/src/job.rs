@@ -26,8 +26,7 @@ use focusforge_core::display::{PreviewKind, StagePreview};
 use focusforge_core::equalize::{EqualizeSettings, GainReader};
 use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
-    COMPOSITE_FILENAME, FrameError, FrameReader, RawError, TiffStack, ZMAP_FILENAME,
-    open_frame_set_at,
+    COMPOSITE_FILENAME, FrameError, FrameReader, TiffStack, ZMAP_FILENAME, open_frame_set_at,
 };
 pub use focusforge_core::io::{
     DNG_EXTENSIONS, JPEG_EXTENSIONS, PNG_EXTENSIONS, RawPrecision, TIFF_EXTENSIONS,
@@ -53,6 +52,7 @@ use focusforge_core::tile::SampleFormat;
 pub use focusforge_core::tile::{HostBudget, Rect};
 use focusforge_core::zmap::{ZMapError, ZMapInfo, ZMapReader};
 use focusforge_gpu::blend::Blender;
+use focusforge_gpu::harness::LazyAlignBackend;
 
 /// Re-exported so `crate::controller` -- which names no algorithm crate --
 /// can hold and drive these through the `job::` path alone.
@@ -129,9 +129,7 @@ pub fn failure_copy(operation: FailedOperation, phase: Phase, file: Option<&str>
         (_, Phase::Writing) => ("Writing", "WRITING"),
     };
     let lead = match (file, operation) {
-        (Some(file), _) => format!(
-            "{file} could not be read. It may be damaged, or it changed after the folder was opened."
-        ),
+        (Some(file), _) => format!("{file} can't be read. It may be damaged or changed."),
         (None, FailedOperation::Setup) => "The run could not start.".to_string(),
         (None, _) => format!("The run stopped while {}.", word.to_lowercase()),
     };
@@ -880,28 +878,39 @@ pub fn fuse_request(
     }
 }
 
-/// The accelerator a run's align stage may use: the lazy GPU backend when GPU
+/// The accelerator an align stage may use: the lazy GPU backend when GPU
 /// processing is on and the aligner has a GPU path, unless its device was
 /// lost earlier this session. The adapter comes up only when a level is
-/// large enough to offload; the observer reads its name back for the run's
-/// alignment summary.
-pub fn resolve_align_backend(
-    request: &JobRequest,
-    algorithms: &Algorithms,
-    observer: &GuiObserver,
-) -> Option<&'static dyn AlignBackend> {
-    let algorithm = algorithms.align.filter(|_| request.gpu)?;
-    let (lazy, _) = focusforge_gpu::harness::align_backend_for(
-        algorithm.id(),
-        false,
-        request.max_vram,
-        |line| tracing::info!("{line}"),
-    );
+/// large enough to offload.
+pub(crate) fn align_accelerator(
+    algorithm_id: &str,
+    gpu: bool,
+    max_vram: Option<u64>,
+) -> Option<&'static LazyAlignBackend> {
+    if !gpu {
+        return None;
+    }
+    let (lazy, _) =
+        focusforge_gpu::harness::align_backend_for(algorithm_id, false, max_vram, |line| {
+            tracing::info!("{line}")
+        });
     let lazy = lazy?;
     if lazy.lost() {
         tracing::info!("alignment backend: cpu — the GPU device was lost earlier in this session");
         return None;
     }
+    Some(lazy)
+}
+
+/// The accelerator a run's align stage may use; the observer reads the
+/// adapter's name back for the run's alignment summary.
+pub fn resolve_align_backend(
+    request: &JobRequest,
+    algorithms: &Algorithms,
+    observer: &GuiObserver,
+) -> Option<&'static dyn AlignBackend> {
+    let algorithm = algorithms.align?;
+    let lazy = align_accelerator(algorithm.id(), request.gpu, request.max_vram)?;
     observer.set_align_adapter(lazy.adapter());
     Some(lazy)
 }
@@ -994,15 +1003,9 @@ pub struct StageTileMark {
     pub front: bool,
 }
 
-const PREPARING: (&str, &str) = (
-    "Preparing frames",
-    "Images appear here once alignment starts.",
-);
-const ALIGNMENT_REUSED: (&str, &str) = (
-    "Alignment reused",
-    "Frames were aligned in an earlier run. Fusing starts next.",
-);
-const FUSING: (&str, &str) = ("Fusing", "The result builds here tile by tile.");
+const PREPARING: (&str, &str) = ("Preparing frames", "");
+const ALIGNMENT_REUSED: (&str, &str) = ("Already aligned", "");
+const FUSING: (&str, &str) = ("Fusing", "");
 
 /// How long the sharpness inset stays after the last tile fuses.
 pub const INSET_AFTER_FUSION: Duration = Duration::from_secs(2);
@@ -1589,7 +1592,7 @@ impl Phase {
             Phase::Preparing => "Preparing",
             Phase::Aligning => "Aligning",
             Phase::Fusing => "Fusing",
-            Phase::Writing => "Writing",
+            Phase::Writing => "Finishing",
         }
     }
 
@@ -1633,7 +1636,7 @@ pub fn progress_phase(progress: Option<&JobProgress>) -> Phase {
 }
 
 /// The stage word the bar shows for `state`/`progress` -- `Developing`,
-/// `Preparing`, `Aligning`, `Fusing`, `Writing`, `Paused`, `Cancelling`, `Failed` or a
+/// `Preparing`, `Aligning`, `Fusing`, `Finishing`, `Paused`, `Cancelling`, `Failed` or a
 /// completed run's own `fused HH:MM`. `progress` picks the phase word while
 /// running, via `progress_phase`.
 pub fn stage_word(state: &RunState, progress: Option<&JobProgress>) -> String {
@@ -1649,14 +1652,14 @@ pub fn stage_word(state: &RunState, progress: Option<&JobProgress>) -> String {
 }
 
 /// The notice a kept run with unregistered frames raises, `None` for none:
-/// `"4 frames unaligned"`, `"1 frame unaligned"`.
+/// `"4 frames not aligned"`, `"1 frame not aligned"`.
 pub fn unaligned_notice(unaligned: usize) -> Option<String> {
     let frames = match unaligned {
         0 => return None,
         1 => "frame",
         _ => "frames",
     };
-    Some(format!("{unaligned} {frames} unaligned"))
+    Some(format!("{unaligned} {frames} not aligned"))
 }
 
 /// The toolbar's own run-state vocabulary for `state`: a completed run reads
@@ -1709,10 +1712,10 @@ pub fn current_phase(state: &RunState, progress: Option<&JobProgress>) -> Option
 
 /// The bottom bar's step-text slot: `"<done> of <total>"` while the current
 /// phase counts frames and `progress` carries a total for it
-/// ([`Phase::frames`]), `"<done> of <total> tiles"` (`tile` for a total of 1)
-/// while the fuse stage reports a tile total, `"from cache"` while the align
-/// stage has no total (the alignment is served from the stage cache), empty
-/// for any other name-only phase (`Writing`, a fuse stage with no total yet),
+/// ([`Phase::frames`]), `"<p>%"` of the tiles fused while the fuse stage
+/// reports a tile total, `"reused"` while the align stage has no total (the
+/// alignment is served from the stage cache), empty for any other name-only
+/// phase (`Writing`, a fuse stage with no total yet),
 /// outside a running state, or with no progress to derive a phase from.
 pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> String {
     let (Some(phase), Some(p)) = (current_phase(state, progress), progress) else {
@@ -1720,17 +1723,16 @@ pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> String
     };
     match (phase, phase.frames(p)) {
         (_, Some((done, total))) => format!("{done} of {total}"),
-        (Phase::Aligning, None) => "from cache".to_string(),
+        (Phase::Aligning, None) => "reused".to_string(),
         (Phase::Fusing, None) if p.unit_total > 0 => {
-            let tiles = if p.unit_total == 1 { "tile" } else { "tiles" };
-            format!("{} of {} {tiles}", p.units_done, p.unit_total)
+            format!("{}%", p.units_done * 100 / p.unit_total)
         }
         _ => String::new(),
     }
 }
 
 /// The run's phase line for a card or overlay meta text: the lower-cased
-/// phase name, plus `, <k> of <N>`, `, <k> of <N> tiles` or `, from cache`
+/// phase name, plus `, <k> of <N>`, `, <p>%` or `, reused`
 /// when [`progress_text`] has a step text to show. `None` outside `Running`
 /// -- a name-only phase still returns `Some`, so it never falls back to some
 /// other line.
@@ -2092,7 +2094,7 @@ pub fn export_outcome(
         Err(_) => {
             eprintln!("an export panicked");
             Err(ExportRefusal {
-                lines: vec!["Cannot export this position.".to_string()],
+                lines: vec!["Can't export this image.".to_string()],
                 locate: false,
             })
         }
@@ -2100,7 +2102,7 @@ pub fn export_outcome(
 }
 
 /// A refused export as the modal shows it: its lines, and whether
-/// `Locate frames…` can help (only a missing or changed source).
+/// `Find frames…` can help (only a missing or changed source).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportRefusal {
     pub lines: Vec<String>,
@@ -2145,7 +2147,10 @@ pub fn export_refusal_lines(err: &ExportError) -> Vec<String> {
             detail.lines().map(export_frame_line).collect()
         }
         ExportError::Project(ProjectError::ExportWriteFailed { path, source }) => {
-            vec![format!("Can't write {}: {source}", path.display())]
+            let name = path
+                .file_name()
+                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            vec![format!("Can't save {name}: {source}")]
         }
         ExportError::Project(ProjectError::ExportTooLarge {
             format,
@@ -2160,27 +2165,23 @@ pub fn export_refusal_lines(err: &ExportError) -> Vec<String> {
             thousands(*width),
             thousands(*height)
         )],
-        ExportError::Project(ProjectError::ExportUnsupportedSamples { .. }) => vec![
-            "PNG and JPEG can only save grey or colour (RGB) images; this one has extra channels."
-                .to_string(),
-        ],
+        ExportError::Project(ProjectError::ExportUnsupportedSamples { .. }) => {
+            vec!["PNG and JPEG can't save this image's extra channels. Use TIFF.".to_string()]
+        }
         ExportError::Project(ProjectError::ExportDngNeedsRaw { .. }) => vec![
             "DNG needs a project stacked from camera RAW files; this one was stacked from TIFF or JPEG images."
                 .to_string(),
         ],
         ExportError::Project(ProjectError::ExportDngColour { source, .. }) => {
-            let reason = match &**source {
-                RawError::Unsupported { detail, .. } => detail.clone(),
-                other => other.to_string(),
-            };
-            vec![format!("DNG can't describe this image's colour: {reason}.")]
+            eprintln!("failed to export a checkpoint: {source}");
+            vec!["DNG can't hold this image's colour.".to_string()]
         }
         ExportError::Project(ProjectError::ExportOptions { source }) => {
             vec![format!("Some export settings aren't valid: {source}.")]
         }
         _ => {
             eprintln!("failed to export a checkpoint: {err}");
-            vec!["Cannot export this position.".to_string()]
+            vec!["Can't export this image.".to_string()]
         }
     }
 }
@@ -4215,6 +4216,7 @@ pub fn attach_compressed(entries: &mut [InMemoryCheckpoint], handles: Vec<(PathB
 #[cfg(test)]
 mod export_refusal_tests {
     use super::*;
+    use focusforge_core::io::RawError;
     use focusforge_core::params::ParamValue;
     use focusforge_core::project::export::{ExportFormat, ExportOptions};
 
@@ -4252,9 +4254,7 @@ mod export_refusal_tests {
         });
         assert_eq!(
             export_refusal_lines(&err),
-            vec![
-                "PNG and JPEG can only save grey or colour (RGB) images; this one has extra channels."
-            ]
+            vec!["PNG and JPEG can't save this image's extra channels. Use TIFF."]
         );
     }
 
@@ -4280,7 +4280,7 @@ mod export_refusal_tests {
         });
         assert_eq!(
             export_refusal_lines(&colour),
-            vec!["DNG can't describe this image's colour: monochrome sensor."]
+            vec!["DNG can't hold this image's colour."]
         );
     }
 
@@ -4304,7 +4304,7 @@ mod export_refusal_tests {
         assert!(!refusal.locate);
         let panicked = export_outcome(Err(Box::new("boom"))).unwrap_err();
         assert!(!panicked.locate);
-        assert_eq!(panicked.lines, vec!["Cannot export this position."]);
+        assert_eq!(panicked.lines, vec!["Can't export this image."]);
     }
 }
 

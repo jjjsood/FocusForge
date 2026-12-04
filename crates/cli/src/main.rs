@@ -17,7 +17,7 @@ use focusforge_core::io::{
     classify_header, has_extension, is_frame_path,
 };
 use focusforge_core::params::ParamValues;
-use focusforge_core::project::Project;
+use focusforge_core::project::{Project, SourceCapture};
 use focusforge_diagnostics::MIRRORED_OUTPUT_TARGET;
 use serde::Serialize;
 
@@ -80,6 +80,8 @@ macro_rules! eprint {
 
 mod algorithms;
 mod align;
+#[cfg(feature = "capture")]
+mod capture;
 mod diagnostics;
 mod export;
 #[cfg(feature = "gpu")]
@@ -222,7 +224,7 @@ enum Command {
     ///
     /// Depth of field is DOF = 0.55 µm / NA². A lens has NA = 1 / (2 · N · (1 + m))
     /// from its marked f-stop N and the magnification m; an objective states its
-    /// NA. The step is DOF · (1 − overlap).
+    /// NA. The step is DOF · (1 − overlap / 100), the overlap in percent.
     #[command(after_help = set::parameter_help(&focusforge_core::step_plan::PLAN_PARAMS))]
     StepPlan {
         #[command(flatten)]
@@ -625,6 +627,13 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder.
+    #[cfg(feature = "capture")]
+    #[command(subcommand_required = true)]
+    Capture {
+        #[command(subcommand)]
+        command: capture::CaptureCommand,
+    },
     /// Ask the release server whether a newer FocusForge release exists.
     ///
     /// Makes one request that carries only the program version. Exit status:
@@ -660,10 +669,13 @@ fn command_name(command: &Command) -> &'static str {
         Command::Review { .. } => "review",
         Command::Cache { .. } => "cache",
         Command::Diagnostics { .. } => "diagnostics",
+        #[cfg(feature = "capture")]
+        Command::Capture { .. } => "capture",
         Command::CheckUpdate { .. } => "check-update",
     }
 }
 
+#[cfg(not(feature = "capture"))]
 const ROOT_CATEGORIES: [(&str, &[&str]); 3] = [
     ("Processing", &["stack", "align", "retouch", "export"]),
     (
@@ -678,6 +690,28 @@ const ROOT_CATEGORIES: [(&str, &[&str]); 3] = [
             "sharpness-map",
         ],
     ),
+    (
+        "Maintenance",
+        &["history", "cache", "diagnostics", "check-update"],
+    ),
+];
+
+#[cfg(feature = "capture")]
+const ROOT_CATEGORIES: [(&str, &[&str]); 4] = [
+    ("Processing", &["stack", "align", "retouch", "export"]),
+    (
+        "Inspection",
+        &[
+            "info",
+            "review",
+            "algorithms",
+            "step-plan",
+            "sharp-areas",
+            "hot-pixels",
+            "sharpness-map",
+        ],
+    ),
+    ("Capture", &["capture"]),
     (
         "Maintenance",
         &["history", "cache", "diagnostics", "check-update"],
@@ -746,6 +780,14 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     let cli = parse_cli();
+    // Ahead of diagnostics: a driver writes no log and starts no monitor child.
+    #[cfg(all(feature = "capture-process", feature = "capture-simulator"))]
+    if let Command::Capture {
+        command: capture::CaptureCommand::SimulatorDriver { args },
+    } = &cli.command
+    {
+        return capture::serve_simulator_driver(args);
+    }
     let data_dir = focusforge_diagnostics::data_dir_from_env();
     let _diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
         data_dir: data_dir.clone(),
@@ -939,6 +981,8 @@ fn main() -> ExitCode {
             include_minidumps,
             force,
         } => diagnostics::run(output.as_deref(), include_minidumps, force),
+        #[cfg(feature = "capture")]
+        Command::Capture { command } => capture::run(command),
         Command::CheckUpdate { json } => check_update(json),
     }
 }
@@ -1154,10 +1198,19 @@ struct ProjectInfoReport {
     height: u32,
     channels: u32,
     source_count: usize,
+    sources: Vec<SourceInfo>,
     visible_checkpoint_count: usize,
     /// The develop precision of a project made from RAW frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_precision: Option<focusforge_core::io::RawPrecision>,
+}
+
+/// One source of a project in `info --json`: its path and, when a capture
+/// log named it, where the rail stood.
+#[derive(Serialize)]
+struct SourceInfo {
+    path: String,
+    capture: Option<SourceCapture>,
 }
 
 fn byte_order_str(order: ByteOrder) -> &'static str {
@@ -1310,6 +1363,14 @@ fn info_project(path: &Path, bytes: u64, json: bool) -> ExitCode {
         height: fused.composite.height,
         channels: fused.composite.samples_per_pixel,
         source_count: project.manifest().sources.len(),
+        sources: fused
+            .sources
+            .iter()
+            .map(|source| SourceInfo {
+                path: source.path.clone(),
+                capture: source.capture.clone(),
+            })
+            .collect(),
         visible_checkpoint_count: project.history().visible().len(),
         raw_precision: project
             .manifest()
@@ -1350,6 +1411,18 @@ fn print_project_human(report: &ProjectInfoReport, params: &str) {
     println!("  height: {}", report.height);
     println!("  channels: {}", report.channels);
     println!("  sources: {}", report.source_count);
+    let positions: Vec<i64> = report
+        .sources
+        .iter()
+        .filter_map(|source| source.capture.as_ref().map(|c| c.position_nm))
+        .collect();
+    if let (Some(min), Some(max)) = (positions.iter().min(), positions.iter().max()) {
+        println!(
+            "  rail positions: {min} to {max} nm ({} of {} sources)",
+            positions.len(),
+            report.sources.len()
+        );
+    }
     println!("  visible checkpoints: {}", report.visible_checkpoint_count);
     if let Some(precision) = report.raw_precision {
         println!("  raw develop precision: {precision}");
@@ -2017,6 +2090,9 @@ mod tests {
                 if hidden_subcommands.contains(name) {
                     continue;
                 }
+                if !cfg!(feature = "capture") && depth == 0 && name == "capture" {
+                    continue;
+                }
                 errors.push(format!("{path}: documented command `{name}` is absent"));
             }
 
@@ -2132,6 +2208,9 @@ mod tests {
                 continue;
             };
             if title.starts_with('-') {
+                continue;
+            }
+            if !cfg!(feature = "capture") && (title == "capture" || title.starts_with("capture ")) {
                 continue;
             }
             let path = format!("focusforge-cli {title}");
@@ -2387,7 +2466,13 @@ mod tests {
 
     const CLI_ASSET_REGENERATION: &str = "FOCUSFORGE_REGENERATE_CLI_ASSETS=1 cargo test -p focusforge-cli --bin focusforge-cli tests::regenerate_cli_assets -- --exact";
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn cli_assets_root() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
     }
@@ -2653,6 +2738,11 @@ mod tests {
         value == Some(std::ffi::OsStr::new("1"))
     }
 
+    /// The pages for `capture`, its `plan`, `watch`, `run`, `search`, `status`, `devices`,
+    /// `test`, `jog` and `profile` subcommands and the four `profile` actions, present in
+    /// capture builds.
+    const CAPTURE_MANUALS: usize = if cfg!(feature = "capture") { 14 } else { 0 };
+
     fn copy_generated_cli_assets(root: &std::path::Path) {
         for (path, bytes) in generated_cli_assets() {
             let destination = root.join(path);
@@ -2662,14 +2752,20 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     #[test]
     fn generated_cli_files_match_the_parser() {
         let first = generated_cli_assets();
         assert_eq!(first, generated_cli_assets());
         assert_eq!(
             first.keys().filter(|path| path.starts_with("man")).count(),
-            20
+            34
         );
         let manuals = first
             .keys()
@@ -2699,6 +2795,20 @@ mod tests {
                 std::path::Path::new("man/focusforge-cli-history-delete.1"),
                 std::path::Path::new("man/focusforge-cli-history-compact.1"),
                 std::path::Path::new("man/focusforge-cli-cache-clear.1"),
+                std::path::Path::new("man/focusforge-cli-capture.1"),
+                std::path::Path::new("man/focusforge-cli-capture-plan.1"),
+                std::path::Path::new("man/focusforge-cli-capture-watch.1"),
+                std::path::Path::new("man/focusforge-cli-capture-run.1"),
+                std::path::Path::new("man/focusforge-cli-capture-search.1"),
+                std::path::Path::new("man/focusforge-cli-capture-status.1"),
+                std::path::Path::new("man/focusforge-cli-capture-devices.1"),
+                std::path::Path::new("man/focusforge-cli-capture-test.1"),
+                std::path::Path::new("man/focusforge-cli-capture-jog.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-save.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-list.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-show.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-remove.1"),
             ])
         );
         assert!(
@@ -2785,7 +2895,7 @@ mod tests {
             .keys()
             .filter(|path| path.starts_with("man"))
             .collect::<Vec<_>>();
-        assert_eq!(manuals.len(), 21);
+        assert_eq!(manuals.len(), 21 + CAPTURE_MANUALS);
         assert!(assets.contains_key(std::path::Path::new("man/focusforge-cli-visible-test.1")));
         assert!(!assets.contains_key(std::path::Path::new("man/focusforge-cli-hidden-test.1")));
         assert!(manuals.iter().all(|path| {
@@ -2832,7 +2942,7 @@ mod tests {
         assert_eq!(first, generated_cli_assets());
         assert_eq!(
             first.keys().filter(|path| path.starts_with("man")).count(),
-            20
+            20 + CAPTURE_MANUALS
         );
         assert!(first.contains_key(std::path::Path::new("completions/_focusforge-cli.ps1")));
         #[cfg(not(feature = "gpu"))]
@@ -2891,7 +3001,13 @@ mod tests {
         compare_cli_assets(temporary.path()).expect("writer output matches parser");
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     #[test]
     fn regenerate_cli_assets() {
         if !regeneration_requested(std::env::var_os("FOCUSFORGE_REGENERATE_CLI_ASSETS").as_deref())

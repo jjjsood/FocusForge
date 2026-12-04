@@ -13,7 +13,7 @@ The window then shows one project named "frame-01-20" with 20 frames. A stack of
 3. Click **Export image** (`FFCheckpointPanel::checkpoint-export`) before any run.
    Expect: Must not: the export dialog opens; `buttons FFDock::checkpoint-panel` lists **Export image** with enabled false.
 4. Hover the progress bar (`FFBottomBar::progress-bar`).
-   Expect: the status text (`FFBottomBar::status-text`) reads "No job running".
+   Expect: the bottom bar shows no status text (`FFBottomBar::status-text`).
 ## First run: the develop pass
 5. Click **Fuse stack** (`FFToolbar::fuse-button`).
    Expect: (within 30 s) the status text (`FFBottomBar::status-text`) reads "Developing".
@@ -34,14 +34,14 @@ The window then shows one project named "frame-01-20" with 20 frames. A stack of
 12. Click **Cancel** (`FFToolbar::cancel-button`).
     Expect: (within 180 s) the toolbar shows **Fuse stack** and neither **Pause** nor **Cancel** (read with `buttons AppWindow::toolbar`).
 13. Hover the progress bar (`FFBottomBar::progress-bar`).
-    Expect: the status text (`FFBottomBar::status-text`) reads "No job running".
+    Expect: the bottom bar shows no status text (`FFBottomBar::status-text`).
 ## Stop a run during its develop pass
 14. Click **Fuse stack** (`FFToolbar::fuse-button`).
     Expect: (within 30 s) the status text (`FFBottomBar::status-text`) reads "Developing": the pass starts over, the first run's frames are not reused.
 15. Hover the progress bar (`FFBottomBar::progress-bar`).
     Expect: the step text (`FFBottomBar::step-text`) reads "<k> of 20" with a whole number k from 0 to 19.
 16. Click **Cancel** (`FFToolbar::cancel-button`) while the status text still reads "Developing".
-    Expect: (within 120 s) the toolbar shows **Fuse stack** and neither **Pause** nor **Cancel** (read with `buttons AppWindow::toolbar`); the status text reads "No job running".
+    Expect: (within 120 s) the toolbar shows **Fuse stack** and neither **Pause** nor **Cancel** (read with `buttons AppWindow::toolbar`); the bottom bar shows no status text.
 17. Click **Projects** (`FFTabStrip::projects-button`).
     Expect: the overlay (`AppWindow::projects-overlay`) shows one card headed "Cancelled" whose stage line reads "STOPPED WHILE DEVELOPING".
 18. Click **Projects** (`FFTabStrip::projects-button`) again.

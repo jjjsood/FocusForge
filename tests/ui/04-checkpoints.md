@@ -2,7 +2,7 @@
 Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
 ## Fuse twice at launch
 1. Hover the bottom bar status (`FFBottomBar::status-text`) while the first "Keep this fused result?" question is shown.
-   Expect: Must not: a second run starts; the dialog "Keep this fused result?" is still shown, the bottom bar reads "No job running" and the CHECKPOINTS list reads "None yet — fuse a stack".
+   Expect: Must not: a second run starts; the dialog "Keep this fused result?" is still shown, the bottom bar shows no status text and the CHECKPOINTS list reads "None yet — fuse a stack".
 2. Click **Keep** (`AppWindow::divergence-warning`).
    Expect: the second run starts on its own and a dialog titled "Keep this fused result?" is shown again; the CHECKPOINTS list shows 1 row (within 60 s).
 3. Click **Keep** (`AppWindow::divergence-warning`).
@@ -35,7 +35,7 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
     Expect: the toolbar row shows the Brush chip, the Pipette chip and **Save checkpoint**; `buttons AppWindow::editor-toolbar` lists **Undo** and **Save checkpoint** with enabled true (a discarded run keeps the stroke).
 ## Restore over a stroke
 16. Click the second row of the CHECKPOINTS list (`FFCheckpointRow::area` 1).
-    Expect: a dialog titled "Save this state first?" appears with a line starting "Restoring" and ending in a HH:MM:SS time, and the text "1 brush stroke has happened since the last checkpoint."; its buttons read "Cancel", "Save first, then restore" and "Discard and restore", beside a **Close dialog** icon button at its top-right corner.
+    Expect: a dialog titled "Save this state first?" appears with a line starting "Restoring" and ending in a HH:MM:SS time, and the text "1 brush stroke since the last checkpoint is not saved."; its buttons read "Cancel", "Save first, then restore" and "Discard and restore", beside a **Close dialog** icon button at its top-right corner.
 17. Click **Cancel** (`AppWindow::close-guard`).
     Expect: Must not: the second row becomes the selected one; the dialog is gone, the first row of the CHECKPOINTS list still has the raised background and the accent bar, the second row has neither, and `buttons AppWindow::editor-toolbar` still lists **Undo** with enabled true.
 18. Click the second row of the CHECKPOINTS list (`FFCheckpointRow::area` 1).
@@ -56,7 +56,7 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0,0
 25. Hover the first row of the CHECKPOINTS list (`FFCheckpointRow::area` 0).
     Expect: a red trash icon shows at the right edge of the first row; the second row shows none; `buttons FFDock::checkpoint-panel` lists **Delete checkpoint** with id `FFCheckpointRow::trash` (once, for the first row); the list still shows 2 rows and no dialog is shown.
 26. Click **Delete checkpoint** (`FFCheckpointRow::trash`).
-    Expect: a dialog titled "Delete this checkpoint?" opens with the first row's "algorithm · HH:MM:SS" as its context line and the line "The other checkpoint is untouched, and the stack is not fused again."; its buttons read **Cancel** and **Delete**, beside a **Close dialog** icon button at its top-right corner.
+    Expect: a dialog titled "Delete this checkpoint?" opens with the first row's "algorithm · HH:MM:SS" as its context line and no text under it; its buttons read **Cancel** and **Delete**, beside a **Close dialog** icon button at its top-right corner.
 27. Click **Cancel** (`AppWindow::checkpoint-delete`).
     Expect: Must not: a row disappears; the dialog is gone and the CHECKPOINTS list still shows 2 rows.
 28. Hover the first row of the CHECKPOINTS list again (`FFCheckpointRow::area` 0; the click on **Cancel** moved the pointer off the row).

@@ -15,15 +15,15 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0 --enter-editor --size 1200
    Expect: Must not: the CHECKPOINTS list grows; it still shows 1 row and `buttons AppWindow::editor-toolbar` lists **Save checkpoint** with enabled false.
 ## Brush size and softness
 7. Click **Brush settings** (`AppWindow::editor-toolbar`), the chevron of the Brush chip.
-   Expect: a flyout titled "Brush" opens under the chip with the rows Size reading "60", Softness reading "30%", Opacity reading "100%", Mode and Preview; `buttons AppWindow::editor-toolbar` lists **Normal** with checked=true and the Preview switch with checked=false.
+   Expect: a flyout titled "Brush" opens under the chip with the rows Size reading "60px", Softness reading "30%", Opacity reading "100%", Mode and Preview; `buttons AppWindow::editor-toolbar` lists **Normal** with checked=true and the Preview switch with checked=false.
 8. Drag the Size slider thumb a quarter of the way along its track, to window point 181,142 (`FFSlider::drag-area` 1). The flyout's tracks are 100 px wide and run from x 156 to x 256 whatever the window width: Size at y 142, Softness at y 178, Opacity at y 214 (`FFSlider::drag-area` 3, not used here); the Overlay slider in the bottom bar is `FFSlider::drag-area` 0. The Size scale is logarithmic, so a quarter of the way reads a small number.
-   Expect: the text beside the Size slider reads "3"; the text beside the Softness slider still reads "30%".
+   Expect: the text beside the Size slider reads "3px"; the text beside the Softness slider still reads "30%".
 9. Drag the Size slider thumb to the left end of its track, to window point 150,142 (`FFSlider::drag-area` 1).
-   Expect: the text beside the Size slider reads "1".
+   Expect: the text beside the Size slider reads "1px".
 10. Drag the Size slider thumb to the right end of its track, to window point 262,142 (`FFSlider::drag-area` 1).
-    Expect: the text beside the Size slider reads "60".
+    Expect: the text beside the Size slider reads "60px".
 11. Drag the Softness slider thumb a quarter of the way along its track, to window point 181,178 (`FFSlider::drag-area` 2).
-    Expect: the text beside the Softness slider reads "25%"; the text beside the Size slider still reads "60".
+    Expect: the text beside the Softness slider reads "25%"; the text beside the Size slider still reads "60px".
 12. Drag the Softness slider thumb to the right end of its track, to window point 262,178 (`FFSlider::drag-area` 2).
     Expect: the text beside the Softness slider reads "100%".
 13. Click **Brush settings** (`AppWindow::editor-toolbar`) again.
@@ -31,11 +31,11 @@ Start: --open fixtures/mantis-64/frames --fuse-tabs 0 --enter-editor --size 1200
 14. Click **STACKING** (`FFModeSwitch::stacking-half`).
     Expect: the toolbar row shows the **Fuse stack** button and no longer shows the Brush or Pipette chip; the dock shows the tabs **Images** and **Settings**.
 15. Click **Settings** (`FFDockTabs::settings-tab`).
-    Expect: the dock shows a field labelled "Algorithm" under the heading FUSE.
+    Expect: the dock shows a field labelled "Method" under the heading FUSE.
 16. Click **EDITOR** (`FFModeSwitch::editor-half`).
     Expect: the toolbar row shows the Brush chip and the Pipette chip; `buttons AppWindow::editor-toolbar` lists **Undo**, **Redo** and **Save checkpoint** with enabled false; the dock shows no **Images** or **Settings** tab.
 17. Click **Brush settings** (`AppWindow::editor-toolbar`).
-    Expect: the flyout titled "Brush" shows Size reading "60" and Softness reading "100%" (the values are kept).
+    Expect: the flyout titled "Brush" shows Size reading "60px" and Softness reading "100%" (the values are kept).
 18. Click **Brush settings** (`AppWindow::editor-toolbar`) again.
     Expect: the flyout is gone.
 ## Source frame

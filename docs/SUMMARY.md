@@ -35,3 +35,4 @@
 - [Command-line reference](reference/cli.md)
 - [Batch runs from the command line](reference/batch-runs.md)
 - [Use FocusForge from Lightroom Classic and darktable](reference/host-integration.md)
+- [Capture driver protocol](reference/capture-driver-protocol.md)

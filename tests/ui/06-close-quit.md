@@ -2,7 +2,7 @@
 Start: --open fixtures/mantis-64/frames --open fixtures/mantis-512/frames --fuse-tabs 0,1 --request-close
 ## The close question for the active tab
 1. Click **Keep** (`AppWindow::divergence-warning`) as soon as the dialog "Keep this fused result?" shows the line "00.tif and 01.tif could not be aligned and were fused as they are." (both fuses run after launch; the 8-frame tab is the active one).
-   Expect: (within 90 s) the dialog "Keep this fused result?" is replaced by a dialog titled "Save this state first?" with the line "Closing frames", the text "1 unsaved checkpoint." and the note "Saving asks where to write the project file."; its buttons read "Cancel", "Save and close" and "Close anyway", beside a **Close dialog** icon button at its top-right corner.
+   Expect: (within 90 s) the dialog "Keep this fused result?" is replaced by a dialog titled "Save this state first?" with the line "Closing frames" and the text "1 unsaved checkpoint."; its buttons read "Cancel", "Save and close" and "Close anyway", beside a **Close dialog** icon button at its top-right corner.
 2. Click **Cancel** (`AppWindow::close-guard`).
    Expect: the dialog is gone; the tab strip shows two tabs titled "frames", each carrying an "UNSAVED" marker; the dock header reads "8 frames".
 ## The other tab waits on its own question
@@ -16,7 +16,7 @@ Start: --open fixtures/mantis-64/frames --open fixtures/mantis-512/frames --fuse
 6. Click **Cancel** (`AppWindow::close-guard`).
    Expect: the dialog is gone; the tab strip shows two tabs, each carrying an "UNSAVED" marker.
 7. Click **Close** (`FFTabStrip::window-close`).
-   Expect: a dialog titled "Quit without saving?" appears with the line "Quitting FocusForge" and a text starting "2 projects have unsaved" and ending "Quitting now loses all of it."; its buttons read "Cancel", "Save all and quit" and "Quit without saving", beside a **Close dialog** icon button at its top-right corner.
+   Expect: a dialog titled "Quit without saving?" appears with the line "Quitting FocusForge" and the text "2 projects have unsaved work."; its buttons read "Cancel", "Save all and quit" and "Quit without saving", beside a **Close dialog** icon button at its top-right corner.
 8. Click **STACKING** (`FFModeSwitch::stacking-half`) while the quit question is open.
    Expect: Must not: the toolbar row shows a **Fuse stack** button; the dialog "Quit without saving?" is still shown.
 9. Click **Cancel** (`AppWindow::close-guard`).
@@ -44,7 +44,7 @@ Start: --open fixtures/mantis-64/frames --open fixtures/mantis-512/frames --fuse
    Expect: the dock header reads "3 frames · 0 excluded", so the remaining tab is the first one.
 ## The quit question with one unsaved project
 20. Click **Close** (`FFTabStrip::window-close`).
-   Expect: a dialog titled "Quit without saving?" appears with a text starting "1 project has unsaved" and ending "Quitting now loses all of it."
+   Expect: a dialog titled "Quit without saving?" appears with the text "1 project has unsaved work."
 21. Click **Cancel** (`AppWindow::close-guard`).
    Expect: the dialog is gone; the window is still open and the tab strip still shows the tab "frames" with its "UNSAVED" marker.
 22. Click **Close** (`FFTabStrip::window-close`).
@@ -56,7 +56,7 @@ Start: --open fixtures/mantis-64/frames --open fixtures/mantis-512/frames --fuse
 25. (human only) Click **Save all and quit** (`AppWindow::close-guard`), then cancel the file chooser that opens.
    Expect: the file chooser is gone; the window is still open and the tab "frames" is still open with its "UNSAVED" marker.
 26. Click **Close** (`FFTabStrip::window-close`).
-   Expect: the dialog titled "Quit without saving?" is shown with a text starting "1 project has unsaved" and ending "Quitting now loses all of it."
+   Expect: the dialog titled "Quit without saving?" is shown with the text "1 project has unsaved work."
 ## Quit without saving
 27. Click **Quit without saving** (`AppWindow::close-guard`).
    Expect: the window closes, so the next screenshot attempt finds no window.

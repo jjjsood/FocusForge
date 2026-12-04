@@ -16,6 +16,7 @@ use clap::Parser;
 #[cfg(feature = "theme-sheet")]
 use focusforge_gui::ThemeSheet;
 use focusforge_gui::bridge::Canvas;
+use focusforge_gui::live_stack::RangeField;
 use focusforge_gui::{AppController, AppWindow, Theme, bridge, job, picker, screenshot};
 use slint::ComponentHandle;
 use slint::wgpu_30::wgpu;
@@ -138,6 +139,72 @@ struct Args {
     /// load lands.
     #[arg(long)]
     projects_overlay: bool,
+    /// Opens the Live stack tab at startup, as "Take live stack" does. With
+    /// `--open`, the loaded project's tab is selected once it lands.
+    #[arg(long)]
+    live_stack: bool,
+    /// Reads capture profiles and confirmed drivers under DIR instead of the
+    /// configuration folder.
+    #[arg(long, value_name = "DIR")]
+    capture_config_dir: Option<PathBuf>,
+    /// With `--live-stack`, chooses the saved capture profile NAME.
+    #[arg(long, requires = "live_stack", value_name = "NAME")]
+    rig_profile: Option<String>,
+    /// With `--rig-profile`, connects the chosen rig at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_connect: bool,
+    /// With `--rig-profile`, runs the connection test at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_test: bool,
+    /// With `--rig-profile`, opens the Rig settings overlay at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_settings: bool,
+    /// With `--rig-settings`, types TEXT into the overlay's MOTION field
+    /// ID (prerun_mm, jog_step_um, fine_jog_step_um).
+    #[arg(long, requires = "rig_settings", value_name = "ID=TEXT")]
+    rig_type: Vec<String>,
+    /// With `--rig-settings`, presses the search button of the rail's device
+    /// field ID (port, device).
+    #[arg(long, requires = "rig_settings", value_name = "ID")]
+    rig_search: Option<String>,
+    /// Lists the overlay's devices from a canned scenario instead of this
+    /// machine's: `one`, `several`, `many`, `none`, `error` or `slow`.
+    #[cfg(feature = "capture-simulator")]
+    #[arg(
+        long,
+        value_name = "SCENARIO",
+        value_parser = ["one", "several", "many", "none", "error", "slow"]
+    )]
+    simulated_devices: Option<String>,
+    /// With `--rig-settings`, presses the overlay's Delete, which asks first.
+    #[arg(long, requires = "rig_settings")]
+    rig_delete: bool,
+    /// With `--live-stack`, opens the Rig settings overlay on a new profile.
+    #[arg(long, requires = "live_stack", conflicts_with = "rig_settings")]
+    rig_new_profile: bool,
+    /// With `--rig-new-profile`, types NAME into the profile name field.
+    #[arg(long, requires = "rig_new_profile", value_name = "NAME")]
+    rig_name: Option<String>,
+    /// With `--live-stack`, opens the rig popover at startup.
+    #[arg(long, requires = "live_stack")]
+    rig_menu: bool,
+    /// With `--live-stack`, chooses Fine on the jog bar.
+    #[arg(long, requires = "live_stack")]
+    jog_fine: bool,
+    /// With `--live-stack`, opens the jog bar's Set | Go to list.
+    #[arg(long, requires = "live_stack")]
+    jog_mode_menu: bool,
+    /// With `--rig-connect` and `--capture-config-dir`, presses the jog bar's
+    /// Back, Forward, Start or End, or chooses its Go to mode, once the rig is
+    /// connected and idle; `start=TEXT` and `end=TEXT` type into that RANGE
+    /// field at their turn. Repeatable; each press waits for the last.
+    #[arg(long, requires_all = ["rig_connect", "capture_config_dir"], value_name = "back|forward|goto|start|end|FIELD=TEXT")]
+    jog_press: Vec<String>,
+    /// With `--live-stack`, types TEXT into the Settings field FIELD
+    /// (start, end, step, settle_s, post_shot_s, frame_timeout_s).
+    /// Repeatable.
+    #[arg(long, requires = "live_stack", value_name = "FIELD=TEXT")]
+    live_type: Vec<String>,
     /// Opens the step calculator overlay at startup.
     #[arg(long)]
     calculator: bool,
@@ -158,9 +225,13 @@ struct Args {
     calculator_objective: bool,
     /// With `--calculator`, types TEXT into field slot SLOT (0 time per
     /// frame, 1 magnification, 2 f-stop or numerical aperture, 3 overlap,
-    /// 4 depth range). Repeatable.
+    /// 4 depth range, 5 wait before shot on the Live stack tab). Repeatable.
     #[arg(long, requires = "calculator", value_name = "SLOT=TEXT")]
     calculator_type: Vec<String>,
+    /// With `--calculator` and `--live-stack`, presses "Apply values" after
+    /// the typed entries.
+    #[arg(long, requires_all = ["calculator", "live_stack"])]
+    calculator_apply: bool,
     /// Presses `Save project` once the last `--fuse-tabs` run settles,
     /// accepting the proposed path without a dialog -- for inspecting the
     /// saved state with no click sequence.
@@ -288,7 +359,7 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     use focusforge_gui::job::ExportFormat;
     // `ready`, `ready-png`, `ready-jpeg`, `ready-dng`, `ready-menu` (TIFF
     // compression list open), `writing`, `refused` or `refused-format` (a
-    // format cause, no `Locate frames…`).
+    // format cause, no `Find frames…`).
     let (stage, variant) = spec.split_once('-').unwrap_or((spec, ""));
     let choice = focusforge_gui::export_settings::ExportChoice {
         format: match variant {
@@ -302,14 +373,8 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     let open = (variant == "menu").then_some("tiff-compression");
     focusforge_gui::bridge::push_export_view(app, &choice.view(open));
     app.set_export_open(true);
-    app.set_export_context("mantis-512.ffp · Details · 2026-09-28 14:32".into());
-    app.set_export_what("Exporting the saved checkpoint you selected.".into());
+    app.set_export_context("Details · 2026-09-28 14:32".into());
     app.set_export_stage(stage.into());
-    app.set_export_writing_file_name(if stage == "writing" {
-        "mantis-512-checkpoint-3.tif".into()
-    } else {
-        slint::SharedString::default()
-    });
     app.set_export_can_locate(!(stage == "refused" && variant == "format"));
     let lines: Vec<slint::SharedString> = if stage == "refused" && variant == "format" {
         vec![
@@ -477,6 +542,49 @@ fn start_frame_remove_timer(
         app.invoke_images_frame_remove_requested(index as i32);
         if let Some(t) = timer_slot.borrow().as_ref() {
             t.stop();
+        }
+    });
+    *slot.borrow_mut() = Some(timer);
+}
+
+/// Presses the jog bar's control named by each of `presses` in turn, each
+/// once the rig is connected and no move runs. The timer holds itself and stops
+/// after the last press.
+fn start_jog_press_timer(
+    app_weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<AppController>>,
+    presses: Vec<String>,
+) {
+    let slot: Rc<RefCell<Option<slint::Timer>>> = Rc::default();
+    let timer_slot = slot.clone();
+    let mut presses = presses.into_iter();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, job::POLL, move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if !controller.lock().unwrap().jog_bar_view().idle {
+            return;
+        }
+        match presses.next().as_deref() {
+            Some("back") => app.invoke_jog_back_pressed(),
+            Some("forward") => app.invoke_jog_forward_pressed(),
+            Some("goto") => app.invoke_jog_mode_chosen("goto".into()),
+            Some("start") => app.invoke_jog_start_pressed(),
+            Some("end") => app.invoke_jog_end_pressed(),
+            Some(other) => match other.split_once('=') {
+                Some((field @ ("start" | "end"), text)) => {
+                    app.invoke_live_range_edited(field.into(), text.into());
+                }
+                _ => tracing::warn!(
+                    "--jog-press expects back, forward, goto, start, end, start=TEXT or end=TEXT, got {other:?}"
+                ),
+            },
+            None => {
+                if let Some(timer) = timer_slot.borrow().as_ref() {
+                    timer.stop();
+                }
+            }
         }
     });
     *slot.borrow_mut() = Some(timer);
@@ -1327,7 +1435,7 @@ fn apply_appearance_preview(app: &AppWindow, preview: Option<AppearancePreview>)
             false,
             false,
             false,
-            "Could not save settings. Previous saved view kept.",
+            "Couldn't save settings.toml: Permission denied (os error 13)",
         ),
         Some(AppearancePreview::Default) | None => ("image-list", false, false, false, ""),
     };
@@ -1351,6 +1459,7 @@ fn preview_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRo
         chip: slint::Color::from_rgb_u8(chip[0], chip[1], chip[2]),
         name: name.into(),
         time_text: time.into(),
+        warning: "".into(),
         capture_stamp: "".into(),
         full_name: "".into(),
         excluded: false,
@@ -1368,6 +1477,7 @@ fn preview_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRo
 fn run_sheet(args: &Args, inspection: &Inspection) -> i32 {
     let sheet = ThemeSheet::new().expect("failed to instantiate ThemeSheet");
     fill_stage_sheet(&sheet);
+    fill_gap_sheet(&sheet);
     match focusforge_gui::sheet_specimens::preview_specimens() {
         Ok(specimens) => {
             sheet.set_preview_specimens(slint::ModelRc::new(slint::VecModel::from(specimens)));
@@ -1380,6 +1490,28 @@ fn run_sheet(args: &Args, inspection: &Inspection) -> i32 {
 #[cfg(not(feature = "theme-sheet"))]
 fn run_sheet(_args: &Args, _inspection: &Inspection) -> i32 {
     unreachable!("`--theme-sheet` is refused before a window is created")
+}
+
+/// The gap colours of the sheet's gap samples: the palette the live run view
+/// draws, for 2, 5 and 12 gaps, and the grey of a row with no source.
+#[cfg(feature = "theme-sheet")]
+fn fill_gap_sheet(sheet: &ThemeSheet) {
+    use focusforge_gui::live_stack::gap_color;
+    use focusforge_gui::theme_sheet::GapSamples;
+    let color = |[r, g, b]: [u8; 3]| slint::Color::from_rgb_u8(r, g, b);
+    let palette = |gaps: usize| {
+        slint::ModelRc::new(slint::VecModel::from_iter(
+            (0..gaps).map(|gap| color(gap_color(gap, gaps))),
+        ))
+    };
+    let samples = sheet.global::<GapSamples>();
+    samples.set_of_2(palette(2));
+    samples.set_of_5(palette(5));
+    samples.set_of_12(palette(12));
+    samples.set_no_source(color(focusforge_gui::job::source_color(
+        focusforge_gui::job::NO_SOURCE,
+        0,
+    )));
 }
 
 /// Samples for the sheet's stage view: a 5 x 4 tile grid over a synthetic
@@ -2428,7 +2560,11 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
     // Built before `select_backend`: the drop route (`bridge::DropHandler`)
     // installs on the `BackendSelector` chain before any window exists, and
     // needs the same renderer cell every other open path feeds.
-    let mut controller_state = AppController::new();
+    let mut controller_state = AppController::with_capture_config_dir(
+        args.capture_config_dir
+            .clone()
+            .or_else(focusforge_diagnostics::config_dir_from_env),
+    );
     let removed = controller_state.remove_orphaned_stores();
     if removed > 0 {
         tracing::info!(
@@ -2437,6 +2573,12 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         );
     }
     controller_state.set_analytics_background(true);
+    #[cfg(feature = "capture-simulator")]
+    if let Some(scenario) = &args.simulated_devices
+        && let Some(lister) = focusforge_gui::rig::simulated_devices(scenario)
+    {
+        controller_state.set_device_lister(lister);
+    }
     let controller = Arc::new(Mutex::new(controller_state));
     let canvas: Rc<RefCell<Canvas>> = Rc::new(RefCell::new(Canvas::default()));
     let app_handle: Rc<RefCell<Option<slint::Weak<AppWindow>>>> = Rc::new(RefCell::new(None));
@@ -2638,6 +2780,69 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         if args.projects_overlay && args.fuse_tabs.is_empty() {
             controller.lock().unwrap().toggle_projects_overlay();
         }
+        if args.live_stack {
+            let mut controller = controller.lock().unwrap();
+            controller.take_live_stack();
+            for entry in &args.live_type {
+                match entry.split_once('=') {
+                    Some(("start", text)) => controller.live_edit_range(RangeField::Start, text),
+                    Some(("end", text)) => controller.live_edit_range(RangeField::End, text),
+                    Some(("step", text)) => controller.live_edit_range(RangeField::Step, text),
+                    Some((id, text)) => controller.live_edit_timing(id, text),
+                    None => tracing::warn!("--live-type expects FIELD=TEXT, got {entry:?}"),
+                }
+            }
+            if let Some(name) = &args.rig_profile {
+                if let Err(err) = controller.select_rig_profile(name) {
+                    tracing::warn!("--rig-profile {name}: {err}");
+                } else {
+                    if args.rig_connect {
+                        controller.connect_rig();
+                    }
+                    if args.rig_test {
+                        controller.test_rig();
+                    }
+                    if args.rig_settings {
+                        controller.open_rig_settings();
+                    }
+                    for entry in &args.rig_type {
+                        match entry.split_once('=') {
+                            Some((id, text)) => {
+                                controller.edit_rig_settings(|e| {
+                                    e.edit_field(focusforge_gui::rig::Column::Rail, id, text);
+                                });
+                            }
+                            None => tracing::warn!("--rig-type expects ID=TEXT, got {entry:?}"),
+                        }
+                    }
+                    if let Some(id) = &args.rig_search {
+                        controller.press_rig_device_search(focusforge_gui::rig::Column::Rail, id);
+                    }
+                    if args.rig_delete {
+                        controller.ask_rig_profile_delete();
+                    }
+                }
+            }
+            if args.rig_new_profile {
+                controller.open_new_rig_profile();
+                if let Some(name) = &args.rig_name {
+                    controller.edit_rig_settings(|e| e.edit_name(name));
+                }
+            }
+            if args.rig_menu {
+                controller.toggle_rig_menu();
+            }
+            if args.jog_fine {
+                controller.set_jog_fine(true);
+            }
+            if args.jog_mode_menu {
+                controller.toggle_jog_mode_menu();
+            }
+        }
+        bridge::arm_rig_poll(&app.as_weak(), &controller);
+        if !args.jog_press.is_empty() {
+            start_jog_press_timer(app.as_weak(), controller.clone(), args.jog_press.clone());
+        }
         if args.calculator {
             let mut controller = controller.lock().unwrap();
             controller.toggle_calculator();
@@ -2650,6 +2855,9 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                 {
                     controller.calculator_edit(slot, text);
                 }
+            }
+            if args.calculator_apply {
+                controller.calculator_apply();
             }
         }
 
@@ -3216,10 +3424,7 @@ mod tests {
         for spec in ["ready", "writing", "refused", "refused-format"] {
             apply_export_dialog_preview(&app, spec);
             let context = app.get_export_context().to_string();
-            let method = context
-                .split(" · ")
-                .nth(1)
-                .unwrap_or_else(|| panic!("{context:?} has no method field"));
+            let method = context.split(" · ").next().unwrap_or_default();
             assert!(
                 methods.contains(&method),
                 "{method:?} in {context:?} is not a registered display name ({methods:?})"

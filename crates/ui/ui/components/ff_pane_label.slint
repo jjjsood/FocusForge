@@ -2,6 +2,7 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFGapCell } from "ff_gap_cell.slint";
 
 export component FFPaneLabel inherits Rectangle {
     in property <string> label: "";
@@ -12,15 +13,30 @@ export component FFPaneLabel inherits Rectangle {
     // label hugs its text like a plain one.
     in property <bool> show-swatch: false;
     in property <color> icon-color;
+    // Draws the text in the secondary colour, for a note over a pane.
+    in property <bool> muted: false;
+    // A lower, bordered chip that hugs its text in the secondary colour, for a
+    // label over the picture. Takes no icon or swatch.
+    in property <bool> bordered: false;
+    // On a bordered chip, a number and a dot in `icon-color` before the text.
+    in property <string> number: "";
 
     property <bool> leading: root.show-icon || root.show-swatch;
     property <length> text-start: root.leading ? 28px : Theme.space-2;
     property <length> hugged: max(ShellGeometry.pane-label-width, root.text-start + label-text.preferred-width + Theme.space-2);
 
-    width: root.show-icon ? min(ShellGeometry.pane-label-max-width, root.hugged) : root.hugged;
-    height: ShellGeometry.pane-label-height;
-    background: Theme.surface-overlay;
-    border-radius: Theme.radius-sm;
+    property <length> bordered-height: 20px;
+    property <length> bordered-inset: 6px;
+    property <bool> numbered: root.bordered && root.number != "";
+    property <length> mark-width: root.numbered ? mark.preferred-width + Theme.space-1 : 0px;
+
+    width: root.bordered ? root.mark-width + label-text.preferred-width + 2 * root.bordered-inset
+        : root.show-icon ? min(ShellGeometry.pane-label-max-width, root.hugged) : root.hugged;
+    height: root.bordered ? root.bordered-height : ShellGeometry.pane-label-height;
+    background: root.bordered ? Theme.surface-raised : Theme.surface-overlay;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: Theme.border-strong;
+    border-radius: root.bordered ? Theme.radius-md : Theme.radius-sm;
 
     if root.show-swatch: Rectangle {
         x: Theme.space-2;
@@ -40,12 +56,33 @@ export component FFPaneLabel inherits Rectangle {
         colorize: root.icon-color;
     }
 
+    mark := HorizontalLayout {
+        x: root.bordered-inset;
+        width: self.preferred-width;
+        height: root.height;
+        spacing: Theme.space-1;
+        visible: root.numbered;
+
+        Text {
+            text: root.number;
+            color: Theme.text-secondary;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            FFGapCell { dot: true; gap-color: root.icon-color; }
+        }
+    }
+
     label-text := Text {
-        x: root.leading ? root.text-start : 0px;
-        width: root.leading ? root.width - root.text-start - Theme.space-2 : root.width;
+        x: root.numbered ? root.bordered-inset + root.mark-width : root.leading ? root.text-start : 0px;
+        width: root.numbered ? self.preferred-width
+            : root.leading ? root.width - root.text-start - Theme.space-2 : root.width;
         height: root.height;
         text: root.label;
-        color: Theme.text-primary;
+        color: root.muted ? Theme.text-muted : root.bordered ? Theme.text-secondary : Theme.text-primary;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
         overflow: elide;

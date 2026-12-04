@@ -20,8 +20,7 @@ use focusforge_gui::{AppController, ChromeKey, ShellEvent, ShellMode};
 
 use common::{fused_tab, record_events, scratch_controller, searchable_editor_controller};
 
-const NEEDS_STACK: &str = "Needs a finished stack";
-const FUSE_FIRST: &str = "Fuse the stack to get a result image, then retouch it here.";
+const NEEDS_STACK: &str = "Fuse the stack first";
 
 fn entry(id: FunctionId) -> &'static EditorFunction {
     FUNCTIONS.iter().find(|f| f.id == id).expect("registered")
@@ -221,13 +220,13 @@ fn flyout_model_reads_values_at_the_step_with_the_unit() {
     };
     assert_eq!(
         texts(&defaults(brush)),
-        ["64", "30%", "100%", "Normal", ""],
+        ["64px", "30%", "100%", "Normal", ""],
         "size, softness, opacity, mode label, preview"
     );
     let drifted = with(defaults(brush), "size", ParamValue::Float(63.99999));
     assert_eq!(
         texts(&drifted)[0],
-        "64",
+        "64px",
         "a log value reads at the step's decimals"
     );
 
@@ -254,7 +253,7 @@ fn flyout_model_header_carries_the_label_and_the_bound_key() {
     assert!(p.rows.is_empty(), "an empty set has no rows");
     assert_eq!(
         p.how_to,
-        Some("Use the gesture above on the result image to select the frame that pixel came from.")
+        Some("Use the shortcut above on the result to pick the frame that spot came from.")
     );
     let b = model(brush, &table);
     assert_eq!((b.title, b.key_caps.len(), b.how_to), ("Brush", 0, None));
@@ -369,7 +368,7 @@ fn flyout_model_brush_size_fraction_equals_the_toolbars() {
         .clone();
     assert_eq!(
         readout,
-        format!("{}", c.brush_toolbar_view().size.round()),
+        format!("{}px", c.brush_toolbar_view().size.round()),
         "the readout is the size at ceiling {ceiling}"
     );
 }
@@ -383,7 +382,7 @@ fn muted_chip_and_flyout_state_what_is_needed() {
         assert!(m.muted && !m.active, "{}: muted and never active", f.id);
 
         let flyout = flyout_model(f, unavailable, &table, &f.settings(), &defaults(f));
-        assert_eq!(flyout.notice, Some((NEEDS_STACK, FUSE_FIRST)), "{}", f.id);
+        assert_eq!(flyout.notice, Some(NEEDS_STACK), "{}", f.id);
         assert!(
             flyout.locked && flyout.rows.iter().all(|r| r.locked),
             "{}",
@@ -715,13 +714,10 @@ fn pins_toggle_follows_the_bar() {
         .map(|r| (r.pinned, r.pin_enabled))
         .collect();
     assert_eq!(rows, [(true, true), (false, true)]);
-    assert_eq!(
-        c.function_search_footer(),
-        ("1 of 3 pinned".to_string(), None)
-    );
+    assert_eq!(c.function_search_footer(), "1 of 3 pinned");
     toggle(&mut c, FunctionId::Pipette);
     assert_eq!(chip_labels(&c), [("Brush", false), ("Pipette", false)]);
-    assert_eq!(c.function_search_footer().0, "2 of 3 pinned");
+    assert_eq!(c.function_search_footer(), "2 of 3 pinned");
 
     // Brush is the tool in use: unpinning it leaves a temporary chip.
     toggle(&mut c, FunctionId::BRUSH);
@@ -897,7 +893,7 @@ fn function_search_muted_choice_opens_without_selecting() {
     let before = c.brush_toolbar_view();
     c.function_search_chosen(FunctionId::Pipette);
     let flyout = c.open_flyout().expect("the muted flyout opens");
-    assert_eq!(flyout.notice.map(|(reason, _)| reason), Some(NEEDS_STACK));
+    assert_eq!(flyout.notice, Some(NEEDS_STACK));
     assert!(flyout.locked);
     assert_eq!(c.brush_toolbar_view(), before);
     let chips_after: Vec<_> = c.function_chips().iter().map(|m| m.active).collect();
@@ -1127,7 +1123,7 @@ fn function_search_highlight_and_enter() {
     muted.function_search_accept();
     let flyout = muted.open_flyout().expect("the muted flyout opens");
     assert_eq!(flyout.title, "Pipette");
-    assert_eq!(flyout.notice.map(|(reason, _)| reason), Some(NEEDS_STACK));
+    assert_eq!(flyout.notice, Some(NEEDS_STACK));
     assert_eq!(muted.brush_toolbar_view(), before, "nothing selected");
     assert!(!muted.function_search_open());
 }

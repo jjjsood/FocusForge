@@ -23,6 +23,9 @@ import { FFStatusGlyph } from "../components/ff_status_glyph.slint";
 import { FFDivider } from "../components/ff_divider.slint";
 import { FFHeading } from "../components/ff_heading.slint";
 import { FFSegmented } from "../components/ff_segmented.slint";
+import { FFTestStepRow } from "../components/ff_test_step_row.slint";
+import { FFOutcomeBand } from "../components/ff_outcome_band.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
 
 export component FFGroupingQuestion inherits FFModalPanel {
     in property <bool> question-open: false;
@@ -108,6 +111,89 @@ export component FFRefusalDialog inherits FFDialog {
     confirm-kind: "primary";
 }
 
+// Asked before an external driver process first runs; Decline and the close
+// control both leave it unconfirmed.
+export component FFDriverConfirm inherits FFDialog {
+    in property <string> driver-path;
+    in property <string> driver-hash;
+
+    tone: "caution";
+    panel-width: 560px;
+    panel-height: 244px;
+    title: "Run this driver?";
+    body: "It runs with your rights. Run only drivers you trust.";
+    cancel-label: "Decline";
+    confirm-label: "Run and connect";
+    confirm-kind: "primary";
+
+    GridLayout {
+        spacing-horizontal: Theme.space-4;
+        spacing-vertical: Theme.space-1;
+
+        Row {
+            FFRowText { text: "Driver"; muted: true; }
+            FFRowText { text: root.driver-path; horizontal-stretch: 1; overflow: elide; }
+        }
+    }
+}
+
+export struct TestStepView {
+    // An `FFTestStepRow` state.
+    state: string,
+    name: string,
+    detail: string,
+}
+
+export struct RigTestView {
+    open: bool,
+    running: bool,
+    steps: [TestStepView],
+    // Empty while the test runs.
+    outcome: string,
+    // An `FFOutcomeBand` tone.
+    outcome-tone: string,
+    // Non-empty when the rig refused to open: shown alone, without steps.
+    refusal: string,
+}
+
+// The connection test: a row per step, then its outcome.
+export component FFConnectionTest inherits FFDialog {
+    in property <RigTestView> test;
+
+    open: root.test.open;
+    panel-width: 480px;
+    panel-height: root.test.refusal != "" ? 171px : 320px;
+    title: "Connection test";
+    cancel-label: "Close";
+    confirm-label: "";
+
+    if root.test.refusal != "": FFErrorRow {
+        message: root.test.refusal;
+        show-icon: true;
+        wrap-message: true;
+    }
+
+    if root.test.refusal == "": VerticalLayout {
+        padding-top: Theme.space-3;
+        spacing: Theme.space-1;
+
+        for step in root.test.steps: FFTestStepRow {
+            state: step.state;
+            name: step.name;
+            detail: step.detail;
+        }
+    }
+
+    if root.test.refusal == "" && root.test.outcome != "": FFOutcomeBand {
+        tone: root.test.outcome-tone;
+        label: "Result";
+        value: root.test.outcome;
+    }
+
+    // Holds the divider down against the footer.
+    Rectangle { vertical-stretch: 1; }
+}
+
 // The one warning a frame-set change (add/reorder/remove) shows once its
 // project already carries a checkpoint -- `AppController::pending_frame_change`
 // supplies every string and flag below, already rendered.
@@ -150,6 +236,66 @@ export component FFCheckpointDelete inherits FFDialog {
     confirm-kind: "danger";
 }
 
+// A dialog of one pick-a-row list: the panel is as tall as its rows, kept a
+// window margin short of the window; the list scrolls inside what is left.
+component FFChoiceRowsDialog inherits FFDialog {
+    in property <[string]> titles: [];
+    in property <[string]> keys: [];
+    in property <[string]> notes: [];
+    in property <string> selected: "";
+    in-out property <length> viewport-y <=> list.viewport-y;
+    callback row-picked(string);
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback scrollbar-dragged(length, length, length);
+
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: min(114px + root.titles.length * 44px, max(root.height - 2 * Theme.space-8, 0px));
+
+    changed open => {
+        if root.open {
+            root.viewport-y = 0px;
+        }
+    }
+
+    // The panel's height less the title, footer and gaps.
+    list := FFMenuList {
+        height-limit: root.panel-height - 106px;
+        check-leading: true;
+        chosen-accent: true;
+        choices: root.titles;
+        choice-ids: root.keys;
+        choice-notes: root.notes;
+        selected: root.selected;
+        option-selected(id) => { root.row-picked(id); }
+        scrollbar-pointer(kind, y, cy, ch, vh) => { root.scrollbar-pointer(kind, y, cy, ch, vh); }
+        scrollbar-dragged(y, ch, vh) => { root.scrollbar-dragged(y, ch, vh); }
+    }
+}
+
+// Asked when Resume finds several unfinished runs in the output folder;
+// `AppController::resume_list` supplies the rows, newest first: start time,
+// a key, and progress with the folder's name.
+export component FFResumeRuns inherits FFChoiceRowsDialog {
+    callback run-picked(string);
+
+    title: "Resume which run?";
+    confirm-label: "Resume";
+    row-picked(id) => { root.run-picked(id); }
+}
+
+// Asked when a device search found devices to choose from;
+// `AppController` supplies the rows in the order found: the value, a key and
+// the device's detail.
+export component FFDeviceChoice inherits FFChoiceRowsDialog {
+    callback device-picked(string);
+
+    title: "Choose a device";
+    confirm-label: "Choose";
+    row-picked(id) => { root.device-picked(id); }
+}
+
 // A saved project's source content no longer matches the fingerprint it
 // was recorded with, blocking the open until a choice is made;
 // `AppController::mismatch_copy` supplies the context and body. `Open
@@ -159,9 +305,8 @@ export component FFFingerprintMismatch inherits FFDialog {
     tone: "warning";
     panel-width: 600px;
     panel-height: 362px;
-    title: "The source frames are not the same";
-    info: "Finding the original frames again opens the project unchanged.";
-    secondary-label: "Locate frames…";
+    title: "These frames have changed";
+    secondary-label: "Find frames…";
     confirm-label: "Open anyway";
     confirm-kind: "danger";
 }
@@ -174,9 +319,8 @@ export component FFSourcesMissing inherits FFDialog {
     panel-width: 540px;
     panel-height: 330px;
     title: "The frames are no longer there";
-    info: "The Projects overlay shows the same condition as a \"Sources missing\" card.";
     cancel-label: "Close";
-    confirm-label: "Locate frames…";
+    confirm-label: "Find frames…";
     confirm-kind: "default";
 }
 
@@ -202,11 +346,8 @@ export struct ExportRowView {
 export component FFExportDialog inherits FFModalPanel {
     in property <bool> export-open: false;
     in property <string> context: "";
-    in property <string> what: "";
     // "ready" | "writing" | "refused".
     in property <string> stage: "ready";
-    // The chosen destination's own file name, named only while writing.
-    in property <string> writing-file-name: "";
     in property <[string]> refusal-lines: [];
     in property <[string]> format-segments: [];
     in property <string> format-selected: "";
@@ -217,7 +358,7 @@ export component FFExportDialog inherits FFModalPanel {
     // The group is a slider row then a segmented row, not menus.
     in property <bool> slider-group: false;
     in property <bool> metadata-on: true;
-    // Whether the refused state offers `Locate frames…`; without it `Close` stands alone.
+    // Whether the refused state offers `Find frames…`; without it `Close` stands alone.
     in property <bool> can-locate: true;
     callback cancelled();
     callback confirmed();
@@ -232,7 +373,7 @@ export component FFExportDialog inherits FFModalPanel {
 
     modal-open: root.export-open;
     panel-width: 560px;
-    panel-height: 365px;
+    panel-height: 325px;
     clip-panel: true;
     tone-rule: root.stage == "refused" ? "warning" : "none";
     show-close: true;
@@ -262,18 +403,9 @@ export component FFExportDialog inherits FFModalPanel {
         text: root.context;
         overflow: elide;
     }
-    what-text := FFRowText {
-        x: Theme.space-4;
-        y: context-text.y + context-text.height + Theme.space-2;
-        width: 528px;
-        height: 32px;
-        text: root.what;
-        wrap: word-wrap;
-    }
-
     top-divider := FFDivider {
         x: Theme.space-4;
-        y: what-text.y + what-text.height + Theme.space-3;
+        y: context-text.y + context-text.height + Theme.space-3;
         width: 528px;
     }
 
@@ -401,26 +533,15 @@ export component FFExportDialog inherits FFModalPanel {
             }
         }
 
-        metadata-heading := FFSectionHeading {
-            x: 0px;
-            y: rows-top.y + 2 * (28px + Theme.space-2) - Theme.space-2 + Theme.space-3;
-            width: 528px;
-            compact: true;
-            opaque: false;
-            provenance: "explicit";
-            label: "METADATA";
-        }
-
-        // 2px, the same leftover as `settings-heading`'s own.
         metadata-label := FFRowText {
             x: 44px;
-            y: metadata-heading.y + metadata-heading.height + 2px;
+            y: rows-top.y + 2 * (28px + Theme.space-2) - Theme.space-2 + Theme.space-3;
             width: 484px;
             height: 24px;
-            text: "Metadata";
+            text: "Keep EXIF and colour profile";
         }
         FFToggle {
-            name: "Metadata";
+            name: "Keep EXIF and colour profile";
             x: 0px;
             // 2px above the label's own top: a toggle's knob sits taller
             // than a text row's cap-height, so this aligns their centers.
@@ -433,15 +554,19 @@ export component FFExportDialog inherits FFModalPanel {
         // below its menu.
         if !root.slider-group: Rectangle {
             for row[i] in root.rows: Rectangle {
-                if row.open: FFMenuList {
+                FFUnfold {
                     x: 128px;
                     y: rows-top.y + i * (28px + Theme.space-2) + 28px;
                     width: 110px;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    show-choice-ids: false;
-                    selected: row.selected;
-                    option-selected(variant) => { root.option-chosen(row.id, variant); }
+                    shown: row.open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        show-choice-ids: false;
+                        selected: row.selected;
+                        option-selected(variant) => { root.option-chosen(row.id, variant); }
+                    }
                 }
             }
         }
@@ -464,22 +589,13 @@ export component FFExportDialog inherits FFModalPanel {
             y: 0px;
             width: 500px;
             height: 22px;
-            text: "Writing image…";
+            text: "Exporting…";
         }
-        progress := FFProgressBar {
+        FFProgressBar {
             x: 0px;
             y: writing-heading.y + writing-heading.height + Theme.space-2;
             width: 528px;
             indeterminate: true;
-        }
-        FFRowText {
-            x: 0px;
-            y: progress.y + progress.height + Theme.space-2;
-            width: 528px;
-            height: 32px;
-            muted: true;
-            text: "Writing " + root.writing-file-name + " — this can take a few minutes for a large stack.";
-            wrap: word-wrap;
         }
     }
 
@@ -496,7 +612,7 @@ export component FFExportDialog inherits FFModalPanel {
             height: 18px;
             tone: "failure";
             size: "body";
-            text: "Can't export this position";
+            text: "Can't export this image";
         }
         VerticalLayout {
             x: 0px;
@@ -517,7 +633,7 @@ export component FFExportDialog inherits FFModalPanel {
         width: 528px;
         dimmed: root.stage == "writing";
         cancel-label: root.stage == "refused" ? "Close" : "Cancel";
-        confirm-label: root.stage == "refused" ? (root.can-locate ? "Locate frames…" : "") : "Export";
+        confirm-label: root.stage == "refused" ? (root.can-locate ? "Find frames…" : "") : "Export";
         confirm-kind: root.stage == "refused" ? "default" : "primary";
         cancelled => { root.cancelled(); }
         confirmed => { root.confirmed(); }

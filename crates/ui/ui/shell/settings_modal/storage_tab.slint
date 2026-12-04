@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Storage section's content: the four locations the app uses and the
-// stage cache clear.
+// The Storage section's content: the four locations the app uses, each with
+// a button opening its folder, and the stage cache clear.
 
 import { ShellGeometry } from "../../geometry.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
@@ -28,6 +28,8 @@ export struct StorageState {
 export component FFStorageTab inherits Rectangle {
     in property <StorageState> storage;
     callback clear-requested();
+    // "settings-file" | "logs" | "crashes" | "scratch".
+    callback open-requested(string);
 
     VerticalLayout {
         padding-left: ShellGeometry.settings-content-inset-left;
@@ -45,24 +47,28 @@ export component FFStorageTab inherits Rectangle {
                 path: root.storage.settings-file.path;
                 missing: root.storage.settings-file.missing;
                 available: root.storage.settings-file.available;
+                open-requested => { root.open-requested("settings-file"); }
             }
             FFSettingsPathRow {
                 label: "Logs";
                 path: root.storage.logs.path;
                 missing: root.storage.logs.missing;
                 available: root.storage.logs.available;
+                open-requested => { root.open-requested("logs"); }
             }
             FFSettingsPathRow {
                 label: "Crash reports";
                 path: root.storage.crashes.path;
                 missing: root.storage.crashes.missing;
                 available: root.storage.crashes.available;
+                open-requested => { root.open-requested("crashes"); }
             }
             FFSettingsPathRow {
-                label: "Scratch";
+                label: "Working files";
                 path: root.storage.scratch.path;
                 missing: root.storage.scratch.missing;
                 available: root.storage.scratch.available;
+                open-requested => { root.open-requested("scratch"); }
             }
         }
 
@@ -70,8 +76,8 @@ export component FFStorageTab inherits Rectangle {
             heading: "CACHE";
 
             FFSettingsActionRow {
-                label: "Stage cache";
-                helper: "Deletes cached fuse stages.";
+                label: "Cache";
+                helper: "Speeds up fusing a stack again.";
                 button-text: "Clear cache";
                 enabled: root.storage.clear-enabled;
                 status-text: root.storage.status;

@@ -31,6 +31,12 @@ export component FFSlider inherits Rectangle {
 
     height: root.scale == "logarithmic" ? 40px : 26px;
 
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    property <color> value-fill: Theme.text-disabled.mix(
+        root.invalid ? Theme.status-failure : Theme.accent-default, root.disabled-mix);
+
     // Focus arrived by Tab; a press gives focus too (`Programmatic`) and shows no ring.
     property <bool> tab-focused: false;
 
@@ -53,7 +59,7 @@ export component FFSlider inherits Rectangle {
                 width: parent.width * root.fraction;
                 height: parent.height;
                 border-radius: parent.border-radius;
-                background: root.disabled ? Theme.text-disabled : root.invalid ? Theme.status-failure : Theme.accent-default;
+                background: root.value-fill;
             }
 
             thumb := Rectangle {
@@ -62,7 +68,7 @@ export component FFSlider inherits Rectangle {
                 y: parent.height / 2 - self.height / 2;
                 x: parent.width * root.fraction - self.width / 2;
                 border-radius: self.height / 2;
-                background: root.disabled ? Theme.text-disabled : root.invalid ? Theme.status-failure : Theme.accent-default;
+                background: root.value-fill;
             }
 
             if root.compact && !root.disabled && (root.focused || (key.has-focus && root.tab-focused)): Rectangle {
@@ -106,8 +112,9 @@ export component FFSlider inherits Rectangle {
             width: 60px;
             height: 26px;
             text: root.value-text;
-            color: root.invalid ? Theme.status-failure : (key.has-focus && !root.disabled) ? Theme.accent-default : Theme.text-primary;
-            opacity: root.disabled ? 0.5 : 1.0;
+            color: Theme.text-disabled.mix(
+                root.invalid ? Theme.status-failure : key.has-focus ? Theme.accent-default : Theme.text-primary,
+                root.disabled-mix);
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
             horizontal-alignment: right;
@@ -118,7 +125,7 @@ export component FFSlider inherits Rectangle {
             width: parent.width - self.x;
             height: parent.height;
             text: root.value-text;
-            color: root.disabled ? Theme.text-disabled : Theme.text-primary;
+            color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
             vertical-alignment: center;

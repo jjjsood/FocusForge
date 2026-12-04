@@ -31,9 +31,8 @@ export component FFFunctionSearch inherits Rectangle {
     in property <[SearchGroupView]> groups: [];
     // One line in place of the rows, set while a query matches nothing.
     in property <string> empty-text: "";
-    // The pin count under the rows and, at the limit, how to pin another.
+    // The pin count under the rows.
     in property <string> footer-text: "";
-    in property <string> footer-note: "";
     // The canvas rectangle the palette and its scrim cover.
     in property <length> area-x;
     in property <length> area-y;
@@ -64,7 +63,6 @@ export component FFFunctionSearch inherits Rectangle {
         height: root.area-height;
         empty-text: root.empty-text;
         footer-text: root.footer-text;
-        footer-note: root.footer-note;
         edited(query) => { root.edited(query); }
         moved(delta) => { root.highlight-moved(delta); }
         accepted => { root.accepted(); }

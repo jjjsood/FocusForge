@@ -533,7 +533,7 @@ fn write_warped_frames(
     Ok(())
 }
 
-fn status_text(status: &focusforge_core::algorithm::AlignStatus) -> String {
+pub(crate) fn status_text(status: &focusforge_core::algorithm::AlignStatus) -> String {
     match status {
         focusforge_core::algorithm::AlignStatus::Converged => "converged".to_string(),
         focusforge_core::algorithm::AlignStatus::HitCap => "hit-cap".to_string(),

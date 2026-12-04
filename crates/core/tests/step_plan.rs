@@ -39,18 +39,27 @@ fn objective_plan(na: f64, overlap: f64) -> StepPlan {
 
 #[test]
 fn step_plan_lens_reference_point() {
-    let p = lens_plan(1.0, 8.0, 0.25);
+    let p = lens_plan(1.0, 8.0, 25.0);
     assert_eq!(p.optics, Optics::Lens { aperture: 8.0 });
     assert_eq!(p.na, 0.03125);
     assert!((p.dof_um - 563.2).abs() < 0.1, "dof {}", p.dof_um);
     assert!(p.step_nm.abs_diff(422_400) <= 100, "step {}", p.step_nm);
 }
 
+/// The overlap is typed in percent: 25 repeats a quarter of the depth of
+/// field, the step 0.25 gave as a fraction.
+#[test]
+fn step_plan_overlap_is_a_percentage_of_the_depth_of_field() {
+    assert_eq!(objective_plan(0.25, 0.0).step_nm, 8_800);
+    assert_eq!(objective_plan(0.25, 25.0).step_nm, 6_600);
+    assert_eq!(objective_plan(0.25, 90.0).step_nm, 880);
+}
+
 #[test]
 fn step_plan_lens_follows_the_model_over_a_grid() {
     for m in [0.01, 0.1, 0.5, 1.0, 2.0, 10.0, 100.0] {
         for n in [0.7, 2.8, 8.0, 22.0, 64.0] {
-            for overlap in [0.0, 0.25, 0.9] {
+            for overlap in [0.0, 25.0, 90.0] {
                 let na = 1.0 / (2.0 * n * (1.0 + m));
                 let dof_um = 0.55 / (na * na);
                 let p = lens_plan(m, n, overlap);
@@ -59,7 +68,7 @@ fn step_plan_lens_follows_the_model_over_a_grid() {
                     (p.dof_um - dof_um).abs() <= dof_um * 1e-12,
                     "dof at m={m} N={n}"
                 );
-                let exact_nm = dof_um * (1.0 - overlap) * 1000.0;
+                let exact_nm = dof_um * (1.0 - overlap / 100.0) * 1000.0;
                 assert!(
                     (p.step_nm as f64 - exact_nm).abs() <= 0.5 + 1e-9,
                     "step {} vs {exact_nm} at m={m} N={n} overlap={overlap}",
@@ -72,7 +81,7 @@ fn step_plan_lens_follows_the_model_over_a_grid() {
 
 #[test]
 fn step_plan_lens_ignores_na() {
-    let base = lens_plan(1.0, 8.0, 0.25);
+    let base = lens_plan(1.0, 8.0, 25.0);
     let with_na = plan(&resolved(&[
         ("optics", ParamValue::Enum("lens".into())),
         ("aperture", f(8.0)),
@@ -83,16 +92,16 @@ fn step_plan_lens_ignores_na() {
 
 #[test]
 fn step_plan_objective_reference_points() {
-    let a = objective_plan(0.25, 0.25);
+    let a = objective_plan(0.25, 25.0);
     assert_eq!(a.optics, Optics::Objective { na: 0.25 });
     assert!((a.dof_um - 8.80).abs() <= 0.01, "dof {}", a.dof_um);
     assert_eq!(a.step_nm, 6600);
-    assert!((objective_plan(0.4, 0.25).dof_um - 3.44).abs() <= 0.01);
+    assert!((objective_plan(0.4, 25.0).dof_um - 3.44).abs() <= 0.01);
 }
 
 #[test]
 fn step_plan_objective_ignores_aperture_and_magnification() {
-    let base = objective_plan(0.25, 0.25);
+    let base = objective_plan(0.25, 25.0);
     let other = plan(&resolved(&[
         ("optics", ParamValue::Enum("objective".into())),
         ("na", f(0.25)),
@@ -123,7 +132,7 @@ fn step_plan_frame_count_duration_and_disk() {
         ("optics", ParamValue::Enum("lens".into())),
         ("magnification", f(1.0)),
         ("aperture", f(8.0)),
-        ("overlap", f(0.25)),
+        ("overlap", f(25.0)),
         ("range_mm", f(5.0)),
         ("frame_seconds", f(3.0)),
         ("frame_mb", f(50.0)),
@@ -135,7 +144,7 @@ fn step_plan_frame_count_duration_and_disk() {
     let objective = plan(&resolved(&[
         ("optics", ParamValue::Enum("objective".into())),
         ("na", f(0.25)),
-        ("overlap", f(0.25)),
+        ("overlap", f(25.0)),
         ("range_mm", f(1.0)),
     ]));
     assert_eq!(objective.frames, 153);
@@ -171,7 +180,7 @@ fn step_plan_schema_declares_bounded_inputs_with_valid_defaults() {
         Some(ParamKind::Float { min, max, .. }) => (*min, *max),
         other => panic!("{id} is not a float: {other:?}"),
     };
-    assert!(float_bounds("overlap").1 < 1.0);
+    assert!(float_bounds("overlap").1 < 100.0);
     assert!(float_bounds("aperture").0 > 0.0);
     assert!(float_bounds("na").0 > 0.0);
 
@@ -194,7 +203,7 @@ fn step_plan_schema_matches_the_published_inputs() {
     let floats: [(&str, &str, f64, f64, f64, bool, f64); 7] = [
         (
             "magnification",
-            "Magnification (x)",
+            "Magnification (\u{00D7})",
             0.01,
             100.0,
             0.1,
@@ -211,15 +220,7 @@ fn step_plan_schema_matches_the_published_inputs() {
             false,
             0.25,
         ),
-        (
-            "overlap",
-            "Overlap (fraction of the depth of field)",
-            0.0,
-            0.9,
-            0.05,
-            false,
-            0.25,
-        ),
+        ("overlap", "Overlap (%)", 0.0, 90.0, 5.0, false, 25.0),
         ("range_mm", "Depth range (mm)", 0.0, 1000.0, 0.1, false, 5.0),
         (
             "frame_seconds",

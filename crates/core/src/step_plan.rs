@@ -2,7 +2,8 @@
 //! Step calculator: focus step, frame count, duration and disk need from the
 //! optics and a depth range. Depth of field is `DOF = 0.55 µm / NA²`; a lens's
 //! NA is `1 / (2 · N · (1 + m))` for marked f-stop `N` and magnification `m`.
-//! The focus step is `DOF · (1 − overlap)`, rounded to whole nanometres.
+//! The focus step is `DOF · (1 − overlap / 100)`, the overlap in percent,
+//! rounded to whole nanometres.
 
 use std::sync::LazyLock;
 
@@ -44,7 +45,7 @@ pub static PLAN_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         float(
             "magnification",
-            "Magnification (x)",
+            "Magnification (\u{00D7})",
             "Reproduction ratio of the lens; 1 is life size.",
             (0.01, 100.0, 0.1),
             true,
@@ -92,12 +93,12 @@ pub static PLAN_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         ),
         float(
             "overlap",
-            "Overlap (fraction of the depth of field)",
-            "Share of one frame's depth of field that the next frame repeats; 0 places \
-             frames edge to edge.",
-            (0.0, 0.9, 0.05),
+            "Overlap (%)",
+            "Percentage of one frame's depth of field that the next frame repeats; 0 \
+             places frames edge to edge.",
+            (0.0, 90.0, 5.0),
             false,
-            0.25,
+            25.0,
         ),
         float(
             "range_mm",
@@ -180,7 +181,7 @@ pub fn plan(values: &ParamValues) -> StepPlan {
         }
     };
     let dof_um = WAVELENGTH_UM / (na * na);
-    let step_nm = (dof_um * (1.0 - number("overlap")) * 1000.0).round() as u64;
+    let step_nm = (dof_um * (1.0 - number("overlap") / 100.0) * 1000.0).round() as u64;
     let range_nm = (number("range_mm") * 1_000_000.0).round() as u64;
     let frames = frame_count(range_nm, step_nm);
     StepPlan {

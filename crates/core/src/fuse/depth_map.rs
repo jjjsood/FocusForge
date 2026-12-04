@@ -75,7 +75,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
             id: "score-radius".to_string(),
-            label: "Score Radius".to_string(),
+            label: "Sharpness radius (px)".to_string(),
             help: "How far, in pixels, each pixel looks around itself to judge \
                    how sharp it is."
                 .to_string(),
@@ -88,7 +88,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "smoothing-radius".to_string(),
-            label: "Smoothing Radius".to_string(),
+            label: "Smoothing (px)".to_string(),
             help: "How far, in pixels, the sharpness map is smoothed so that \
                    neighbouring pixels agree on which frame is in focus."
                 .to_string(),
@@ -117,19 +117,143 @@ fn box_smooth(
     score_plane_into(input, radius, scratch, out);
 }
 
+/// The running per-pixel maximum of one tile that [`fold_frame`] updates:
+/// the best smoothed score so far, the frame that reached it, and that
+/// frame's samples.
+pub(crate) struct FoldState<'a, O> {
+    pub(crate) best: &'a mut [f32],
+    pub(crate) winner: &'a mut [u16],
+    pub(crate) out: &'a mut [O],
+}
+
+/// The geometry, radii and reusable buffers of [`fold_frame`] calls on
+/// tiles of one size, carried from call to call.
+pub(crate) struct FoldScratch {
+    width: u32,
+    height: u32,
+    samples_per_pixel: u32,
+    score_radius: u32,
+    smoothing_radius: u32,
+    spare: Option<Pyramid>,
+    pyramid_scratch: Vec<f32>,
+    score_scratch: ScoreScratch,
+    raw_score: Vec<f32>,
+    smoothed: Vec<f32>,
+    smooth_input: Plane,
+}
+
+impl FoldScratch {
+    pub(crate) fn new(
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+        score_radius: u32,
+        smoothing_radius: u32,
+    ) -> Result<Self, AlgorithmError> {
+        let pixel_count = width as usize * height as usize;
+        Ok(FoldScratch {
+            width,
+            height,
+            samples_per_pixel,
+            score_radius,
+            smoothing_radius,
+            spare: None,
+            pyramid_scratch: Vec::new(),
+            score_scratch: ScoreScratch::default(),
+            raw_score: Vec::new(),
+            smoothed: Vec::new(),
+            smooth_input: Plane::from_f32_vec(vec![0.0; pixel_count], width, height, 1)
+                .map_err(algorithm_error("depth-map"))?,
+        })
+    }
+
+    /// Width and height of the tiles this scratch folds.
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// The unsmoothed score plane of the frame last folded.
+    pub(crate) fn raw_score(&self) -> &[f32] {
+        &self.raw_score
+    }
+}
+
+/// Folds frame `frame`'s `samples` (one tile, the geometry of `scratch`)
+/// into `state`: a pixel takes the frame when its smoothed score is strictly
+/// greater than the best so far, so the lowest-indexed frame reaching a
+/// score first wins an exact tie (identical to `laplacian`'s tie-break),
+/// and, when `covered` is given, only where the frame is eligible. Returns
+/// whether the frame won at least one pixel.
+pub(crate) fn fold_frame<S: Sample, O: Sample>(
+    scratch: &mut FoldScratch,
+    state: FoldState<'_, O>,
+    frame: u16,
+    samples: &[S],
+    covered: Option<&[bool]>,
+) -> Result<bool, AlgorithmError> {
+    let (width, height) = (scratch.width, scratch.height);
+    let spp = scratch.samples_per_pixel as usize;
+    let reach = DETAIL_REACH + scratch.score_radius + scratch.smoothing_radius;
+    let pyramid = build_reusing(
+        samples,
+        width,
+        height,
+        scratch.samples_per_pixel,
+        1,
+        scratch.spare.take(),
+        &mut scratch.pyramid_scratch,
+    )
+    .map_err(algorithm_error("depth-map"))?;
+    score_plane_into(
+        &pyramid.levels()[0],
+        scratch.score_radius,
+        &mut scratch.score_scratch,
+        &mut scratch.raw_score,
+    );
+    scratch.spare = Some(pyramid);
+    box_smooth(
+        &scratch.raw_score,
+        &mut scratch.smooth_input,
+        scratch.smoothing_radius,
+        &mut scratch.score_scratch,
+        &mut scratch.smoothed,
+    );
+    let eligible = covered.map(|covered| sharpness_eligible(covered, width, height, reach));
+
+    let mut changed = false;
+    for (p, &score) in scratch.smoothed.iter().enumerate() {
+        if eligible.as_ref().is_some_and(|e| !e[p]) {
+            continue;
+        }
+        if score > state.best[p] {
+            state.best[p] = score;
+            state.winner[p] = frame;
+            let base = p * spp;
+            for (out, sample) in state.out[base..base + spp]
+                .iter_mut()
+                .zip(&samples[base..base + spp])
+            {
+                *out = O::narrow(sample.widen());
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// The Depth Map fusion algorithm. See the module docs for the measure, the
 /// smoothing pass, the selection rule and the Z-Map identity.
 pub struct DepthMap;
 
 impl DepthMap {
-    fn score_radius(cfg: &ParamValues) -> u32 {
+    pub(crate) fn score_radius(cfg: &ParamValues) -> u32 {
         cfg.get("score-radius")
             .and_then(ParamValue::as_i64)
             .unwrap_or(SCORE_RADIUS_DEFAULT)
             .max(0) as u32
     }
 
-    fn smoothing_radius(cfg: &ParamValues) -> u32 {
+    pub(crate) fn smoothing_radius(cfg: &ParamValues) -> u32 {
         cfg.get("smoothing-radius")
             .and_then(ParamValue::as_i64)
             .unwrap_or(SMOOTHING_RADIUS_DEFAULT)
@@ -235,61 +359,14 @@ impl DepthMap {
         let mut winner = vec![NO_SOURCE; pixel_count];
         let mut out = vec![O::default(); pixel_count * spp_usize];
 
-        // One set of buffers per tile.
-        let mut spare: Option<Pyramid> = None;
-        let mut scratch: Vec<f32> = Vec::new();
-        let mut score_scratch = ScoreScratch::default();
-        let mut raw_score: Vec<f32> = Vec::new();
-        let mut smoothed: Vec<f32> = Vec::new();
-        let mut smooth_input = Plane::from_f32_vec(vec![0.0; pixel_count], width, height, 1)
-            .map_err(algorithm_error("depth-map"))?;
-
+        let mut scratch = FoldScratch::new(width, height, spp, score_radius, smoothing_radius)?;
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let pyramid = build_reusing(samples, width, height, spp, 1, spare.take(), &mut scratch)
-                .map_err(algorithm_error("depth-map"))?;
-            score_plane_into(
-                &pyramid.levels()[0],
-                score_radius,
-                &mut score_scratch,
-                &mut raw_score,
-            );
-            box_smooth(
-                &raw_score,
-                &mut smooth_input,
-                smoothing_radius,
-                &mut score_scratch,
-                &mut smoothed,
-            );
-            let eligible = covered.map(|covered| {
-                sharpness_eligible(
-                    covered,
-                    width,
-                    height,
-                    DETAIL_REACH + score_radius + smoothing_radius,
-                )
-            });
-
-            for p in 0..pixel_count {
-                if eligible.as_ref().is_some_and(|e| !e[p]) {
-                    continue;
-                }
-                // Strictly greater: the lowest-indexed frame reaching a
-                // score first wins an exact tie, identical to `laplacian`'s
-                // tie-break.
-                if smoothed[p] > best[p] {
-                    best[p] = smoothed[p];
-                    winner[p] = f as u16;
-                    let base = p * spp_usize;
-                    for (out, sample) in out[base..base + spp_usize]
-                        .iter_mut()
-                        .zip(&samples[base..base + spp_usize])
-                    {
-                        *out = O::narrow(sample.widen());
-                    }
-                }
-            }
-            spare = Some(pyramid);
-            Ok(())
+            let state = FoldState {
+                best: &mut best,
+                winner: &mut winner,
+                out: &mut out,
+            };
+            fold_frame(&mut scratch, state, f as u16, samples, covered).map(|_| ())
         })?;
 
         crate::zmap::validate_tile(&winner, frame_count as u32)

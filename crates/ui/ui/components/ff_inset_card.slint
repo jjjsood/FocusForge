@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A titled card set into a panel, closed by its ×; its children stack under the title.
+// With `linked` it is instead a bordered read-only note with a copy glyph and no title.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFSectionHeading } from "ff_section_heading.slint";
+import { FFIconButton } from "ff_icon_button.slint";
+import { FFButton } from "ff_button.slint";
+
+// While closed it stands as its opener button; opening grows the card out of
+// the button's top-left corner, right and down in one motion, and closing
+// shrinks it back.
+export component FFInsetCard inherits Rectangle {
+    in property <string> title: "";
+    // The accessible name of the ×.
+    in property <string> close-name: "Close";
+    in property <bool> open: true;
+    in property <string> opener-text: "";
+    in property <image> opener-icon;
+    in property <bool> opener-enabled: true;
+    in property <length> opener-width: 0px;
+    // A note that points at settings kept elsewhere; it shows `note` and nothing else.
+    in property <bool> linked: false;
+    in property <string> note: "";
+    callback opened();
+    callback closed();
+
+    property <length> opener-height: ShellGeometry.field-height;
+
+    height: root.linked ? linked-note.height : frame.height;
+
+    linked-note := Rectangle {
+        visible: root.linked;
+        width: root.width;
+        height: note-text.preferred-height + 2 * Theme.space-3;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        border-radius: Theme.radius-md;
+        accessible-role: text;
+        accessible-label: root.note;
+        accessible-description: "linked";
+
+        Image {
+            x: Theme.space-3;
+            y: Theme.space-3 + (ShellGeometry.param-label-height - self.height) / 2;
+            width: Theme.icon-sm;
+            height: Theme.icon-sm;
+            source: @image-url("../../../../assets/icons/copy.svg");
+            colorize: Theme.text-muted;
+        }
+        note-text := Text {
+            x: 2 * Theme.space-3 + Theme.icon-sm;
+            y: Theme.space-3;
+            width: parent.width - self.x - Theme.space-3;
+            text: root.note;
+            color: Theme.text-secondary;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            wrap: word-wrap;
+        }
+    }
+
+    frame := Rectangle {
+        visible: !root.linked && (root.open || self.height > root.opener-height);
+        x: 0px;
+        y: 0px;
+        width: root.open ? root.width : root.opener-width;
+        height: root.open ? content.preferred-height : root.opener-height;
+        background: Theme.surface-overlay;
+        border-width: 1px;
+        border-color: root.open ? transparent : Theme.border-strong;
+        border-radius: root.open ? Theme.radius-md : Theme.radius-sm;
+        animate width, height, border-radius, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+        // Cuts the content to the growing frame; a clip on the rounded frame
+        // itself would draw it through an offscreen layer.
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            clip: true;
+
+            content := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                height: self.preferred-height;
+                padding: Theme.space-3;
+                spacing: Theme.space-2;
+
+                Rectangle {
+                    height: Theme.icon-md;
+
+                    FFSectionHeading {
+                        x: 0px;
+                        y: Theme.space-1 / 2;
+                        width: parent.width;
+                        flat: true;
+                        label: root.title;
+                    }
+                    FFIconButton {
+                        // The glyph's centre sits half the row's height inside the right edge.
+                        x: parent.width - parent.height / 2 - self.width / 2;
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../../../../assets/icons/x.svg");
+                        pad: Theme.space-1;
+                        quiet: true;
+                        name: root.close-name;
+                        triggered => { root.closed(); }
+                    }
+                }
+                VerticalLayout {
+                    spacing: Theme.space-3;
+                    @children
+                }
+            }
+        }
+    }
+
+    if !root.linked && !root.open && frame.height <= root.opener-height: FFButton {
+        x: 0px;
+        y: 0px;
+        width: root.opener-width;
+        height: root.opener-height;
+        bordered: true;
+        enabled: root.opener-enabled;
+        text: root.opener-text;
+        has-icon: true;
+        icon-source: root.opener-icon;
+        clicked => { root.opened(); }
+    }
+}

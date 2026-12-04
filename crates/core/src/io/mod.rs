@@ -34,8 +34,8 @@ pub use error::{Refusal, TiffError};
 pub use frame::{DevelopStore, FrameDesc, FrameError, FrameReader, RawIdentity};
 pub use frame_set::{FrameSet, ReaderKind, classify_header, open_frame_set, open_frame_set_at};
 pub use grouping::{
-    CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group, propose,
-    propose_with_progress,
+    CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group,
+    parse_exif_datetime, propose, propose_with_progress,
 };
 pub use jpeg::{JpegError, JpegStack};
 pub(crate) use metadata::{

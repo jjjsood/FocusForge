@@ -2,24 +2,26 @@
 //
 // A glyph button: transparent at rest, `Theme.surface-hover` under the
 // pointer, one centred icon, `Theme.radius-sm` corners. Optionally a count
-// badge on its top-right corner and a place in the keyboard focus order.
+// badge on its top-right corner, a place in the keyboard focus order and a
+// spinner in place of the icon.
 
 import { Theme } from "../theme.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFSpinner } from "ff_spinner.slint";
 
 export component FFIconButton inherits Rectangle {
     in property <image> icon;
     in property <length> glyph-size: Theme.icon-md;
     in property <length> pad: Theme.space-2;
     in property <color> glyph-color: Theme.text-secondary;
-    // Half opacity and inert while false -- there is nothing this button can
-    // do.
+    // Inert while false: the glyph in `Theme.text-disabled`, a `selected` fill
+    // at half alpha.
     in property <bool> enabled: true;
     // Whether the pointer lifts the glyph to `Theme.text-primary` -- off for
     // a glyph that must read the same colour at rest and under the pointer.
     in property <bool> recolor-on-hover: true;
-    // The bar form: `Theme.surface-overlay` at rest while enabled; disabled
-    // it drops the fill and draws the glyph in `Theme.text-disabled` at full
-    // opacity.
+    // The bar form: `Theme.surface-overlay` at rest while enabled, no fill
+    // while disabled.
     in property <bool> filled: false;
     // An armed toggle: accent fill, glyph in `Theme.text-on-accent`.
     in property <bool> selected: false;
@@ -38,9 +40,28 @@ export component FFIconButton inherits Rectangle {
     // Drawn focused without the keyboard being there, as `FFField`'s own
     // `focused` is.
     in property <bool> focused: false;
+    // A task runs: a spinner at `glyph-size` stands in for the icon. The
+    // button keeps hover, `enabled`, `name` and `triggered`, so it can stop it.
+    in property <bool> busy: false;
     out property <bool> has-focus: key.has-focus;
     out property <bool> has-hover: area.has-hover;
     callback triggered();
+
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    property <color> disabled-fill: root.selected ? Theme.accent-default.with-alpha(0.5)
+        : root.current ? Theme.surface-hover : transparent;
+    property <color> enabled-fill: root.selected ? Theme.accent-default
+        : (root.enabled && area.has-hover) || root.current ? Theme.surface-hover
+        : root.filled ? Theme.surface-overlay
+        : transparent;
+    property <color> enabled-ink: root.selected ? Theme.text-on-accent
+        : root.current ? Theme.accent-default
+        : root.enabled && root.recolor-on-hover && area.has-hover ? Theme.text-primary
+        : root.badge > 0 ? Theme.text-primary
+        : root.quiet ? Theme.text-muted
+        : root.glyph-color;
 
     forward-focus: key;
     width: root.glyph-size + 2 * root.pad;
@@ -51,12 +72,8 @@ export component FFIconButton inherits Rectangle {
     accessible-checked: root.selected;
 
     Rectangle {
-        background: root.selected ? Theme.accent-default
-            : (root.enabled && area.has-hover) || root.current ? Theme.surface-hover
-            : root.enabled && root.filled ? Theme.surface-overlay
-            : transparent;
+        background: root.disabled-fill.mix(root.enabled-fill, root.disabled-mix);
         border-radius: Theme.radius-sm;
-        opacity: root.enabled || root.filled ? 1.0 : 0.5;
 
         key := FocusScope {
             enabled: root.enabled && root.focusable;
@@ -73,17 +90,26 @@ export component FFIconButton inherits Rectangle {
 
         area := TouchArea {
             enabled: root.enabled;
-            clicked => { root.triggered(); }
+            clicked => {
+                ripple.click();
+                root.triggered();
+            }
+        }
+        ripple := FFPressRipple {
+            pressed: area.pressed;
+            pressed-x: area.pressed-x;
+            pressed-y: area.pressed-y;
+            enabled: root.enabled;
+            radius: Theme.radius-sm;
         }
         Image {
+            visible: !root.busy;
             source: root.icon;
-            colorize: root.selected ? Theme.text-on-accent
-                : root.current ? Theme.accent-default
-                : !root.enabled && root.filled ? Theme.text-disabled
-                : root.recolor-on-hover && area.has-hover && root.enabled ? Theme.text-primary
-                : root.badge > 0 ? Theme.text-primary
-                : root.quiet ? Theme.text-muted
-                : root.glyph-color;
+            colorize: Theme.text-disabled.mix(root.enabled-ink, root.disabled-mix);
+            width: root.glyph-size;
+            height: root.glyph-size;
+        }
+        if root.busy: FFSpinner {
             width: root.glyph-size;
             height: root.glyph-size;
         }

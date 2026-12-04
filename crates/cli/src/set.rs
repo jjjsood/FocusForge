@@ -44,7 +44,7 @@ pub struct AlignSetArgs {
 /// empty key. Both rejections are clap's own: returning `Err` from a
 /// `value_parser` makes clap print its own usage error and exit the process
 /// with code **2**, never 1.
-fn parse_key_val(s: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_key_val(s: &str) -> Result<(String, String), String> {
     let (key, value) = s
         .split_once('=')
         .ok_or_else(|| format!("invalid KEY=VALUE: no `=` found in {s:?}"))?;
@@ -109,12 +109,15 @@ pub(crate) fn parameter_help(schema: &[ParamDesc]) -> String {
             ParamValue::Float(value) => value.to_string(),
             ParamValue::Int(value) => value.to_string(),
             ParamValue::Bool(value) => value.to_string(),
-            ParamValue::Enum(value) => value.clone(),
+            ParamValue::Enum(value) | ParamValue::Text(value) => value.clone(),
         };
         let range = match &desc.kind {
             ParamKind::Float { min, max, .. } => format!("{min} to {max}"),
             ParamKind::Int { min, max } => format!("{min} to {max}"),
             ParamKind::Bool => "true or false".to_string(),
+            ParamKind::Text { .. } => "any text".to_string(),
+            ParamKind::Folder { .. } => "a folder".to_string(),
+            ParamKind::Device { .. } => "a device name or address".to_string(),
             ParamKind::Enum { variants } => format!(
                 "one of {}",
                 variants
@@ -214,6 +217,24 @@ mod tests {
                 stack_max: None,
             },
         ]
+    }
+
+    #[test]
+    fn a_folder_parameter_is_helped_as_a_folder() {
+        let mut desc = four_kind_schema().remove(0);
+        desc.id = "frames".to_string();
+        desc.kind = ParamKind::Folder { required: true };
+        desc.default = ParamValue::Text(String::new());
+        assert!(parameter_help(&[desc]).contains("a folder"));
+    }
+
+    #[test]
+    fn a_device_parameter_is_helped_as_a_device_name_or_address() {
+        let mut desc = four_kind_schema().remove(0);
+        desc.id = "port".to_string();
+        desc.kind = ParamKind::Device { auto: true };
+        desc.default = ParamValue::Text(String::new());
+        assert!(parameter_help(&[desc]).contains("a device name or address"));
     }
 
     #[test]

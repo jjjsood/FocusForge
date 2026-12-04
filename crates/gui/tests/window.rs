@@ -107,7 +107,7 @@ fn undock_control_shows_its_label_as_a_tooltip() {
             .find_all();
         assert_eq!(controls.len(), 2, "both docked panes carry the control");
         let (text, (x, y, width, height)) = hover_tooltip(app.window(), &app, &controls[index]);
-        assert_eq!(text, "Undock pane", "pane {index}");
+        assert_eq!(text, "Open in own window", "pane {index}");
         assert!(
             x >= 0.0 && y >= 0.0 && x + width <= 1440.0 && y + height <= 900.0,
             "pane {index}: the tooltip ({x}, {y}, {width}, {height}) lies inside the window"
@@ -122,7 +122,7 @@ fn undock_control_shows_its_label_as_a_tooltip() {
         .find_first()
         .expect("the comparison window's pane carries the dock control");
     let (text, _) = hover_tooltip(window.window(), &window, &control);
-    assert_eq!(text, "Dock pane");
+    assert_eq!(text, "Back to main window");
 }
 
 #[test]
@@ -1481,7 +1481,7 @@ fn job_tick_refreshes_the_toast_only_on_change() {
         let plural = if retained == 0 { "" } else { "s" };
         assert_eq!(
             app.get_notification_count_text().as_str(),
-            format!("{newest} notification{plural} · this session")
+            format!("{newest} notification{plural}")
         );
         controller.lock().unwrap().cancel_fuse();
         ticks_until_settled(&controller);

@@ -7,8 +7,10 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFEmptyState } from "empty_state.slint";
 import { FFPane } from "../components/ff_pane.slint";
-import { FFPanePlaceholder } from "../components/ff_pane_placeholder.slint";
+import { FFPanePlaceholder, LivePaneCopy } from "../components/ff_pane_placeholder.slint";
 import { FFStageView, StageTile } from "../components/ff_stage_view.slint";
+import { GapCellMark, GapLabelMark } from "../components/ff_gap_cell.slint";
+import { FFPaneLabel } from "../components/ff_pane_label.slint";
 import { FFBrushCursor } from "../components/ff_brush_cursor.slint";
 
 export component FFCanvas inherits Rectangle {
@@ -149,6 +151,23 @@ export component FFCanvas inherits Rectangle {
     // this same region.
     in property <bool> load-active: false;
     callback open-requested();
+    callback live-stack-requested();
+    // The Live stack tab is selected.
+    in property <bool> live-stack: false;
+    // Which Live stack pane has its picture; the other shows a card.
+    in property <bool> live-frame-ready: false;
+    in property <bool> live-composite-ready: false;
+    // Why no live preview runs; empty while one can.
+    in property <string> live-preview-reason: "";
+    // The bottom edge of the composite's picture, from the right pane's top.
+    in property <length> live-image-bottom;
+    // A failure ended the live preview.
+    in property <bool> live-preview-stopped: false;
+    // The live preview aligns its frames.
+    in property <bool> live-preview-aligned: false;
+    // The coverage check's gaps over the Composite.
+    in property <[GapCellMark]> live-gap-cells: [];
+    in property <[GapLabelMark]> live-gap-labels: [];
 
     // The pane geometry `AppController::set_pane_geometry` needs, read back
     // as plain property reads -- no arithmetic, `pane-gutter`/`pane-divider`
@@ -212,7 +231,9 @@ export component FFCanvas inherits Rectangle {
         label-icon-color: root.frame-label-icon-color;
         message-lines: root.frame-message-lines;
         undock-enabled: root.undock-enabled;
-        project-loaded: root.project-loaded;
+        // The label shows once there is a frame to name.
+        project-loaded: root.project-loaded || (root.live-stack && root.frame-label != "");
+        live-stack: root.live-stack;
         image-x: root.frame-image-x;
         image-y: root.frame-image-y;
         image-w: root.frame-image-w;
@@ -255,7 +276,8 @@ export component FFCanvas inherits Rectangle {
         label: root.composite-label;
         message-lines: root.composite-message-lines;
         undock-enabled: root.undock-enabled;
-        project-loaded: root.project-loaded;
+        project-loaded: root.project-loaded || root.live-stack;
+        live-stack: root.live-stack;
         image-x: root.image-x;
         image-y: root.image-y;
         image-w: root.image-w;
@@ -271,6 +293,8 @@ export component FFCanvas inherits Rectangle {
         crop-h: root.crop-h;
         pixelated: root.pixelated;
         undock-requested => { root.composite-undock-requested(); }
+        gap-cells: root.live-stack ? root.live-gap-cells : [];
+        gap-labels: root.live-stack ? root.live-gap-labels : [];
 
         FFStageView {
             width: parent.width;
@@ -303,6 +327,38 @@ export component FFCanvas inherits Rectangle {
         title: root.stage-card-title;
         body: root.stage-card-body;
         visible: root.project-loaded && root.stage-card-title != ""
+            && root.detached-pane != "composite";
+    }
+
+    live-frame-placeholder := FFPanePlaceholder {
+        x: pane-left.x + (pane-left.width - self.width) / 2;
+        y: pane-left.y + (pane-left.height - self.height) / 2;
+        title: root.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        body: root.live-preview-reason;
+        visible: root.live-stack && !root.live-frame-ready && root.detached-pane != "frame";
+    }
+
+    live-composite-placeholder := FFPanePlaceholder {
+        x: pane-right.x + (pane-right.width - self.width) / 2;
+        y: pane-right.y + (pane-right.height - self.height) / 2;
+        title: root.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        body: root.live-preview-reason;
+        visible: root.live-stack && !root.live-composite-ready && root.detached-pane != "composite";
+    }
+
+    // Under the picture, and over it once it reaches down to the jog bar: a
+    // field plus space-3 high, space-3 above the pane's bottom edge. Without a
+    // picture it sits above the jog bar.
+    live-caption := FFPaneLabel {
+        x: pane-right.x + ShellGeometry.pane-chrome-inset;
+        y: pane-right.y + min(
+            root.live-composite-ready ? root.live-image-bottom + Theme.space-3 : pane-right.height,
+            pane-right.height - 2 * Theme.space-3 - ShellGeometry.field-height - Theme.space-2
+                - self.height);
+        label: root.live-preview-stopped ? LivePaneCopy.caption-stopped
+            : root.live-preview-aligned ? LivePaneCopy.caption-aligned : LivePaneCopy.caption;
+        muted: true;
+        visible: root.live-stack && (root.live-composite-ready || root.live-preview-stopped)
             && root.detached-pane != "composite";
     }
 
@@ -364,5 +420,6 @@ export component FFCanvas inherits Rectangle {
         visible: root.show-empty-state && !root.load-active;
         drop-unavailable: root.drop-unavailable;
         open-requested => { root.open-requested(); }
+        live-stack-requested => { root.live-stack-requested(); }
     }
 }

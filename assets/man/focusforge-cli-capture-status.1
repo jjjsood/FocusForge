@@ -1,0 +1,29 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-status 1  "status 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-status \- List the runs in an output folder that did not shoot every position
+.SH SYNOPSIS
+\fBfocusforge\-cli capture status\fR [\fB\-\-json\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-out\fR> 
+.SH DESCRIPTION
+List the runs in an output folder that did not shoot every position.
+.PP
+One line per run, newest first: `<folder name>  <done> of <total> shots`; a parent with none prints `no unfinished run`. A stopped, failed or crashed run looks the same. Opens no rig and writes nothing; `capture run \-\-resume <NAME>` continues one.
+.SH OPTIONS
+.TP
+\fB\-o\fR, \fB\-\-out\fR \fI<DIR>\fR
+The output folder to look in
+.TP
+\fB\-\-json\fR
+Print the runs as one JSON object
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH VERSION
+v0.3.0

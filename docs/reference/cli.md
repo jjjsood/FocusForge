@@ -28,6 +28,7 @@ focusforge-cli [OPTIONS] <COMMAND>
 | [`cache`](#cache) | clears the saved alignment and brightness results |
 | [`diagnostics`](#diagnostics) | packs logs and crash reports into one ZIP |
 | [`check-update`](#check-update) | tells you whether a newer release exists |
+| [`capture`](#capture) | plans and runs a capture on a focus rail and stacks frames as they arrive; only in builds with the `capture` feature |
 
 `focusforge-cli <command> --help` prints the same options on the terminal.
 
@@ -540,10 +541,10 @@ Plans a focus bracket from the optics and the depth range you want to cover.
 | id | meaning | default | allowed |
 |---|---|---|---|
 | `optics` | `lens` or `objective` | `lens` | `lens`, `objective` |
-| `magnification` | magnification (x) | `1` | 0.01 to 100 |
+| `magnification` | magnification (×) | `1` | 0.01 to 100 |
 | `aperture` | marked f-stop, for a lens | `8` | 0.7 to 64 |
 | `na` | numerical aperture, for an objective | `0.25` | 0.01 to 0.95 |
-| `overlap` | overlap, as a fraction of the depth of field | `0.25` | 0 to 0.9 |
+| `overlap` | overlap, in percent of the depth of field | `25` | 0 to 90 |
 | `range_mm` | depth range (mm); `0` plans one frame | `5` | 0 to 1000 |
 | `frame_seconds` | time per frame (s) | `1` | 0 to 3600 |
 | `frame_mb` | size per frame (MB) | `50` | 0 to 2000 |
@@ -750,3 +751,543 @@ FocusForge 0.1.0 is up to date
 
 `--json` prints one document with an `outcome` of `up-to-date`, `newer` (with
 `version` and `url`) or `failed` (with `reason`).
+
+## `capture`
+
+```
+focusforge-cli capture [OPTIONS] <COMMAND>
+```
+
+A default build carries the `capture` commands with the `wemacro` (USB and
+Bluetooth), `grbl`, `process` and `ccapi` backends; nothing has to be installed
+for Bluetooth. The `simulator` backend needs `capture-simulator`. A build with
+`--no-default-features` has no `capture` commands.
+
+| option | meaning |
+|---|---|
+| `-h, --help` | print help |
+
+| subcommand | does |
+|---|---|
+| [`plan`](#capture-plan) | the same calculator as [`step-plan`](#step-plan) |
+| [`watch`](#capture-watch) | stacks the frames that arrive in a folder, one at a time |
+| [`run`](#capture-run) | runs a rail capture: moves, settles, shoots and logs every position |
+| [`search`](#capture-search) | sweeps a span in coarse steps and proposes the range where the subject is sharp |
+| [`status`](#capture-status) | lists the runs in an output folder that did not shoot every position |
+| [`devices`](#capture-devices) | lists the serial ports or Bluetooth devices a backend's port or device setting can name |
+| [`test`](#capture-test) | moves the rail 1 mm, fires the trigger and waits for a frame |
+| [`jog`](#capture-jog) | moves the rail by a step or a fine step |
+| [`profile`](#capture-profile) | saves, lists, shows and removes hardware profiles |
+
+### `capture plan`
+
+```
+focusforge-cli capture plan [OPTIONS]
+```
+
+A second spelling of [`step-plan`](#step-plan): the same settings, the same
+output, the same exit codes.
+
+| option | meaning |
+|---|---|
+| `--set <KEY=VALUE>` | as for [`step-plan`](#step-plan) |
+| `--json` | print the plan as one JSON object |
+
+### `capture watch`
+
+```
+focusforge-cli capture watch [OPTIONS] --output <FILE> <DIR>
+```
+
+Watches `<DIR>` (not its subfolders) for TIFF and RAW frames and folds each
+one into a live `depth-map` stack as it arrives. Frames already in the folder
+are taken first, in name order.
+
+The live image is a preview: unaligned unless `--align` is given, and not
+brightness equalised.
+
+| option | meaning |
+|---|---|
+| `--set <KEY=VALUE>` | set a `depth-map` setting (see [`algorithms`](#algorithms)); repeatable |
+| `--align` | align each frame to the first before folding it in, with the default aligner at `reference-policy=anchor`, `reference-frame=first` and otherwise its default settings; a frame that cannot be registered is folded unaligned |
+| `--cpu` | align on the processor only, not the graphics card, as for [`stack`](#stack) (only in builds with graphics-card support) |
+| `--frames <N>` | stop after this many accepted frames |
+| `--idle-timeout <SECS>` | stop after this many seconds without a new accepted frame |
+| `--settle-timeout <SECS>` | reject a file that stays unreadable this many seconds after its size stopped changing; default `10` |
+| `-o, --output <FILE>` | write the live image here when the watch stops |
+| `--zmap <FILE>` | also write the live source map here |
+| `--json` | print one JSON object per line |
+
+A frame is accepted once its size stays the same across two looks at the
+folder (every 100 ms) and it can be read. A frame of another format, size or
+sample count than the first is rejected with both layouts named, and the
+watch goes on.
+
+The watch stops after `--frames`, after `--idle-timeout` or on Ctrl-C, writes
+what it has to `--output` (and `--zmap`) and exits `0`. When no frame
+arrived, or a frame fails while being folded, it writes nothing and exits
+`1`.
+
+While frames arrive, the watch checks that every detailed part of the
+subject came out sharp in some frame, in cells of 64 × 64 px. A gap between
+two neighbouring frames is printed once on stderr, for example
+`step too large between frame 3 and frame 4 (positions unknown): 12 cells, severity 0.62`;
+severity runs from 0 to 1. The last report before the `stopped` line counts,
+or `no focus gaps`.
+
+With `--align`, a frame whose registration against the first frame fails is
+folded as it is, and its human line ends with `diverged(<Reason>)`, for
+example `accepted 1 IMG_0002.tif tiles=3 diverged(WeakMatch)`. When the GPU
+stops responding during alignment, one line on stderr says so and the watch
+aligns the remaining frames on the CPU.
+
+The live image is a preview and is not brightness-matched. Without `--align`
+it equals `stack --algorithm depth-map --no-align --no-crop --set equalize=false`
+over the same frames. The finished image comes from [`stack`](#stack) over the
+folder.
+
+```
+$ focusforge-cli capture watch shots --frames 3 -o live.tif
+accepted 0 IMG_0001.tif tiles=4
+accepted 1 IMG_0002.tif tiles=4
+accepted 2 IMG_0003.tif tiles=3
+no focus gaps
+stopped frames: 3 frames, wrote live.tif
+```
+
+With `--json` every line has an `event`: `geometry` (once: `width`, `height`
+and the `cells`), `accepted` (`index`, `file`, `tiles_updated`, `update_ms`,
+`cells`: the frame's mean focus score per cell; `alignment`: how the frame was
+registered, `{"status":"not-aligned"}` without `--align`,
+`{"status":"reference"}` for the first frame with it, then the solver's
+`{"status":"converged"}`, `"hit-cap"` or `"stalled"`, or
+`{"status":"diverged","reason":"<reason>"}` for a frame folded as it is),
+`rejected` (`file`,
+`reason`) and `stopped` (`reason`: `frames`, `idle` or `interrupted`;
+`frames`, `output`, `zmap` and `gaps`).
+
+### `capture run`
+
+```
+focusforge-cli capture run [OPTIONS] --out <DIR>
+```
+
+`--start`, `--end` and `--step` are required unless `--resume` is given.
+
+Shoots from `--start` to `--end` in steps of `--step`; the last position is
+`--end`, so the shot count is the frame count [`step-plan`](#step-plan)
+gives for that range. Each shot moves, settles, fires the trigger and waits
+for the frame before the rail moves again.
+
+| option | meaning |
+|---|---|
+| `--backend <NAME>` | the capture backend; `--help` lists the backends in this build. Required unless `--profile` names one |
+| `--simulator-frames <DIR>` | source frames of the `simulator` backend, sorted by name |
+| `--profile <NAME>` | a saved [hardware profile](#capture-profile); an option given here beats the profile |
+| `--confirm-driver` | run the external driver a `process` profile names without asking (see [First-start confirmation](capture-driver-protocol.md#first-start-confirmation)) |
+| `--profile-dir <DIR>` | the folder of profiles; default `capture-profiles` in the configuration folder |
+| `--start <MM>` | first rail position in millimetres; may be negative; not needed with `--resume` |
+| `--end <MM>` | last rail position in millimetres; not needed with `--resume` |
+| `--step <MM>` | distance between two shots in millimetres; not needed with `--resume` |
+| `-o, --out <DIR>` | the output folder: each run makes its own `live-stack-<date-time>` subfolder here for the frames and `capture-log.ndjson` |
+| `--set <KEY=VALUE>` | set one of the values below; repeatable |
+| `--resume [<NAME>]` | continue the run that did not finish: shoot only the positions missing from its log, then go on with the re-shoot passes. The run's own range and second-axis plan apply and `--start`, `--end`, `--step` are ignored. With several unfinished runs it lists them and exits `1`; `<NAME>` is a subfolder name from that list |
+| `--json` | print the summary as one JSON object |
+
+| id | meaning | default | allowed |
+|---|---|---|---|
+| `settle_s` | wait after a move before the trigger (s) | `1` | 0 to 60 |
+| `prerun_mm` | overshoot against the run direction before the first shot and after a pause, so every position is approached from the same side (mm) | `0.5` | 0 to 20 |
+| `post_shot_s` | wait after the trigger when no frame source reports the frame (s) | `1` | 0 to 60 |
+| `frame_timeout_s` | how long to wait for a frame before the run stops (s) | `30` | 0.1 to 3600 |
+| `reshoot_passes` | most re-shoot passes over focus gaps; `0` only reports them | `3` | 0 to 10 |
+| `second_axis_start` | second-axis position of the first stack, in the axis's own unit | `0` | −10¹² to 10¹² |
+| `second_axis_step` | second-axis distance between stacks | `0` | −10¹² to 10¹² |
+| `second_axis_count` | number of second-axis positions; `0` shoots one stack and leaves the second axis alone | `0` | 0 to 10000 |
+
+Every run makes a new subfolder of `--out` named `live-stack-<date-time>`
+(`-2`, `-3`, … is appended when a start falls in the same second as another)
+and prints it as `output: <path>`. Nothing already in `--out` is moved,
+overwritten or deleted, so one folder can hold any number of runs.
+
+Every shot appends one line to `capture-log.ndjson` in the run folder at once:
+target and reported position in nanometres, time and file name. The log stays
+valid after a stop or a crash. A run is unfinished while its log holds fewer
+main-pass shots than positions, and for a second-axis run while a position is
+missing; a stopped, a failed and a crashed run look the same. `--resume` finds
+the unfinished runs in `--out` and its direct subfolders (a log directly in
+`--out` counts as that folder's own run), and takes the only one;
+[`capture status`](#capture-status) lists them. A step below the rail's minimum
+step, or a position outside its travel, is refused before the rail moves.
+
+When the rig delivers frames, they are then checked for focus gaps in rail
+order. Each pass shoots once more at the middle of every gap still open, up
+to `reshoot_passes` passes; a gap narrower than twice the rail's minimum step
+is not shot. A shot whose frame never arrived, from a frame source that ties
+files to shots (the `folder` part below), is re-shot in the same passes; its
+shot line ends `no frame arrived (<why>)`. Each frame scored prints
+`checking sharpness: frame <k> of <N>` on stderr; Ctrl-C ends the check after
+the frame being scored. A run stopped once its main pass is complete is not
+unfinished, so it prints no resume command.
+
+With `second_axis_count` above 0 and a backend with a second axis, such as a
+turntable, the run shoots one full stack per second-axis position into its
+own folder `position-<index>-<value>-<unit>`, each with its own log, so
+[`stack`](#stack) over the output folder finds one stack per position.
+
+| code | meaning |
+|---|---|
+| `0` | no focus gap remains and every position has a frame |
+| `3` | focus gaps remain, each printed with its rail interval, or positions are still without a frame, printed as `still without a frame: <positions> mm` |
+| `1` | a refusal, or a rail, trigger or frame failure; an unfinished run's failure prints the command that resumes, ending in `--resume <run folder name>` |
+| `130` | cancelled with Ctrl-C; the rail stops at once and, for an unfinished run, the command that resumes is printed |
+
+On Linux and macOS `kill -USR1 <pid>` pauses at the next shot and a second
+one continues.
+
+```
+$ focusforge-cli capture run --backend simulator --simulator-frames frames \
+    --start 0 --end 2 --step 0.1 -o shots --json
+{"status":"completed","shots":21,"taken":21,"total":21,"log":"shots/live-stack-2026-12-02-140509/capture-log.ndjson","output":"shots/live-stack-2026-12-02-140509"}
+```
+
+### `capture search`
+
+```
+focusforge-cli capture search [OPTIONS] --from <MM> --to <MM> --step <MM> --out <DIR>
+```
+
+Finds the range to capture when the subject's depth is not known: sweeps
+from `--from` to `--to` in coarse steps, shooting at each position, and
+proposes the range where the subject is sharp. The rig needs a frame source.
+
+| option | meaning |
+|---|---|
+| `--backend <NAME>` | as for [`capture run`](#capture-run) |
+| `--simulator-frames <DIR>` | as for [`capture run`](#capture-run) |
+| `--profile <NAME>` | as for [`capture run`](#capture-run) |
+| `--confirm-driver` | as for [`capture run`](#capture-run) |
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+| `--from <MM>` | first position of the sweep in millimetres; may be negative |
+| `--to <MM>` | last position of the sweep in millimetres |
+| `--step <MM>` | distance between two sweep positions in millimetres |
+| `-o, --out <DIR>` | the output folder: each sweep makes its own `search-<date-time>` subfolder here for the sweep frames and their log |
+| `--set <KEY=VALUE>` | set `settle_s`, `prerun_mm`, `post_shot_s` or `frame_timeout_s` (see [`capture run`](#capture-run)); repeatable |
+
+It prints one line per position with the number of subject cells sharpest
+there, then the range, widened by one step on each side:
+
+```
+$ focusforge-cli capture search --backend simulator --simulator-frames frames \
+    --from 0 --to 7 --step 0.5 -o sweep
+0 mm  0 subject cells  frame-0000.tif
+...
+2.5 mm  8 subject cells  frame-0005.tif
+...
+proposed range: --start 1 --end 3
+```
+
+Pass the range to [`capture run`](#capture-run) with the step from
+[`step-plan`](#step-plan), into another folder: the sweep frames are not part
+of the capture. When no subject is found, or the subject runs past the span,
+no range is proposed and the command exits `1`. Every sweep goes into its own
+`search-<date-time>` subfolder of `--out`, printed as `output: <path>`; a
+second sweep is never refused and nothing in `--out` is touched. A sweep is not
+listed as an unfinished run. After the sweep each frame scored prints
+`checking sharpness: frame <k> of <N>` on stderr. Ctrl-C stops the rail, or
+ends the scoring after the frame being scored, and exits `130`.
+
+### `capture status`
+
+```
+focusforge-cli capture status [OPTIONS] --out <DIR>
+```
+
+Lists the runs in `--out` that did not shoot every position, newest first, as
+[`capture run --resume`](#capture-run) finds them. It opens no rig and writes
+nothing.
+
+| option | meaning |
+|---|---|
+| `-o, --out <DIR>` | the output folder to look in |
+| `--json` | print the runs as one JSON object |
+
+One line per run: the folder name, then `<done> of <total> shots`; a folder
+without an unfinished run prints `no unfinished run` and exits `0`.
+
+```
+$ focusforge-cli capture status -o shots
+live-stack-2026-12-02-140731  8 of 21 shots
+live-stack-2026-12-02-140509  1 of 21 shots
+```
+
+With `--json` the object is `{"unfinished":[{"folder","done","total","started_unix_ms"}]}`,
+in the same order.
+
+### `capture devices`
+
+```
+focusforge-cli capture devices [OPTIONS] <BACKEND>
+```
+
+Lists the devices that the port or device setting of `<BACKEND>` can name:
+`wemacro` and `grbl`. It reads the system's serial port table, or with
+`--transport bluetooth` scans for Bluetooth LE devices for about 10 s. It opens
+no port and connects to nothing.
+
+| option | meaning |
+|---|---|
+| `--transport <usb\|bluetooth>` | how the rail is reached, for a backend that has a transport; `usb` is the default |
+
+One line per device: the value to set, then what the system says of it
+(`vid:pid`, and the product and manufacturer where it gives them). The device a
+left-out setting picks ends in `(automatic)`. When none is picked, the last
+line is `no automatic choice:` and the reason; an empty list prints `no device
+found`. `grbl` has no automatic choice, so it lists its ports alone. The command
+exits `0` when it could list. An unknown backend, or one without a device
+setting, is refused with the backends that have one; `--transport` on a backend
+without it is refused with that backend's own unknown-setting text.
+
+```
+$ focusforge-cli capture devices wemacro
+/dev/ttyUSB0  0403:6001 · FT232R USB UART · FTDI  (automatic)
+/dev/ttyUSB1  1a86:7523 · USB Serial
+```
+
+### `capture test`
+
+```
+focusforge-cli capture test [OPTIONS]
+```
+
+Checks the connection: reads the rail's position, moves it 1 mm, reads it
+back, fires the trigger, waits for one frame and returns the rail to where it
+started. It prints one line per step, then `result: <sentence>` saying in
+words how the test ended and why, then `outcome: <id>` as the last line, and
+exits `0` for `ok`, otherwise `1`.
+
+| option | meaning |
+|---|---|
+| `--backend <NAME>` | as for [`capture run`](#capture-run) |
+| `--simulator-frames <DIR>` | as for [`capture run`](#capture-run) |
+| `--profile <NAME>` | as for [`capture run`](#capture-run) |
+| `--confirm-driver` | as for [`capture run`](#capture-run) |
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+| `-o, --out <DIR>` | where the test frame lands; by default a temporary folder, removed afterwards |
+| `--set <KEY=VALUE>` | set `frame_timeout_s` |
+| `--json` | print the steps, the result sentence (`summary`) and the outcome as one JSON object |
+
+When the frame carries a capture time, the `frame` step ends with the camera
+clock's offset from this computer (`camera clock +3600.412 s from this
+computer`) and the JSON gains `clock_offset_s`. With `--profile` naming a
+profile whose frames part is `folder`, an `ok` test also stores that offset,
+rounded to milliseconds, as `clock_offset_s` in the profile's frames settings
+(`saved clock_offset_s = <x> in profile <name>`, JSON `saved_to`) and leaves
+every other key as it was; nothing is stored without `--profile` or after a
+test that did not end `ok`. A file the frame source refused while the test
+waited is printed as `rejected <file>: <reason>`.
+
+A rig without a frame source passes: its `frame` step reads
+`not checked: no frame source`, the result line says the frame was not
+checked, and the outcome is `ok`. A trigger the backend cannot fire leaves the
+`fire` and `frame` steps not checked, with the backend's reason on the `fire`
+step, and ends `capability-missing`.
+
+| outcome | meaning |
+|---|---|
+| `ok` | every step passed, or only the frame step was not checked because the rig has no frame source |
+| `backend-not-available` | this build lacks the backend; the message lists the ones it has |
+| `device-not-found` | the device could not be opened |
+| `device-not-responding` | the device stopped answering, or a call timed out |
+| `axis-did-not-move` | the rail refused the move or ended off the target |
+| `trigger-failed` | the trigger reported a failure |
+| `no-frame-arrived` | no frame arrived within `frame_timeout_s` |
+| `capability-missing` | the trigger cannot fire, or a step failed because the backend does not support it |
+| `driver-protocol-error` | an external driver broke the [driver protocol](capture-driver-protocol.md) |
+| `stopped` | the test was stopped before it finished |
+
+### `capture jog`
+
+```
+focusforge-cli capture jog [OPTIONS] --by <N>
+```
+
+Moves the rail by `N` steps and prints the new position read back from the
+rail. A step below the rail's minimum step is raised to it, with a note. A
+jog that would leave the rail's travel exits `1` and the rail stays.
+
+| option | meaning |
+|---|---|
+| `--backend <NAME>` | as for [`capture run`](#capture-run) |
+| `--simulator-frames <DIR>` | as for [`capture run`](#capture-run) |
+| `--profile <NAME>` | as for [`capture run`](#capture-run) |
+| `--confirm-driver` | as for [`capture run`](#capture-run) |
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+| `--by <N>` | number of steps; negative moves toward the low end |
+| `--fine` | use the fine step |
+| `--set <KEY=VALUE>` | set one of the values below |
+
+| id | meaning | default | allowed |
+|---|---|---|---|
+| `jog_step_um` | one step (µm) | `100` | 1 to 10000 |
+| `fine_jog_step_um` | one fine step (µm) | `2` | 0.1 to 100 |
+
+### `capture profile`
+
+```
+focusforge-cli capture profile [OPTIONS] <COMMAND>
+```
+
+A profile is a TOML file `<NAME>.toml` in the profile folder. It names a
+backend with its own settings and holds the `capture run` and `capture jog`
+values above, except `reshoot_passes` and the `second_axis_*` values. It may
+name another backend that fires the camera (`[trigger]`) or delivers the
+frames (`[frames]`) while the first one moves the rail. A name uses letters,
+digits, `-` and `_`.
+
+```
+backend = "wemacro"
+
+[backend-settings]
+port = "/dev/ttyUSB0"
+pulses_per_mm = 6400
+
+[frames]
+backend = "ccapi"
+
+[frames.settings]
+host = "192.168.1.20"
+
+[mechanics]
+settle_s = 1.5
+```
+
+| option | meaning |
+|---|---|
+| `-h, --help` | print help |
+
+| subcommand | does |
+|---|---|
+| [`save`](#capture-profile-save) | saves a profile, replacing one of the same name |
+| [`list`](#capture-profile-list) | lists the saved profiles |
+| [`show`](#capture-profile-show) | prints a profile's file |
+| [`remove`](#capture-profile-remove) | deletes a profile |
+
+The backends and their settings:
+
+| backend | feature | settings |
+|---|---|---|
+| `simulator` | `capture-simulator` | `frames`, a folder of source frames (required); `fault`, to make the rig fail the way a [`capture test`](#capture-test) outcome names; `turntable_degrees = [low, high]` adds a second axis in whole degrees; `frames_span_mm = [low, high]` lays the frames over that rail range; `defocus_after = N` blurs the shots numbered `N` or higher; `frame_source = false` leaves the rig without a frame source, so [`capture test`](#capture-test) passes with the frame step not checked; `report_travel = false` makes the axis report no travel; `provenance = "read"` makes it report a read position instead of a counted one |
+| `wemacro` | `capture-wemacro` | `transport`, `usb` (default) or `bluetooth`; `port`, the serial device for USB; `device`, the controller's Bluetooth address; `pulses_per_mm` and `speed_mm_s`, the rail's calibration. The controller reports no position, so the position is counted from the pulses sent; a move ends on the controller's end-of-move status, under a watchdog |
+| `grbl` | `capture-grbl` | a GRBL controller over a serial line: `port` (required), `baud` (default `115200`), `axis` (`X`, `Y` or `Z`, default `Z`), `trigger_output` (`none`, the default, `coolant` or `spindle`, to fire the camera), `pulse_ms` (default `100`), `banner_timeout_s`, `motion_timeout_s` and `home_on_connect` |
+| `ccapi` | `capture-ccapi` | a Canon camera over its own network through Camera Control API, only as `[trigger]` or `[frames]`; `host` (required), `https` (default `true`), `port` (default `443` with HTTPS, `8080` without), `certificate`, the pinned `sha256:` fingerprint of the camera's certificate (HTTPS only), `fire_timeout_s`, default `10`. Linux, macOS and Windows |
+| `folder` | `capture-folder` | frames from a camera's drop folder, only as `[frames]`; `dir` (required), `match_by_time` (default `true`), `clock_offset_s`, `tolerance_s` (default `1.5`), `poll_s` (default `0.1`), `settle_s` (default `10`). Linux, macOS and Windows |
+| `process` | `capture-process` | an external driver program: `command`, `args` and its timeouts; see the [driver protocol](capture-driver-protocol.md) |
+
+The `folder` part (feature `capture-folder`, on by default) takes frames from a
+local folder that a camera's own upload (FTP to your server, Wi-Fi sync, a card
+reader) writes into. It delivers frames only: name it as `[frames]`, never as
+`[trigger]`. Its settings are `dir` (required), `match_by_time` (default `true`),
+`clock_offset_s` (the camera's
+clock minus this computer's, any number; absent until measured), `tolerance_s`
+(default `1.5`), `poll_s` (default `0.1`) and `settle_s` (default `10`). A
+file is used only once it is fully written and its EXIF capture time (with
+sub-seconds where the camera writes them) lies within `tolerance_s` plus the
+file's own exposure time of the fired shot's time plus the offset. The file is
+copied into the run folder; the drop folder is only read. Every other file is
+reported as `rejected <file>: <reason>`, in JSON as a `rejected` event, as soon
+as it is seen, also while a shot still waits for its file, and is never stacked.
+Files already in the folder when the run starts are never used;
+one line, `note: N files were already in the folder and are ignored (<folder>)`,
+counts them. A shot whose file does not arrive within
+`frame_timeout_s` is logged without a frame, naming the rejected files seen
+meanwhile; the run goes on and the re-shoot passes shoot that position again.
+[`capture test`](#capture-test) measures the offset; run
+it once before the first run and again after a clock or time-zone change.
+
+With `match_by_time = false` the time check is off: every file that appears in
+the folder after the run starts is a new frame, with no offset, tolerance, late
+or duplicate check. The files that appear together go to the shots in order of
+their EXIF capture time (the file's modified time when it has none), one file
+per shot; a shot with no new file ends the run with `no frame arrived`. Files
+already in the folder are still ignored and counted in the one note. The
+offset and tolerance are not used, and `capture test` measures and stores no
+offset; its `frame` step says so.
+
+The `ccapi` backend needs the camera set up from its own menu first: turn on
+Camera Control API in the communication settings, choose HTTP or HTTPS and
+their ports, leave user authentication off, and join the camera to a Wi-Fi
+network the computer is on (or the computer to the camera's own access
+point). The camera's screen shows its address; that is `host`.
+
+Over HTTPS the camera presents a certificate it signed itself, so the backend
+trusts exactly one certificate: the one whose SHA-256 fingerprint the profile
+pins as `certificate`. Without a pin, the first connect refuses, and its error
+shows the fingerprint the camera presents and the setting to save. Compare it
+with the one `openssl s_client -connect <host>:443 </dev/null | openssl x509
+-noout -fingerprint -sha256` prints, then save it with
+`--trigger-set certificate=sha256:<hex>` and
+`--frames-set certificate=sha256:<hex>`. Case and `:` separators in the hex
+digits do not matter. A camera presenting another certificate later is
+refused as a changed certificate until the profile pins the new one; nothing
+writes the pin for you. With `https = false` the camera talks plain HTTP and
+`certificate` is refused.
+
+Each fire presses the shutter over the network and returns once the shutter
+time and the self-timer the camera reports have passed. Every new RAW or TIFF
+file the camera reports is downloaded into the session folder, whoever fired
+it, so `frames = ccapi` alone also delivers the shots a rail fires through its
+cable. Of a RAW+JPEG pair only the RAW file arrives; a body set to JPEG or
+HEIF only delivers nothing. `frame_timeout_s` must cover the exposure, the
+download and, with long-exposure noise reduction on, a dark frame as long as
+the exposure. A camera that stays off the network for more than 20 seconds
+ends the run; `resume = true` picks it up again.
+
+#### `capture profile save`
+
+```
+focusforge-cli capture profile save [OPTIONS] --backend <ID> <NAME>
+```
+
+| option | meaning |
+|---|---|
+| `--backend <ID>` | the backend |
+| `--backend-set <KEY=VALUE>` | a setting of the backend; repeatable. A value that reads as a TOML number, boolean or array is stored as one, anything else as text |
+| `--trigger <ID>` | the backend that fires the camera |
+| `--trigger-set <KEY=VALUE>` | a setting of the trigger backend; repeatable; needs `--trigger` |
+| `--frames <ID>` | the backend that delivers the frames |
+| `--frames-set <KEY=VALUE>` | a setting of the frames backend; repeatable; needs `--frames` |
+| `--set <KEY=VALUE>` | a `capture run` or `capture jog` value; repeatable |
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+
+Prints the path of the written file.
+
+#### `capture profile list`
+
+```
+focusforge-cli capture profile list [OPTIONS]
+```
+
+| option | meaning |
+|---|---|
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+
+#### `capture profile show`
+
+```
+focusforge-cli capture profile show [OPTIONS] <NAME>
+```
+
+| option | meaning |
+|---|---|
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |
+
+#### `capture profile remove`
+
+```
+focusforge-cli capture profile remove [OPTIONS] <NAME>
+```
+
+| option | meaning |
+|---|---|
+| `--profile-dir <DIR>` | as for [`capture run`](#capture-run) |

@@ -41,22 +41,28 @@ use crate::diagnostics::{
     measurement_scope_with_fields, record_timing,
 };
 use crate::gpu_canvas::{CanvasRenderer, InstallResult};
+use crate::images::ROW_HEIGHT;
 use crate::input_map::{Button, Modifiers, PointerKind};
 use crate::job;
+use crate::live_stack::{self, CardRow, RangeField, SearchField};
 use crate::notifications::Kind;
 use crate::overlay::{Thumbnail, grouping_body};
 use crate::picker::{self, DialogAnswer, DialogRequest};
+use crate::rig::{Column, Control, RigEditor};
 use crate::settings_panel::{HeadingState, PanelModel, RowKind};
 use crate::viewport::{PaneDraw, PaneRect};
 use focusforge_ui::{
     AboutState, AnalyticsRowView, AppWindow, CalculatorFieldView,
     CheckpointEntryView as GeneratedCheckpointEntry, CheckpointStickyView, ExportRowView,
-    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView,
-    ImageRowView as GeneratedImageRow, NotificationRowView, OverlapSegmentView, PerformanceCap,
-    PerformanceState, ProjectCardView as GeneratedProjectCard, ProjectTabView,
-    RecentRowView as GeneratedRecentRow, SearchGroupView, SearchRowView, SectionHeadView,
-    SettingsRow as GeneratedSettingsRow, StoragePathState, StorageState, SummaryCell, Theme,
-    UpdateControlsState,
+    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView, GapTag,
+    ImageRowView as GeneratedImageRow, JogBarView, LiveFindRange, LiveInfo, LiveRangeField,
+    LiveRunCard, LiveSettings, LiveTimingRow, LiveTurntable, LiveTurntableField,
+    NotificationRowView, OverlapSegmentView, PerformanceCap, PerformanceState,
+    ProjectCardView as GeneratedProjectCard, ProjectTabView, RecentRowView as GeneratedRecentRow,
+    RigColumnView, RigEditorView, RigFieldView, RigProfileRow, RigSettingRowView, RigTestView,
+    RigView, RunSummaryGap, RunSummaryLine, RunSummaryRow, SearchGroupView, SearchRowView,
+    SectionHeadView, SettingsRow as GeneratedSettingsRow, StoragePathState, StorageState,
+    SummaryCell, TestStepView, Theme, UpdateControlsState,
 };
 
 /// `slint::platform::PointerEventButton` -> `input_map::Button` -- the only
@@ -77,6 +83,24 @@ fn modifiers(controller: &AppController, ctrl: bool, shift: bool, alt: bool) -> 
         alt,
         space: controller.space_held(),
     }
+}
+
+/// The stop key as both of its routes press it: the window's key capture and
+/// the winit event hook.
+fn stop_from_key(
+    controller: &mut AppController,
+    text: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+) -> bool {
+    let mods = modifiers(controller, ctrl, shift, alt);
+    let stopped = controller.stop_key(text, mods, repeat);
+    if stopped {
+        record_gallery_input();
+    }
+    stopped
 }
 
 /// `install`'s return: the controller handle so `src/main.rs` can read the
@@ -220,6 +244,14 @@ impl Canvas {
         match renderer.set_planes(composite, zmap) {
             Ok(()) => renderer.set_clip_source(clip_source),
             Err(err) => tracing::error!("failed to open the project's planes: {err}"),
+        }
+    }
+
+    /// Opens the live preview's planes, which belong to no project tab.
+    fn load_live(&mut self, composite: &Path, zmap: &Path) {
+        self.tab = None;
+        if let Err(err) = self.renderer_mut().set_live_planes(composite, zmap) {
+            tracing::error!("failed to open the live preview's planes: {err}");
         }
     }
 
@@ -518,6 +550,8 @@ thread_local! {
     /// What a region-render worker's wake runs on the event loop: install the
     /// rendered regions, then repaint.
     static REGION_RENDER_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// What the rig poll runs once the live preview changed: repaint.
+    static LIVE_PREVIEW_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     /// What a checkpoint-render, edit-session or origin-readers worker's wake
     /// runs on the event loop: settle that completion, then repaint.
     static COMPLETION_HANDLER: RefCell<Option<CompletionHandler>> = const { RefCell::new(None) };
@@ -744,17 +778,37 @@ fn show_comparison_pane(
     plane_draw: Option<PaneDraw>,
 ) {
     let cursor_hovered = cursor_hovered(app);
-    let (detached, frame_label, label_mark, project_loaded, editor_mode, messages, cursor) = {
+    let (detached, frame_label, label_mark, project_loaded, live, editor_mode, messages, cursor) = {
         let controller = controller.lock().unwrap();
         let label_mark = controller.frame_pane_label_mark();
+        let detached = controller.detached_pane();
+        // A Live stack pane with a picture is drawn like a project's pane.
+        let live_ready = controller.live_stack_selected()
+            && match detached {
+                Some(PaneSource::Frame) => {
+                    controller.live_frame().is_some() && frame_draw.is_some()
+                }
+                Some(PaneSource::Composite) => controller.live_planes().is_some(),
+                None => false,
+            };
         (
-            controller.detached_pane(),
+            detached,
             pane_label_text(&controller.frame_pane_label(), label_mark),
             label_mark,
-            controller.active_project().is_some(),
+            controller.active_project().is_some() || live_ready,
+            controller.live_stack_selected() && !live_ready,
             controller.mode() == ShellMode::Editor,
             controller.composite_message_lines(),
             controller.brush_cursor_view(),
+        )
+    };
+    let (live_selected, composite_ready, preview_stopped, preview_aligned) = {
+        let controller = controller.lock().unwrap();
+        (
+            controller.live_stack_selected(),
+            controller.live_planes().is_some(),
+            controller.live_preview_stopped(),
+            controller.live_preview_aligned(),
         )
     };
     let Some(detached) = detached else {
@@ -765,7 +819,17 @@ fn show_comparison_pane(
             return;
         };
         window.set_project_loaded(project_loaded);
+        window.set_live_pane(if live { pane_name(detached) } else { "" }.into());
         window.set_editor_mode(editor_mode);
+        window.set_live_caption_visible(
+            live_selected
+                && detached == PaneSource::Composite
+                && (composite_ready || preview_stopped),
+        );
+        window.set_live_composite_ready(composite_ready);
+        window.set_live_preview_stopped(preview_stopped);
+        window.set_live_preview_aligned(preview_aligned);
+        window.set_live_image_bottom(plane_draw.map_or(0.0, |draw| draw.crop.1 + draw.crop.3));
         if let Some(cursor) = cursor {
             window.set_cursor_extent(cursor.extent);
             window.set_cursor_ring_commands(cursor.ring_commands.into());
@@ -989,18 +1053,23 @@ pub fn repaint(
             batch.publication,
         )
     });
-    let (feed, message_lines) = {
+    let (feed, loaded, live, live_planes, message_lines) = {
         let loaded = canvas.borrow().tab();
         let mut controller = controller.lock().unwrap();
         controller.fit_if_unfitted();
         let feed = controller.canvas_feed(loaded);
         controller.ensure_origin_readers();
-        (feed, controller.composite_message_lines())
+        let live = controller.live_stack_selected();
+        let live_planes = live.then(|| controller.live_planes()).flatten();
+        let lines = controller.composite_message_lines();
+        (feed, loaded, live, live_planes, lines)
     };
     if let Some(lines) = changed_lines(app.get_composite_message_lines(), &message_lines) {
         app.set_composite_message_lines(lines);
     }
     match feed {
+        // The open live planes stay: they belong to no tab the feed knows.
+        CanvasFeed::Clear if loaded.is_none() && live_planes.is_some() => {}
         CanvasFeed::Keep => {}
         CanvasFeed::Clear => canvas.borrow_mut().clear(),
         CanvasFeed::Load {
@@ -1016,6 +1085,14 @@ pub fn repaint(
                 .as_ref()
                 .map(|(first, gains)| (first.as_path(), gains.as_slice())),
         ),
+    }
+    match live_planes {
+        Some(planes) => canvas
+            .borrow_mut()
+            .load_live(&planes.composite, &planes.zmap),
+        // A preview that has written nothing shows none of an earlier one.
+        None if live => canvas.borrow_mut().clear(),
+        None => {}
     }
 
     let (
@@ -1037,10 +1114,20 @@ pub fn repaint(
             controller.frame_pane(),
             controller
                 .selected_frame_path()
+                .or_else(|| {
+                    controller
+                        .live_stack_selected()
+                        .then(|| controller.live_frame().map(Path::to_path_buf))
+                        .flatten()
+                })
                 .filter(|path| {
                     crate::canvas::is_jpeg_frame(path) || crate::canvas::is_raw_frame(path)
                 })
-                .and_then(|_| controller.frame_paths())
+                .and_then(|path| match controller.live_stack_selected() {
+                    // The live frame is read as a stack of its own.
+                    true => Some(vec![path]),
+                    false => controller.frame_paths(),
+                })
                 .unwrap_or_default(),
             controller.shared_frames(),
             controller.raw_precision(),
@@ -1076,6 +1163,13 @@ pub fn repaint(
         app.set_frame_message_lines(lines);
     }
     push_brush_cursor(app, &controller.lock().unwrap());
+    {
+        let controller = controller.lock().unwrap();
+        if controller.live_stack_selected() {
+            push_overlay_controls(app, &controller);
+            push_live_panes(app, &controller);
+        }
+    }
 
     let (frame_backdrop, plane_backdrop) = {
         let controller = controller.lock().unwrap();
@@ -1259,6 +1353,7 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::LocateReady
         | ShellEvent::OverlayChanged
         | ShellEvent::CalculatorChanged
+        | ShellEvent::LiveStackChanged
         | ShellEvent::AnalyticsChanged
         | ShellEvent::AnalyticsReady
         | ShellEvent::GalleryScrolled => InputSurface::Gallery,
@@ -1374,6 +1469,16 @@ fn record_native_surface_input(surface: InputSurface) {
 
 fn record_layout_callback() {
     let _scope = measurement_scope("gui_layout_callback");
+}
+
+/// The `PointerEventKind` fold a `.slint` file forwards: 0 = Down, 1 = Up or
+/// Cancel, 2 = Move.
+fn pointer_kind(kind: i32) -> PointerKind {
+    match kind {
+        0 => PointerKind::Down,
+        2 => PointerKind::Move,
+        _ => PointerKind::Up,
+    }
 }
 
 /// Locks `controller`, runs `mutate` against it, then repaints if the
@@ -1510,12 +1615,16 @@ pub fn read_pane_geometry(app: &AppWindow) -> (PaneRect, PaneRect) {
     )
 }
 
+/// The name the window components know a pane by.
+fn pane_name(pane: PaneSource) -> &'static str {
+    match pane {
+        PaneSource::Frame => "frame",
+        PaneSource::Composite => "composite",
+    }
+}
+
 fn push_detached_pane(app: &AppWindow, controller: &AppController) {
-    let detached = match controller.detached_pane() {
-        Some(PaneSource::Frame) => "frame",
-        Some(PaneSource::Composite) => "composite",
-        None => "",
-    };
+    let detached = controller.detached_pane().map_or("", pane_name);
     app.set_detached_pane(detached.into());
     app.set_canvas_undock_enabled(detached.is_empty());
 }
@@ -1733,6 +1842,11 @@ pub fn comparison_window_size() -> Option<(slint::PhysicalSize, f32)> {
             .as_ref()
             .map(|window| (window.window().size(), window.window().scale_factor()))
     })
+}
+
+/// The detached pane's window, when it is open.
+pub fn comparison_window() -> Option<Rc<ComparisonWindow>> {
+    COMPARISON_WINDOW.with(|slot| slot.borrow().clone())
 }
 
 /// Uses the detached pane's own dock control path for timed inspection.
@@ -2049,7 +2163,10 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let mut controller = controller.lock().unwrap();
     push_tab_rows(app, &controller);
     push_tab_scroll(app, &controller);
-    app.set_show_empty_state(controller.active_project().is_none());
+    app.set_show_empty_state(controller.plus_selected());
+    app.set_live_stack_selected(controller.live_stack_selected());
+    // The open calculator shows Wait before shot only on the Live stack tab.
+    push_calculator(app, &controller);
     // The grouping question closes itself here rather than in its own
     // answer handler -- answering opens a project, which raises this same
     // `ProjectsChanged` push, so the dialog only needs to track whether a
@@ -2072,6 +2189,10 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
         }
         None => app.set_close_guard_open(false),
     }
+    app.set_rail_close_open(controller.rail_close_open());
+    app.set_live_close_open(controller.live_close_open());
+    app.set_series_stop_open(controller.series_stop_open());
+    push_resume_list(app, &controller);
     match controller.pending_checkpoint_delete_copy() {
         Some((context, body)) => {
             app.set_checkpoint_delete_context(context.into());
@@ -2119,6 +2240,9 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
             unsaved: t.unsaved,
             selected: t.selected,
             run_mark_icon: t.run_mark_icon.into(),
+            leading_icon: t.leading_icon.into(),
+            badge: t.badge.into(),
+            badge_live: t.badge_live,
         })
         .collect();
     let updates = sync_rows(app.get_project_tabs(), tabs, |model| {
@@ -2175,12 +2299,7 @@ fn push_notification_rows(app: &AppWindow, controller: &AppController) {
                     None => ("unacknowledged", String::new()),
                 },
             };
-            let message = if crash_state == "acknowledged" {
-                "This crash report was acknowledged. Its original notification remains available \
-                 for this session."
-            } else {
-                n.message.as_str()
-            };
+            let message = n.message.as_str();
             NotificationRowView {
                 id: i32::try_from(n.id).unwrap_or(i32::MAX),
                 kind: kind_word(n.kind).into(),
@@ -2195,7 +2314,7 @@ fn push_notification_rows(app: &AppWindow, controller: &AppController) {
         })
         .collect();
     let count_text = format!(
-        "{} notification{} · this session",
+        "{} notification{}",
         records.len(),
         if records.len() == 1 { "" } else { "s" }
     );
@@ -2306,6 +2425,8 @@ pub fn push_job(app: &AppWindow, view: &JobView) {
     app.set_bar_fraction(view.fraction);
     app.set_bar_tone(view.bar_tone.as_str().into());
     app.set_fuse_enabled(view.fuse_enabled);
+    app.set_capture_error(view.capture_error.as_str().into());
+    app.set_capture_resume_reason(view.resume_reason.as_str().into());
 }
 
 /// The sharpness ramp from the theme's five colour tokens, darkest stop
@@ -2719,6 +2840,16 @@ fn sync_rows<T: Clone + PartialEq + 'static>(
     updates
 }
 
+/// `existing` brought to `rows` by [`sync_rows`], or a fresh model in its place.
+fn synced<T: Clone + PartialEq + 'static>(
+    existing: slint::ModelRc<T>,
+    rows: Vec<T>,
+) -> slint::ModelRc<T> {
+    let mut model = existing.clone();
+    sync_rows(existing, rows, |fresh| model = fresh);
+    model
+}
+
 /// A `VecModel` that remembers each row's key.
 struct KeyedRows<K, T> {
     keys: RefCell<Vec<K>>,
@@ -3000,6 +3131,7 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                         .collect::<Vec<slint::SharedString>>(),
                 )),
                 collapsed: row.collapsed,
+                warning: slint::SharedString::new(),
                 top: row.top,
                 height: row.height,
                 index: index as i32,
@@ -3245,14 +3377,12 @@ fn push_function_search(app: &AppWindow, controller: &AppController) {
     let groups = controller.function_search_groups();
     let query = controller.function_search_query().trim();
     let empty_text = if groups.is_empty() && !query.is_empty() {
-        format!("No functions match \u{201c}{query}\u{201d}")
+        format!("No tools match \u{201c}{query}\u{201d}")
     } else {
         String::new()
     };
     app.set_function_search_empty_text(empty_text.into());
-    let (footer, note) = controller.function_search_footer();
-    app.set_function_search_footer_text(footer.into());
-    app.set_function_search_footer_note(note.unwrap_or_default().into());
+    app.set_function_search_footer_text(controller.function_search_footer().into());
     let groups = groups
         .into_iter()
         .map(|group| SearchGroupView {
@@ -3290,22 +3420,20 @@ fn push_function_search(app: &AppWindow, controller: &AppController) {
     });
 }
 
-/// Pushes the open function flyout, or clears it when none is open. The rows
-/// go through `sync_rows` so a slider being dragged keeps its element.
+/// Pushes the open function flyout. When none is open the last content stays,
+/// for the flyout to fold back with. The rows go through `sync_rows` so a
+/// slider being dragged keeps its element.
 fn push_function_flyout(app: &AppWindow, controller: &AppController) {
     let flyout = controller.open_flyout();
     app.set_function_flyout_open(flyout.is_some());
     let Some(flyout) = flyout else {
-        app.set_flyout_rows(Rc::new(slint::VecModel::default()).into());
         return;
     };
     app.set_flyout_title(flyout.title.into());
     let caps: Vec<slint::SharedString> = flyout.key_caps.into_iter().map(Into::into).collect();
     app.set_flyout_key_caps(Rc::new(slint::VecModel::from(caps)).into());
     app.set_flyout_how_to(flyout.how_to.unwrap_or_default().into());
-    let (reason, remedy) = flyout.notice.unwrap_or_default();
-    app.set_flyout_notice_reason(reason.into());
-    app.set_flyout_notice_remedy(remedy.into());
+    app.set_flyout_notice_reason(flyout.notice.unwrap_or_default().into());
     app.set_flyout_locked(flyout.locked);
     let rows = flyout
         .rows
@@ -3415,6 +3543,593 @@ fn thumbnail_image(thumbnail: Option<&Arc<Thumbnail>>, cached: &PictureCache) ->
     slint::Image::from_rgba8(buffer)
 }
 
+/// Pushes the Live stack tab's settings, its NEXT RUN rows and the toolbar's
+/// frame count.
+pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
+    push_rig(app, controller);
+    push_live_panes(app, controller);
+    push_live_frames(app, controller);
+    push_live_run_card(app, controller);
+    push_jog_bar(app, controller);
+    let Some(view) = controller.live_settings_view() else {
+        return;
+    };
+    let range = |field: &live_stack::RangeFieldView| LiveRangeField {
+        text: field.text.as_str().into(),
+        invalid: field.invalid,
+    };
+    let timing: Vec<LiveTimingRow> = view
+        .timing
+        .iter()
+        .map(|(id, field)| LiveTimingRow {
+            id: id.as_str().into(),
+            label: field.label.as_str().into(),
+            text: field.text.as_str().into(),
+            error: field.error.as_str().into(),
+        })
+        .collect();
+    let summary: Vec<RunSummaryRow> = view
+        .summary
+        .iter()
+        .map(|(label, value)| RunSummaryRow {
+            label: label.as_str().into(),
+            value: value.as_str().into(),
+            ..RunSummaryRow::default()
+        })
+        .collect();
+    app.set_live_info(LiveInfo {
+        position: view.info.position.as_str().into(),
+        chip: view.info.chip.into(),
+        connected: view.info.connected,
+        frames: view.info.frames.as_str().into(),
+        duration: view.info.duration.as_str().into(),
+        depth_range: view.info.depth_range.as_str().into(),
+        plan_error: view.info.plan_error.as_str().into(),
+    });
+    // The rows are updated in place: a fresh model would drop the focused field.
+    let shown = app.get_live_settings();
+    app.set_live_settings(LiveSettings {
+        start: range(&view.start),
+        end: range(&view.end),
+        step: range(&view.step),
+        step_caption: view.step_caption.as_str().into(),
+        find_range: LiveFindRange {
+            available: view.find_range.available,
+            refusal: view.find_range.refusal.as_str().into(),
+            open: view.find_range.open,
+            state: view.find_range.state.into(),
+            from: range(&view.find_range.from),
+            to: range(&view.find_range.to),
+            step: range(&view.find_range.step),
+            search_enabled: view.find_range.search_enabled,
+            swept: view.find_range.swept.as_str().into(),
+            fraction: view.find_range.fraction,
+            subject: view.find_range.subject.as_str().into(),
+            proposal: view.find_range.proposal.as_str().into(),
+            error: view.find_range.error.as_str().into(),
+        },
+        turntable: view
+            .turntable
+            .as_ref()
+            .map_or_else(LiveTurntable::default, |t| {
+                let field = |index: usize| {
+                    t.fields
+                        .get(index)
+                        .map_or_else(LiveTurntableField::default, |f| LiveTurntableField {
+                            id: f.id.as_str().into(),
+                            label: f.label.as_str().into(),
+                            text: f.text.as_str().into(),
+                            invalid: f.invalid,
+                        })
+                };
+                LiveTurntable {
+                    shown: true,
+                    caption: t.caption.as_str().into(),
+                    unit: t.unit.as_str().into(),
+                    start: field(0),
+                    step: field(1),
+                    count: field(2),
+                    stacks_at: t.stacks_at.as_str().into(),
+                    error: t.error.as_str().into(),
+                }
+            }),
+        timing: synced(shown.timing, timing),
+        reshoot_label: view.reshoot_label.as_str().into(),
+        reshoot_text: view.reshoot_passes.to_string().into(),
+        reshoot_can_decrement: view.reshoot_can_decrement,
+        reshoot_can_increment: view.reshoot_can_increment,
+        align_frames: view.align_frames,
+        output_folder: view.output_folder.as_str().into(),
+        output_folder_invalid: view.output_folder_refusal.is_some(),
+        output_folder_note: if view.output_folder_missing {
+            "Created at start".into()
+        } else {
+            slint::SharedString::new()
+        },
+        summary: synced(shown.summary, summary),
+    });
+}
+
+/// Pushes the card of the running or ended capture.
+fn push_live_run_card(app: &AppWindow, controller: &AppController) {
+    let card = controller.live_run_card().unwrap_or_default();
+    let shown = app.get_live_run_card();
+    // A list with another number of rows starts at its first one.
+    if card.rows.len() != shown.gaps.row_count() {
+        app.set_live_run_gaps_viewport_y(0.0);
+    }
+    if card.positions.len() != shown.positions.row_count() {
+        app.set_live_run_positions_viewport_y(0.0);
+    }
+    let paragraphs = |texts: Vec<String>| -> Vec<RunSummaryLine> {
+        let muted = |text: String| RunSummaryLine {
+            text: text.into(),
+            muted: true,
+        };
+        texts.into_iter().map(muted).collect()
+    };
+    let rows: Vec<RunSummaryGap> = card
+        .rows
+        .into_iter()
+        .map(|row| match row {
+            CardRow::Heading(heading) | CardRow::Note(heading) => RunSummaryGap {
+                heading: heading.into(),
+                ..RunSummaryGap::default()
+            },
+            CardRow::Gap { flag, range } => RunSummaryGap {
+                tag: gap_tag(flag),
+                range: range.into(),
+                ..RunSummaryGap::default()
+            },
+        })
+        .collect();
+    app.set_live_run_card(LiveRunCard {
+        heading: card.heading.into(),
+        status_icon: card.icon.into(),
+        title: card.title.into(),
+        quiet_title: card.progress,
+        lines: synced(shown.lines, paragraphs(card.lines)),
+        positions: synced(
+            shown.positions,
+            card.positions.into_iter().map(Into::into).collect(),
+        ),
+        gaps: synced(shown.gaps, rows),
+        gap_lines_shown: card.rows_shown as i32,
+        closing_lines: synced(shown.closing_lines, paragraphs(card.closing)),
+    });
+}
+
+fn gap_tag(flag: live_stack::GapFlag) -> GapTag {
+    let [red, green, blue] = flag.color;
+    GapTag {
+        number: flag.number.to_string().into(),
+        color: slint::Color::from_rgb_u8(red, green, blue),
+    }
+}
+
+/// Pushes the Live stack tab's list of shots, and whether the next
+/// run's summary stands over the tabs.
+fn push_live_frames(app: &AppWindow, controller: &AppController) {
+    app.set_live_next_run_shown(controller.live_next_run_shown());
+    let list = controller.live_frame_list();
+    // A shorter list is a new one: it starts at its top and follows its end.
+    if list.rows.len() < app.get_live_frames().row_count() {
+        app.set_live_frames_viewport_y(0.0);
+        app.set_live_frames_at_end(true);
+    }
+    let grey = job::source_color(job::NO_SOURCE, 0);
+    let color = |[red, green, blue]: [u8; 3]| slint::Color::from_rgb_u8(red, green, blue);
+    let name_max = image_row_name_max_chars(SourcePresentation::List);
+    let rows: Vec<GeneratedImageRow> = list
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| GeneratedImageRow {
+            kind: "frame".into(),
+            index: index as i32,
+            top: index as f32 * ROW_HEIGHT,
+            height: ROW_HEIGHT,
+            chip: color(grey),
+            name: truncate_tail(&row.name, name_max).into(),
+            full_name: row.name.as_str().into(),
+            time_text: row.rail.as_str().into(),
+            warning: row.warning.as_str().into(),
+            ..GeneratedImageRow::default()
+        })
+        .collect();
+    let flags: Vec<slint::ModelRc<GapTag>> = list
+        .rows
+        .iter()
+        .map(|row| {
+            let tags: Vec<GapTag> = row.flags.iter().copied().map(gap_tag).collect();
+            Rc::new(slint::VecModel::from(tags)).into()
+        })
+        .collect();
+    app.set_live_frames_content_height(rows.len() as f32 * ROW_HEIGHT);
+    app.set_live_frames(synced(app.get_live_frames(), rows));
+    app.set_live_frame_flags(Rc::new(slint::VecModel::from(flags)).into());
+    app.set_live_frames_header(list.header.into());
+    app.set_live_frames_note(list.note.into());
+}
+
+/// Pushes the Live stack tab's jog bar and the rail message beside it.
+fn push_jog_bar(app: &AppWindow, controller: &AppController) {
+    let view = controller.jog_bar_view();
+    let (message, tone) = view.message();
+    app.set_rail_message(message.into());
+    app.set_rail_tone(tone.into());
+    app.set_jog_bar(JogBarView {
+        idle: view.idle,
+        sweeping: view.sweeping,
+        moving: view.moving,
+        coarse_label: view.coarse_label.as_str().into(),
+        fine_label: view.fine_label.as_str().into(),
+        fine: view.fine,
+        goto_mode: view.goto_mode,
+        goto_available: view.goto_available,
+        start_enabled: view.start_enabled,
+        end_enabled: view.end_enabled,
+        start_current: view.start_current,
+        end_current: view.end_current,
+        menu_open: controller.jog_mode_menu_open(),
+        warning_open: controller.move_warning_open(),
+    });
+}
+
+/// Pushes the rig header, its popover and the driver confirmation.
+fn push_rig(app: &AppWindow, controller: &AppController) {
+    let view = controller.rig().view();
+    let profiles: Vec<RigProfileRow> = view
+        .profiles
+        .iter()
+        .map(|(name, dot, chosen)| RigProfileRow {
+            name: name.as_str().into(),
+            dot: (*dot).into(),
+            chosen: *chosen,
+        })
+        .collect();
+    let (driver_path, driver_hash) = view.driver.clone().unwrap_or_default();
+    app.set_rig(RigView {
+        dot: view.dot.into(),
+        name: view.name.as_str().into(),
+        status: view.status.as_str().into(),
+        failed: view.failed,
+        action: view.action.into(),
+        action_enabled: view.action_enabled,
+        menu_open: controller.rig_menu_open(),
+        chosen: view.chosen,
+        connected: view.connected,
+        backend: view.backend.as_str().into(),
+        error_title: view.error_title.as_str().into(),
+        error_message: view.error_message.as_str().into(),
+        profiles: Rc::new(slint::VecModel::from(profiles)).into(),
+        test_enabled: view.test_enabled,
+        can_create: view.can_create,
+        locked: view.locked,
+        driver_open: view.driver.is_some(),
+        driver_path: driver_path.into(),
+        driver_hash: driver_hash.into(),
+    });
+    let test = controller.rig().shown_test();
+    let steps: Vec<TestStepView> = test
+        .map(crate::rig::TestRun::rows)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| TestStepView {
+            state: row.state.into(),
+            name: row.name.into(),
+            detail: row.detail.into(),
+        })
+        .collect();
+    app.set_rig_test(RigTestView {
+        open: test.is_some(),
+        running: test.is_some_and(crate::rig::TestRun::running),
+        steps: Rc::new(slint::VecModel::from(steps)).into(),
+        outcome: test
+            .map(crate::rig::TestRun::outcome_text)
+            .unwrap_or_default()
+            .into(),
+        outcome_tone: test.map_or("", crate::rig::TestRun::outcome_tone).into(),
+        refusal: test
+            .and_then(|t| t.refusal.as_deref())
+            .unwrap_or_default()
+            .into(),
+    });
+    app.set_test_close_open(controller.test_close_open());
+    push_rig_editor(app, controller, &view);
+}
+
+/// Pushes what the Live stack panes hold: which has a picture, why no preview
+/// runs, and where the composite's picture ends.
+fn push_live_panes(app: &AppWindow, controller: &AppController) {
+    let draw = controller.plane_draw();
+    app.set_live_frame_ready(
+        controller.live_frame().is_some() && controller.frame_draw().is_some(),
+    );
+    app.set_live_composite_ready(controller.live_planes().is_some());
+    app.set_live_preview_reason(controller.live_preview_reason().unwrap_or_default().into());
+    app.set_live_preview_stopped(controller.live_preview_stopped());
+    app.set_live_preview_aligned(controller.live_preview_aligned());
+    COMPARISON_WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            window.set_live_preview_reason(app.get_live_preview_reason());
+        }
+    });
+    app.set_live_image_bottom(draw.map_or(0.0, |draw| draw.crop.1 + draw.crop.3));
+    push_gap_marks(app, &controller.live_gap_marks());
+}
+
+/// Sets `marks` on both windows; each shows them while it holds the Composite.
+fn push_gap_marks(app: &AppWindow, marks: &live_stack::GapMarks) {
+    macro_rules! set {
+        ($window:expr, $($module:ident)::+) => {{
+            let cell = |mark: &live_stack::GapCell| {
+                let ((x, y, width, height), [red, green, blue]) = (mark.rect, mark.color);
+                $($module)::+::GapCellMark {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: slint::Color::from_rgb_u8(red, green, blue),
+                }
+            };
+            let cells: Vec<_> = marks.cells.iter().map(cell).collect();
+            let labels: Vec<_> = marks
+                .labels
+                .iter()
+                .map(|label| $($module)::+::GapLabelMark {
+                    anchor: cell(&label.anchor),
+                    top: label.top,
+                    number: label.number.to_string().into(),
+                    text: label.words.as_str().into(),
+                })
+                .collect();
+            $window.set_live_gap_cells(Rc::new(slint::VecModel::from(cells)).into());
+            $window.set_live_gap_labels(Rc::new(slint::VecModel::from(labels)).into());
+        }};
+    }
+    set!(app, focusforge_ui);
+    COMPARISON_WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            set!(window, comparison);
+        }
+    });
+}
+
+/// Pushes the Rig settings overlay over the chosen profile's connection.
+fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig::RigHeaderView) {
+    app.set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+    push_device_choice(app, controller);
+    let Some(editor) = controller.rig().editor() else {
+        app.set_rig_editor(RigEditorView::default());
+        return;
+    };
+    let model = |items: Vec<slint::SharedString>| -> slint::ModelRc<slint::SharedString> {
+        Rc::new(slint::VecModel::from(items)).into()
+    };
+    // The rows are updated in place: a fresh model would drop the focused field.
+    let shown = app.get_rig_editor();
+    let columns: Vec<RigColumnView> = Column::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, column)| {
+            let before = shown.columns.row_data(i).unwrap_or_default();
+            let kinds = RigEditor::kind_choices(column);
+            let mut group = None;
+            let fields: Vec<RigFieldView> = editor
+                .fields(column)
+                .into_iter()
+                .map(|field| {
+                    let heading = if group == Some(field.group) {
+                        String::new()
+                    } else {
+                        editor.heading(column, field.group)
+                    };
+                    group = Some(field.group);
+                    let segments = field.segments();
+                    let session = controller.rig();
+                    let auto = field.auto() == Some(true);
+                    let searching = session.device_searching(column, field.id());
+                    let (note, note_failed) =
+                        session.device_line(column, field.id()).unwrap_or_default();
+                    RigFieldView {
+                        id: field.id().into(),
+                        heading: heading.into(),
+                        label: field.label.as_str().into(),
+                        unit: field.unit.as_str().into(),
+                        text: if auto {
+                            field.automatic_text()
+                        } else {
+                            field.text.clone()
+                        }
+                        .into(),
+                        error: field.error.as_deref().unwrap_or_default().into(),
+                        required: field.required(),
+                        control: match field.control() {
+                            Control::Segmented => "enum",
+                            Control::Toggle => "toggle",
+                            Control::Field => "field",
+                        }
+                        .into(),
+                        selected: segments
+                            .iter()
+                            .find(|(id, _)| *id == field.text)
+                            .map(|(_, label)| label.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        segments: model(segments.iter().map(|(_, l)| l.as_str().into()).collect()),
+                        on: field.text == "true",
+                        removable: field.removable,
+                        folder: field.folder(),
+                        has_auto: field.auto().is_some(),
+                        auto,
+                        note: note.into(),
+                        note_failed,
+                        search: field.searchable() && !auto,
+                        search_enabled: searching
+                            || session.device_search_refusal(column, field.id()).is_none(),
+                        searching,
+                    }
+                })
+                .collect();
+            let rows: Vec<RigSettingRowView> = editor
+                .rows(column)
+                .iter()
+                .map(|row| RigSettingRowView {
+                    key: row.key.as_str().into(),
+                    text: row.text.as_str().into(),
+                    added: row.added,
+                    error: row.error.as_deref().unwrap_or_default().into(),
+                })
+                .collect();
+            let enabled = editor.column_enabled(column);
+            let missing = (column == Column::Rail && editor.kind(column).is_none())
+                || editor.fields(column).iter().any(|field| field.missing());
+            RigColumnView {
+                name: column.field().into(),
+                title: match column {
+                    Column::Rail => "Rail",
+                    Column::Trigger => "Trigger",
+                    Column::Frames => "Frames",
+                }
+                .into(),
+                number: (i + 1).to_string().into(),
+                badge: match (enabled, missing) {
+                    (false, _) => "waiting",
+                    (true, true) => "missing",
+                    (true, false) => "filled",
+                }
+                .into(),
+                enabled,
+                kind: editor.kind(column).unwrap_or_default().into(),
+                kind_label: editor.kind_name(column).into(),
+                choices: model(kinds.iter().map(|(_, name)| name.as_str().into()).collect()),
+                choice_ids: model(kinds.iter().map(|(id, _)| id.as_str().into()).collect()),
+                error: editor.kind_error(column).unwrap_or_default().into(),
+                linked_note: if column == Column::Frames && editor.linked() {
+                    editor.linked_note().into()
+                } else {
+                    "".into()
+                },
+                takes_rows: editor.takes_rows(column),
+                fields: synced(before.fields, fields),
+                rows: synced(before.rows, rows),
+            }
+        })
+        .collect();
+    let (footer, footer_failed) = match (
+        editor.save_error.clone(),
+        controller.rig().save_refusal(),
+        editor.fill_in(),
+    ) {
+        (Some(error), ..) => (error, true),
+        (None, Some(refusal), _) => (refusal, false),
+        (None, None, fill_in) => (fill_in.unwrap_or_default(), false),
+    };
+    app.set_rig_editor(RigEditorView {
+        open: true,
+        new: editor.is_new(),
+        title: if editor.is_new() {
+            "New profile"
+        } else {
+            "Edit profile"
+        }
+        .into(),
+        name: editor.name.as_str().into(),
+        name_error: editor.name_error.as_deref().unwrap_or_default().into(),
+        test_enabled: rig.test_enabled,
+        columns: synced(shown.columns, columns),
+        open_menu: controller.rig_settings_menu().into(),
+        can_save: controller.rig().editor_can_save(),
+        delete_enabled: !rig.locked,
+        footer: footer.into(),
+        footer_failed,
+        delete_asked: controller.rig_delete_asked(),
+    });
+}
+
+/// Pushes the "Choose a device" dialog over a pressed search's answer.
+fn push_device_choice(app: &AppWindow, controller: &AppController) {
+    let choice = controller.rig().device_choice();
+    let rows = choice
+        .map(crate::rig::DeviceChoice::rows)
+        .unwrap_or_default();
+    let column = |pick: fn(&(String, String, String)) -> &String| {
+        let cells: Vec<slint::SharedString> = rows.iter().map(|row| pick(row).into()).collect();
+        slint::ModelRc::new(slint::VecModel::from(cells))
+    };
+    app.set_device_choice_titles(column(|row| &row.0));
+    app.set_device_choice_keys(column(|row| &row.1));
+    app.set_device_choice_notes(column(|row| &row.2));
+    app.set_device_choice_selected(choice.map_or("", |choice| choice.selected.as_str()).into());
+    app.set_device_choice_open(choice.is_some());
+}
+
+thread_local! {
+    static RIG_POLL: slint::Timer = slint::Timer::default();
+}
+
+/// Polls the rig worker while it has unanswered commands, the editor's device
+/// search is running, or the live preview frames to write, pushing each change
+/// reported.
+pub fn arm_rig_poll(app_weak: &slint::Weak<AppWindow>, controller: &Arc<Mutex<AppController>>) {
+    {
+        let controller = controller.lock().unwrap();
+        if !controller.rig().busy()
+            && !controller.rig().searching()
+            && !controller.live_preview_busy()
+        {
+            return;
+        }
+    }
+    RIG_POLL.with(|timer| {
+        if timer.running() {
+            return;
+        }
+        let app_weak = app_weak.clone();
+        let controller = controller.clone();
+        timer.start(slint::TimerMode::Repeated, job::POLL, move || {
+            let lock = measurement_scope("gui_timer_lock");
+            let mut state = controller.lock().unwrap();
+            // Read before the poll: a write landing during it gets one more.
+            let writing = state.live_preview_busy();
+            let changed = state.poll_rig();
+            let preview_changed = state.take_live_preview_change();
+            let app = changed.then(|| app_weak.upgrade()).flatten();
+            if let Some(app) = &app {
+                push_calculator(app, &state);
+            }
+            if !state.rig().busy()
+                && !state.rig().searching()
+                && !writing
+                && !state.live_preview_busy()
+            {
+                RIG_POLL.with(slint::Timer::stop);
+            }
+            drop(state);
+            drop(lock);
+            if preview_changed
+                && let Some(handler) = LIVE_PREVIEW_HANDLER.with(|slot| slot.borrow().clone())
+            {
+                handler();
+            }
+            // A capture that ended may have a toast or a system banner due.
+            if let Some(app) = &app {
+                refresh_toast(app, &controller);
+            }
+        });
+    });
+}
+
+/// Shows what a rig input changed, which a repaint alone does not push, then
+/// polls the rig while it is busy.
+fn settle_rig_input(app_weak: &slint::Weak<AppWindow>, controller: &Arc<Mutex<AppController>>) {
+    if let Some(app) = app_weak.upgrade() {
+        push_calculator(&app, &controller.lock().unwrap());
+    }
+    arm_rig_poll(app_weak, controller);
+}
+
 /// Pushes the step calculator's open flag, entries and read-outs.
 pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_calculator");
@@ -3422,6 +4137,14 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     // closed calculator needs nothing beyond its open flag.
     let open = controller.calculator_open();
     app.set_calculator_open(open);
+    app.set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+    push_live_stack(app, controller);
+    // The tab's run state follows the rig and its inputs too: a range edit
+    // turns the stage word, a profile change drops an ended run and its badge.
+    if controller.live_stack_selected() {
+        push_job(app, &controller.job_view());
+        push_tab_rows(app, controller);
+    }
     if !open {
         return;
     }
@@ -3502,6 +4225,7 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
                     RowValue::Final => "final",
                 }
                 .into(),
+                tinted: row.tinted,
             })
             .collect()
     };
@@ -3526,8 +4250,14 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
             })
             .collect()
     };
+    let mut proposal = "";
     let (state, rows, segments, tooltips, error) = match controller.analytics_view() {
         AnalyticsView::Waiting => ("waiting", Vec::new(), Vec::new(), Vec::new(), ""),
+        AnalyticsView::NoSweep => ("no-sweep", Vec::new(), Vec::new(), Vec::new(), ""),
+        AnalyticsView::Capture(rows, line) => {
+            proposal = line;
+            ("capture", row_views(rows), Vec::new(), Vec::new(), "")
+        }
         AnalyticsView::Counting(rows) => (
             "counting",
             row_views(rows),
@@ -3552,6 +4282,7 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
     };
     app.set_analytics_state(state.into());
     app.set_analytics_error(error.into());
+    app.set_analytics_proposal(proposal.into());
     sync_rows(app.get_analytics_rows(), rows, |model| {
         app.set_analytics_rows(model);
     });
@@ -3652,6 +4383,53 @@ fn push_question(app: &AppWindow, question: &GroupingQuestion) {
     app.set_question_project_count(question.project_count as i32);
 }
 
+/// The key text Slint gives a pressed winit key, for the keys the input table
+/// can bind; any other named key reads as the text it types.
+fn slint_key_text(key: &winit::keyboard::Key, text: Option<&str>) -> String {
+    use winit::keyboard::{Key, NamedKey};
+    match key {
+        Key::Named(NamedKey::Escape) => "\u{1b}",
+        Key::Named(NamedKey::ArrowLeft) => "\u{f702}",
+        Key::Named(NamedKey::ArrowRight) => "\u{f703}",
+        Key::Named(NamedKey::F8) => "\u{f70b}",
+        Key::Character(character) => character,
+        _ => text.unwrap_or_default(),
+    }
+    .to_string()
+}
+
+/// Offers a winit key event to the stop key ahead of Slint, and returns whether
+/// the key was taken. A release and a synthetic press never are; `repeat` marks
+/// the repeat of a held key.
+pub fn window_stop_key(
+    controller: &mut AppController,
+    pressed: bool,
+    repeat: bool,
+    synthetic: bool,
+    key: &winit::keyboard::Key,
+    text: Option<&str>,
+    mods: winit::keyboard::ModifiersState,
+) -> bool {
+    if !pressed || synthetic {
+        return false;
+    }
+    // Slint reports the Command key as Control on Apple platforms.
+    let ctrl = if cfg!(target_vendor = "apple") {
+        mods.super_key()
+    } else {
+        mods.control_key()
+    };
+    let text = slint_key_text(key, text);
+    stop_from_key(
+        controller,
+        &text,
+        ctrl,
+        mods.shift_key(),
+        mods.alt_key(),
+        repeat,
+    )
+}
+
 /// Winit-level drop observer, installed via
 /// `BackendSelector::with_winit_custom_application_handler` -- the only
 /// route to a file-manager drop. Buffers every `WindowEvent::DroppedFile`
@@ -3660,6 +4438,10 @@ fn push_question(app: &AppWindow, question: &GroupingQuestion) {
 /// delivered one folder path or three file paths. It also tells the
 /// controller the long edge of the screen the window is on, whenever the
 /// window is resized, rescaled or moved.
+///
+/// Every window's key presses go to [`window_stop_key`] before Slint sees
+/// them: Slint hands no handler a key while no element holds focus. A press
+/// that stops a move goes no further.
 pub struct DropHandler {
     controller: Arc<Mutex<AppController>>,
     canvas: Rc<RefCell<Canvas>>,
@@ -3671,6 +4453,8 @@ pub struct DropHandler {
     /// auto-dismiss timer early.
     toast_timer: Rc<RefCell<Option<slint::Timer>>>,
     last_pointer_stamp: Option<Instant>,
+    /// The modifiers held, as winit last reported them.
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 impl DropHandler {
@@ -3693,6 +4477,7 @@ impl DropHandler {
             load_timer: Rc::new(RefCell::new(None)),
             toast_timer,
             last_pointer_stamp: None,
+            modifiers: Default::default(),
         }
     }
 }
@@ -3734,6 +4519,29 @@ impl CustomApplicationHandler for DropHandler {
             }
             WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. } => {
                 stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), false);
+                None
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                None
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                let stopped = window_stop_key(
+                    &mut self.controller.lock().unwrap(),
+                    event.state.is_pressed(),
+                    event.repeat,
+                    *is_synthetic,
+                    &event.logical_key,
+                    event.text.as_deref(),
+                    self.modifiers,
+                );
+                if stopped {
+                    return EventResult::PreventDefault;
+                }
                 None
             }
             WindowEvent::Focused(focused) => Some(*focused),
@@ -4081,6 +4889,23 @@ pub fn install(
             tracing::warn!("could not open {url} in the browser: {err}");
         }
     }));
+    controller
+        .lock()
+        .unwrap()
+        .set_folder_opener(Arc::new(|folder| {
+            let program = if cfg!(windows) {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            match std::process::Command::new(program).arg(folder).spawn() {
+                // Reaped off the UI thread; the file manager outlives it.
+                Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                Err(err) => tracing::warn!("could not open {}: {err}", folder.display()),
+            }
+        }));
 
     {
         let app_weak = app.as_weak();
@@ -4147,6 +4972,20 @@ pub fn install(
                     if installed {
                         repaint(&app, &controller, &canvas);
                     }
+                }
+            }));
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        LIVE_PREVIEW_HANDLER.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move || {
+                if let Some(app) = app_weak.upgrade() {
+                    repaint(&app, &controller, &canvas);
+                    push_live_frames(&app, &controller.lock().unwrap());
                 }
             }));
         });
@@ -4237,6 +5076,8 @@ pub fn install(
                     || controller.pending_restore_copy().is_some()
                     || controller.pending_fuse_copy().is_some()
                     || controller.pending_checkpoint_delete_copy().is_some()
+                    || controller.rail_close_open()
+                    || controller.live_close_open()
                     || controller.close_waits_for_export()
             };
             if let Some(app) = app_weak.upgrade() {
@@ -4289,7 +5130,7 @@ pub fn install(
         let controller = controller.clone();
         let app_weak = app.as_weak();
         move || {
-            // The refused state's confirm button reads "Locate frames…" and
+            // The refused state's confirm button reads "Find frames…" and
             // needs a folder, not a save destination -- the same
             // locate-by-hash flow the missing-sources notice already runs,
             // re-attempting the export once it settles
@@ -4701,6 +5542,15 @@ pub fn install(
         let app_weak = app.as_weak();
         move || dispatch(&controller, &canvas, &app_weak, AppController::fit)
     });
+    // Runs ahead of whatever holds keyboard focus, so neither a text field nor
+    // an overlay can swallow the stop key.
+    app.on_stop_key_pressed({
+        let controller = controller.clone();
+        move |text, ctrl, shift, alt, repeat| {
+            let mut controller = controller.lock().unwrap();
+            stop_from_key(&mut controller, &text, ctrl, shift, alt, repeat)
+        }
+    });
     // The five chrome keys are consulted before the rebindable table on
     // every key press, whether or not the projects overlay is open, so none
     // of them can be shadowed by a user's `settings.toml` `[input]` table.
@@ -4717,9 +5567,12 @@ pub fn install(
             };
             let chrome = controller.lock().unwrap().chrome_key(text.as_str(), mods);
             match chrome {
-                ChromeKey::None => dispatch(&controller, &canvas, &app_weak, |controller| {
-                    controller.key(true, text.as_str(), mods);
-                }),
+                ChromeKey::None => {
+                    dispatch(&controller, &canvas, &app_weak, |controller| {
+                        controller.key(true, text.as_str(), mods);
+                    });
+                    arm_rig_poll(&app_weak, &controller);
+                }
                 ChromeKey::Consumed => record_gallery_input(),
                 ChromeKey::RefusalDismissed => {
                     record_gallery_input();
@@ -4977,6 +5830,10 @@ pub fn install(
             }
         }
     });
+    app.on_storage_open_requested({
+        let controller = controller.clone();
+        move |row| controller.lock().unwrap().open_storage_folder(&row)
+    });
     app.on_storage_clear_requested({
         let controller = controller.clone();
         let app_weak = app.as_weak();
@@ -5172,14 +6029,9 @@ pub fn install(
         let controller = controller.clone();
         let app_weak = app.as_weak();
         move |kind, y, content_y, content_height, viewport_height| {
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
             record_settings_input();
             let offset = controller.lock().unwrap().input_map_scrollbar_pointer(
-                kind,
+                pointer_kind(kind),
                 y,
                 content_y,
                 content_height,
@@ -5190,21 +6042,63 @@ pub fn install(
             }
         }
     });
-    app.on_input_map_scrollbar_dragged({
+    app.on_choice_list_scrollbar_pointer({
+        let controller = controller.clone();
+        let app_weak = app.as_weak();
+        move |kind, y, content_y, content_height, viewport_height| {
+            record_settings_input();
+            let offset = controller.lock().unwrap().choice_list_scrollbar_pointer(
+                pointer_kind(kind),
+                y,
+                content_y,
+                content_height,
+                viewport_height,
+            );
+            if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
+                app.set_choice_list_viewport_y(-offset);
+            }
+        }
+    });
+    // The Live stack tab's scrollbars take a press on the thumb alone.
+    let live_press = || {
+        let controller = controller.clone();
+        move |kind, y, content_y, content_height, viewport_height| {
+            record_settings_input();
+            controller.lock().unwrap().live_settings_scrollbar_pointer(
+                pointer_kind(kind),
+                y,
+                content_y,
+                content_height,
+                viewport_height,
+            );
+        }
+    };
+    app.on_live_settings_scrollbar_pointer(live_press());
+    app.on_live_frames_scrollbar_pointer(live_press());
+    app.on_live_run_scrollbar_pointer(live_press());
+    let flickable_drag = |scroll_to: fn(&AppWindow, f32)| {
         let controller = controller.clone();
         let app_weak = app.as_weak();
         move |y, content_height, viewport_height| {
             record_settings_input();
-            let offset = controller.lock().unwrap().input_map_scrollbar_dragged(
+            let offset = controller.lock().unwrap().flickable_scrollbar_dragged(
                 y,
                 content_height,
                 viewport_height,
             );
             if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
-                app.set_input_map_viewport_y(-offset);
+                scroll_to(&app, -offset);
             }
         }
-    });
+    };
+    app.on_input_map_scrollbar_dragged(flickable_drag(AppWindow::set_input_map_viewport_y));
+    app.on_live_settings_scrollbar_dragged(flickable_drag(AppWindow::set_live_settings_viewport_y));
+    app.on_choice_list_scrollbar_dragged(flickable_drag(AppWindow::set_choice_list_viewport_y));
+    app.on_live_frames_scrollbar_dragged(flickable_drag(AppWindow::set_live_frames_viewport_y));
+    app.on_live_run_gaps_scrollbar_dragged(flickable_drag(AppWindow::set_live_run_gaps_viewport_y));
+    app.on_live_run_positions_scrollbar_dragged(flickable_drag(
+        AppWindow::set_live_run_positions_viewport_y,
+    ));
     app.on_diagnostics_manifest_scrollbar_pointer({
         let controller = controller.clone();
         let app_weak = app.as_weak();
@@ -5290,6 +6184,369 @@ pub fn install(
         let canvas = canvas.clone();
         let app_weak = app.as_weak();
         move || dispatch(&controller, &canvas, &app_weak, AppController::select_plus)
+    });
+    app.on_live_range_edited({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |field, text| {
+            let field = match field.as_str() {
+                "start" => RangeField::Start,
+                "end" => RangeField::End,
+                _ => RangeField::Step,
+            };
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_edit_range(field, text.as_str());
+            });
+        }
+    });
+    app.on_live_timing_edited({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |id, text| {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_edit_timing(id.as_str(), text.as_str());
+            });
+        }
+    });
+    app.on_live_second_axis_edited({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |id, text| {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_edit_second_axis(id.as_str(), text.as_str());
+            });
+        }
+    });
+    app.on_live_reshoot_stepped({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |delta| {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_step_reshoot(i64::from(delta));
+            });
+        }
+    });
+    app.on_live_align_frames_toggled({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_toggle_align_frames();
+            });
+        }
+    });
+    app.on_live_output_folder_edited({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |text| {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.live_set_output_folder(PathBuf::from(text.as_str()));
+            });
+        }
+    });
+    app.on_live_output_folder_requested({
+        let controller = controller.clone();
+        move || {
+            let folder = controller.lock().unwrap().live_output_folder();
+            let Some(folder) = folder else {
+                return;
+            };
+            let controller = controller.clone();
+            picker::request(DialogRequest::FolderAt(folder), move |answer| {
+                if let Some(folder) = chosen_path(answer) {
+                    controller.lock().unwrap().live_set_output_folder(folder);
+                }
+            });
+        }
+    });
+    let rig_command = |mutate: fn(&mut AppController)| {
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch(&controller, &canvas, &app_weak, mutate);
+            settle_rig_input(&app_weak, &controller);
+        }
+    };
+    app.on_rig_menu_toggled(rig_command(AppController::toggle_rig_menu));
+    app.on_jog_back_pressed(rig_command(|c| c.jog(-1)));
+    app.on_jog_forward_pressed(rig_command(|c| c.jog(1)));
+    app.on_jog_mode_menu_toggled(rig_command(AppController::toggle_jog_mode_menu));
+    app.on_jog_start_pressed(rig_command(|c| c.press_jog_end(RangeField::Start)));
+    app.on_jog_end_pressed(rig_command(|c| c.press_jog_end(RangeField::End)));
+    app.on_jog_stop_pressed(rig_command(|c| c.stop_jog()));
+    app.on_start_capture_requested(rig_command(AppController::start_capture));
+    app.on_capture_pause_requested(rig_command(AppController::pause_capture));
+    app.on_capture_resume_requested(rig_command(AppController::resume_capture));
+    app.on_capture_stop_requested(rig_command(AppController::stop_capture));
+    app.on_resume_list_picked({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |key| {
+            dispatch(&controller, &canvas, &app_weak, |c| {
+                c.resume_list_select(key.as_str())
+            })
+        }
+    });
+    app.on_resume_list_cancelled(rig_command(AppController::resume_list_cancel));
+    app.on_resume_list_confirmed(rig_command(AppController::resume_list_confirm));
+    app.on_series_stop_cancelled(rig_command(AppController::series_stop_cancelled));
+    app.on_series_stop_confirmed(rig_command(AppController::series_stop_confirmed));
+    app.on_live_close_cancelled(rig_command(AppController::live_close_cancelled));
+    app.on_live_close_confirmed(rig_command(AppController::live_close_confirmed));
+    app.on_jog_move_cancelled(rig_command(AppController::cancel_move));
+    app.on_jog_move_confirmed(rig_command(|c| c.confirm_move(false)));
+    app.on_jog_move_confirmed_for_session(rig_command(|c| c.confirm_move(true)));
+    app.on_live_find_range_opened(rig_command(AppController::open_find_range));
+    app.on_live_find_range_closed(rig_command(AppController::close_find_range));
+    app.on_live_search_pressed({
+        let search = rig_command(AppController::search);
+        let stop = rig_command(AppController::stop_search);
+        move |stop_shown| if stop_shown { stop() } else { search() }
+    });
+    app.on_live_use_range_pressed(rig_command(AppController::use_range));
+    app.on_live_find_range_edited({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |field, text| {
+            let field = match field.as_str() {
+                "from" => SearchField::From,
+                "to" => SearchField::To,
+                _ => SearchField::Step,
+            };
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.find_range_edit(field, text.as_str());
+            });
+        }
+    });
+    app.on_jog_fine_chosen({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |fine| dispatch(&controller, &canvas, &app_weak, |c| c.set_jog_fine(fine))
+    });
+    app.on_jog_mode_chosen({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |id| {
+            dispatch(&controller, &canvas, &app_weak, |c| {
+                c.set_jog_mode(id == "goto")
+            })
+        }
+    });
+    app.on_rig_action_pressed(rig_command(AppController::press_rig_action));
+    app.on_rig_driver_confirmed(rig_command(AppController::confirm_rig_driver));
+    app.on_rig_driver_declined(rig_command(AppController::decline_rig_driver));
+    app.on_rig_test_pressed(rig_command(AppController::press_rig_menu_test));
+    app.on_rig_test_closed(rig_command(AppController::close_rig_test));
+    app.on_test_close_cancelled(rig_command(AppController::test_close_cancelled));
+    app.on_test_close_confirmed(rig_command(AppController::test_close_confirmed));
+    // Opening the editor closes the overlays that share its place, which a
+    // rig input's own push does not show.
+    let rig_open_command = |mutate: fn(&mut AppController)| {
+        let command = rig_command(mutate);
+        let controller = controller.clone();
+        let app_weak = app.as_weak();
+        move || {
+            command();
+            if let Some(app) = app_weak.upgrade() {
+                push_overlays(&app, &controller);
+            }
+        }
+    };
+    app.on_rig_settings_requested(rig_open_command(AppController::open_rig_settings));
+    app.on_rig_settings_closed(rig_command(AppController::close_rig_settings));
+    app.on_rig_settings_saved(rig_command(AppController::save_rig_settings));
+    app.on_rig_profile_deleted(rig_command(AppController::delete_rig_profile));
+    app.on_rig_new_profile_requested(rig_open_command(AppController::open_new_rig_profile));
+    app.on_rig_profile_delete_asked(rig_command(AppController::ask_rig_profile_delete));
+    app.on_rig_profile_delete_cancelled(rig_command(AppController::cancel_rig_profile_delete));
+    let rig_edit = {
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |mutate: &mut dyn FnMut(&mut AppController)| {
+            dispatch(&controller, &canvas, &app_weak, |c| mutate(c));
+            settle_rig_input(&app_weak, &controller);
+        }
+    };
+    app.on_rig_name_edited({
+        let edit = rig_edit.clone();
+        move |name| edit(&mut |c| c.edit_rig_settings(|e| e.edit_name(&name)))
+    });
+    app.on_rig_kind_chosen({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    if let Some(column) = Column::named(&column) {
+                        e.choose_kind(column, Some(id.as_str()));
+                    }
+                });
+            });
+        }
+    });
+    app.on_rig_settings_menu_toggled({
+        let edit = rig_edit.clone();
+        move |menu| edit(&mut |c| c.toggle_rig_settings_menu(&menu))
+    });
+    app.on_rig_field_edited({
+        let edit = rig_edit.clone();
+        move |column, id, text| {
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    let Some(column) = Column::named(&column) else {
+                        return;
+                    };
+                    let segmented = e
+                        .fields(column)
+                        .iter()
+                        .any(|f| f.id() == id.as_str() && f.control() == Control::Segmented);
+                    if segmented {
+                        e.choose_segment(column, &id, &text);
+                    } else {
+                        e.edit_field(column, &id, &text);
+                    }
+                });
+            });
+        }
+    });
+    app.on_rig_field_removed({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    Column::named(&column)
+                        .into_iter()
+                        .for_each(|col| e.remove_field(col, &id));
+                });
+            });
+        }
+    });
+    app.on_rig_folder_requested({
+        let controller = controller.clone();
+        let edit = rig_edit.clone();
+        move |column, id| {
+            let Some(column) = Column::named(&column) else {
+                return;
+            };
+            let start = controller
+                .lock()
+                .unwrap()
+                .rig()
+                .editor()
+                .and_then(|editor| editor.folder_start(column, &id));
+            let Some(start) = start else {
+                return;
+            };
+            let edit = edit.clone();
+            picker::request(DialogRequest::FolderAt(start), move |answer| {
+                if let Some(folder) = chosen_path(answer) {
+                    edit(&mut |c| {
+                        c.edit_rig_settings(|e| e.choose_folder(column, &id, &folder));
+                    });
+                }
+            });
+        }
+    });
+    app.on_rig_device_auto_toggled({
+        let edit = rig_edit.clone();
+        move |column, id, on| {
+            edit(&mut |c| {
+                if let Some(column) = Column::named(&column) {
+                    c.toggle_rig_device_auto(column, &id, on);
+                }
+            });
+        }
+    });
+    app.on_rig_device_search_pressed({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| {
+                if let Some(column) = Column::named(&column) {
+                    c.press_rig_device_search(column, &id);
+                }
+            });
+        }
+    });
+    app.on_device_choice_picked({
+        let edit = rig_edit.clone();
+        move |value| edit(&mut |c| c.select_rig_device(&value))
+    });
+    app.on_device_choice_cancelled(rig_command(AppController::cancel_rig_device_choice));
+    app.on_device_choice_confirmed(rig_command(AppController::confirm_rig_device_choice));
+    app.on_rig_row_added({
+        let edit = rig_edit.clone();
+        move |group| {
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    Column::named(&group)
+                        .into_iter()
+                        .for_each(|col| e.add_row(col))
+                });
+            });
+        }
+    });
+    app.on_rig_row_edited({
+        let edit = rig_edit.clone();
+        move |group, index, key, text| {
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    Column::named(&group)
+                        .into_iter()
+                        .for_each(|col| e.edit_row(col, index, &key, &text));
+                });
+            });
+        }
+    });
+    app.on_rig_row_removed({
+        let edit = rig_edit.clone();
+        move |group, index| {
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            edit(&mut |c| {
+                c.edit_rig_settings(|e| {
+                    Column::named(&group)
+                        .into_iter()
+                        .for_each(|col| e.remove_row(col, index));
+                });
+            });
+        }
+    });
+    app.on_rig_profile_chosen({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move |name| {
+            dispatch(&controller, &canvas, &app_weak, |controller| {
+                if let Err(err) = controller.select_rig_profile(&name) {
+                    tracing::warn!("capture profile {name}: {err}");
+                }
+            });
+            settle_rig_input(&app_weak, &controller);
+        }
+    });
+    app.on_live_stack_requested({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch(
+                &controller,
+                &canvas,
+                &app_weak,
+                AppController::take_live_stack,
+            )
+        }
     });
     app.on_tab_selected({
         let controller = controller.clone();
@@ -5941,6 +7198,29 @@ pub fn install(
             }
         }
     });
+    app.on_rail_close_cancelled({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
+                controller.rail_close_cancelled();
+            });
+        }
+    });
+    app.on_rail_close_confirmed({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch_gallery(
+                &controller,
+                &canvas,
+                &app_weak,
+                AppController::rail_close_confirmed,
+            );
+        }
+    });
     app.on_close_guard_cancelled({
         let controller = controller.clone();
         let canvas = canvas.clone();
@@ -6021,6 +7301,19 @@ pub fn install(
                 controller
                     .calculator_edit(usize::try_from(slot).unwrap_or_default(), text.as_str());
             });
+        }
+    });
+    app.on_calculator_apply_requested({
+        let controller = controller.clone();
+        let canvas = canvas.clone();
+        let app_weak = app.as_weak();
+        move || {
+            dispatch_gallery(
+                &controller,
+                &canvas,
+                &app_weak,
+                AppController::calculator_apply,
+            );
         }
     });
     // The projects overlay: the tab strip's own toggle, the gallery's
@@ -6316,6 +7609,20 @@ pub fn settle_source_previews(app: &AppWindow, controller: &Arc<Mutex<AppControl
     }
 }
 
+/// Pushes Resume's list of unfinished runs.
+fn push_resume_list(app: &AppWindow, controller: &AppController) {
+    let rows = controller.resume_list();
+    let column = |pick: fn(&(String, String, String)) -> &String| {
+        let cells: Vec<slint::SharedString> = rows.iter().map(|row| pick(row).into()).collect();
+        slint::ModelRc::new(slint::VecModel::from(cells))
+    };
+    app.set_resume_list_titles(column(|row| &row.0));
+    app.set_resume_list_keys(column(|row| &row.1));
+    app.set_resume_list_notes(column(|row| &row.2));
+    app.set_resume_list_selected(controller.resume_list_selected().into());
+    app.set_resume_list_open(controller.resume_list_open());
+}
+
 /// Pushes the refusal, fingerprint-mismatch and missing-sources dialogs'
 /// own state -- every place any of the three can newly show or close.
 fn push_project_dialogs(app: &AppWindow, controller: &AppController) {
@@ -6338,8 +7645,8 @@ fn push_project_dialogs(app: &AppWindow, controller: &AppController) {
     app.set_refusal_title(controller.refusal_title().unwrap_or_default().into());
     app.set_refusal_body(controller.last_refusal().unwrap_or_default().into());
     let (dismiss, confirm) = match controller.refusal_action() {
-        Some(RefusalAction::PickFolder) => ("Cancel", "Pick another folder…"),
-        Some(RefusalAction::LocateTab(_)) => ("Cancel", "Locate frames…"),
+        Some(RefusalAction::PickFolder) => ("Cancel", "Choose another folder…"),
+        Some(RefusalAction::LocateTab(_)) => ("Cancel", "Find frames…"),
         Some(RefusalAction::Close) | None => ("Close", ""),
     };
     app.set_refusal_dismiss_label(dismiss.into());
@@ -6351,12 +7658,9 @@ fn push_project_dialogs(app: &AppWindow, controller: &AppController) {
 /// reason [`push_projects`] is.
 pub fn push_export_dialog(app: &AppWindow, controller: &AppController) {
     app.set_export_open(controller.export_open());
-    let (context, what) = controller.export_copy().unwrap_or(("", ""));
-    app.set_export_context(context.into());
-    app.set_export_what(what.into());
+    app.set_export_context(controller.export_copy().unwrap_or_default().into());
     app.set_export_stage(controller.export_stage().into());
     app.set_export_can_locate(controller.export_can_locate());
-    app.set_export_writing_file_name(controller.export_destination_name().into());
     let lines: Vec<slint::SharedString> = controller
         .export_refusal_lines()
         .iter()
@@ -6542,6 +7846,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::JobChanged => {
             let controller = controller.lock().unwrap();
             push_job(app, &controller.job_view());
+            push_resume_list(app, &controller);
             // A tab's own run mark changes at the same moments: it starts,
             // queues, is promoted, or settles.
             push_tab_rows(app, &controller);
@@ -6581,6 +7886,8 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             push_calculator(app, &controller);
             push_analytics(app, &controller);
         }
+        // Wait before shot shows in the open calculator too.
+        ShellEvent::LiveStackChanged => push_calculator(app, &controller.lock().unwrap()),
         ShellEvent::GalleryScrolled => {
             app.set_gallery_scroll_y(controller.lock().unwrap().gallery_scroll_y());
         }
@@ -6668,7 +7975,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             controller.settle_import();
             push_images_panel(app, &controller);
         }
-        // A `Locate frames…` verification (`AppController::locate_frames`)
+        // A `Find frames…` verification (`AppController::locate_frames`)
         // is ready to settle -- relocates the target's frames, or raises
         // the refusal dialog through `settle_locate`'s own
         // `refuse_message`, which raises its own `EntryRefused` event.
@@ -6703,6 +8010,26 @@ mod tests {
         InputSurface, finish_input_batches, record_coalesced_input, record_destroyed_window,
         record_input, take_published_input,
     };
+
+    #[test]
+    fn window_stop_key_reads_the_key_text_slint_gives() {
+        use super::winit::keyboard::{Key, NamedKey};
+        let character = |c: &str| Key::Character(c.into());
+        for (key, text, expected) in [
+            (Key::Named(NamedKey::F8), None, "\u{f70b}"),
+            (Key::Named(NamedKey::Escape), Some("\u{1b}"), "\u{1b}"),
+            (Key::Named(NamedKey::ArrowLeft), None, "\u{f702}"),
+            (Key::Named(NamedKey::ArrowRight), None, "\u{f703}"),
+            (character("p"), Some("p"), "p"),
+            (character("P"), Some("P"), "P"),
+            (character("\u{e9}"), None, "\u{e9}"),
+            (Key::Named(NamedKey::Space), Some(" "), " "),
+            (Key::Named(NamedKey::F5), None, ""),
+            (Key::Named(NamedKey::Tab), Some("\t"), "\t"),
+        ] {
+            assert_eq!(super::slint_key_text(&key, text), expected, "{key:?}");
+        }
+    }
 
     #[test]
     fn source_preview_cache_releases_expired_images_on_an_empty_publication() {
@@ -7320,6 +8647,9 @@ mod tests {
                 unsaved: false,
                 selected: true,
                 run_mark_icon: "".into(),
+                leading_icon: "".into(),
+                badge: "".into(),
+                badge_live: false,
             }]))
             .into(),
         );
@@ -7437,6 +8767,79 @@ mod tests {
     }
 
     #[test]
+    fn detached_window_shows_the_live_stack_card_and_docks_back() {
+        use i_slint_backend_testing::{ElementHandle, ElementQuery};
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        const NAME: &str =
+            "bridge::tests::detached_window_shows_the_live_stack_card_and_docks_back";
+        if runs_in_child(NAME) {
+            return;
+        }
+        let rig = DragRig::new();
+        let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames");
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            if let Some(load) = controller.open_paths(&[frames]) {
+                load.join().expect("the load worker did not panic");
+            }
+            controller.settle_open().expect("the fixture load settles");
+        }
+        let repaint = || super::repaint(&rig.app, &rig.controller, &rig.canvas);
+        for pane in [PaneSource::Frame, PaneSource::Composite] {
+            rig.controller.lock().unwrap().take_live_stack();
+            match pane {
+                PaneSource::Frame => rig.app.invoke_frame_undock_requested(),
+                PaneSource::Composite => rig.app.invoke_composite_undock_requested(),
+            }
+            let window = super::COMPARISON_WINDOW
+                .with(|slot| slot.borrow().as_ref().cloned())
+                .expect("the detached window is kept");
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(820.0, 600.0));
+            let shows_card = || {
+                ElementHandle::find_by_accessible_label(&*window, "No frames yet")
+                    .next()
+                    .is_some()
+            };
+            let dock_controls = || {
+                ElementQuery::from_root(&*window)
+                    .match_id("FFPane::pane-undock")
+                    .find_all()
+                    .len()
+            };
+
+            assert!(shows_card(), "{pane:?}: on the Live stack tab");
+            assert_eq!(dock_controls(), 1, "{pane:?}: without a project");
+
+            rig.controller.lock().unwrap().select_project(0);
+            repaint();
+            assert!(!shows_card(), "{pane:?}: on a project tab");
+
+            rig.controller.lock().unwrap().take_live_stack();
+            repaint();
+            assert!(shows_card(), "{pane:?}: back on the Live stack tab");
+
+            let (x, y) = centre_of(&*window, "FFPane::pane-undock");
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            for event in [
+                WindowEvent::PointerMoved { position },
+                WindowEvent::PointerPressed { position, button },
+                WindowEvent::PointerReleased { position, button },
+            ] {
+                window.window().dispatch_event(event);
+            }
+            assert_eq!(rig.controller.lock().unwrap().detached_pane(), None);
+            assert!(
+                super::COMPARISON_WINDOW.with(|slot| slot.borrow().is_none()),
+                "{pane:?}: docking drops the window and its card"
+            );
+        }
+    }
+
+    #[test]
     fn detached_window_follows_reduced_motion() {
         const NAME: &str = "bridge::tests::detached_window_follows_reduced_motion";
         if runs_in_child(NAME) {
@@ -7488,5 +8891,230 @@ mod tests {
         assert!(rig.app.global::<super::Theme>().get_reduce_motion());
         assert!(rig.controller.lock().unwrap().reduce_motion());
         super::hide_comparison();
+    }
+
+    /// The editor's footer over a rig that a stand-in capture holds (an idle
+    /// run control, no worker behind it): the refusal of a rename reaches the
+    /// view as a notice, not as a failure.
+    #[test]
+    fn rig_editor_footer_shows_why_a_rename_is_refused_while_a_capture_holds_the_rig() {
+        const NAME: &str = "bridge::tests::rig_editor_footer_shows_why_a_rename_is_refused_while_a_capture_holds_the_rig";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        focusforge_capture::profile::save(&dir, "p", &stored).expect("the profile saves");
+        let mut controller =
+            AppController::with_capture_config_dir(Some(config.path().to_path_buf()));
+        controller.select_rig_profile("p").expect("p loads");
+        controller.open_rig_settings();
+        controller.hold_idle_rig_capture_for_test();
+
+        super::push_rig(&app, &controller);
+        let untouched = app.get_rig_editor();
+        assert_eq!((untouched.footer.as_str(), untouched.can_save), ("", true));
+
+        controller.edit_rig_settings(|editor| editor.edit_name("renamed"));
+        super::push_rig(&app, &controller);
+        let renamed = app.get_rig_editor();
+        let reason = controller
+            .rig()
+            .save_refusal()
+            .expect("a rename is refused during a capture");
+        assert!(reason.starts_with("Capture running."), "{reason}");
+        assert_eq!(renamed.footer.as_str(), reason);
+        assert!(!renamed.footer_failed, "a refusal is no save failure");
+        assert!(!renamed.can_save);
+    }
+
+    /// Choosing a saved profile in the popover shows it in the header at
+    /// once, without another input to trigger a push.
+    #[test]
+    fn choosing_a_rig_profile_updates_the_header_immediately() {
+        const NAME: &str = "bridge::tests::choosing_a_rig_profile_updates_the_header_immediately";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        for name in ["first", "second"] {
+            focusforge_capture::profile::save(&dir, name, &stored).expect("the profile saves");
+        }
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+
+        app.invoke_rig_profile_chosen("first".into());
+        assert_eq!(app.get_rig().name.as_str(), "first");
+        app.invoke_rig_profile_chosen("second".into());
+        assert_eq!(app.get_rig().name.as_str(), "second");
+        assert!(!app.get_rig().menu_open, "choosing closes the popover");
+    }
+
+    /// Opening the Rig settings overlay closes every other overlay, and the
+    /// view shows them closed without another input.
+    #[test]
+    fn opening_the_rig_settings_overlay_closes_the_other_overlays() {
+        const NAME: &str =
+            "bridge::tests::opening_the_rig_settings_overlay_closes_the_other_overlays";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        focusforge_capture::profile::save(&dir, "first", &stored).expect("the profile saves");
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+        app.invoke_rig_profile_chosen("first".into());
+
+        type Open = fn(&mut AppController);
+        let openers: [(&str, Open); 4] = [
+            ("calculator", |c| c.toggle_calculator()),
+            ("analytics", |c| {
+                c.toggle_analytics();
+            }),
+            ("projects", |c| c.toggle_projects_overlay()),
+            ("notification center", |c| c.open_center()),
+        ];
+        for (overlay, open) in openers {
+            {
+                let mut controller = controller.lock().unwrap();
+                open(&mut controller);
+                super::push_calculator(&app, &controller);
+                super::push_analytics(&app, &controller);
+                super::push_projects_overlay(&app, &controller);
+            }
+            let shown = (
+                app.get_calculator_open(),
+                app.get_analytics_open(),
+                app.get_projects_overlay_open(),
+                controller.lock().unwrap().notification_center_open(),
+            );
+            assert_ne!(shown, (false, false, false, false), "{overlay} opens");
+
+            app.invoke_rig_settings_requested();
+
+            assert!(app.get_rig_editor().open, "the editor opens over {overlay}");
+            assert!(!app.get_calculator_open(), "{overlay}: calculator");
+            assert!(!app.get_analytics_open(), "{overlay}: analytics");
+            assert!(!app.get_projects_overlay_open(), "{overlay}: projects");
+            assert!(
+                !controller.lock().unwrap().notification_center_open(),
+                "{overlay}: notification center"
+            );
+            app.invoke_rig_settings_closed();
+        }
+    }
+
+    /// Choosing another profile in the popover while the editor is open makes
+    /// the editor show the chosen profile, a saved one or a new one.
+    #[test]
+    fn choosing_a_rig_profile_while_the_editor_is_open_shows_it_in_the_editor() {
+        const NAME: &str =
+            "bridge::tests::choosing_a_rig_profile_while_the_editor_is_open_shows_it_in_the_editor";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        for name in ["first", "second"] {
+            focusforge_capture::profile::save(&dir, name, &stored).expect("the profile saves");
+        }
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+
+        app.invoke_rig_profile_chosen("first".into());
+        app.invoke_rig_settings_requested();
+        assert_eq!(app.get_rig_editor().name.as_str(), "first");
+
+        // An unsaved edit is discarded, as Cancel discards it.
+        app.invoke_rig_name_edited("edited".into());
+        assert_eq!(app.get_rig_editor().name.as_str(), "edited");
+        app.invoke_rig_profile_chosen("second".into());
+        let shown = app.get_rig_editor();
+        assert!(
+            shown.open && !shown.new,
+            "the editor stays open on a saved profile"
+        );
+        assert_eq!(shown.name.as_str(), "second");
+        assert_eq!(app.get_rig().name.as_str(), "second");
+
+        // A new profile's draft is replaced the same way.
+        app.invoke_rig_new_profile_requested();
+        assert!(app.get_rig_editor().new);
+        app.invoke_rig_profile_chosen("first".into());
+        let shown = app.get_rig_editor();
+        assert!(
+            shown.open && !shown.new,
+            "the draft gives way to the chosen profile"
+        );
+        assert_eq!(shown.name.as_str(), "first");
     }
 }

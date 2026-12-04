@@ -22,6 +22,7 @@ TREE_PACKAGE = re.compile(r"^([A-Za-z0-9_-]+) v([^\s]+)(?: \(([^)]+)\))?$")
 ABOUT_COPYRIGHT = re.compile(r"Copyright © [^\";]+")
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 VERSION = re.compile(r"Version vendored: ([0-9.]+)")
+LIBDBUS_VERSION = re.compile(r"^m4_define\(\[dbus_(major|minor|micro)_version\], \[([0-9]+)\]\)$", re.MULTILINE)
 
 
 def run(command: list[str], root: Path) -> str:
@@ -143,6 +144,26 @@ def source_assets(root: Path) -> dict[str, str]:
     }
 
 
+def native_assets(components: list[dict[str, object]]) -> dict[str, str]:
+    """The C library `libdbus-sys` compiles from its bundled sources, where a target links it."""
+    for component in components:
+        if component["name"] != "libdbus-sys":
+            continue
+        manifest = component.get("manifest_path")
+        if not manifest:
+            raise ValueError("libdbus-sys has no manifest path to read its bundled libdbus from")
+        sources = Path(str(manifest)).parent / "vendor/dbus"
+        parts = dict(LIBDBUS_VERSION.findall((sources / "configure.ac").read_text(encoding="utf-8")))
+        if len(parts) != 3:
+            raise ValueError(f"could not read the bundled libdbus version from {sources / 'configure.ac'}")
+        return {
+            "libdbus_version": ".".join(parts[part] for part in ("major", "minor", "micro")),
+            "libdbus_targets": ", ".join(sorted(component["targets"])),  # type: ignore[arg-type]
+            "libdbus_text": (sources / "COPYING").read_text(encoding="utf-8").rstrip(),
+        }
+    return {}
+
+
 def validate_components(components: list[dict[str, object]]) -> None:
     seen: set[tuple[str, str, str]] = set()
     for component in components:
@@ -196,6 +217,15 @@ def render(components: list[dict[str, object]], assets: dict[str, str]) -> str:
         assets["lucide_text"],
         "",
     ))
+    if "libdbus_version" in assets:
+        lines.extend((
+            f"- Asset: libdbus {assets['libdbus_version']}",
+            '  License: GPL-2.0-or-later, taken from "AFL-2.1 or GPL-2.0-or-later"',
+            f"  Targets: {assets['libdbus_targets']}",
+            "  License text:",
+            assets["libdbus_text"],
+            "",
+        ))
     return "\n".join(lines)
 
 
@@ -235,7 +265,7 @@ def main() -> int:
         return 0
     root = args.root.resolve()
     components = release_components(root)
-    generated = render(components, source_assets(root))
+    generated = render(components, {**source_assets(root), **native_assets(components)})
     notice_path = root / "NOTICE"
     if args.write:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=root, delete=False) as temporary:

@@ -49,6 +49,7 @@ pub mod depth_map;
 pub mod description;
 mod error;
 pub mod laplacian;
+pub mod live;
 pub mod metrics;
 pub mod pyramid;
 pub(crate) mod sharpness;
@@ -57,6 +58,7 @@ pub mod weighted_average;
 pub use backend_consumer::BackendFusionConsumer;
 pub use consumer::{FusionConsumer, FusionGeometry};
 pub use error::PyramidError;
+pub use live::{FoldAlignment, FoldReport, LiveDepthMap, LiveFold};
 pub use pyramid::{
     MEASURED_MARGIN, Plane, Pyramid, build, build_from_plane, collapse, collapse_into,
     gaussian_levels, max_levels,

@@ -289,16 +289,15 @@ fn export_button_opens_the_modal_for_the_current_position() {
     controller.select_checkpoint_row(root_row);
     assert!(controller.export_enabled());
     controller.checkpoint_export_requested();
-    let (context, what) = controller
+    let context = controller
         .export_copy()
         .expect("the modal must open for a saved row");
     assert!(
-        context.starts_with("edited.ffp"),
-        "the context line must name the project file: {context}"
+        !context.contains("edited.ffp"),
+        "the context line names no project file: {context}"
     );
     assert!(context.contains(" · "), "{context}");
     assert_eq!(controller.export_stage(), "ready");
-    assert_eq!(what, "Exporting the saved checkpoint you selected.");
 
     // The context line names the row's own algorithm and local time.
     let project = Project::open(&edited.project).unwrap();
@@ -328,14 +327,10 @@ fn export_button_opens_the_modal_for_the_current_position() {
     open_fused_tab(&mut controller, "export_modal_held", 2);
     assert!(controller.export_enabled());
     controller.checkpoint_export_requested();
-    let (context, what) = controller
+    let context = controller
         .export_copy()
         .expect("the modal must open for a held row");
-    assert!(
-        context.ends_with("unsaved fuse result, held in this tab"),
-        "{context}"
-    );
-    assert_eq!(what, "Exporting the unsaved fuse result held in this tab.");
+    assert_eq!(context, "Unsaved result");
 
     // A tab with unsealed edits.
     let edited = build_edited("export_modal_live");
@@ -351,11 +346,10 @@ fn export_button_opens_the_modal_for_the_current_position() {
         .expect("a dab inside the map applies");
     assert!(controller.export_enabled());
     controller.checkpoint_export_requested();
-    let (context, what) = controller
+    let context = controller
         .export_copy()
         .expect("the modal must open for unsealed edits");
-    assert!(context.contains("unsaved edits on"), "{context}");
-    assert_eq!(what, "Exporting your current unsaved retouch edits.");
+    assert!(context.starts_with("Unsaved edits on "), "{context}");
 }
 
 /// One dab, then **Save checkpoint**: the tab's selected row is a held
@@ -370,14 +364,10 @@ fn assert_held_retouch_export_copy(controller: &mut AppController) {
     assert!(controller.save_checkpoint(), "the edit seals a checkpoint");
     assert!(controller.export_enabled());
     controller.checkpoint_export_requested();
-    let (context, what) = controller
+    let context = controller
         .export_copy()
         .expect("the modal must open for a held retouch checkpoint");
-    assert!(context.contains(" · retouch checkpoint on "), "{context}");
-    assert_eq!(
-        what,
-        "Exporting the unsaved retouch checkpoint held in this tab."
-    );
+    assert!(context.starts_with("Retouch checkpoint on "), "{context}");
     controller.cancel_export();
 
     controller
@@ -386,11 +376,10 @@ fn assert_held_retouch_export_copy(controller: &mut AppController) {
         .append(dab())
         .expect("a second dab applies");
     controller.checkpoint_export_requested();
-    let (context, what) = controller
+    let context = controller
         .export_copy()
         .expect("the modal must open for unsealed edits");
-    assert!(context.contains("unsaved edits on"), "{context}");
-    assert_eq!(what, "Exporting your current unsaved retouch edits.");
+    assert!(context.starts_with("Unsaved edits on "), "{context}");
 }
 
 #[test]
@@ -586,8 +575,8 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
     let held_before = controller.held_checkpoints().len();
 
     controller.checkpoint_export_requested();
-    let (_, what) = controller.export_copy().unwrap();
-    assert_eq!(what, "Exporting your current unsaved retouch edits.");
+    let context = controller.export_copy().unwrap();
+    assert!(context.starts_with("Unsaved edits on "), "{context}");
     let edited_out = dir.join("edited.tif");
     let picked = edited_out.clone();
     controller.export_confirmed(move |_proposed| Some(picked.clone()));
@@ -748,7 +737,7 @@ fn refused_export_is_shown_in_the_modal() {
     assert_eq!(controller.export_stage(), "refused");
     assert!(
         controller.export_can_locate(),
-        "a missing source offers Locate frames…"
+        "a missing source offers Find frames…"
     );
     let lines = controller.export_refusal_lines();
     // One bare `"<name> — missing"` line per source, no heading of its own --
@@ -785,8 +774,8 @@ fn held_row_exports_from_a_never_saved_tab_without_its_sources() {
     fs::rename(&root, &away).unwrap();
 
     controller.checkpoint_export_requested();
-    let (_, what) = controller.export_copy().expect("the modal must still open");
-    assert_eq!(what, "Exporting the unsaved fuse result held in this tab.");
+    let context = controller.export_copy().expect("the modal must still open");
+    assert_eq!(context, "Unsaved result");
     let dir = common::tree("export_held_no_sources_out");
     let held_out = dir.join("held.tif");
     let picked = held_out.clone();
@@ -864,12 +853,13 @@ fn unwritable_destination_names_the_cause_in_the_modal() {
     let lines = controller.export_refusal_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_ne!(
-        lines[0], "Cannot export this position.",
+        lines[0], "Can't export this image.",
         "an unwritable destination must name its real cause, not the generic fallback: {lines:?}"
     );
     assert!(
-        lines[0].contains("write"),
-        "the line must say what went wrong: {lines:?}"
+        lines[0].starts_with("Can't save out.tif: ")
+            && lines[0].len() > "Can't save out.tif: ".len(),
+        "the line must name the file and the system's cause: {lines:?}"
     );
     assert!(!out.exists());
 }
@@ -905,7 +895,7 @@ fn quality_fraction(quality: i64) -> f32 {
     (quality - 1) as f32 / 99.0
 }
 
-const DNG_NOTE: &str = "No settings: 16-bit, uncompressed, in the camera's own colour.";
+const DNG_NOTE: &str = "16-bit, uncompressed, camera colour.";
 
 fn metadata_off() -> MetadataOptions {
     MetadataOptions {
@@ -1451,10 +1441,7 @@ fn a_format_refusal_names_its_cause_and_offers_close_only() {
     assert_eq!(controller.export_stage(), "refused");
     assert_eq!(
         controller.export_refusal_lines(),
-        &[
-            "PNG and JPEG can only save grey or colour (RGB) images; this one has extra channels."
-                .to_string()
-        ]
+        &["PNG and JPEG can't save this image's extra channels. Use TIFF.".to_string()]
     );
     assert!(
         !controller.export_can_locate(),

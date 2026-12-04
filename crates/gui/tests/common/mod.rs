@@ -14,7 +14,13 @@ use std::time::{Duration, Instant};
 use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
 use focusforge_core::params::ParamValue;
 use focusforge_gui::job::Op;
-use focusforge_gui::{AppController, OpenAs, OpenOutcome, ShellEvent, ShellMode};
+use focusforge_gui::{AppController, AppWindow, OpenAs, OpenOutcome, ShellEvent, ShellMode};
+use i_slint_backend_testing::{ElementHandle, ElementQuery};
+use slint::ComponentHandle;
+use slint::platform::{PointerEventButton, WindowEvent};
+
+#[cfg(feature = "capture-simulator")]
+pub mod capture;
 
 #[path = "../../../core/tests/common/reference_stack.rs"]
 mod reference_stack;
@@ -777,7 +783,7 @@ pub fn add_and_settle(
     Ok(())
 }
 
-/// Starts a `Locate frames…` verification, blocks until its worker
+/// Starts a `Find frames…` verification, blocks until its worker
 /// finishes, and settles it -- `AppController::locate_frames` runs
 /// off-thread too, the same as [`open_and_settle`]. A no-op with nothing to
 /// verify against.
@@ -1234,5 +1240,111 @@ pub fn raw_pending(
         reference: 0,
         description: "staged composite".to_string(),
         raw_precision: Default::default(),
+    }
+}
+
+/// A headless window over `controller`, installed through the bridge.
+#[allow(dead_code)]
+pub struct Headless {
+    pub app: AppWindow,
+    pub controller: Arc<Mutex<AppController>>,
+    _installed: focusforge_gui::bridge::Installed,
+}
+
+#[allow(dead_code)]
+pub fn headless(controller: AppController) -> Headless {
+    init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = Arc::new(Mutex::new(controller));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        empty_canvas(),
+        Rc::new(RefCell::new(None)),
+    );
+    Headless {
+        app,
+        controller,
+        _installed: installed,
+    }
+}
+
+#[allow(dead_code)]
+impl Headless {
+    /// Pushes the controller's state to the window, as the bridge does on the
+    /// event loop this headless window does not run.
+    pub fn pump(&self) {
+        focusforge_gui::bridge::push_projects(&self.app, &self.controller);
+        focusforge_gui::bridge::push_overlays(&self.app, &self.controller);
+        let job = self.controller.lock().unwrap().job_view();
+        focusforge_gui::bridge::push_job(&self.app, &job);
+        slint::platform::update_timers_and_animations();
+    }
+
+    pub fn click(&self, handle: &ElementHandle) {
+        self.click_unpushed(handle);
+        self.pump();
+    }
+
+    /// A left click on `handle` that leaves every view push to the window's
+    /// own callbacks.
+    pub fn click_unpushed(&self, handle: &ElementHandle) {
+        let (pos, size) = (handle.absolute_position(), handle.size());
+        self.click_at(slint::LogicalPosition::new(
+            pos.x + size.width / 2.0,
+            pos.y + size.height / 2.0,
+        ));
+    }
+
+    /// A left click at `position` in the window that leaves every view push
+    /// to the window's own callbacks.
+    pub fn click_at(&self, position: slint::LogicalPosition) {
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            },
+            WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            },
+        ] {
+            self.app.window().dispatch_event(event);
+            slint::platform::update_timers_and_animations();
+        }
+    }
+
+    /// Every accessible label of an element with a non-zero size.
+    pub fn labels(&self) -> Vec<String> {
+        ElementQuery::from_root(&self.app)
+            .match_descendants()
+            .find_all()
+            .iter()
+            .filter(|e| e.size().width > 0.0 && e.size().height > 0.0)
+            .filter_map(|e| e.accessible_label())
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    pub fn shows(&self, text: &str) -> bool {
+        self.labels().iter().any(|l| l == text)
+    }
+
+    /// Whether element `id` is on screen; queries skip invisible elements.
+    pub fn found(&self, id: &str) -> bool {
+        ElementQuery::from_root(&self.app)
+            .match_id(id)
+            .find_first()
+            .is_some()
+    }
+
+    pub fn press(&self, label: &str) {
+        let button = ElementQuery::from_root(&self.app)
+            .match_accessible_label(label)
+            .find_first()
+            .unwrap_or_else(|| panic!("{label} is on screen"));
+        self.click(&button);
     }
 }

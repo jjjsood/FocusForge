@@ -18,6 +18,7 @@ import { FFCalculatorIllustration } from "../components/ff_calculator_illustrati
 import { FFCalculatorInset } from "../components/ff_calculator_inset.slint";
 import { FFSummaryBand, SummaryCell } from "../components/ff_summary_band.slint";
 import { FFCalculatorLegend } from "../components/ff_calculator_legend.slint";
+import { FFButton } from "../components/ff_button.slint";
 
 export { SummaryCell }
 
@@ -76,9 +77,12 @@ export component FFCalculatorOverlay inherits FFAppear {
     in property <bool> objective: false;
     in property <[string]> optics-labels: [];
     in property <string> optics-selected: "";
-    // The five entered fields in layout order: time per frame, magnification,
-    // the optics' own input, overlap, depth range.
+    // The entered fields in layout order: time per frame, magnification,
+    // the optics' own input, overlap, depth range, then wait before shot while
+    // `live-stack` holds.
     in property <[CalculatorFieldView]> fields: [];
+    // Shows Wait before shot and "Apply values", which fills the Live stack tab's range.
+    in property <bool> live-stack: false;
     in property <[SummaryCell]> entered: [];
     in property <[SummaryCell]> calculated: [];
     in property <string> step-text: "";
@@ -90,10 +94,12 @@ export component FFCalculatorOverlay inherits FFAppear {
     callback close-requested();
     callback optics-chosen(string);
     callback field-edited(int, string);
+    callback apply-requested();
 
     // While a field whose caption sits below its box shows a violation line, that
     // caption moves down and the footer gives the same height to the summary band.
-    property <bool> below-line-shown: root.fields[2].error != "" || root.fields[4].error != "";
+    property <bool> below-line-shown: root.fields[2].error != "" || root.fields[4].error != ""
+        || (root.live-stack && root.fields[5].error != "");
 
     // The drawing is laid out on a board 892 x 543 px (the overlay body at the
     // smallest window) and scaled uniformly, centred between the header rule and
@@ -223,6 +229,7 @@ export component FFCalculatorOverlay inherits FFAppear {
                 }
                 leader-4 := FFLeaderLine { x: 670.2px; y: 387px + root.grow; width: 5px; height: 16px; dot-at-end: false; }
                 leader-5 := FFLeaderLine { x: 579px; y: 98.5px; width: 5px; height: 40.5px; dot-at-end: false; }
+                if root.live-stack: leader-6 := FFLeaderLine { x: 155px; y: 347px + root.grow; width: 5px; height: 56px; dot-at-end: false; }
             }
 
             slot-0 := FieldSlot {
@@ -259,6 +266,14 @@ export component FFCalculatorOverlay inherits FFAppear {
                 edited(text) => { root.field-edited(4, text); }
             }
 
+            if root.live-stack: slot-5 := FieldSlot {
+                x: root.anchor-x(157px, 128px);
+                y: root.anchor-y(403px + root.grow, 401px + root.grow);
+                view: root.fields[5];
+                label-side: "below";
+                edited(text) => { root.field-edited(5, text); }
+            }
+
             summary := FFSummaryBand {
                 x: 0px;
                 y: frame.footer-y - frame.header-height - 1px - self.height;
@@ -272,6 +287,17 @@ export component FFCalculatorOverlay inherits FFAppear {
             y: frame.footer-y + (frame.footer-height - self.height) / 2;
             width: self.preferred-width;
             height: Theme.space-4;
+        }
+        if root.live-stack: apply := FFButton {
+            x: frame.width - Theme.space-4 - self.width;
+            y: frame.footer-y + (frame.footer-height - self.height) / 2;
+            width: 160px;
+            kind: "primary";
+            compact: true;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/check.svg");
+            text: "Apply values";
+            clicked => { root.apply-requested(); }
         }
     }
 }

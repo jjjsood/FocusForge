@@ -146,13 +146,6 @@ export component FFNotificationCenter inherits Rectangle {
             size: "body";
             text: "No notifications yet";
         }
-        if root.rows.length == 0: FFRowText {
-            x: Theme.space-4;
-            y: 146px;
-            height: 20px;
-            text: "Messages will remain here for this session.";
-            muted: true;
-        }
 
         // Spans the panel, so it stays inside the clipped frame while the panel
         // slides and keeps the keyboard focus a key release would otherwise drop.

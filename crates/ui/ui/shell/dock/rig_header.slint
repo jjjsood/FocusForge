@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Live stack dock's rig header and the popover it opens.
+
+import { Theme } from "../../theme.slint";
+import { FFStatusGlyph } from "../../components/ff_status_glyph.slint";
+import { FFTabGlyph } from "../../components/ff_tab_glyph.slint";
+import { FFRowText } from "../../components/ff_row_text.slint";
+import { FFErrorRow } from "../../components/ff_error_row.slint";
+import { FFHeading } from "../../components/ff_heading.slint";
+import { FFButton } from "../../components/ff_button.slint";
+import { FFPopover } from "../../components/ff_popover.slint";
+import { FFActionRow } from "../../components/ff_action_row.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
+import { FFUnfold } from "../../components/ff_unfold.slint";
+
+export struct RigProfileRow {
+    name: string,
+    // An `FFStatusGlyph` kind.
+    dot: string,
+    chosen: bool,
+}
+
+export struct RigView {
+    // An `FFStatusGlyph` kind.
+    dot: string,
+    name: string,
+    status: string,
+    failed: bool,
+    // "Connect" | "Disconnect".
+    action: string,
+    action-enabled: bool,
+    menu-open: bool,
+    chosen: bool,
+    connected: bool,
+    backend: string,
+    // Non-empty shows the failure block at the top of the popover.
+    error-title: string,
+    error-message: string,
+    profiles: [RigProfileRow],
+    test-enabled: bool,
+    // Whether New profile has a folder to save into.
+    can-create: bool,
+    // No profile but the chosen one can be picked.
+    locked: bool,
+    driver-open: bool,
+    driver-path: string,
+    driver-hash: string,
+}
+
+export component FFRigHeader inherits Rectangle {
+    in property <RigView> rig;
+    callback menu-toggled();
+    callback action-pressed();
+    callback profile-chosen(string);
+    callback test-pressed();
+    callback settings-requested();
+    callback new-profile-requested();
+
+    private property <length> text-x: 30px;
+    private property <length> line-height: 16px;
+    private property <length> button-width: root.rig.action == "Connect" ? 95px : 108px;
+    private property <length> popover-width: 288px;
+
+    height: 57px;
+
+    FFStatusGlyph {
+        x: 12px;
+        y: 23px;
+        kind: root.rig.dot;
+    }
+
+    name := FFRowText {
+        x: root.text-x;
+        y: 11px;
+        width: min(self.preferred-width, root.width - root.text-x - root.button-width - Theme.space-6);
+        height: root.line-height;
+        text: root.rig.name;
+        overflow: elide;
+    }
+
+    FFTabGlyph {
+        x: name.x + name.width + Theme.space-1;
+        y: name.y;
+        height: root.line-height;
+        icon: @image-url("../../../../../assets/icons/chevron-down.svg");
+    }
+
+    if !root.rig.failed: FFRowText {
+        x: root.text-x;
+        y: 27px;
+        width: root.width - root.text-x - root.button-width - Theme.space-6;
+        height: root.line-height;
+        text: root.rig.status;
+        muted: true;
+        overflow: elide;
+    }
+    if root.rig.failed: FFErrorRow {
+        x: root.text-x;
+        y: 27px;
+        width: root.width - root.text-x - root.button-width - Theme.space-6;
+        height: root.line-height;
+        message: root.rig.status;
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width - root.button-width - Theme.space-6;
+        height: root.height;
+        mouse-cursor: pointer;
+        clicked => { root.menu-toggled(); }
+    }
+
+    FFButton {
+        x: root.width - self.width - Theme.space-3;
+        y: 14px;
+        width: root.button-width;
+        compact: true;
+        kind: "primary";
+        has-icon: true;
+        icon-source: @image-url("../../../../../assets/icons/plug.svg");
+        text: root.rig.action;
+        enabled: root.rig.action-enabled;
+        clicked => { root.action-pressed(); }
+    }
+
+    FFDivider {
+        x: 0px;
+        y: root.height - 1px;
+        width: root.width;
+    }
+
+    FFUnfold {
+        x: root.width - root.popover-width - 9px;
+        y: root.height + 3px;
+        width: root.popover-width;
+        shown: root.rig.menu-open;
+
+        FFPopover {
+            if !root.rig.chosen: VerticalLayout {
+                padding: Theme.space-2;
+                padding-bottom: Theme.space-3;
+                spacing: Theme.space-1;
+
+                FFHeading { size: "body"; text: "No rig chosen"; }
+                FFRowText {
+                    text: "Pick a profile, then Connect.";
+                    wrap: word-wrap;
+                }
+            }
+            if root.rig.error-title != "": HorizontalLayout {
+                padding: Theme.space-2;
+                padding-bottom: Theme.space-3;
+                spacing: Theme.space-2;
+
+                FFTabGlyph {
+                    height: root.line-height;
+                    icon: @image-url("../../../../../assets/icons/circle-x.svg");
+                    failure: true;
+                }
+                VerticalLayout {
+                    FFHeading { size: "body"; text: root.rig.error-title; }
+                    FFRowText {
+                        text: root.rig.error-message;
+                        muted: true;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.rig.chosen && root.rig.error-title == "": HorizontalLayout {
+                padding-left: Theme.space-2;
+                padding-right: Theme.space-2;
+                height: 32px;
+                spacing: Theme.space-2;
+
+                Rectangle {
+                    width: Theme.icon-md;
+
+                    FFStatusGlyph {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        kind: root.rig.dot;
+                    }
+                }
+                FFRowText { text: root.rig.connected ? "Connected" : root.rig.status; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            VerticalLayout {
+                padding-top: Theme.space-1;
+                padding-bottom: Theme.space-1;
+
+                FFDivider { }
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space-2;
+                padding-right: Theme.space-2;
+                padding-top: Theme.space-2;
+
+                FFSectionHeading {
+                    height: 20px;
+                    flat: true;
+                    label: "PROFILES";
+                }
+            }
+            if root.rig.profiles.length == 0: HorizontalLayout {
+                padding-left: Theme.space-2;
+                height: 28px;
+
+                FFRowText { text: "No saved profiles yet"; muted: true; }
+            }
+            for profile in root.rig.profiles: FFActionRow {
+                dot: profile.dot;
+                label: profile.name;
+                checked: profile.chosen;
+                enabled: profile.chosen || !root.rig.locked;
+                clicked => { root.profile-chosen(profile.name); }
+            }
+
+            VerticalLayout {
+                padding-top: Theme.space-1;
+                padding-bottom: Theme.space-1;
+
+                FFDivider { }
+            }
+
+            FFActionRow {
+                icon: @image-url("../../../../../assets/icons/activity.svg");
+                label: "Test connection…";
+                enabled: root.rig.test-enabled;
+                clicked => { root.test-pressed(); }
+            }
+            FFActionRow {
+                icon: @image-url("../../../../../assets/icons/pencil.svg");
+                label: "Edit profile…";
+                enabled: root.rig.chosen;
+                clicked => { root.settings-requested(); }
+            }
+
+            VerticalLayout {
+                padding-top: Theme.space-1;
+                padding-bottom: Theme.space-1;
+
+                FFDivider { }
+            }
+
+            FFActionRow {
+                icon: @image-url("../../../../../assets/icons/plus.svg");
+                label: "New profile…";
+                enabled: root.rig.can-create;
+                clicked => { root.new-profile-requested(); }
+            }
+        }
+    }
+}

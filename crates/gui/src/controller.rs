@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crate::analytics::{self, AnalyticsView, CountError, CountPriority, RowValue, SharpAreas};
 use crate::appearance_settings::{self, AppearanceSettings, SourcePresentation};
 use crate::brush;
-use crate::calculator::{Calculator, CalculatorView};
+use crate::calculator::{Calculator, CalculatorView, trimmed};
 use crate::canvas::{
     FrameView, LandedStroke, OpsKey, OverlayDraw, PaneSource, SharedCheckpointSources, SharedOrigin,
 };
@@ -48,10 +48,17 @@ use crate::input_map::{
     Action, ActionEvent, Button, InputGroupView, InputTable, Modifiers, PointerKind, Trigger,
 };
 use crate::job::{self, ExportFormat, ExportOptions, ProjectSnapshot, params_for};
+use crate::live_stack::{
+    self, AxisState, CaptureView, FrameList, GapMarks, JogBarView, JogMotion, LivePlanes,
+    LivePreview, LiveSettingsView, LiveStack, RangeField, RunCard, SearchField,
+};
 use crate::notifications::{Banner, CrashEvidence, Kind, Notification, Notifications, Source};
 use crate::overlay::{self, CardView, FailureCard, FailureKind};
 use crate::performance_settings::{self, CapNotes, CapUnit, DeviceState, PerformanceSettings};
 use crate::recent;
+use crate::rig::{
+    CaptureRequest, CaptureState, Column, DeviceLister, RigSession, RigStatus, SweepState,
+};
 use crate::settings_panel::{
     self, PanelModel, ParamValue, ParamValues, ParamViolation, StackContext, slider_value,
 };
@@ -61,6 +68,8 @@ use crate::source_previews::{
 };
 use crate::update_settings::{self, PreviewRelease, UpdateSettings};
 use crate::viewport::{ImageSize, PaneDraw, PaneRect, Viewport};
+use focusforge_capture::run_folder::{RUN_PREFIX, UnfinishedRun, ZonedDateTime, free_run_dir};
+use focusforge_capture::sequencer::Start;
 use focusforge_gpu::blend::Blender;
 
 pub use crate::entry::{
@@ -138,7 +147,8 @@ pub struct StoragePath {
     /// The path as shown, the home directory written `~`; empty when the
     /// location did not resolve.
     pub path: String,
-    /// The location resolved but does not exist yet.
+    /// The folder its button opens does not exist yet: for the settings
+    /// file, the folder that holds it.
     pub missing: bool,
     /// Whether the location resolved at all.
     pub available: bool,
@@ -195,20 +205,49 @@ pub struct UpdateControlsView {
     /// The newer version is the one the user skipped.
     pub skipped: bool,
     pub skip_enabled: bool,
-    /// `Could not check for updates: {reason}` after a failed check, else
+    /// `Couldn't check for updates: {reason}` after a failed check, else
     /// empty.
     pub failure: String,
     /// The write error of the last settings save, empty without one.
     pub save_error: String,
 }
 
+/// The calculator field slot Wait before shot takes on the Live stack tab, after
+/// the calculator's own five.
+const SETTLE_SLOT: usize = 5;
+
+/// The sequencer parameter the calculator's Wait before shot edits.
+const SETTLE_ID: &str = "settle_s";
+
 /// Rows past the visible window whose previews are requested, on each side.
 const PREFETCH_ROWS: usize = 2;
 /// Rows past the visible window the list instantiates, on each side.
 const LIST_ROW_MARGIN: usize = 1;
 /// Shown while a run is live and the clear is refused.
-const STORAGE_REFUSAL: &str = "A run is active.";
-const BUILT_IN_BINDINGS_LINE: &str = "Built-in bindings.";
+const STORAGE_REFUSAL: &str = "Not while fusing.";
+const BUILT_IN_BINDINGS_LINE: &str = "Default shortcuts.";
+
+/// The notice a run's refused drop-folder files share: its record once raised,
+/// the first refused file's words, how many files the run refused and the
+/// sentence counting the files that were in the folder before it.
+#[derive(Default)]
+struct RejectionNotice {
+    id: Option<u64>,
+    first: String,
+    files: usize,
+    existing: Option<String>,
+}
+
+fn rejection_message(notice: &RejectionNotice) -> String {
+    let mut message = format!("{}.", notice.first);
+    if let Some(existing) = &notice.existing {
+        message.push_str(&format!(" {existing}."));
+    }
+    if notice.files > 1 {
+        message.push_str(&format!(" {} files so far.", notice.files));
+    }
+    message
+}
 
 /// An error's text without a trailing ` (os error N)` and a closing period,
 /// so a line built from it ends in exactly one period.
@@ -218,6 +257,15 @@ fn plain_cause(text: &str) -> &str {
         .filter(|(_, code)| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
         .map_or(text, |(head, _)| head)
         .trim_end_matches('.')
+}
+
+/// `path` with a leading `home` written as `~`.
+fn home_relative(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
 }
 
 /// The four locations a window session uses, from the directories it
@@ -230,17 +278,15 @@ pub fn storage_view(
 ) -> StorageView {
     let row = |path: Option<PathBuf>| {
         path.map_or_else(StoragePath::default, |path| StoragePath {
-            missing: !path.exists(),
+            missing: !path.is_dir(),
             available: true,
-            path: match home.and_then(|home| path.strip_prefix(home).ok()) {
-                Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-                Some(rest) => Path::new("~").join(rest).display().to_string(),
-                None => path.display().to_string(),
-            },
+            path: home_relative(&path, home),
         })
     };
+    let mut settings_file = row(config_dir.map(|dir| dir.join(crate::settings::FILE_NAME)));
+    settings_file.missing = config_dir.is_some_and(|dir| !dir.is_dir());
     StorageView {
-        settings_file: row(config_dir.map(|dir| dir.join(crate::settings::FILE_NAME))),
+        settings_file,
         logs: row(data_dir.map(focusforge_diagnostics::log_dir)),
         crashes: row(data_dir.map(focusforge_diagnostics::crash_dir)),
         scratch: row(Some(scratch_root.to_path_buf())),
@@ -345,6 +391,8 @@ pub enum ShellEvent {
     OverlayChanged,
     /// The step calculator opened, closed or took an entry.
     CalculatorChanged,
+    /// The Live stack tab's settings took an entry.
+    LiveStackChanged,
     /// The Analytics overlay opened, closed, started counting or took a result.
     AnalyticsChanged,
     /// The Analytics count finished on its worker; [`AppController::settle_analytics`] applies it.
@@ -367,7 +415,7 @@ pub enum ShellEvent {
     /// An import scan ([`AppController::add_frames`]) is ready to settle
     /// ([`AppController::settle_import`]).
     ImportReady,
-    /// A `Locate frames…` verification ([`AppController::locate_frames`]) is
+    /// A `Find frames…` verification ([`AppController::locate_frames`]) is
     /// ready to settle ([`AppController::settle_locate`]).
     LocateReady,
     /// A save's worker has parked its outcome
@@ -729,7 +777,7 @@ struct ProjectTab {
     errors: BTreeMap<String, ParamViolation>,
     /// The one open picker/enum menu's `"<section>:<id>"` key, if any.
     menu_open: Option<String>,
-    /// The sections whose `More...` fold-out is open.
+    /// The sections whose `More` fold-out is open.
     expanded: BTreeSet<String>,
     /// Every checkpoint kept in memory since the last save, oldest first --
     /// fused and op-bearing ones alike, in no `.ffp` until
@@ -1129,22 +1177,17 @@ enum SessionOpen {
     Unavailable,
 }
 
-/// The export modal's own state: which tab it names, the context/what
-/// lines already composed for its row (per-kind prose, not a separate
-/// "kind" label -- the kind is named through this prose, never through its
-/// own badge), and how far the write itself has got.
+/// The export modal's own state: which tab it names, the context line
+/// already composed for its row (per-kind prose, not a separate "kind"
+/// label -- the kind is named through this prose, never through its own
+/// badge), and how far the write itself has got.
 struct ExportDialog {
     tab_id: u64,
     context: String,
-    what: String,
     stage: ExportStage,
-    /// The chosen destination's own file name -- set once the picker
-    /// returns a path, empty before then; the writing state's caption
-    /// names it.
-    destination_name: String,
     /// The chosen destination's full path, set alongside
     /// `destination_name` -- kept so a refused export can be retried at the
-    /// same path once `Locate frames…` resolves its sources, without
+    /// same path once `Find frames…` resolves its sources, without
     /// prompting the save dialog again.
     destination: Option<PathBuf>,
     /// The format and settings the modal shows; copied into
@@ -1155,7 +1198,7 @@ struct ExportDialog {
 }
 
 /// Which position an export modal names -- the four kinds its own
-/// context/what copy tells apart.
+/// context line tells apart.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportKind {
     Saved,
@@ -1165,32 +1208,15 @@ enum ExportKind {
     Live,
 }
 
-/// The export modal's own context/what copy for `kind`: a saved, retouch or
+/// The export modal's own context line for `kind`: a saved, retouch or
 /// live row names its algorithm and local time, a held fuse result does not
 /// -- it has neither yet, only its own "just fused" state.
-fn export_copy_for(
-    kind: ExportKind,
-    project_file: &str,
-    algorithm: &str,
-    timestamp: &str,
-) -> (String, String) {
+fn export_copy_for(kind: ExportKind, algorithm: &str, timestamp: &str) -> String {
     match kind {
-        ExportKind::Saved => (
-            format!("{project_file} · {algorithm} · {timestamp}"),
-            "Exporting the saved checkpoint you selected.".to_string(),
-        ),
-        ExportKind::Held => (
-            format!("{project_file} · unsaved fuse result, held in this tab"),
-            "Exporting the unsaved fuse result held in this tab.".to_string(),
-        ),
-        ExportKind::HeldRetouch => (
-            format!("{project_file} · retouch checkpoint on {algorithm} · {timestamp}"),
-            "Exporting the unsaved retouch checkpoint held in this tab.".to_string(),
-        ),
-        ExportKind::Live => (
-            format!("{project_file} · unsaved edits on {algorithm} · {timestamp}"),
-            "Exporting your current unsaved retouch edits.".to_string(),
-        ),
+        ExportKind::Saved => format!("{algorithm} · {timestamp}"),
+        ExportKind::Held => "Unsaved result".to_string(),
+        ExportKind::HeldRetouch => format!("Retouch checkpoint on {algorithm} · {timestamp}"),
+        ExportKind::Live => format!("Unsaved edits on {algorithm} · {timestamp}"),
     }
 }
 
@@ -1281,44 +1307,18 @@ fn stroke_count(ops: &[job::Op]) -> usize {
         .count()
 }
 
-/// The delete question's body for a checkpoint that strokes paint from:
-/// `stored` is `(strokes, checkpoints)` in other checkpoints, `live` the
-/// strokes of the open edit, `untouched` the sentence on the other rows.
-/// `None` when no stroke uses it.
-fn used_checkpoint_body(
-    (stored, containers): (usize, usize),
-    live: usize,
-    untouched: &str,
-) -> Option<String> {
-    let strokes = |n: usize| match n {
-        1 => "1 brush stroke".to_string(),
-        n => format!("{n} brush strokes"),
-    };
-    let places = match (stored, live) {
-        (0, 0) => return None,
-        (0, _) => format!("{} in the current edit", strokes(live)),
-        (_, 0) => format!("{} in {}", strokes(stored), other_checkpoints(containers)),
-        _ => format!(
-            "{} in {} and {live} in the current edit",
-            strokes(stored),
-            other_checkpoints(containers)
+/// The delete question's body for a checkpoint `strokes` brush strokes
+/// paint from, empty when none does.
+fn used_checkpoint_body(strokes: usize) -> String {
+    match strokes {
+        0 => String::new(),
+        1 => "1 brush stroke paints from this checkpoint. It is hidden, not deleted, so it \
+              keeps working."
+            .to_string(),
+        n => format!(
+            "{n} brush strokes paint from this checkpoint. It is hidden, not deleted, so they \
+             keep working."
         ),
-    };
-    let those = if stored + live == 1 {
-        "that stroke keeps its"
-    } else {
-        "those strokes keep their"
-    };
-    Some(format!(
-        "This checkpoint is the source of {places}.\n\nIt is hidden and kept in the project, so {those} pixels. {untouched}"
-    ))
-}
-
-/// "another checkpoint" or "N other checkpoints".
-fn other_checkpoints(n: usize) -> String {
-    match n {
-        1 => "another checkpoint".to_string(),
-        n => format!("{n} other checkpoints"),
     }
 }
 
@@ -2377,6 +2377,12 @@ pub struct ProjectTabRow {
     /// Whether pressing `Fuse stack` on this tab right now would enqueue it
     /// rather than start it.
     pub would_queue: bool,
+    /// `""` for a project tab, `"camera"` for the Live stack tab.
+    pub leading_icon: String,
+    /// The Live stack tab's `n / N`; empty without a run to count.
+    pub badge: String,
+    /// The run behind `badge` is running or paused.
+    pub badge_live: bool,
 }
 
 /// The rail's plain-Rust view of one `Recent` row -- [`AppController::recent_rows`]'s
@@ -2528,6 +2534,10 @@ struct ShellState {
     /// The selected tab; `None` means "+" is selected -- no project active,
     /// the empty state shown. Always `None` while `projects` is empty.
     active: Option<usize>,
+    /// The Live stack tab, drawn after the last project tab.
+    live_stack: Option<LiveStack>,
+    /// Whether the Live stack tab is selected; `active` is `None` meanwhile.
+    live_stack_selected: bool,
     /// Both panes' current geometry, pushed by `set_pane_geometry`
     /// (`crates/ui/ui/shell/canvas.slint`'s five `out` properties, read once by
     /// `src/main.rs` at startup and again on every `canvas-resized`).
@@ -2600,10 +2610,10 @@ struct ShellState {
     images_scroll_y: f32,
     images_viewport_height: f32,
     images_scrollbar_drag: Option<f32>,
-    /// The Input map scrollbar's grab offset within its thumb. The table's
-    /// scroll offset itself lives in the view's `Flickable`, which also
-    /// takes the wheel.
-    input_map_scrollbar_drag: Option<f32>,
+    /// The grab offset within the thumb of a scrollbar whose scroll offset
+    /// lives in the view's `Flickable`, which also takes the wheel: the
+    /// Input map's or the Live stack Settings panel's.
+    flickable_scrollbar_drag: Option<f32>,
     /// A frame-set-changing action waiting on its warning's `Cancel`/confirm
     /// -- raised only once the active tab already carries a checkpoint,
     /// cleared by [`AppController::confirm_frame_change`] or
@@ -2635,6 +2645,17 @@ struct ShellState {
     /// lose work ([`ProjectTab::quit_loses_work`]). Mutually exclusive with
     /// `pending_close`: each is a no-op while the other question is open.
     pending_quit: bool,
+    /// Whether a window quit waits on the answer to stop a moving rail; asked
+    /// ahead of `pending_quit`.
+    pending_rail_close: bool,
+    /// Whether a running capture waits on the answer to stop it.
+    pending_series_stop: bool,
+    /// Whether closing the Live stack tab waits on the answer to stop its
+    /// capture.
+    pending_live_close: bool,
+    /// Whether closing the running connection test waits on the answer to
+    /// stop it.
+    pending_test_close: bool,
     /// The tab, by id, and the press a fuse waits on while the "save your
     /// edits first?" answer is open -- raised only when that tab's live holds
     /// ops.
@@ -2689,7 +2710,7 @@ struct ShellState {
     export: ExportSlot,
     /// The in-flight additive import scan, if any.
     import: ImportSlot,
-    /// The in-flight `Locate frames…` verification, if any.
+    /// The in-flight `Find frames…` verification, if any.
     locate: LocateSlot,
     /// The running and queued saves, and what follows the last one.
     save: SaveSlot,
@@ -2834,7 +2855,7 @@ struct ImportScan {
     meta: HashMap<PathBuf, images::FrameMeta>,
 }
 
-/// One `Locate frames…` verification's own in-flight slot -- [`ImportSlot`]'s
+/// One `Find frames…` verification's own in-flight slot -- [`ImportSlot`]'s
 /// twin for [`AppController::locate_frames`]: every content hash it runs
 /// happens on this worker, never the event loop.
 #[derive(Default)]
@@ -2978,6 +2999,17 @@ fn display_image(tab: &ProjectTab) -> Option<ImageSize> {
     fused_image_size(tab).or(tab.image)
 }
 
+/// The folders under the scratch root that hold per-process stores.
+const SCRATCH_STORES: [&str; 3] = ["developed", "views", "live"];
+
+/// The extent of a live preview's planes.
+fn preview_image(planes: &LivePlanes) -> ImageSize {
+    ImageSize {
+        width: planes.width,
+        height: planes.height,
+    }
+}
+
 /// The device budget as this session has learned it. Reads settled state
 /// only: it never opens an adapter.
 fn device_state() -> DeviceState {
@@ -3010,9 +3042,9 @@ fn clamp_field_scroll(cursor_x: f32, current_offset: f32, viewport_width: f32) -
     }
 }
 
-/// The Input map scroll offset that draws the scrollbar thumb's top at
-/// `thumb_top`, clamped to `[0, content_height - viewport_height]`.
-fn input_map_scroll_offset(thumb_top: f32, content_height: f32, viewport_height: f32) -> f32 {
+/// The scroll offset that draws a scrollbar thumb's top at `thumb_top`,
+/// clamped to `[0, content_height - viewport_height]`.
+fn flickable_scroll_offset(thumb_top: f32, content_height: f32, viewport_height: f32) -> f32 {
     let viewport_height = viewport_height.max(1.0);
     (thumb_top * content_height / viewport_height)
         .clamp(0.0, (content_height - viewport_height).max(0.0))
@@ -3020,6 +3052,9 @@ fn input_map_scroll_offset(thumb_top: f32, content_height: f32, viewport_height:
 
 /// Opens a URL in the system browser.
 type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Opens a folder in the system file manager.
+type FolderOpener = Arc<dyn Fn(&Path) + Send + Sync>;
 
 /// Builds the release source for one Check now request.
 pub type ReleaseSourceFactory = Arc<dyn Fn() -> Box<dyn job::ReleaseSource + Send> + Send + Sync>;
@@ -3060,11 +3095,55 @@ fn completion_wake(shared: &SharedSink, event: ShellEvent) -> impl Fn() + Send +
 /// The settings panel's placed rows and their content height.
 type SettingsRows = Arc<(Vec<settings_panel::SettingsRow>, f32)>;
 
+/// A rail motion the no-travel warning can hold back.
+#[derive(Debug, Clone, Copy)]
+enum HeldMove {
+    /// A jog or go-to of the jog bar.
+    Bar(JogMotion),
+    /// A sweep for the capture range.
+    Search {
+        from_nm: i64,
+        to_nm: i64,
+        step_nm: i64,
+    },
+    /// Start capture.
+    Capture,
+    /// Resume of a paused, stopped or failed capture.
+    Resume,
+}
+
 /// The plain-Rust controller every Slint callback in the crate forwards to.
 /// No method signature here names a Slint type.
 #[derive(Default)]
 pub struct AppController {
     state: ShellState,
+    /// The Live stack tab's rig over the configuration folder the
+    /// controller was built with.
+    rig: RigSession,
+    /// The last capture sent to the rig.
+    capture_request: Option<CaptureRequest>,
+    /// The unfinished run the next held Resume continues.
+    resume_run: Option<UnfinishedRun>,
+    /// Resume found several unfinished runs and asks which one.
+    resume_list_open: bool,
+    /// The run the list has picked; the newest while `None`.
+    resume_list_pick: Option<PathBuf>,
+    /// The Live stack tab's panes changed and the window has not shown it.
+    live_preview_changed: bool,
+    /// The one notice this run's refused drop-folder files share.
+    rejection_notice: RejectionNotice,
+    rig_menu_open: bool,
+    /// The jog bar's Set | Go to list is open.
+    jog_mode_menu_open: bool,
+    /// The move held while the no-travel warning waits for an answer.
+    pending_move: Option<HeldMove>,
+    /// The no-travel warning is switched off for this session; never saved.
+    move_warning_off: bool,
+    /// The Rig settings overlay's open menu: `backend`, `profile`, `trigger`
+    /// or `frames`.
+    rig_settings_menu: Option<String>,
+    /// Whether Delete in the Rig settings overlay waits for confirmation.
+    rig_delete_asked: bool,
     /// An `Arc`, not a `Box`, so [`Self::start_bundle_write`]'s thread can
     /// hold its own clone and call it once the write is done.
     sink: Option<Arc<dyn Fn(ShellEvent) + Send + Sync>>,
@@ -3076,6 +3155,7 @@ pub struct AppController {
     /// the mouse-down only while the press is still being dispatched.
     native_drag: Option<Arc<dyn Fn(WindowTarget) + Send + Sync>>,
     url_opener: Option<UrlOpener>,
+    folder_opener: Option<FolderOpener>,
     /// The scroll-independent part of the last settings panel build: its
     /// placed rows and their content height. Cleared by every event whose
     /// push rebuilds those rows.
@@ -3335,6 +3415,10 @@ pub struct JobView {
     pub bar_tone: String,
     pub fraction: f32,
     pub fuse_enabled: bool,
+    /// Why the Live stack tab's last capture start was refused.
+    pub capture_error: String,
+    /// Why Resume of an ended capture is greyed; empty while it takes input.
+    pub resume_reason: String,
 }
 
 /// Everything one [`JobView`] is built from.
@@ -3344,6 +3428,8 @@ struct JobViewKey {
     progress: Option<job::JobProgress>,
     fuse_enabled: bool,
     preview: Option<JobView>,
+    /// The Live stack tab's view while it is selected.
+    live: Option<JobView>,
 }
 
 impl AppController {
@@ -3358,6 +3444,14 @@ impl AppController {
         controller.performance.gpu = false;
         controller.previews = Some(PreviewWorker::new());
         controller.state.tab_region_width = Self::BASE_TAB_REGION_WIDTH;
+        controller
+    }
+
+    /// A controller whose rig reads profiles and confirmed drivers under
+    /// `config_dir`; [`Self::new`] has none.
+    pub fn with_capture_config_dir(config_dir: Option<PathBuf>) -> Self {
+        let mut controller = Self::new();
+        controller.rig = RigSession::new(config_dir);
         controller
     }
 
@@ -3698,22 +3792,26 @@ impl AppController {
         })
     }
 
-    /// Removes the developed-frame stores and viewed-result renders that
-    /// processes since ended left under the scratch root; returns how many
-    /// directories went.
+    /// Removes the developed-frame stores, viewed-result renders and live
+    /// previews that processes since ended left under the scratch root;
+    /// returns how many directories went.
     pub fn remove_orphaned_stores(&self) -> usize {
         let root = self.scratch_root();
-        job::remove_orphaned_developed_dirs(&root.join("developed"))
-            + job::remove_orphaned_developed_dirs(&root.join("views"))
+        SCRATCH_STORES
+            .iter()
+            .map(|dir| job::remove_orphaned_developed_dirs(&root.join(dir)))
+            .sum()
     }
 
-    /// Removes the developed-frame stores and viewed-result renders this
-    /// process wrote under the scratch root, as the app ends; returns how
-    /// many directories went.
+    /// Removes the developed-frame stores, viewed-result renders and live
+    /// previews this process wrote under the scratch root, as the app ends;
+    /// returns how many directories went.
     pub fn remove_own_stores(&self) -> usize {
         let (root, pid) = (self.scratch_root(), std::process::id());
-        job::remove_developed_dirs_of(&root.join("developed"), pid)
-            + job::remove_developed_dirs_of(&root.join("views"), pid)
+        SCRATCH_STORES
+            .iter()
+            .map(|dir| job::remove_developed_dirs_of(&root.join(dir), pid))
+            .sum()
     }
 
     /// The active tab's whole-stack reader, once its editor session is open.
@@ -3762,18 +3860,13 @@ impl AppController {
                     return;
                 };
                 let text = format!(
-                    "{} has {:.1} GB free; keeping this project's RAW frames developed needs \
-                     {:.1} GB. Switching frames develops each one on the way.",
+                    "{} has {:.1} GB free, {:.1} GB needed. Switching frames will be slower.",
                     short.path.display(),
                     short.free as f64 / 1e9,
                     short.needed as f64 / 1e9
                 );
-                let mut record = Notification::new(
-                    Kind::Warning,
-                    Source::Run,
-                    "Not enough disk space for fast frame switching",
-                    text,
-                );
+                let mut record =
+                    Notification::new(Kind::Warning, Source::Run, "Low disk space", text);
                 self.fill_project(&mut record, Some(index));
                 self.publish_notification(record);
             }
@@ -3816,6 +3909,11 @@ impl AppController {
     /// Installs the hook that opens a URL in the system browser.
     pub fn set_url_opener(&mut self, opener: UrlOpener) {
         self.url_opener = Some(opener);
+    }
+
+    /// Installs the hook that opens a folder in the system file manager.
+    pub fn set_folder_opener(&mut self, opener: FolderOpener) {
+        self.folder_opener = Some(opener);
     }
 
     /// Installs the factory that builds the release source for each Check
@@ -4415,17 +4513,14 @@ impl AppController {
                         Some(cap) => (
                             "Memory limit too small",
                             format!(
-                                "The memory limit of {} is too small for this project's frames. \
-                                 This project keeps the frames it has open until the limit is raised.",
+                                "The memory limit ({}) is too small for this project. Raise it in \
+                                 Settings \u{203a} Performance.",
                                 cap.text
                             ),
                         ),
                         None => (
-                            "Frames not re-opened",
-                            format!(
-                                "The frames could not be re-opened: {reason}. \
-                                 This project keeps the frames it has open."
-                            ),
+                            "Frames not reopened",
+                            format!("The frames couldn't be reopened: {reason}."),
                         ),
                     };
                     let mut record = Notification::new(Kind::Warning, Source::Run, title, text);
@@ -4739,10 +4834,14 @@ impl AppController {
         }
     }
 
-    /// Whether the overlay can be drawn: the active tab's selected row
-    /// resolves to a fuse whose Z-Map did not fail to read. The bottom bar
-    /// greys the controls otherwise.
+    /// Whether the overlay can be drawn: on the Live stack tab, the preview
+    /// has written; else the active tab's selected row resolves to a fuse
+    /// whose Z-Map did not fail to read. The bottom bar greys the controls
+    /// otherwise.
     pub fn overlay_available(&self) -> bool {
+        if self.state.live_stack_selected {
+            return self.live_planes().is_some();
+        }
         self.state
             .active()
             .is_some_and(|tab| Self::overlay_sources(tab).is_some())
@@ -4772,10 +4871,15 @@ impl AppController {
     /// The `Composite` pane's overlay draw parameters -- `None` with the
     /// overlay off or when the active tab's selected row has no fuse. The
     /// table spans that fuse's sources; the ops are the strokes the image
-    /// shows, the one being dragged included.
+    /// shows, the one being dragged included. On the Live stack tab the table
+    /// spans the preview's frames, with no ops.
     pub fn overlay_draw(&self) -> Option<OverlayDraw> {
         if !self.state.overlay.on {
             return None;
+        }
+        if self.state.live_stack_selected {
+            let frames = self.live_planes()?.frames as u32;
+            return Some(OverlayDraw::for_opacity(frames, self.state.overlay.opacity));
         }
         let tab = self.state.active()?;
         let sources = Self::overlay_sources(tab)?;
@@ -5154,12 +5258,12 @@ impl AppController {
         self.emit(ShellEvent::WindowMaximizeToggled(self.state.maximized));
     }
 
-    /// Quits the window: with no tab holding unsaved work or a parked run
-    /// waiting for Keep or Discard, closes it at once. Otherwise raises
-    /// [`Self::pending_quit_copy`] and touches no tab. A no-op while a close,
-    /// fuse or restore question is open or a `Save all and quit` is writing.
-    /// While a confirmed export is writing the close is held until
-    /// [`Self::settle_export`] finishes it.
+    /// Quits the window. A moving rail raises [`Self::rail_close_open`] first,
+    /// over a tab close, fuse, restore or checkpoint delete question too, and
+    /// in place of the series stop question. At
+    /// rest those, the Live stack tab's close question included, ignore the close, and a tab that would lose work raises
+    /// [`Self::pending_quit_copy`]. A no-op while the quit or rail question is
+    /// open or `Save all and quit` writes; a running export holds the close.
     pub fn window_close(&mut self) {
         if self.state.export.quit_waiting {
             return;
@@ -5169,20 +5273,74 @@ impl AppController {
             self.emit(ShellEvent::ProjectsChanged);
             return;
         }
-        if self.state.pending_close.is_some()
+        if self.state.pending_quit
+            || self.state.pending_rail_close
             || self.state.save.then == AfterSave::Quit
-            || self.state.pending_fuse.is_some()
-            || self.state.pending_restore.is_some()
-            || self.state.pending_checkpoint_delete.is_some()
         {
             return;
         }
+        if self.rig.rail_moving() {
+            // The rail question replaces the series question, which paints
+            // above it.
+            self.state.pending_series_stop = false;
+            self.state.pending_rail_close = true;
+            self.emit(ShellEvent::ProjectsChanged);
+            return;
+        }
+        if self.state.pending_close.is_some()
+            || self.state.pending_fuse.is_some()
+            || self.state.pending_restore.is_some()
+            || self.state.pending_checkpoint_delete.is_some()
+            || self.state.pending_live_close
+        {
+            return;
+        }
+        self.close_or_ask_quit();
+    }
+
+    /// Closes the window, or asks first when a tab would lose work.
+    fn close_or_ask_quit(&mut self) {
         if !self.state.projects.iter().any(ProjectTab::quit_loses_work) {
             self.request_window_close();
         } else {
             self.state.pending_quit = true;
             self.emit(ShellEvent::ProjectsChanged);
         }
+    }
+
+    /// Whether a window close waits on the question to stop the moving rail.
+    /// A move that ends meanwhile leaves the question open.
+    pub fn rail_close_open(&self) -> bool {
+        self.state.pending_rail_close
+    }
+
+    /// The rail question's Cancel and ×: the window stays open and the rail
+    /// keeps moving.
+    pub fn rail_close_cancelled(&mut self) {
+        self.state.pending_rail_close = false;
+        self.emit(ShellEvent::ProjectsChanged);
+    }
+
+    /// `Stop rail and quit`: stops a running capture, move, sweep or
+    /// connection test, leaving the rig open, drops a tab close, fuse,
+    /// restore, checkpoint delete or test-running question unanswered, then
+    /// closes or raises the quit question. A no-op while the rail question is
+    /// closed.
+    pub fn rail_close_confirmed(&mut self) {
+        if !std::mem::take(&mut self.state.pending_rail_close) {
+            return;
+        }
+        self.stop_jog();
+        // The quit question covers every tab and shares the other questions'
+        // dialog and answers, so none of them stays under it.
+        self.state.pending_close = None;
+        self.state.pending_fuse = None;
+        self.state.pending_restore = None;
+        self.state.pending_checkpoint_delete = None;
+        self.state.pending_test_close = false;
+        self.state.pending_live_close = false;
+        self.emit(ShellEvent::ProjectsChanged);
+        self.close_or_ask_quit();
     }
 
     /// Opens the export modal for the active tab's current position:
@@ -5276,20 +5434,15 @@ impl AppController {
             self.state.export_dialog = None;
             return;
         };
-        let destination_name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
         if let Some(dialog) = self.state.export_dialog.as_mut() {
             dialog.stage = ExportStage::Writing;
-            dialog.destination_name = destination_name;
             dialog.destination = Some(path.clone());
         }
         self.start_export(tab_id, source, path, &choice);
         self.emit(ShellEvent::CheckpointExportRequested);
     }
 
-    /// The refused export modal's own `Locate frames…`: verifies `folder`
+    /// The refused export modal's own `Find frames…`: verifies `folder`
     /// against the exporting tab's recorded sources the same way the
     /// missing-sources notice does ([`Self::locate_sources_notice`]), so
     /// [`Self::settle_locate`] can re-attempt the export once they resolve.
@@ -5305,7 +5458,7 @@ impl AppController {
     }
 
     /// Re-attempts a refused export at the same destination path once
-    /// `Locate frames…` ([`Self::export_locate_frames`]) has resolved
+    /// `Find frames…` ([`Self::export_locate_frames`]) has resolved
     /// `tab_id`'s sources. Closes the modal instead if the tab, its current
     /// position or the destination it started from is gone by the time this
     /// runs.
@@ -5411,7 +5564,7 @@ impl AppController {
         std::mem::take(&mut self.state.export.started)
     }
 
-    /// Whether a refused export modal offers `Locate frames…`.
+    /// Whether a refused export modal offers `Find frames…`.
     pub fn export_can_locate(&self) -> bool {
         matches!(
             self.state.export_dialog.as_ref().map(|d| &d.stage),
@@ -5531,11 +5684,10 @@ impl AppController {
         self.state.export_dialog.is_some()
     }
 
-    /// The open export modal's own context and what lines, already
-    /// composed for its row -- `None` when it is closed.
-    pub fn export_copy(&self) -> Option<(&str, &str)> {
-        let dialog = self.state.export_dialog.as_ref()?;
-        Some((dialog.context.as_str(), dialog.what.as_str()))
+    /// The open export modal's own context line, already composed for its
+    /// row -- `None` when it is closed.
+    pub fn export_copy(&self) -> Option<&str> {
+        Some(self.state.export_dialog.as_ref()?.context.as_str())
     }
 
     /// The open export modal's own stage: `"ready"` / `"writing"` /
@@ -5546,14 +5698,6 @@ impl AppController {
             Some(ExportStage::Writing) => "writing",
             Some(ExportStage::Refused { .. }) => "refused",
         }
-    }
-
-    /// The chosen destination's own file name, named only while writing.
-    pub fn export_destination_name(&self) -> &str {
-        self.state
-            .export_dialog
-            .as_ref()
-            .map_or("", |d| d.destination_name.as_str())
     }
 
     /// The export modal's refusal text, one entry per line; empty unless
@@ -5623,16 +5767,11 @@ impl AppController {
     ) {
         let line = match provenance {
             crate::input_config::Provenance::Defaults => BUILT_IN_BINDINGS_LINE.to_string(),
-            crate::input_config::Provenance::File { path, overridden } => {
-                let differ = match overridden {
-                    1 => "1 binding differs".to_string(),
-                    n => format!("{n} bindings differ"),
-                };
-                format!(
-                    "Read from {}: {differ} from the built-in ones.",
-                    path.display()
-                )
-            }
+            crate::input_config::Provenance::File { overridden, .. } => match overridden {
+                0 => String::new(),
+                1 => "1 shortcut changed.".to_string(),
+                n => format!("{n} shortcuts changed."),
+            },
         };
         let problems = problems.iter().map(ToString::to_string).collect();
         self.state.input.source = Some((line, problems));
@@ -5724,6 +5863,22 @@ impl AppController {
                 self.open_function_search()
             }
             ActionEvent::Fired {
+                action: Action::JogBack,
+                ..
+            } => self.jog_key(-1, false),
+            ActionEvent::Fired {
+                action: Action::JogForward,
+                ..
+            } => self.jog_key(1, false),
+            ActionEvent::Fired {
+                action: Action::JogBackFine,
+                ..
+            } => self.jog_key(-1, true),
+            ActionEvent::Fired {
+                action: Action::JogForwardFine,
+                ..
+            } => self.jog_key(1, true),
+            ActionEvent::Fired {
                 action: Action::BrushModeNormal,
                 ..
             } => self.set_brush_mode(job::BrushMode::Normal),
@@ -5798,16 +5953,11 @@ impl AppController {
         };
         let detents = self.wheel_detents(Action::ZoomAtCursor, steps);
         let dir = detents.signum();
+        let Some((image, Some(viewport))) = self.viewed_mut() else {
+            return;
+        };
         for _ in 0..detents.unsigned_abs() {
-            let Some(tab) = self.state.active_mut() else {
-                return;
-            };
-            let Some(image) = display_image(tab) else {
-                return;
-            };
-            if let Some(viewport) = tab.viewport.as_mut() {
-                viewport.zoom_steps_in(dir, anchor, image, gesture_pane, other_pane);
-            }
+            viewport.zoom_steps_in(dir, anchor, image, gesture_pane, other_pane);
         }
     }
 
@@ -6329,8 +6479,8 @@ impl AppController {
         self.emit(ShellEvent::EditorChanged);
     }
 
-    /// The search list's footer text and its note at the pin limit.
-    pub fn function_search_footer(&self) -> (String, Option<&'static str>) {
+    /// The search list's footer text.
+    pub fn function_search_footer(&self) -> String {
         function_bar::pin_footer(self.state.function_bar.pinned.len())
     }
 
@@ -6984,13 +7134,7 @@ impl AppController {
         let Some((left, right)) = self.state.panes else {
             return;
         };
-        let Some(tab) = self.state.active_mut() else {
-            return;
-        };
-        let Some(image) = display_image(tab) else {
-            return;
-        };
-        let Some(viewport) = tab.viewport.as_mut() else {
+        let Some((image, Some(viewport))) = self.viewed_mut() else {
             return;
         };
         viewport.pan_by_two(dx, dy, image, left, right);
@@ -7080,15 +7224,12 @@ impl AppController {
             return;
         };
         self.state.panes = Some((left, right));
-        let Some(tab) = self.state.active_mut() else {
+        let Some((image, slot)) = self.viewed_mut() else {
             return;
         };
-        let Some(image) = display_image(tab) else {
-            return;
-        };
-        match tab.viewport.as_mut() {
+        match slot {
             Some(viewport) => viewport.resize_two(image, left, right),
-            None => tab.viewport = Some(crate::viewport::fit_two(image, left, right)),
+            None => *slot = Some(crate::viewport::fit_two(image, left, right)),
         }
     }
 
@@ -7104,19 +7245,38 @@ impl AppController {
         self.install_pane_geometry();
     }
 
-    /// Fits the active tab's viewport when it has none yet and a pane
-    /// geometry is known. A tab that becomes active without the canvas
-    /// resizing -- a load settling, a tab switch -- gets no
-    /// [`Self::set_pane_geometry`] call of its own to fit it.
+    /// The image the canvas shows and its viewport slot: the live preview's
+    /// while the Live stack tab is selected, else the active project tab's.
+    /// `None` while neither has an image size.
+    fn viewed(&self) -> Option<(ImageSize, Option<&Viewport>)> {
+        if self.state.live_stack_selected {
+            let live = self.state.live_stack.as_ref()?;
+            return Some((preview_image(&live.planes()?), live.viewport.as_ref()));
+        }
+        let tab = self.state.active()?;
+        Some((display_image(tab)?, tab.viewport.as_ref()))
+    }
+
+    /// [`Self::viewed`] with the slot open to change.
+    fn viewed_mut(&mut self) -> Option<(ImageSize, &mut Option<Viewport>)> {
+        if self.state.live_stack_selected {
+            let live = self.state.live_stack.as_mut()?;
+            return Some((preview_image(&live.planes()?), &mut live.viewport));
+        }
+        let tab = self.state.active_mut()?;
+        Some((display_image(tab)?, &mut tab.viewport))
+    }
+
+    /// Fits the viewport the canvas shows when it has none yet and a pane
+    /// geometry is known. A load settling, a tab switch or a preview's first
+    /// write resizes nothing, so gets no [`Self::set_pane_geometry`] call of
+    /// its own to fit it.
     pub fn fit_if_unfitted(&mut self) {
         let Some((left, right)) = self.state.panes else {
             return;
         };
-        let Some(tab) = self.state.active_mut() else {
-            return;
-        };
-        if let (Some(image), None) = (display_image(tab), &tab.viewport) {
-            tab.viewport = Some(crate::viewport::fit_two(image, left, right));
+        if let Some((image, slot @ None)) = self.viewed_mut() {
+            *slot = Some(crate::viewport::fit_two(image, left, right));
         }
     }
 
@@ -7135,13 +7295,7 @@ impl AppController {
         let Some((left, right)) = self.state.panes else {
             return;
         };
-        let Some(tab) = self.state.active_mut() else {
-            return;
-        };
-        let Some(image) = display_image(tab) else {
-            return;
-        };
-        let Some(viewport) = tab.viewport.as_mut() else {
+        let Some((image, Some(viewport))) = self.viewed_mut() else {
             return;
         };
         let centre = (left.width / 2.0, left.height / 2.0);
@@ -7153,83 +7307,72 @@ impl AppController {
         let Some((left, right)) = self.state.panes else {
             return;
         };
-        let Some(tab) = self.state.active_mut() else {
-            return;
-        };
-        let Some(image) = display_image(tab) else {
-            return;
-        };
-        tab.viewport = Some(crate::viewport::fit_two(image, left, right));
+        if let Some((image, slot)) = self.viewed_mut() {
+            *slot = Some(crate::viewport::fit_two(image, left, right));
+        }
     }
 
-    /// The zoom cluster's readout string -- empty while no tab is active or
-    /// no viewport has fitted yet.
+    /// The zoom cluster's readout string -- empty while the canvas shows no
+    /// fitted viewport.
     pub fn zoom_readout(&self) -> String {
-        self.state
-            .active()
-            .and_then(|tab| tab.viewport.as_ref())
+        self.viewed()
+            .and_then(|(_, viewport)| viewport)
             .map(Viewport::readout)
             .unwrap_or_default()
     }
 
-    /// Whether the active tab's viewport is at the ladder's minimum --
+    /// Whether the shown viewport is at the ladder's minimum --
     /// fit-to-window with one step below it.
     pub fn at_min_zoom(&self) -> bool {
-        let Some(tab) = self.state.active() else {
-            return false;
-        };
-        let (Some(image), Some((left, right)), Some(viewport)) =
-            (display_image(tab), self.state.panes, tab.viewport.as_ref())
+        let (Some((image, Some(viewport))), Some((left, right))) =
+            (self.viewed(), self.state.panes)
         else {
             return false;
         };
         viewport.at_min_two(image, left, right)
     }
 
-    /// Whether the active tab's viewport is at the ladder's maximum --
+    /// Whether the shown viewport is at the ladder's maximum --
     /// 500 %, when fit does not already exceed it.
     pub fn at_max_zoom(&self) -> bool {
-        let Some(tab) = self.state.active() else {
-            return false;
-        };
-        let (Some(image), Some((left, right)), Some(viewport)) =
-            (display_image(tab), self.state.panes, tab.viewport.as_ref())
+        let (Some((image, Some(viewport))), Some((left, right))) =
+            (self.viewed(), self.state.panes)
         else {
             return false;
         };
         viewport.at_max_two(image, left, right)
     }
 
-    /// The active tab's viewport's visible source rect and its pane-local
-    /// projection over the selected frame, for
+    /// The shown viewport's visible source rect and its pane-local
+    /// projection over the left pane's image, for
     /// `crate::gpu_canvas::CanvasRenderer::redraw_frame` and the left
     /// `FFPane`'s placement properties. `None` while no tab is active, no
-    /// frame size is known, or before the first pane geometry arrives.
+    /// image size is known (on the Live stack tab, before the preview's first
+    /// write), or before the first pane geometry arrives.
     pub fn frame_draw(&self) -> Option<PaneDraw> {
-        let tab = self.state.active()?;
-        let image = display_image(tab)?;
+        let (image, viewport) = self.viewed()?;
         let (left, _) = self.state.panes?;
-        tab.viewport.as_ref()?.draw(image, left)
+        viewport?.draw(image, left)
     }
 
-    /// The active tab's viewport's visible source rect and its pane-local
+    /// The shown viewport's visible source rect and its pane-local
     /// projection over the newest composite/Z-Map's own extent -- the
     /// newest held checkpoint's, else the opened project's, else (before any
     /// fuse) the raw frame's own, the same `display_image` `frame_draw`
     /// uses -- for `crate::gpu_canvas::CanvasRenderer::redraw_planes` and the
     /// right `FFPane`'s placement properties. `None` while no tab is active
-    /// or before the first pane geometry arrives.
+    /// or before the first pane geometry arrives. On the Live stack tab the
+    /// extent is the preview's, `None` before its first write.
     pub fn plane_draw(&self) -> Option<PaneDraw> {
-        let tab = self.state.active()?;
-        let image = display_image(tab)?;
+        let (image, viewport) = self.viewed()?;
         let (_, right) = self.state.panes?;
-        tab.viewport.as_ref()?.draw(image, right)
+        viewport?.draw(image, right)
     }
 
     /// The low-detail whole-image draw behind the left pane's exact
     /// texture, over the same image and pane as [`Self::frame_draw`].
     pub fn frame_backdrop_draw(&self) -> Option<PaneDraw> {
-        let image = display_image(self.state.active()?)?;
+        let (image, _) = self.viewed()?;
         let (left, _) = self.state.panes?;
         crate::viewport::backdrop_draw(image, left)
     }
@@ -7237,7 +7380,7 @@ impl AppController {
     /// The right pane's counterpart of [`Self::frame_backdrop_draw`], over
     /// the image [`Self::plane_draw`] draws.
     pub fn plane_backdrop_draw(&self) -> Option<PaneDraw> {
-        let image = display_image(self.state.active()?)?;
+        let (image, _) = self.viewed()?;
         let (_, right) = self.state.panes?;
         crate::viewport::backdrop_draw(image, right)
     }
@@ -7543,13 +7686,18 @@ impl AppController {
     }
 
     /// Whether one of the dialogs that block the chrome accelerators is
-    /// open: Settings, the close/quit guard, the fuse and restore questions,
-    /// the frame-set warning, the Keep/Discard divergence dialog, the
-    /// grouping question or the refusal dialog.
+    /// open: Settings, the close/quit guard, the rail-moving, series-stop,
+    /// Live stack close and test-running questions, the fuse and restore questions, the frame-set
+    /// warning, the Keep/Discard divergence dialog, the grouping question or
+    /// the refusal dialog.
     pub fn modal_open(&self) -> bool {
         self.state.settings_open
             || self.state.pending_close.is_some()
             || self.state.pending_quit
+            || self.state.pending_rail_close
+            || self.state.pending_series_stop
+            || self.state.pending_live_close
+            || self.state.pending_test_close
             || self.state.pending_fuse.is_some()
             || self.state.pending_restore.is_some()
             || self.state.pending_checkpoint_delete.is_some()
@@ -7557,6 +7705,21 @@ impl AppController {
             || self.pending_divergence().is_some()
             || self.state.pending.is_some()
             || self.state.refusal_open
+    }
+
+    /// Whether any dialog is open: one of [`Self::modal_open`]'s, the
+    /// frame-set mismatch, the missing-sources notice, the export dialog, the
+    /// rig profile delete question, the move warning, the connection test or
+    /// the driver confirmation.
+    fn dialog_open(&self) -> bool {
+        self.modal_open()
+            || self.mismatch_copy().is_some()
+            || self.sources_notice().is_some()
+            || self.export_open()
+            || self.rig_delete_asked()
+            || self.move_warning_open()
+            || self.rig.shown_test().is_some()
+            || matches!(self.rig.status(), RigStatus::DriverUnconfirmed { .. })
     }
 
     /// Whether the canvas and the dock beneath it are blocked: a dialog from
@@ -7863,7 +8026,7 @@ impl AppController {
         self.emit(ShellEvent::OverlayChanged);
     }
 
-    /// `Locate frames…` on the missing-sources dialog itself, for the tab
+    /// `Find frames…` on the missing-sources dialog itself, for the tab
     /// [`Self::sources_notice`] names. A no-op with no notice pending.
     pub fn locate_sources_notice(
         &mut self,
@@ -7877,7 +8040,7 @@ impl AppController {
     /// records the skipped-subfolder notice. New tabs always go at the end,
     /// whether "+" or a project tab was selected.
     /// Every skipped subfolder becomes a `Not a project` card; an opened
-    /// project whose sources do not all resolve gets a `Sources missing`
+    /// project whose sources do not all resolve gets a `Frames missing`
     /// failure on its own tab; a path that opens successfully clears any
     /// `Not a project` card already held for it.
     fn accept(&mut self, opened: Opened, thumbnails: Vec<Preloaded>) {
@@ -7920,7 +8083,7 @@ impl AppController {
                 if let Some((missing, total, accepted_mismatch, file_name)) = missing {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::SourcesMissing,
-                        stage: "NOTHING TO SHOW".to_string(),
+                        stage: String::new(),
                         reason: overlay::sources_missing_sentence(missing, total),
                     });
                     // A project that just landed through `Open anyway` shows no
@@ -8016,8 +8179,29 @@ impl AppController {
                     _ => String::new(),
                 },
                 would_queue: self.would_queue(i),
+                leading_icon: String::new(),
+                badge: String::new(),
+                badge_live: false,
             })
+            .chain(self.state.live_stack.as_ref().map(|_| {
+                let capture = self.capture_view();
+                ProjectTabRow {
+                    title: live_stack::TAB_TITLE.to_string(),
+                    unsaved: false,
+                    selected: self.state.live_stack_selected,
+                    run_mark_icon: String::new(),
+                    would_queue: false,
+                    leading_icon: "camera".to_string(),
+                    badge: capture.badge,
+                    badge_live: capture.badge_live,
+                }
+            }))
             .collect()
+    }
+
+    /// How many tabs the strip draws, the Live stack tab included.
+    fn tab_count(&self) -> usize {
+        self.state.projects.len() + usize::from(self.state.live_stack.is_some())
     }
 
     /// The selected tab's index, `None` while "+" is selected.
@@ -8028,7 +8212,1252 @@ impl AppController {
     /// Whether "+" is the selected strip element -- no project active, the
     /// empty state shown. True with zero tabs.
     pub fn plus_selected(&self) -> bool {
-        self.state.active.is_none()
+        self.state.active.is_none() && !self.state.live_stack_selected
+    }
+
+    /// Whether the Live stack tab is the selected strip element.
+    pub fn live_stack_selected(&self) -> bool {
+        self.state.live_stack_selected
+    }
+
+    /// "Take live stack": opens the Live stack tab after the last project tab
+    /// unless it is open already, and selects it.
+    pub fn take_live_stack(&mut self) {
+        self.state
+            .live_stack
+            .get_or_insert_with(|| LiveStack::new(live_stack::default_output_folder()));
+        self.refresh_capture_folder();
+        self.set_active_tab(None);
+        self.state.live_stack_selected = true;
+        self.sync_analytics_to_active_tab();
+        self.settle_tab_scroll();
+        self.settle_settings_scroll();
+        self.emit(ShellEvent::ProjectsChanged);
+        self.close_projects_overlay();
+    }
+
+    /// Why Start capture is greyed on the Live stack tab; `None` when a run
+    /// can start.
+    pub fn start_capture_reason(&self) -> Option<String> {
+        self.run_refusal().or_else(|| self.settings_refusal())
+    }
+
+    /// Why the rig, the range or the output folder cannot take a run.
+    fn run_refusal(&self) -> Option<String> {
+        let live = self.state.live_stack.as_ref();
+        self.capture_refusal(
+            live.is_some_and(|live| live.frames().is_some()),
+            live.is_some_and(|live| live.range_outside_travel(self.rig.travel_nm())),
+        )
+        .or_else(|| Some(live?.output_folder_refusal()?.to_owned()))
+    }
+
+    /// The open Rig settings overlay holds a capture back without a line of
+    /// its own: an empty reason.
+    fn settings_refusal(&self) -> Option<String> {
+        self.rig_settings_open().then(String::new)
+    }
+
+    /// Why no capture can start over a range that is valid or not, inside the
+    /// travel or outside it.
+    fn capture_refusal(&self, range_valid: bool, range_outside_travel: bool) -> Option<String> {
+        live_stack::start_capture_reason(
+            self.state.calculator_open,
+            &self.rig.status(),
+            range_valid,
+            self.rig.rail_moving(),
+            range_outside_travel,
+            self.rig.sweeping(),
+        )
+        .or_else(|| {
+            // A capture and a fuse share one host-memory budget.
+            self.job
+                .control
+                .is_some()
+                .then(|| "Wait for Fuse stack to finish".to_string())
+        })
+    }
+
+    /// The capture run as the toolbar, the tab badge and the bottom bar show
+    /// it.
+    pub fn capture_view(&self) -> CaptureView {
+        // The open Rig settings overlay leaves the stage word as it is.
+        let ready = self.run_refusal().is_none();
+        let mut view = live_stack::capture_view(self.rig.capture(), ready, self.unfinished().len());
+        if view.toolbar == "resumable" {
+            view.resume_reason = self.resume_refusal().unwrap_or_default();
+        }
+        // A refusal names the run's files from the run folder on, not by their
+        // whole path.
+        let above = self
+            .capture_request
+            .as_ref()
+            .and_then(|request| request.out_dir.parent())
+            .filter(|above| !above.as_os_str().is_empty());
+        if let Some(above) = above {
+            let above = above.join("");
+            view.error = view.error.replace(&*above.to_string_lossy(), "");
+        }
+        view
+    }
+
+    /// Why an ended capture cannot be resumed now. The range fields do not
+    /// enter into it.
+    fn resume_refusal(&self) -> Option<String> {
+        self.capture_refusal(true, false)
+            .or_else(|| self.settings_refusal())
+    }
+
+    /// Start capture: shoots the Live stack tab's settings into a new run
+    /// folder under its output folder, behind the no-travel warning as a jog
+    /// is; ignored while [`Self::start_capture_reason`] holds or a move waits
+    /// on that warning. A folder that changed since the toolbar was drawn
+    /// updates the toolbar and starts nothing.
+    pub fn start_capture(&mut self) {
+        if self.pending_move.is_none()
+            && self.start_capture_reason().is_none()
+            && !self.refresh_capture_folder()
+        {
+            self.request_move(HeldMove::Capture);
+        }
+    }
+
+    fn shoot_capture(&mut self) {
+        if self.start_capture_reason().is_some() {
+            return;
+        }
+        let second_axis = self.rig.second_axis().is_some();
+        let live = self.state.live_stack.as_ref();
+        if let Some(mut request) = live.and_then(|live| live.capture_request(second_axis)) {
+            request.out_dir = free_run_dir(&request.out_dir, RUN_PREFIX, &ZonedDateTime::now());
+            self.run_capture(request);
+        }
+    }
+
+    /// The runs the output folder held when the Live stack tab last read it,
+    /// newest first.
+    fn unfinished(&self) -> &[UnfinishedRun] {
+        self.state
+            .live_stack
+            .as_ref()
+            .map_or(&[], LiveStack::unfinished)
+    }
+
+    /// Reads the Live stack tab's output folder again; true, with the toolbar
+    /// and the settings updated, when it differs from what they showed.
+    fn refresh_capture_folder(&mut self) -> bool {
+        let changed = self
+            .state
+            .live_stack
+            .as_mut()
+            .is_some_and(LiveStack::refresh_folder);
+        if changed {
+            if self.unfinished().len() < 2 {
+                self.resume_list_open = false;
+            }
+            self.emit(ShellEvent::JobChanged);
+            self.emit(ShellEvent::LiveStackChanged);
+        }
+        changed
+    }
+
+    /// Whether Resume's list of unfinished runs is open.
+    pub fn resume_list_open(&self) -> bool {
+        self.resume_list_open
+    }
+
+    /// The list's rows, newest first: when the run started, its folder's path
+    /// as the row's key, and its progress with the folder's name.
+    pub fn resume_list(&self) -> Vec<(String, String, String)> {
+        self.unfinished()
+            .iter()
+            .map(|run| {
+                let name = run.dir.file_name().unwrap_or(run.dir.as_os_str());
+                (
+                    checkpoints::local_date_and_time((run.started_unix_ms / 1000) as i64),
+                    run.dir.to_string_lossy().into_owned(),
+                    format!(
+                        "{} of {} shots · {}",
+                        run.done,
+                        run.total,
+                        name.to_string_lossy()
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// The key of the picked row.
+    pub fn resume_list_selected(&self) -> String {
+        let runs = self.unfinished();
+        let run = self
+            .resume_list_pick
+            .as_ref()
+            .and_then(|pick| runs.iter().find(|run| run.dir == *pick))
+            .or_else(|| runs.first());
+        run.map(|run| run.dir.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Picks the row with `key`.
+    pub fn resume_list_select(&mut self, key: &str) {
+        if !self.resume_list_open {
+            return;
+        }
+        let pick = self
+            .unfinished()
+            .iter()
+            .find(|run| run.dir.as_os_str() == key)
+            .map(|run| run.dir.clone());
+        if pick.is_some() {
+            self.resume_list_pick = pick;
+            self.emit(ShellEvent::ProjectsChanged);
+        }
+    }
+
+    /// Closes the list and starts nothing.
+    pub fn resume_list_cancel(&mut self) {
+        if std::mem::take(&mut self.resume_list_open) {
+            self.resume_list_pick = None;
+            self.emit(ShellEvent::ProjectsChanged);
+        }
+    }
+
+    /// The list's Resume: continues the picked run. A folder that changed
+    /// since the list was drawn updates the list, or closes it when fewer than
+    /// two runs remain, and resumes nothing.
+    pub fn resume_list_confirm(&mut self) {
+        if !self.resume_list_open || self.refresh_capture_folder() {
+            self.emit(ShellEvent::ProjectsChanged);
+            return;
+        }
+        let pick = self.resume_list_pick.take();
+        let run = pick
+            .as_ref()
+            .and_then(|pick| self.unfinished().iter().find(|run| run.dir == *pick))
+            .or_else(|| self.unfinished().first())
+            .cloned();
+        self.resume_list_open = false;
+        self.emit(ShellEvent::ProjectsChanged);
+        if let Some(run) = run {
+            self.resume_run = Some(run);
+            self.request_move(HeldMove::Resume);
+        }
+    }
+
+    /// Pauses a running capture at its next shot boundary.
+    pub fn pause_capture(&mut self) {
+        self.rig.pause_capture();
+    }
+
+    /// Resume: continues a paused capture; otherwise the one unfinished run of
+    /// the output folder, or asks which of several, behind the no-travel
+    /// warning as a jog is. The range fields do not enter into it. A folder
+    /// that changed since the toolbar was drawn updates the toolbar and
+    /// resumes nothing.
+    pub fn resume_capture(&mut self) {
+        if self.pending_move.is_some() || !self.can_resume() {
+            return;
+        }
+        if self.rig.capturing() {
+            self.request_move(HeldMove::Resume);
+        } else if !self.refresh_capture_folder() {
+            match self.unfinished() {
+                [] => {}
+                [run] => {
+                    self.resume_run = Some(run.clone());
+                    self.request_move(HeldMove::Resume);
+                }
+                _ => {
+                    self.resume_list_open = true;
+                    self.resume_list_pick = None;
+                    self.emit(ShellEvent::ProjectsChanged);
+                }
+            }
+        }
+    }
+
+    /// Whether Resume would act: on a paused capture, or on an unfinished run
+    /// of the output folder.
+    fn can_resume(&self) -> bool {
+        if self.rig.capturing() {
+            let run = self.rig.capture();
+            run.state == CaptureState::Paused && !run.stopping
+        } else {
+            !self.unfinished().is_empty() && self.resume_refusal().is_none()
+        }
+    }
+
+    fn continue_capture(&mut self) {
+        if !self.can_resume() {
+            return;
+        }
+        if self.rig.capturing() {
+            self.rig.resume_capture();
+        } else if let Some(run) = self.resume_run.take()
+            && let Some(live) = self.state.live_stack.as_ref()
+        {
+            self.run_capture(live.resume_request(&run));
+        }
+    }
+
+    fn run_capture(&mut self, request: CaptureRequest) {
+        self.capture_request = Some(request.clone());
+        let resume = request.start == Start::Resume;
+        // A resume of the run just shot goes on in its preview.
+        let continues = resume && self.rig.capture_out_dir() == request.out_dir;
+        // Read before the run starts: it appends to the same log from its own
+        // thread.
+        let rebuild = resume
+            && self.rig.frame_source()
+            && !(continues
+                && self
+                    .state
+                    .live_stack
+                    .as_ref()
+                    .is_some_and(LiveStack::has_preview));
+        let logged = if rebuild {
+            self.rig.logged_frames(&request.out_dir)
+        } else {
+            Vec::new()
+        };
+        self.rig.start_capture(request);
+        if self.rig.capturing() {
+            self.start_live_preview(continues, logged);
+            self.jog_mode_menu_open = false;
+            self.edit_live_stack(LiveStack::clear_goto_refusal);
+            self.emit(ShellEvent::JobChanged);
+        }
+    }
+
+    /// A fresh Start capture replaces the preview, with none for a rig
+    /// without a frame source; a resume that `continues` the last run keeps
+    /// the one there is, and a preview it has to start folds the `logged`
+    /// frames first.
+    fn start_live_preview(&mut self, continues: bool, logged: Vec<PathBuf>) {
+        let align = self
+            .state
+            .live_stack
+            .as_ref()
+            .is_some_and(LiveStack::align_frames);
+        let maker = self.live_preview_maker();
+        let fresh = self.rig.frame_source().then(|| maker(align));
+        if let Some(live) = self.state.live_stack.as_mut()
+            && !(continues && live.has_preview())
+        {
+            live.start_run(fresh);
+            live.fold_logged(logged);
+            live.viewport = None;
+            self.live_preview_changed = true;
+        }
+    }
+
+    /// Starts previews under the scratch root, aligning or not as asked and
+    /// aligning on the GPU when GPU processing is on, borrowing nothing of
+    /// `self`.
+    fn live_preview_maker(&self) -> impl Fn(bool) -> LivePreview + use<> {
+        let (root, budget) = (self.scratch_root().join("live"), self.frame_set_budget());
+        let (gpu, max_vram) = (self.performance.gpu, self.performance.max_vram_bytes());
+        move |align| {
+            let backend = live_stack::preview_align_backend(align, gpu, max_vram);
+            LivePreview::new(root.clone(), budget, align, backend)
+        }
+    }
+
+    /// The composite and Z-Map of the live preview, `None` before its first
+    /// write.
+    pub fn live_planes(&self) -> Option<LivePlanes> {
+        self.state.live_stack.as_ref()?.planes()
+    }
+
+    /// The run's latest frame, `None` before the first.
+    pub fn live_frame(&self) -> Option<&Path> {
+        self.state.live_stack.as_ref()?.latest_frame()
+    }
+
+    /// Why no live preview runs: the connected rig has no frame source and no
+    /// earlier preview is on screen.
+    pub fn live_preview_reason(&self) -> Option<&'static str> {
+        let shown = self
+            .state
+            .live_stack
+            .as_ref()
+            .is_some_and(LiveStack::has_preview);
+        (!shown && self.rig.status() == RigStatus::Connected && !self.rig.frame_source())
+            .then_some("No preview: this rig does not send frames.")
+    }
+
+    /// Whether a failure ended the run's live preview.
+    pub fn live_preview_stopped(&self) -> bool {
+        self.state
+            .live_stack
+            .as_ref()
+            .is_some_and(LiveStack::preview_stopped)
+    }
+
+    /// Whether the run's live preview aligns its frames; the switch takes
+    /// effect at the next preview.
+    pub fn live_preview_aligned(&self) -> bool {
+        self.state
+            .live_stack
+            .as_ref()
+            .is_some_and(LiveStack::preview_aligned)
+    }
+
+    /// Whether frames of the run wait to appear in the preview.
+    pub fn live_preview_busy(&self) -> bool {
+        self.state
+            .live_stack
+            .as_ref()
+            .is_some_and(LiveStack::preview_busy)
+    }
+
+    /// The latest coverage check's gap cells over the Composite pane, labelled
+    /// once the run has ended.
+    pub fn live_gap_marks(&self) -> GapMarks {
+        let live = self
+            .state
+            .live_stack
+            .as_ref()
+            .filter(|_| self.state.live_stack_selected);
+        let pane = self.state.panes.map(|(_, right)| right);
+        match (live, pane, self.plane_draw()) {
+            (Some(live), Some(pane), Some(draw)) => {
+                live.gap_marks(self.rig.capture(), pane, draw, !self.rig.capturing())
+            }
+            _ => GapMarks::default(),
+        }
+    }
+
+    /// Whether the Live stack tab's panes changed since the last call.
+    pub fn take_live_preview_change(&mut self) -> bool {
+        std::mem::take(&mut self.live_preview_changed)
+    }
+
+    /// Hands the frames the run delivered to the preview.
+    fn feed_live_preview(&mut self) {
+        let delivered = self.rig.take_capture_frames();
+        let fresh = self.live_preview_maker();
+        let mut notices = Vec::new();
+        if let Some(live) = self.state.live_stack.as_mut() {
+            // A new stack replaces the preview the notices are read from.
+            notices.extend(live.take_notices());
+            if live.take_deliveries(delivered, fresh) && self.state.live_stack_selected {
+                self.live_preview_changed = true;
+            }
+            notices.extend(live.take_notices());
+        }
+        for notice in notices {
+            self.publish_notification(notice);
+        }
+    }
+
+    /// Tells the run's refused drop-folder files in one Warning notice,
+    /// published at the first refused file and rewritten with the count as more
+    /// follow. The count of files already in the folder joins its message but
+    /// never raises it.
+    fn feed_rejections(&mut self) {
+        for rejected in self.rig.take_capture_rejections() {
+            let notice = &mut self.rejection_notice;
+            // The window words the reader's reasons its own way; the CLI
+            // prints them as they are.
+            if rejected.path.is_dir() {
+                let count = rejected.reason.split(' ').next().map(str::parse::<usize>);
+                notice.existing = Some(match count {
+                    Some(Ok(1)) => "1 older file is ignored".to_string(),
+                    Some(Ok(n)) => format!("{n} older files are ignored"),
+                    _ => rejected.reason,
+                });
+            } else {
+                notice.files += 1;
+                if notice.files == 1 {
+                    let name = rejected
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let reason = match rejected.reason.as_str() {
+                        "no capture time: the file has no readable DateTimeOriginal" => {
+                            "no capture time in the file"
+                        }
+                        reason => reason,
+                    };
+                    notice.first = format!("{name}: {reason}");
+                }
+            }
+            if notice.files == 0 {
+                continue;
+            }
+            let message = rejection_message(notice);
+            match notice.id {
+                Some(id) => {
+                    if let Some(record) = self.notifications.get_mut(id) {
+                        record.message = message;
+                    }
+                }
+                None => {
+                    let mut record = Notification::new(
+                        Kind::Warning,
+                        Source::Run,
+                        "Some frames were not used",
+                        message,
+                    );
+                    record.project_title = Some(live_stack::TAB_TITLE.to_string());
+                    self.rejection_notice.id = Some(self.publish_notification(record));
+                }
+            }
+        }
+    }
+
+    /// The next refused file starts a new notice.
+    fn end_rejection_notice(&mut self) {
+        self.rejection_notice = RejectionNotice::default();
+    }
+
+    /// Test-only: a run event reported by the rig, then fed to the notices.
+    #[cfg(test)]
+    pub(crate) fn rig_run_event_for_test(&mut self, event: focusforge_capture::sequencer::Event) {
+        self.rig.apply_run_event_for_test(event);
+        self.feed_rejections();
+    }
+
+    /// Stop: halts a running or paused capture at once.
+    pub fn stop_capture(&mut self) {
+        if !self.rig.capturing() {
+            return;
+        }
+        self.close_series_stop();
+        // A Resume waiting on its warning must not restart a stopped run.
+        if matches!(self.pending_move, Some(HeldMove::Resume)) {
+            self.cancel_move();
+        }
+        self.rig.stop_capture();
+        self.emit(ShellEvent::JobChanged);
+    }
+
+    /// Whether the stop key's question to stop the running capture is open.
+    /// The capture goes on meanwhile; its end closes the question.
+    pub fn series_stop_open(&self) -> bool {
+        self.state.pending_series_stop
+    }
+
+    /// The question's Continue, `Esc` and ×: the capture goes on.
+    pub fn series_stop_cancelled(&mut self) {
+        self.close_series_stop();
+    }
+
+    /// The question's Stop. A no-op while the question is closed.
+    pub fn series_stop_confirmed(&mut self) {
+        if self.state.pending_series_stop {
+            self.stop_capture();
+        }
+    }
+
+    fn close_series_stop(&mut self) {
+        if std::mem::take(&mut self.state.pending_series_stop) {
+            self.emit(ShellEvent::ProjectsChanged);
+        }
+    }
+
+    /// The connected rig as the tab shows it; `None` while no rig is
+    /// connected.
+    fn axis_state(&self) -> Option<AxisState> {
+        let (_, provenance) = self.rig.axis_report()?;
+        Some(AxisState {
+            position_nm: self.rig.position_nm(),
+            provenance,
+            travel_nm: self.rig.travel_nm(),
+            moving: self.rig.moving() || self.held_by_test(),
+            last_move: self.rig.last_move().clone(),
+            frame_source: self.rig.frame_source(),
+            second_axis: self.rig.second_axis().cloned(),
+            sweeping: self.rig.sweeping() || self.rig.capturing(),
+        })
+    }
+
+    /// The Live stack tab's jog bar. While a connection test holds the rail it
+    /// draws as during a move, reading `Stopping\u{2026}` once the test was asked to
+    /// stop.
+    pub fn jog_bar_view(&self) -> JogBarView {
+        let mut view = self
+            .state
+            .live_stack
+            .as_ref()
+            .map(|live| live.jog_bar(self.axis_state().as_ref(), self.rig.jog_steps()))
+            .unwrap_or_default();
+        if self.rig.sweeping() {
+            let sweep = self.rig.sweep();
+            view.motion = if self.rig.sweep_stopping() {
+                "Stopping\u{2026}".to_string()
+            } else {
+                format!("Searching, swept {} of {}", sweep.done, sweep.total)
+            };
+        }
+        if self.held_by_test() {
+            // Set here too: the run can outlast the connection, after a profile
+            // switch.
+            view.moving = true;
+            view.motion = if self.rig.test_stopped() {
+                "Stopping\u{2026}".to_string()
+            } else {
+                String::new()
+            };
+        }
+        view
+    }
+
+    /// A connection test runs while no move, sweep or capture does.
+    fn held_by_test(&self) -> bool {
+        self.rig.testing() && !self.rig.moving() && !self.rig.sweeping() && !self.rig.capturing()
+    }
+
+    /// Jogs one step of the bar's Coarse or Fine choice; `direction` is −1
+    /// for Back and 1 for Forward.
+    pub fn jog(&mut self, direction: i64) {
+        if let Some(live) = self.state.live_stack.as_ref() {
+            self.jog_step(direction, live.jog_fine());
+        }
+    }
+
+    /// A jog key: one step in `direction`, fine or coarse as the key names it,
+    /// on the Live stack tab over a connected rig while no dialog is open and no
+    /// calculator, Analytics or Rig settings overlay covers it.
+    fn jog_key(&mut self, direction: i64, fine: bool) {
+        if self.state.live_stack_selected
+            && self.rig.status() == RigStatus::Connected
+            && !self.state.calculator_open
+            && !self.analytics_open()
+            && !self.rig_settings_open()
+            && !self.dialog_open()
+        {
+            self.jog_step(direction, fine);
+        }
+    }
+
+    /// The rail is moving, or a move waits on its warning.
+    fn rail_busy(&self) -> bool {
+        self.rig.rail_moving() || self.pending_move.is_some()
+    }
+
+    /// Requests one jog step while the rail is free.
+    fn jog_step(&mut self, direction: i64, fine: bool) {
+        if self.rail_busy() {
+            return;
+        }
+        let (coarse_nm, fine_nm) = self.rig.jog_steps();
+        let step_nm = if fine { fine_nm } else { coarse_nm };
+        self.request_move(HeldMove::Bar(JogMotion::Jog { direction, step_nm }));
+    }
+
+    /// Runs `held`, or holds it behind the warning when the connected rig
+    /// reports no travel limits and the warning is not switched off.
+    fn request_move(&mut self, held: HeldMove) {
+        if self.rig.travel_reported() == Some(false) && !self.move_warning_off {
+            self.pending_move = Some(held);
+            self.emit(ShellEvent::LiveStackChanged);
+        } else {
+            self.run_move(held);
+        }
+    }
+
+    fn run_move(&mut self, held: HeldMove) {
+        match held {
+            HeldMove::Bar(motion) => {
+                match motion {
+                    JogMotion::Jog { direction, step_nm } => self.rig.jog(direction, step_nm),
+                    JogMotion::GoTo(_, target_nm) => self.rig.go_to(target_nm),
+                }
+                self.edit_live_stack(|live| live.set_jog_motion(motion));
+            }
+            HeldMove::Search {
+                from_nm,
+                to_nm,
+                step_nm,
+            } => {
+                let Some(live) = self.state.live_stack.as_ref() else {
+                    return;
+                };
+                let typed = live.typed_timing();
+                self.rig.search(from_nm, to_nm, step_nm, typed);
+                if self.rig.sweeping() {
+                    self.jog_mode_menu_open = false;
+                    self.edit_live_stack(LiveStack::clear_goto_refusal);
+                }
+            }
+            HeldMove::Capture => self.shoot_capture(),
+            HeldMove::Resume => self.continue_capture(),
+        }
+    }
+
+    pub fn set_jog_fine(&mut self, fine: bool) {
+        self.edit_live_stack(|live| live.set_jog_fine(fine));
+    }
+
+    /// Chooses Go to (`true`) or Set and closes the mode list; Go to is
+    /// refused while neither end is set.
+    pub(crate) fn set_jog_mode(&mut self, goto: bool) {
+        self.jog_mode_menu_open = false;
+        self.edit_live_stack(|live| live.set_jog_goto(goto));
+    }
+
+    pub(crate) fn jog_mode_menu_open(&self) -> bool {
+        self.jog_mode_menu_open
+    }
+
+    pub fn toggle_jog_mode_menu(&mut self) {
+        self.jog_mode_menu_open = !self.jog_mode_menu_open;
+        self.emit(ShellEvent::LiveStackChanged);
+    }
+
+    /// Whether a move waits on the warning that the rail reports no travel.
+    pub fn move_warning_open(&self) -> bool {
+        self.pending_move.is_some()
+    }
+
+    /// The warning's Cancel and ×: drops the held move.
+    pub(crate) fn cancel_move(&mut self) {
+        self.pending_move = None;
+        self.emit(ShellEvent::LiveStackChanged);
+    }
+
+    /// The warning's Move: runs the held move as it was pressed; `dont_ask`
+    /// switches the warning off until the application exits.
+    pub(crate) fn confirm_move(&mut self, dont_ask: bool) {
+        let Some(held) = self.pending_move.take() else {
+            return;
+        };
+        self.move_warning_off |= dont_ask;
+        self.run_move(held);
+        self.emit(ShellEvent::LiveStackChanged);
+    }
+
+    /// Start or End on the bar: Set writes the read-back position into that
+    /// RANGE field, Go to moves there unless the end lies outside the travel.
+    pub(crate) fn press_jog_end(&mut self, end: RangeField) {
+        if self.rail_busy() {
+            return;
+        }
+        let travel = self.rig.travel_nm();
+        let position = self.rig.position_nm();
+        let goto = self.state.live_stack.as_ref().map(LiveStack::jog_goto);
+        if goto == Some(false) {
+            if let Some(nm) = position {
+                self.edit_live_settings(|live| live.set_range_position(end, nm));
+            }
+            return;
+        }
+        let mut target = None;
+        self.edit_live_stack(|live| target = live.go_to_target(end, travel));
+        if let Some(target) = target {
+            self.request_move(HeldMove::Bar(JogMotion::GoTo(end, target)));
+        }
+    }
+
+    /// Stop on the bar: halts a running move, ends a running sweep or capture,
+    /// and stops a connection test, running or queued behind any of them.
+    pub(crate) fn stop_jog(&mut self) {
+        if self.rig.capturing() {
+            self.stop_capture();
+        } else if self.rig.sweeping() {
+            self.stop_search();
+        } else if self.rig.moving() {
+            self.rig.stop_motion();
+            self.edit_live_stack(|live| live.set_jog_stopping());
+        }
+        self.rig.stop_test();
+    }
+
+    /// Opens the search card under RANGE; a card with no sweep to show starts
+    /// from the RANGE ends.
+    pub fn open_find_range(&mut self) {
+        let fresh = self.rig.sweep().state == SweepState::Idle;
+        self.edit_live_stack(|live| live.open_find_range(fresh));
+    }
+
+    /// The card's ×: stops a running sweep and closes the card.
+    pub(crate) fn close_find_range(&mut self) {
+        self.stop_search();
+        self.edit_live_stack(LiveStack::close_find_range);
+    }
+
+    /// Takes `text` typed into a field of the search card.
+    pub fn find_range_edit(&mut self, field: SearchField, text: &str) {
+        self.edit_live_stack(|live| live.edit_find_range(field, text));
+    }
+
+    /// Sweeps the connected rig over the search card's fields, behind the
+    /// no-travel warning as a jog is; ignored until all three parse, and while
+    /// the rail is busy.
+    pub fn search(&mut self) {
+        if self.rail_busy() {
+            return;
+        }
+        let live = self.state.live_stack.as_ref();
+        let Some((from_nm, to_nm, step_nm)) = live.and_then(LiveStack::search_nm) else {
+            return;
+        };
+        self.request_move(HeldMove::Search {
+            from_nm,
+            to_nm,
+            step_nm,
+        });
+    }
+
+    /// The search card's Stop: ends a running sweep.
+    pub(crate) fn stop_search(&mut self) {
+        if self.rig.sweeping() {
+            self.rig.stop_motion();
+            self.emit(ShellEvent::LiveStackChanged);
+        }
+    }
+
+    /// Use range: writes the proposed range into Start and End, in sweep
+    /// direction, and closes the search card.
+    pub fn use_range(&mut self) {
+        let sweep = self.rig.sweep();
+        let Some(Ok(range)) = sweep
+            .report
+            .as_ref()
+            .filter(|_| sweep.state == SweepState::Reported)
+            .map(|report| report.range)
+        else {
+            return;
+        };
+        self.edit_live_settings(|live| live.use_range(range));
+    }
+
+    /// The Live stack tab's capture rig.
+    pub fn rig(&self) -> &RigSession {
+        &self.rig
+    }
+
+    /// Test-only: the rig reads as capturing, with no capture behind it.
+    #[cfg(test)]
+    pub(crate) fn hold_idle_rig_capture_for_test(&mut self) {
+        self.rig.hold_idle_capture_for_test();
+    }
+
+    /// Takes what the rig worker reported; true when anything changed. A
+    /// sweep that ended, or a result dropped with its rig, refreshes the
+    /// Analytics overlay. A capture that ended is reported, closes its stop
+    /// question and starts the next queued fuse.
+    pub fn poll_rig(&mut self) -> bool {
+        let capturing = self.rig.capturing();
+        let capture = self.capture_view();
+        let sweeping = self.rig.sweeping();
+        let reported = self.rig.sweep().report.is_some();
+        let status = self.rig.status();
+        let published = self.notifications.published();
+        let changed = self.rig.poll();
+        if status != self.rig.status() || (capturing && !self.rig.capturing()) {
+            self.refresh_capture_folder();
+        }
+        self.feed_live_preview();
+        self.feed_rejections();
+        if (sweeping && !self.rig.sweeping()) || (reported && self.rig.sweep().report.is_none()) {
+            self.sync_analytics_to_active_tab();
+        }
+        if capturing && !self.rig.capturing() {
+            self.end_rejection_notice();
+            self.report_capture_end();
+            self.close_series_stop();
+            self.promote_queue();
+        } else if self.capture_view() != capture {
+            self.emit(ShellEvent::JobChanged);
+        }
+        // A preview notice can arrive on a tick with nothing from the rig.
+        changed || self.notifications.published() != published
+    }
+
+    /// A failed capture publishes a notification; a finished one raises a
+    /// system banner alone, while the app is in the background.
+    fn report_capture_end(&mut self) {
+        let run = self.rig.capture();
+        let (kind, title, message) = match run.state {
+            CaptureState::Failed => (Kind::Failure, "Capture failed", run.message.clone()),
+            CaptureState::Finished => (Kind::Info, "Capture finished", String::new()),
+            _ => return,
+        };
+        let mut record = Notification::new(kind, Source::Run, title, message);
+        // The tab stands where a fuse's record names its project.
+        record.project_title = Some(live_stack::TAB_TITLE.to_string());
+        if kind == Kind::Failure {
+            self.publish_notification(record);
+        } else {
+            record.at = local_now();
+            self.notifications.announce(&record);
+        }
+    }
+
+    /// Chooses saved profile `name` for the rig and closes the popover;
+    /// returns the load error. An open Rig settings overlay follows to the
+    /// chosen profile, loaded fresh; its unsaved edits are dropped, as Cancel
+    /// drops them.
+    pub fn select_rig_profile(&mut self, name: &str) -> Result<(), String> {
+        self.rig_menu_open = false;
+        self.rig.select(name)?;
+        if self.rig_settings_open() {
+            self.rig_settings_menu = None;
+            self.rig_delete_asked = false;
+            self.rig.open_editor(Some(name))?;
+        }
+        Ok(())
+    }
+
+    pub fn rig_menu_open(&self) -> bool {
+        self.rig_menu_open
+    }
+
+    pub fn toggle_rig_menu(&mut self) {
+        self.rig_menu_open = !self.rig_menu_open;
+    }
+
+    /// The header button: Disconnect a connected rig, otherwise Connect;
+    /// with no profile chosen it does nothing.
+    pub fn press_rig_action(&mut self) {
+        match self.rig.status() {
+            RigStatus::NoneChosen => {}
+            RigStatus::Connected => self.rig.disconnect(),
+            _ => self.rig.connect(),
+        }
+    }
+
+    /// Connect, and Retry after a failed connect.
+    pub fn connect_rig(&mut self) {
+        self.rig.connect();
+    }
+
+    /// Runs the connection test with the Frame timeout the user typed over
+    /// the profile's.
+    pub fn test_rig(&mut self) {
+        let over = self
+            .state
+            .live_stack
+            .as_ref()
+            .map(LiveStack::typed_timing)
+            .unwrap_or_default();
+        self.rig.start_test(over);
+    }
+
+    /// The popover's Test connection…: closes the popover and runs the test.
+    pub fn press_rig_menu_test(&mut self) {
+        self.rig_menu_open = false;
+        self.test_rig();
+    }
+
+    /// Closes the connection test modal; while the test runs, raises
+    /// [`Self::test_close_open`] instead.
+    pub fn close_rig_test(&mut self) {
+        if self.rig.testing() {
+            self.state.pending_test_close = true;
+        } else {
+            self.rig.close_test();
+        }
+    }
+
+    /// Whether closing the connection test waits on the question to stop it.
+    /// A test that ends meanwhile leaves the question open.
+    pub fn test_close_open(&self) -> bool {
+        self.state.pending_test_close
+    }
+
+    /// The test question's Cancel and ×: the modal stays open and the test
+    /// keeps running.
+    pub fn test_close_cancelled(&mut self) {
+        self.state.pending_test_close = false;
+    }
+
+    /// `Stop test`: stops the test, leaving the rig open, and closes the
+    /// modal. A no-op while the question is closed.
+    pub fn test_close_confirmed(&mut self) {
+        if std::mem::take(&mut self.state.pending_test_close) {
+            self.rig.dismiss_test();
+        }
+    }
+
+    pub fn confirm_rig_driver(&mut self) {
+        self.rig.confirm_driver();
+    }
+
+    pub fn decline_rig_driver(&mut self) {
+        self.rig.decline_driver();
+    }
+
+    /// Whether the Rig settings overlay is open.
+    pub fn rig_settings_open(&self) -> bool {
+        self.rig.editor().is_some()
+    }
+
+    /// The Rig settings overlay's open menu; empty while none is open.
+    pub fn rig_settings_menu(&self) -> &str {
+        self.rig_settings_menu.as_deref().unwrap_or_default()
+    }
+
+    /// Closes the popover and every overlay that shares the overlay's place.
+    fn close_for_rig_settings(&mut self) {
+        self.rig_menu_open = false;
+        self.rig_settings_menu = None;
+        self.close_projects_overlay();
+        self.close_calculator();
+        self.close_analytics();
+        self.close_function_search();
+        self.notifications.close_center();
+    }
+
+    /// Opens the Rig settings overlay on the chosen profile, closing the
+    /// popover and the overlays that share its place.
+    pub fn open_rig_settings(&mut self) {
+        let view = self.rig.view();
+        if !view.chosen {
+            return;
+        }
+        self.close_for_rig_settings();
+        if let Err(err) = self.rig.open_editor(Some(&view.name)) {
+            tracing::warn!("capture profile {}: {err}", view.name);
+        }
+    }
+
+    /// Opens the Rig settings overlay on a new profile, closing the popover
+    /// and the overlays that share its place; needs a known configuration
+    /// folder.
+    pub fn open_new_rig_profile(&mut self) {
+        if !self.rig.view().can_create {
+            return;
+        }
+        self.close_for_rig_settings();
+        if let Err(err) = self.rig.open_editor(None) {
+            tracing::warn!("new capture profile: {err}");
+        }
+    }
+
+    /// Cancel and ×: closes the overlay, leaving the stored profile as it is.
+    pub fn close_rig_settings(&mut self) {
+        self.rig_settings_menu = None;
+        self.rig_delete_asked = false;
+        self.rig.cancel_editor();
+        self.emit(ShellEvent::LiveStackChanged);
+    }
+
+    /// Writes the edited profile; the overlay closes once it is saved, and a
+    /// new profile's save opens the popover on the reread list.
+    pub fn save_rig_settings(&mut self) {
+        self.rig_settings_menu = None;
+        let new = self.rig.editor().is_some_and(crate::rig::RigEditor::is_new);
+        if self.rig.save_editor() && new {
+            self.rig_menu_open = true;
+        }
+    }
+
+    /// Whether the overlay's Delete waits for confirmation.
+    pub fn rig_delete_asked(&self) -> bool {
+        self.rig_delete_asked
+    }
+
+    /// Delete in the overlay's footer: asks before a saved profile is removed.
+    pub fn ask_rig_profile_delete(&mut self) {
+        self.rig_settings_menu = None;
+        self.rig_delete_asked = self.rig.editor().is_some_and(|e| !e.is_new());
+    }
+
+    pub fn cancel_rig_profile_delete(&mut self) {
+        self.rig_delete_asked = false;
+    }
+
+    /// Removes the edited profile; the overlay closes once it is removed and
+    /// the popover opens on the remaining profiles.
+    pub fn delete_rig_profile(&mut self) {
+        self.rig_settings_menu = None;
+        self.rig_delete_asked = false;
+        if self.rig.delete_profile() {
+            self.rig_menu_open = true;
+        }
+    }
+
+    /// Opens menu `menu` of the overlay, or closes it when it is open.
+    pub fn toggle_rig_settings_menu(&mut self, menu: &str) {
+        self.rig_settings_menu = match self.rig_settings_menu.as_deref() {
+            Some(open) if open == menu => None,
+            _ => Some(menu.to_string()),
+        };
+    }
+
+    /// Applies `edit` to the open overlay's editor, closing its menu.
+    pub fn edit_rig_settings(&mut self, edit: impl FnOnce(&mut crate::rig::RigEditor)) {
+        self.rig_settings_menu = None;
+        if let Some(editor) = self.rig.editor_mut() {
+            edit(editor);
+        }
+        // A kind or transport change can show a device field on Auto.
+        self.rig.list_automatic();
+    }
+
+    /// Lists the editor's devices with `lister` instead of the system's.
+    pub fn set_device_lister(&mut self, lister: DeviceLister) {
+        self.rig.set_device_lister(lister);
+    }
+
+    /// The Auto switch of device field `id` in the open overlay.
+    pub fn toggle_rig_device_auto(&mut self, column: Column, id: &str, on: bool) {
+        self.rig_settings_menu = None;
+        self.rig.set_device_auto(column, id, on);
+    }
+
+    /// The search button of device field `id`: starts a search, or stops the
+    /// one that runs for it.
+    pub fn press_rig_device_search(&mut self, column: Column, id: &str) {
+        self.rig_settings_menu = None;
+        self.rig.press_device_search(column, id);
+    }
+
+    /// Highlights a device in the "Choose a device" dialog.
+    pub fn select_rig_device(&mut self, value: &str) {
+        self.rig.select_device(value);
+    }
+
+    /// The dialog's Choose: writes the highlighted device into its field.
+    pub fn confirm_rig_device_choice(&mut self) {
+        self.rig.confirm_device_choice();
+    }
+
+    /// The dialog's Cancel and ×.
+    pub fn cancel_rig_device_choice(&mut self) {
+        self.rig.cancel_device_choice();
+    }
+
+    /// The Live stack tab's settings for display; `None` while it is not
+    /// open. The duration reads the step calculator's time per frame.
+    pub fn live_settings_view(&self) -> Option<LiveSettingsView> {
+        let mut view = self.state.live_stack.as_ref().map(|live| {
+            live.view(
+                self.state.calculator.frame_seconds(),
+                self.axis_state().as_ref(),
+                self.rig.sweep(),
+            )
+        })?;
+        if self.rig.travel_reported() == Some(false) {
+            view.step_caption = "Rail travel unknown".to_owned();
+        }
+        Some(view)
+    }
+
+    fn edit_live_stack(&mut self, edit: impl FnOnce(&mut LiveStack)) {
+        if let Some(live) = self.state.live_stack.as_mut() {
+            edit(live);
+            self.emit(ShellEvent::LiveStackChanged);
+        }
+    }
+
+    /// A change to a range, step or Settings field: after a run it brings the
+    /// next run's summary back.
+    fn edit_live_settings(&mut self, edit: impl FnOnce(&mut LiveStack)) {
+        self.rig.retire_capture_card();
+        self.edit_live_stack(edit);
+    }
+
+    /// Whether the slot over the dock's tabs shows the next run's summary: before a run,
+    /// after a refused start, and again once a range, step or Settings field
+    /// changed after a run.
+    pub fn live_next_run_shown(&self) -> bool {
+        let run = self.rig.capture();
+        matches!(run.state, CaptureState::Idle | CaptureState::Refused) || run.card_retired
+    }
+
+    /// The card of the running or ended capture, over the dock's tabs.
+    pub fn live_run_card(&self) -> Option<RunCard> {
+        let resumable = !self.unfinished().is_empty();
+        live_stack::run_card(self.rig.capture(), resumable)
+    }
+
+    /// The capture run's frames as the Images tab lists them.
+    pub fn live_frame_list(&self) -> FrameList {
+        let live = self.state.live_stack.as_ref();
+        live_stack::frame_list(self.rig.capture(), |frame| live?.diverged(frame))
+    }
+
+    /// Takes `text` typed into a RANGE field of the Live stack tab.
+    pub fn live_edit_range(&mut self, field: RangeField, text: &str) {
+        self.edit_live_settings(|live| live.edit_range(field, text));
+    }
+
+    /// Takes `text` typed into the Live stack tab's TIMING field `id`.
+    pub fn live_edit_timing(&mut self, id: &str, text: &str) {
+        self.edit_live_settings(|live| live.edit_timing(id, text));
+    }
+
+    /// Takes `text` typed into the Live stack tab's TURNTABLE field `id`.
+    pub fn live_edit_second_axis(&mut self, id: &str, text: &str) {
+        self.edit_live_settings(|live| live.edit_second_axis(id, text));
+    }
+
+    /// Moves the Live stack tab's Re-shoot passes by `delta`.
+    pub fn live_step_reshoot(&mut self, delta: i64) {
+        self.edit_live_settings(|live| live.step_reshoot(delta));
+    }
+
+    /// Flips the Live stack tab's Align frames switch.
+    pub fn live_toggle_align_frames(&mut self) {
+        self.edit_live_settings(LiveStack::toggle_align_frames);
+    }
+
+    /// The folder the Live stack tab's capture saves into; `None` while the
+    /// tab is not open.
+    pub fn live_output_folder(&self) -> Option<PathBuf> {
+        let live = self.state.live_stack.as_ref()?;
+        Some(live.output_folder().to_path_buf())
+    }
+
+    /// Sets the folder the Live stack tab's capture saves into.
+    pub fn live_set_output_folder(&mut self, folder: PathBuf) {
+        self.edit_live_settings(|live| live.set_output_folder(folder));
+        self.refresh_capture_folder();
+    }
+
+    /// Closes the Live stack tab if `index` is its strip index, as of `now`,
+    /// raising [`Self::live_close_open`] instead while its capture runs or is
+    /// paused; `false` for any other index.
+    fn close_live_stack_at(&mut self, index: usize, now: Instant) -> bool {
+        if self.state.live_stack.is_none() || index != self.state.projects.len() {
+            return false;
+        }
+        if !self.close_debounced(now) {
+            if !self.rig.capturing() {
+                self.remove_live_stack(now);
+            } else {
+                self.state.pending_live_close = true;
+                self.emit(ShellEvent::ProjectsChanged);
+            }
+        }
+        true
+    }
+
+    fn remove_live_stack(&mut self, now: Instant) {
+        self.state.last_close = Some(now);
+        self.state.live_stack = None;
+        self.state.live_stack_selected = false;
+        self.sync_analytics_to_active_tab();
+        self.settle_tab_scroll();
+        self.emit(ShellEvent::ProjectsChanged);
+    }
+
+    /// Whether closing the Live stack tab waits on the question to stop its
+    /// capture. A capture that ends meanwhile leaves the question open.
+    pub fn live_close_open(&self) -> bool {
+        self.state.pending_live_close
+    }
+
+    /// The question's Cancel and ×: the tab stays open and the capture goes on.
+    pub fn live_close_cancelled(&mut self) {
+        self.state.pending_live_close = false;
+        self.emit(ShellEvent::ProjectsChanged);
+    }
+
+    /// The question's confirm: stops the capture and closes the tab. A no-op
+    /// while the question is closed.
+    pub fn live_close_confirmed(&mut self) {
+        if std::mem::take(&mut self.state.pending_live_close) {
+            self.stop_capture();
+            self.remove_live_stack(Instant::now());
+        }
     }
 
     /// Sets which tab is active, if any -- clearing a frame-set-change
@@ -8042,6 +9471,9 @@ impl AppController {
             self.state.pending_frame_change = None;
         }
         self.state.active = active;
+        if active.is_some() {
+            self.state.live_stack_selected = false;
+        }
         self.leave_editor_if_unfit();
         self.keep_selected_image_visible();
         self.sync_analytics_to_active_tab();
@@ -8052,7 +9484,8 @@ impl AppController {
     /// strip's scroll where it is. Also closes the projects overlay, the
     /// same as a gallery card click.
     pub fn select_plus(&mut self) {
-        if self.state.active.is_some() {
+        if !self.plus_selected() {
+            self.state.live_stack_selected = false;
             self.set_active_tab(None);
             self.settle_settings_scroll();
             self.emit(ShellEvent::ProjectsChanged);
@@ -8064,6 +9497,10 @@ impl AppController {
     /// the tab strip and the gallery both switch to the same project one
     /// way or another.
     pub fn select_project(&mut self, index: usize) {
+        if index == self.state.projects.len() && self.state.live_stack.is_some() {
+            self.take_live_stack();
+            return;
+        }
         if index < self.state.projects.len() {
             self.set_active_tab(Some(index));
             self.settle_tab_scroll();
@@ -8089,6 +9526,9 @@ impl AppController {
     /// is running or queued. `now` is a parameter so tests step the clock
     /// without sleeping.
     pub fn close_project_at(&mut self, index: usize, now: Instant) {
+        if self.close_live_stack_at(index, now) {
+            return;
+        }
         if let Some(tab) = self.state.projects.get(index)
             && !self.saving_tab(tab.id)
             && !self.close_debounced(now)
@@ -8114,6 +9554,9 @@ impl AppController {
             || self.state.pending_restore.is_some()
             || self.state.pending_checkpoint_delete.is_some()
         {
+            return;
+        }
+        if self.close_live_stack_at(index, now) {
             return;
         }
         let Some(tab) = self.state.projects.get(index) else {
@@ -8397,6 +9840,7 @@ impl AppController {
         self.close_analytics();
         self.close_function_search();
         self.notifications.close_center();
+        self.close_rig_settings();
         self.state.calculator_open = true;
         self.emit(ShellEvent::CalculatorChanged);
     }
@@ -8547,10 +9991,12 @@ impl AppController {
         self.emit(ShellEvent::AnalyticsChanged);
     }
 
-    /// Abandons the count in flight and waits, a few seconds at most, for
-    /// its threads to end, so none still reads frames or drives the
-    /// graphics device while the process tears down.
+    /// Stops a moving rail and closes the rig, then abandons the count in
+    /// flight and waits, a few seconds at most, for its threads to end, so
+    /// none still reads frames or drives the graphics device while the
+    /// process tears down.
     pub fn stop_background_work(&mut self) {
+        self.rig.shutdown();
         self.stop_analytics_count();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Arc::strong_count(&self.state.analytics.running) > 1 {
@@ -8720,9 +10166,16 @@ impl AppController {
         }
         let active = self.state.active().map(|tab| (tab.id, tab.frames.clone()));
         let Some((id, frames)) = active else {
-            if self.state.analytics.view != AnalyticsView::Waiting {
+            let view = match (self.selected_live_stack(), &self.rig.sweep().report) {
+                (Some(_), Some(report)) => {
+                    analytics::capture_view(&report.visits, report.range.ok())
+                }
+                (Some(_), None) => AnalyticsView::NoSweep,
+                (None, _) => AnalyticsView::Waiting,
+            };
+            if self.state.analytics.view != view {
                 self.stop_analytics_count();
-                self.state.analytics.view = AnalyticsView::Waiting;
+                self.state.analytics.view = view;
                 self.emit(ShellEvent::AnalyticsChanged);
             }
             return;
@@ -8758,9 +10211,41 @@ impl AppController {
         self.apply_analytics_priority();
     }
 
-    /// The calculator's entries and read-outs for display.
+    /// The calculator's entries and read-outs for display. On the Live stack
+    /// tab a sixth field, Wait before shot, shows that tab's `settle_s`.
     pub fn calculator_view(&self) -> CalculatorView {
-        self.state.calculator.view()
+        let mut view = self.state.calculator.view();
+        if let Some(live) = self.selected_live_stack() {
+            let settle = live.timing_field(SETTLE_ID);
+            let caption = settle
+                .label
+                .split_once(" (")
+                .map_or(settle.label.as_str(), |(head, _)| head)
+                .to_string();
+            let value = format!("{} s", trimmed(live.timing_value(SETTLE_ID)));
+            view.entered.push((caption, value));
+            view.fields.push(Some(settle));
+        }
+        view
+    }
+
+    fn selected_live_stack(&self) -> Option<&LiveStack> {
+        self.state
+            .live_stack
+            .as_ref()
+            .filter(|_| self.state.live_stack_selected)
+    }
+
+    /// "Apply values" on the Live stack tab: hands the plan's step and depth
+    /// range to its RANGE fields and closes the calculator.
+    pub fn calculator_apply(&mut self) {
+        if self.selected_live_stack().is_none() {
+            return;
+        }
+        let step_nm = self.state.calculator.plan().step_nm;
+        let range_mm = self.state.calculator.range_mm();
+        self.edit_live_settings(|live| live.apply_plan(step_nm, range_mm));
+        self.close_calculator();
     }
 
     /// Selects the calculator's optics by its variant label.
@@ -8771,8 +10256,45 @@ impl AppController {
 
     /// Takes `text` typed into the calculator's field slot `slot`.
     pub fn calculator_edit(&mut self, slot: usize, text: &str) {
+        if slot == SETTLE_SLOT {
+            if self.selected_live_stack().is_some() {
+                self.live_edit_timing(SETTLE_ID, text);
+            }
+            return;
+        }
         self.state.calculator.edit(slot, text);
         self.emit(ShellEvent::CalculatorChanged);
+    }
+
+    /// Stops a moving rail, a running sweep or a connection test when the pressed
+    /// key is bound to `stop-motion`, and returns whether the key was taken. A
+    /// running or paused capture is asked about first, and stopped by a second
+    /// press; the `repeat` of a held key answers nothing. Stop alone also answers
+    /// to its key with extra modifiers held.
+    pub fn stop_key(&mut self, text: &str, mods: Modifiers, repeat: bool) -> bool {
+        let Some(key) = text.chars().next() else {
+            return false;
+        };
+        if !self.rig.rail_moving() {
+            return false;
+        }
+        let key = key.to_lowercase().next().unwrap_or(key);
+        let stops = [mods, Modifiers::NONE].into_iter().any(|mods| {
+            let trigger = Trigger::Key { key, mods };
+            self.state.input.table.action(&trigger, ShellMode::Stacking) == Some(Action::StopMotion)
+        });
+        if stops {
+            let asks = self.rig.capturing()
+                && !self.rig.capture().stopping
+                && !self.state.pending_series_stop;
+            if asks {
+                self.state.pending_series_stop = true;
+                self.emit(ShellEvent::ProjectsChanged);
+            } else if !(repeat && self.state.pending_series_stop) {
+                self.stop_jog();
+            }
+        }
+        stops
     }
 
     /// A key press against the window's five fixed shortcuts -- `Esc` and
@@ -8802,6 +10324,10 @@ impl AppController {
             }
             if self.state.analytics.open {
                 self.close_analytics();
+                return ChromeKey::Consumed;
+            }
+            if self.state.live_stack_selected && self.rig_settings_open() {
+                self.close_rig_settings();
                 return ChromeKey::Consumed;
             }
             if self.state.function_bar.search_open {
@@ -8995,7 +10521,7 @@ impl AppController {
             .map(|f| f.kind.card_kind())
     }
 
-    /// `Run again` on a `Did not stack`/`Cancelled` card: re-runs that tab's
+    /// `Run again` on a `Stacking failed`/`Cancelled` card: re-runs that tab's
     /// own kept request. Never more than one card's worth of work: a no-op
     /// while any run is already live, or with no matching failure, or with
     /// no request kept for it. A tab whose live holds ops raises
@@ -9080,7 +10606,7 @@ impl AppController {
         }))
     }
 
-    /// Whether a background `Locate frames…` verification is still running.
+    /// Whether a background `Find frames…` verification is still running.
     pub fn locate_in_flight(&self) -> bool {
         self.state.locate.in_flight
     }
@@ -9120,10 +10646,7 @@ impl AppController {
                                 self.refuse_message(
                                     "This project cannot be opened",
                                     RefusalAction::Close,
-                                    format!(
-                                        "{} could not be reopened after its frames were located.",
-                                        pending.file_name
-                                    ),
+                                    format!("{} couldn't be opened.", pending.file_name),
                                 );
                             }
                         }
@@ -9490,7 +11013,7 @@ impl AppController {
         self.toggle_param_menu(&settings_panel::menu_key(section, id));
     }
 
-    /// Opens or closes `section`'s `More...` fold-out on the active tab, in
+    /// Opens or closes `section`'s `More` fold-out on the active tab, in
     /// memory only: it is neither saved with the project nor copied to a
     /// duplicated tab.
     pub fn toggle_section_more(&mut self, section: &str) {
@@ -10308,8 +11831,12 @@ impl AppController {
 
     /// What the left pane shows: the chosen checkpoint's scratch render (or
     /// its pending or refused state) while one is chosen, else the selected
-    /// frame. `None` with no tab active or nothing selected.
+    /// frame. On the Live stack tab, the latest frame of the run. `None` with
+    /// no tab active or nothing selected.
     pub fn frame_pane(&self) -> Option<FramePane> {
+        if self.state.live_stack_selected {
+            return Some(FramePane::Frame(self.live_frame()?.to_path_buf(), None));
+        }
         let Some(row) = self.source_row() else {
             let path = self.selected_frame_path()?;
             return Some(FramePane::Frame(path, self.selected_frame_view()));
@@ -10354,8 +11881,12 @@ impl AppController {
 
     /// The left pane's label: `Checkpoint · [<name> · ]<method> <time>[ · N
     /// strokes]` while a checkpoint is chosen, else the selected
-    /// frame's file name; empty with no tab active or nothing selected.
+    /// frame's file name; empty with no tab active or nothing selected. On the
+    /// Live stack tab, the latest frame's file name, empty before the first.
     pub fn frame_pane_label(&self) -> String {
+        if self.state.live_stack_selected {
+            return self.live_frame().map(images::file_name).unwrap_or_default();
+        }
         if let Some(row) = self.source_row() {
             return checkpoint_pane_label(&row);
         }
@@ -10860,31 +12391,11 @@ impl AppController {
                 if deletes == 1 { "" } else { "s" }
             ));
         }
-        let them = if ops.len() + listed == 1 {
-            "it"
-        } else {
-            "them"
-        };
-        let info = match &tab.project {
-            GuiProject::Unsaved(_) => "Saving asks where to write the project file.".to_string(),
-            GuiProject::Opened(project) => {
-                let file = project
-                    .path()
-                    .file_name()
-                    .unwrap_or(project.path().as_os_str())
-                    .to_string_lossy();
-                if deletes > 0 {
-                    format!("Saving writes these changes to {file}.")
-                } else {
-                    format!("Saving adds {them} to {file}.")
-                }
-            }
-        };
         Some(CloseGuardCopy {
             title: "Save this state first?".to_string(),
             context: format!("Closing {}", tab.title),
             body: format!("{}.", parts.join(", ")),
-            info,
+            info: String::new(),
             secondary_label: "Save and close".to_string(),
             confirm_label: "Close anyway".to_string(),
         })
@@ -10936,21 +12447,15 @@ impl AppController {
             .entries
             .iter()
             .find(|entry| entry.id.as_deref() == Some(key.as_str()))?;
-        let (happened, belongs, them) = if ops.len() == 1 {
-            ("has", "It belongs", "it")
-        } else {
-            ("have", "They belong", "them")
-        };
+        let are = if ops.len() == 1 { "is" } else { "are" };
         Some(CloseGuardCopy {
             title: "Save this state first?".to_string(),
             context: format!("Restoring {} · {}", target.algorithm, target.time_text),
             body: format!(
-                "{} {happened} happened since the last checkpoint. {belongs} to no saved \
-                 state.\n\nSave {them} as a checkpoint first, then restore — or restore \
-                 and discard your changes, which loses {them}.",
+                "{} since the last checkpoint {are} not saved.",
                 checkpoints::op_summary(ops)
             ),
-            info: "A saved state lands at the top of the list, like any other.".to_string(),
+            info: String::new(),
             secondary_label: "Save first, then restore".to_string(),
             confirm_label: "Discard and restore".to_string(),
         })
@@ -10993,7 +12498,8 @@ impl AppController {
     /// `Save and close`: clears the question and starts saving the asking
     /// tab as `save_project_at` does. The tab closes once that write
     /// has settled and nothing is unsaved on it -- otherwise the question is
-    /// raised again; a failed write leaves the tab open. Returns whether a
+    /// raised again, unless a quit or rail question is open; a failed write
+    /// leaves the tab open. Returns whether a
     /// save started; with another save running nothing happens and the
     /// question stays.
     pub fn start_save_and_close(&mut self, pick: impl FnOnce(&Path) -> Option<PathBuf>) -> bool {
@@ -11067,9 +12573,9 @@ impl AppController {
             .filter(|tab| tab.quit_loses_work())
             .count();
         let body = if n == 1 {
-            "1 project has unsaved work. Quitting now loses all of it.".to_string()
+            "1 project has unsaved work.".to_string()
         } else {
-            format!("{n} projects have unsaved work. Quitting now loses all of it.")
+            format!("{n} projects have unsaved work.")
         };
         Some(CloseGuardCopy {
             title: "Quit without saving?".to_string(),
@@ -11508,44 +13014,98 @@ impl AppController {
         content_height: f32,
         viewport_height: f32,
     ) -> Option<f32> {
+        self.flickable_scrollbar_pointer(
+            kind,
+            mouse_y,
+            content_y,
+            content_height,
+            viewport_height,
+            true,
+        )
+    }
+
+    /// A press on the scrollbar of a pick-a-row dialog's list: the thumb is
+    /// grabbed where it is drawn, the bare track centres the thumb there and
+    /// returns the new scroll offset.
+    pub fn choice_list_scrollbar_pointer(
+        &mut self,
+        kind: PointerKind,
+        mouse_y: f32,
+        content_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    ) -> Option<f32> {
+        self.input_map_scrollbar_pointer(kind, mouse_y, content_y, content_height, viewport_height)
+    }
+
+    /// A press on a Live stack dock scrollbar: one on the thumb grabs it where
+    /// it is drawn, and the bare track takes none.
+    pub fn live_settings_scrollbar_pointer(
+        &mut self,
+        kind: PointerKind,
+        mouse_y: f32,
+        content_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    ) {
+        self.flickable_scrollbar_pointer(
+            kind,
+            mouse_y,
+            content_y,
+            content_height,
+            viewport_height,
+            false,
+        );
+    }
+
+    fn flickable_scrollbar_pointer(
+        &mut self,
+        kind: PointerKind,
+        mouse_y: f32,
+        content_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+        track_jumps: bool,
+    ) -> Option<f32> {
         match kind {
             PointerKind::Down if content_height > viewport_height => {
                 let offset = -content_y;
                 let thumb_top = offset * viewport_height / content_height;
                 let thumb_height = (viewport_height * viewport_height / content_height).max(16.0);
                 if mouse_y >= thumb_top && mouse_y < thumb_top + thumb_height {
-                    self.state.input_map_scrollbar_drag = Some(mouse_y - thumb_top);
+                    self.state.flickable_scrollbar_drag = Some(mouse_y - thumb_top);
                     return None;
                 }
-                self.state.input_map_scrollbar_drag = Some(thumb_height / 2.0);
-                let target = input_map_scroll_offset(
+                self.state.flickable_scrollbar_drag = track_jumps.then_some(thumb_height / 2.0);
+                let target = flickable_scroll_offset(
                     mouse_y - thumb_height / 2.0,
                     content_height,
                     viewport_height,
                 );
-                (target != offset).then_some(target)
+                (track_jumps && target != offset).then_some(target)
             }
             PointerKind::Down | PointerKind::Up => {
-                self.state.input_map_scrollbar_drag = None;
+                self.state.flickable_scrollbar_drag = None;
                 None
             }
             PointerKind::Move => None,
         }
     }
 
-    /// The live Input map scrollbar drag: the scroll offset that puts the
-    /// thumb under the pointer at its grab point, or `None` with no grab.
-    pub fn input_map_scrollbar_dragged(
+    /// The live drag of a scrollbar over a `Flickable`: the scroll offset
+    /// that puts the thumb under the pointer at its grab point, or `None`
+    /// with no grab.
+    pub fn flickable_scrollbar_dragged(
         &mut self,
         mouse_y: f32,
         content_height: f32,
         viewport_height: f32,
     ) -> Option<f32> {
         if content_height <= viewport_height {
-            self.state.input_map_scrollbar_drag = None;
+            self.state.flickable_scrollbar_drag = None;
         }
-        let grab = self.state.input_map_scrollbar_drag?;
-        Some(input_map_scroll_offset(
+        let grab = self.state.flickable_scrollbar_drag?;
+        Some(flickable_scroll_offset(
             mouse_y - grab,
             content_height,
             viewport_height,
@@ -11666,7 +13226,7 @@ impl AppController {
     }
 
     /// The id of the tab currently at tab-strip index `index`, if any --
-    /// resolved once, before starting a `Locate frames…` verification whose
+    /// resolved once, before starting a `Find frames…` verification whose
     /// own worker thread must survive a later close or reorder shifting
     /// that index.
     pub fn tab_id_at(&self, index: usize) -> Option<u64> {
@@ -11694,12 +13254,12 @@ impl AppController {
             .is_some_and(|tab| job::is_live(&tab.run))
     }
 
-    /// Whether a worker thread is live at all, regardless of which tab it
-    /// belongs to -- what refuses a second concurrent start. Stays `true`
-    /// across the gap between a worker finishing and [`Self::settle_job`]
-    /// reading its outcome.
+    /// Whether a fuse worker is live, regardless of which tab it belongs to,
+    /// or a capture runs -- what refuses a second concurrent start. Stays
+    /// `true` across the gap between a worker finishing and
+    /// [`Self::settle_job`] reading its outcome.
     pub fn any_job_running(&self) -> bool {
-        self.job.control.is_some()
+        self.job.control.is_some() || self.rig.capturing()
     }
 
     /// Whether tab `index` would join the queue if its primary button
@@ -11722,17 +13282,18 @@ impl AppController {
     }
 
     /// Rewrites every queued tab's [`job::RunState::Queued`] position from
-    /// [`JobSlot::queue`]'s current order -- the live run holds position 1,
-    /// so the queue's head reads `2`. Called at the end of every push,
-    /// removal or pop so [`job::stage_word`] stays a pure function of the
-    /// state it is handed.
+    /// [`JobSlot::queue`]'s current order -- a live fuse holds position 1,
+    /// so the queue's head reads `2`; behind a capture it reads `1`. Called
+    /// at the end of every push, removal or pop so [`job::stage_word`] stays a
+    /// pure function of the state it is handed.
     fn renumber_queue(&mut self) {
+        let head = if self.rig.capturing() { 1 } else { 2 };
         let ids: Vec<u64> = self.job.queue.iter().copied().collect();
         for (i, id) in ids.into_iter().enumerate() {
             if let Some(index) = self.tab_index(id)
                 && let Some(tab) = self.state.projects.get_mut(index)
             {
-                tab.run = job::RunState::Queued { position: i + 2 };
+                tab.run = job::RunState::Queued { position: head + i };
             }
         }
     }
@@ -12022,7 +13583,7 @@ impl AppController {
             (version, true) => format!("FocusForge {version} is available (skipped)."),
         };
         let failure = match &self.update_status {
-            UpdateStatus::Failed(reason) => format!("Could not check for updates: {reason}"),
+            UpdateStatus::Failed(reason) => format!("Couldn't check for updates: {reason}"),
             _ => String::new(),
         };
         UpdateControlsView {
@@ -12181,6 +13742,25 @@ impl AppController {
         view
     }
 
+    /// Opens the folder of the Storage row `row` (`settings-file`, `logs`,
+    /// `crashes` or `scratch`) in the file manager; for the settings file,
+    /// the folder that holds it. A folder that does not exist opens nothing.
+    pub fn open_storage_folder(&self, row: &str) {
+        let data_dir = self.state.diagnostics.data_dir.as_deref();
+        let folder = match row {
+            "settings-file" => self.state.config_dir.clone(),
+            "logs" => data_dir.map(focusforge_diagnostics::log_dir),
+            "crashes" => data_dir.map(focusforge_diagnostics::crash_dir),
+            "scratch" => Some(self.scratch_root()),
+            _ => None,
+        };
+        if let (Some(folder), Some(opener)) = (folder, &self.folder_opener)
+            && folder.is_dir()
+        {
+            opener(&folder);
+        }
+    }
+
     /// Empties the stage cache and keeps the outcome for [`Self::storage_view`].
     /// Does nothing while any run is live: a background tab's run reads and
     /// writes the same cache.
@@ -12189,11 +13769,7 @@ impl AppController {
             return;
         }
         self.storage_result = Some(match job::clear_stage_cache(&self.scratch_root()) {
-            Ok(1) => ("Cleared 1 stage entry.".to_string(), StorageTone::Success),
-            Ok(count) => (
-                format!("Cleared {count} stage entries."),
-                StorageTone::Success,
-            ),
+            Ok(_) => ("Cache cleared.".to_string(), StorageTone::Success),
             Err(err) => {
                 tracing::warn!(error = %err, "the stage cache could not be cleared");
                 let cause = match &err {
@@ -12201,7 +13777,7 @@ impl AppController {
                     job::StageCacheError::Json { source, .. } => source.to_string(),
                 };
                 (
-                    format!("Could not clear the cache: {}.", plain_cause(&cause)),
+                    format!("Couldn't clear the cache: {}.", plain_cause(&cause)),
                     StorageTone::Failure,
                 )
             }
@@ -12227,15 +13803,18 @@ impl AppController {
             .and_then(|index| self.state.projects.get(index))
             .is_some_and(|tab| matches!(tab.project, GuiProject::Opened(_)));
         self.refuse_message(
-            "A frame is no longer there",
+            "Frame missing",
             if saved {
                 RefusalAction::LocateTab(id)
             } else {
                 RefusalAction::Close
             },
             format!(
-                "{} is no longer on disk. This project cannot be fused again until it is back.",
-                missing.display()
+                "{} is missing. Put it back to fuse again.",
+                missing.file_name().map_or_else(
+                    || missing.display().to_string(),
+                    |name| name.to_string_lossy().into_owned()
+                )
             ),
         );
         for tab in &mut self.state.projects {
@@ -12269,7 +13848,7 @@ impl AppController {
         true
     }
 
-    /// If another run is live, enqueues tab `id` unless it already holds
+    /// If a fuse or a capture runs, enqueues tab `id` unless it already holds
     /// the live run or a queue slot -- the shared tail of [`Self::start_fuse`]
     /// and [`Self::retry_fuse`]. `None` when no run is live, so the caller
     /// falls through to starting immediately.
@@ -12446,7 +14025,7 @@ impl AppController {
         let algorithms = match job::resolve_request(&request) {
             Ok(algorithms) => algorithms,
             Err(message) => {
-                self.refuse_message("This run cannot start", RefusalAction::Close, message);
+                self.refuse_message("Can't start fusing", RefusalAction::Close, message);
                 return false;
             }
         };
@@ -12460,9 +14039,10 @@ impl AppController {
             .saturating_sub(retained_preview_bytes);
         if processing_budget == 0 {
             self.refuse_message(
-                "This run cannot start",
+                "Can't start fusing",
                 RefusalAction::Close,
-                "Source previews use the available host memory. Close or change the source view before starting processing.".to_string(),
+                "The image previews use all free memory. Close or change them, then try again."
+                    .to_string(),
             );
             return false;
         }
@@ -12663,6 +14243,9 @@ impl AppController {
     /// Records whether the app window `window` has focus.
     pub fn set_window_focused(&mut self, window: u64, focused: bool) {
         self.notifications.set_window_focused(window, focused);
+        if focused {
+            self.refresh_capture_folder();
+        }
     }
 
     /// The native banners due since the last call, each record once.
@@ -12672,10 +14255,7 @@ impl AppController {
 
     /// Stamps `record` with the local time and appends it, returning its id.
     fn publish_notification(&mut self, mut record: Notification) -> u64 {
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        record.at = checkpoints::local_hhmm(unix);
+        record.at = local_now();
         self.notifications.publish(record, Instant::now())
     }
 
@@ -12692,7 +14272,7 @@ impl AppController {
     }
 
     /// One info record for an open that skipped subfolders; its message
-    /// lists every full path.
+    /// names every folder.
     fn publish_skipped(&mut self, skipped: &[PathBuf]) {
         if skipped.is_empty() {
             return;
@@ -12702,8 +14282,16 @@ impl AppController {
             skipped.len(),
             if skipped.len() == 1 { "" } else { "s" }
         );
-        let paths: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-        let message = format!("{count}:\n{}", paths.join("\n"));
+        let names: Vec<String> = skipped
+            .iter()
+            .map(|p| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let message = format!("{count}: {}", names.join(", "));
         self.publish_notification(Notification::new(
             Kind::Info,
             Source::Import,
@@ -12720,17 +14308,19 @@ impl AppController {
     }
 
     /// [`Self::job_view`], built only when the active tab's run, its
-    /// progress, the fuse control or the toolbar preview differ from what the
-    /// last call built from; `None` when none did.
+    /// progress, the fuse control, the toolbar preview or the Live stack tab's
+    /// view differ from what the last call built from; `None` when none did.
     pub fn job_view_if_changed(&mut self) -> Option<JobView> {
         let progress = self.active_progress();
         let fuse_enabled = self.fuse_enabled();
+        let live = self.state.live_stack_selected.then(|| self.live_job_view());
         let run = self.state.active().map(|tab| &tab.run);
         let unchanged = self.job_view_key.as_ref().is_some_and(|key| {
             key.run.as_ref() == run
                 && key.progress == progress
                 && key.fuse_enabled == fuse_enabled
                 && key.preview == self.toolbar_preview
+                && key.live == live
         });
         if unchanged {
             return None;
@@ -12740,6 +14330,7 @@ impl AppController {
             progress,
             fuse_enabled,
             preview: self.toolbar_preview.clone(),
+            live,
         });
         Some(self.job_view_with(progress))
     }
@@ -12760,6 +14351,9 @@ impl AppController {
                 ..preview.clone()
             };
         }
+        if self.state.live_stack_selected {
+            return self.live_job_view();
+        }
         let run = self
             .state
             .active()
@@ -12773,6 +14367,25 @@ impl AppController {
             fraction: job::bar_fraction(progress.as_ref()),
             fuse_enabled: self.fuse_enabled(),
             state: run,
+            capture_error: String::new(),
+            resume_reason: String::new(),
+        }
+    }
+
+    /// The Live stack tab's toolbar state and lines and its bottom bar's stage
+    /// word, shot count and progress, all of the capture run.
+    fn live_job_view(&self) -> JobView {
+        let capture = self.capture_view();
+        JobView {
+            toolbar_run_state: capture.toolbar.to_string(),
+            stage_word: capture.stage_word.to_string(),
+            step_text: capture.shot,
+            bar_tone: capture.bar_tone.to_string(),
+            fraction: capture.fraction,
+            fuse_enabled: false,
+            state: job::RunState::default(),
+            capture_error: capture.error,
+            resume_reason: capture.resume_reason,
         }
     }
 
@@ -12897,6 +14510,8 @@ impl AppController {
             bar_tone: tone.to_string(),
             fraction,
             fuse_enabled: self.fuse_enabled(),
+            capture_error: String::new(),
+            resume_reason: String::new(),
         });
     }
 
@@ -13030,7 +14645,7 @@ impl AppController {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::Cancelled,
                         stage: format!("STOPPED WHILE {}", phase.name().to_uppercase()),
-                        reason: "You stopped this one. Nothing was written.".to_string(),
+                        reason: "Nothing was saved.".to_string(),
                     });
                 }
             }
@@ -13055,6 +14670,13 @@ impl AppController {
             }
             (Some(held), Some(index)) => Some(self.commit_held(index, held)),
         };
+        self.promote_queue();
+        planes
+    }
+
+    /// Starts the next queued fuse once the run slot is free, and refreshes
+    /// what waited on it.
+    fn promote_queue(&mut self) {
         // Promotes the queue head: an id that no longer resolves (its tab
         // closed) or whose recorded frames are no longer all on disk is
         // dropped and refused, and the next id in line is tried. A popped
@@ -13087,7 +14709,6 @@ impl AppController {
         self.refresh_source_previews();
         self.renumber_queue();
         self.emit(ShellEvent::JobChanged);
-        planes
     }
 
     /// Adds `held` to tab `index` as its newest checkpoint, re-seeding the
@@ -13209,8 +14830,7 @@ impl AppController {
         self.state.projects[index].run = job::RunState::Fused { at, unaligned };
         self.state.canvas_dirty = true;
         if let Some(title) = job::unaligned_notice(unaligned) {
-            let message = format!("Kept the fused result with {title}.");
-            let mut record = Notification::new(Kind::Warning, Source::Run, title, message);
+            let mut record = Notification::new(Kind::Warning, Source::Run, title, String::new());
             self.fill_project(&mut record, Some(index));
             self.publish_notification(record);
         }
@@ -13538,7 +15158,7 @@ impl AppController {
     }
 
     /// The delete question still open, if any: the row's `algorithm · time`
-    /// and the sentence on what stays.
+    /// and how many brush strokes paint from it.
     pub fn pending_checkpoint_delete_copy(&self) -> Option<(String, String)> {
         let (id, key) = self.state.pending_checkpoint_delete.as_ref()?;
         self.state.active().filter(|tab| tab.id == *id)?;
@@ -13547,16 +15167,8 @@ impl AppController {
             .entries
             .iter()
             .find(|entry| entry.id.as_deref() == Some(key.as_str()))?;
-        let others = panel.row_count - 1;
-        let untouched = if others == 1 {
-            "The other checkpoint is untouched, and the stack is not fused again.".to_string()
-        } else {
-            format!(
-                "The other {others} checkpoints are untouched, and the stack is not fused again."
-            )
-        };
-        let (stored, live) = self.state.active()?.strokes_using(key);
-        let body = used_checkpoint_body(stored, live, &untouched).unwrap_or(untouched);
+        let ((stored, _), live) = self.state.active()?.strokes_using(key);
+        let body = used_checkpoint_body(stored + live);
         Some((format!("{} · {}", row.algorithm, row.time_text), body))
     }
 
@@ -13744,7 +15356,7 @@ impl AppController {
                     return true;
                 };
                 if self.state.projects[index].loses_on_close() {
-                    if !self.state.pending_quit {
+                    if !self.state.pending_quit && !self.state.pending_rail_close {
                         self.state.pending_close = Some(id);
                     }
                     self.emit(ShellEvent::ProjectsChanged);
@@ -14000,7 +15612,13 @@ impl AppController {
             Kind::Failure,
             Source::Save,
             job::FailedOperation::Save.summary(),
-            format!("Could not save {}: {cause}", target.display()),
+            format!(
+                "Couldn't save {}: {cause}",
+                target.file_name().map_or_else(
+                    || target.display().to_string(),
+                    |name| name.to_string_lossy().into_owned()
+                )
+            ),
         );
         self.fill_project(&mut record, Some(index));
         record.target = Some(target.to_path_buf());
@@ -14095,7 +15713,7 @@ impl AppController {
     }
 
     fn clamped_tab_scroll(&self, offset: f32) -> f32 {
-        let count = self.state.projects.len();
+        let count = self.tab_count();
         let viewport = tab_viewport_width(count, self.state.tab_region_width);
         clamp_tab_scroll(offset, tab_content_width(count), viewport)
     }
@@ -14104,9 +15722,13 @@ impl AppController {
     /// view. Emits nothing: every caller emits `ProjectsChanged`, which
     /// pushes the scroll state too.
     fn settle_tab_scroll(&mut self) {
-        let count = self.state.projects.len();
+        let count = self.tab_count();
         let clamped = self.clamped_tab_scroll(self.state.tab_scroll_x);
-        self.state.tab_scroll_x = match self.state.active {
+        let selected = self.state.active.or(self
+            .state
+            .live_stack_selected
+            .then_some(self.state.projects.len()));
+        self.state.tab_scroll_x = match selected {
             Some(index) => tab_scroll_into_view(
                 clamped,
                 index,
@@ -14133,7 +15755,7 @@ impl AppController {
 
     /// Whether the strip is in its overflow layout: arrows shown, "+" pinned.
     pub fn tabs_overflow(&self) -> bool {
-        tabs_overflow(self.state.projects.len(), self.state.tab_region_width)
+        tabs_overflow(self.tab_count(), self.state.tab_region_width)
     }
 
     pub fn can_scroll_left(&self) -> bool {
@@ -14457,7 +16079,7 @@ impl AppController {
                     Kind::Info,
                     Source::Startup,
                     format!("FocusForge {version} is available"),
-                    format!("FocusForge {version} has been released. Download page: {url}"),
+                    url.clone(),
                 );
                 record.url = Some(url);
                 self.publish_notification(record);
@@ -14532,24 +16154,16 @@ impl AppController {
                 Kind::Crash,
                 Source::Startup,
                 "Crash reports unavailable",
-                "The crash reports of earlier sessions could not be read. Diagnostics can still \
-                 write a bundle.",
+                "Earlier crash reports can't be read.",
             )
         } else if ids.is_empty() {
             return;
         } else {
-            let detected = match ids.len() {
-                1 => "One crash report was".to_string(),
-                n => format!("{n} crash reports were"),
-            };
             Notification::new(
                 Kind::Crash,
                 Source::Startup,
-                "Previous session stopped",
-                format!(
-                    "A previous session stopped unexpectedly. {detected} detected at startup.\n\n\
-                     Reading or closing this notice does not acknowledge the report."
-                ),
+                "Last session crashed",
+                "FocusForge stopped unexpectedly last time.",
             )
         };
         record.crash = Some(CrashEvidence {
@@ -14730,14 +16344,14 @@ impl AppController {
                 .expect("loading is false only when a scan is stored")
                 .1;
             let note = (!scan.has_logs && !scan.has_crash_evidence)
-                .then(|| "No logs or crash evidence were found.".to_string());
+                .then(|| "Nothing to include.".to_string());
             let entries = scan
                 .entries
                 .iter()
                 .map(|entry| {
                     let not_redacted = !entry.redacted;
                     let value = if not_redacted {
-                        format!("{} · not redacted", size_text(entry.bytes))
+                        format!("{} · private data", size_text(entry.bytes))
                     } else {
                         size_text(entry.bytes)
                     };
@@ -14752,18 +16366,15 @@ impl AppController {
         };
 
         let (primary_label, message) = match self.state.diagnostics.status {
-            DiagnosticsStatus::Idle => ("Create bundle", String::new()),
-            DiagnosticsStatus::ExistingFile => (
-                "Overwrite and create",
-                "This file already exists. Creating the bundle will overwrite it.".to_string(),
-            ),
-            DiagnosticsStatus::Writing => ("Writing…", String::new()),
-            DiagnosticsStatus::Written => {
-                ("Create bundle", "Bundle created successfully.".to_string())
+            DiagnosticsStatus::Idle => ("Create support file", String::new()),
+            DiagnosticsStatus::ExistingFile => {
+                ("Replace", "Replaces the existing file.".to_string())
             }
+            DiagnosticsStatus::Writing => ("Writing…", String::new()),
+            DiagnosticsStatus::Written => ("Create support file", "Saved.".to_string()),
             DiagnosticsStatus::Failed => (
-                "Create bundle",
-                "Could not write the bundle. Nothing was written.".to_string(),
+                "Create support file",
+                "Couldn't save the support file.".to_string(),
             ),
         };
 
@@ -14884,6 +16495,14 @@ fn checkpoint_phrase(count: usize) -> String {
         "checkpoints"
     };
     format!("{count} {word}")
+}
+
+/// The local `HH:MM` a notification is stamped with.
+fn local_now() -> String {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    checkpoints::local_hhmm(unix)
 }
 
 /// The staging key and the directory under `scratch_root` where the next
@@ -15017,34 +16636,16 @@ fn export_dialog_for(tab: &ProjectTab, choice: &ExportChoice) -> Option<ExportDi
     } else {
         ExportKind::Saved
     };
-    let project_file = export_project_label(&tab.project);
     let algorithm = checkpoints::algorithm_label(&info.algorithm);
     let timestamp = checkpoints::local_date_and_time(info.created_at);
-    let (context, what) = export_copy_for(kind, &project_file, &algorithm, &timestamp);
     Some(ExportDialog {
         tab_id: tab.id,
-        context,
-        what,
+        context: export_copy_for(kind, &algorithm, &timestamp),
         stage: ExportStage::Ready,
-        destination_name: String::new(),
         destination: None,
         choice: choice.clone(),
         open_menu: None,
     })
-}
-
-/// The export modal's own project-file name: an opened project's `.ffp`
-/// file name with its extension, or a never-saved tab's own group name (no
-/// extension -- there is no file yet).
-fn export_project_label(project: &GuiProject) -> String {
-    match project {
-        GuiProject::Unsaved(group) => group.name.clone(),
-        GuiProject::Opened(project) => project
-            .path()
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| project.path().display().to_string()),
-    }
 }
 
 /// The worker's own export source for `tab`'s current position -- the
@@ -15200,10 +16801,9 @@ fn not_a_project_card(path: PathBuf) -> FailureCard {
         kind: FailureKind::NotAProject,
         path,
         title,
-        stage: "LEFT ALONE".to_string(),
-        reason: "This folder holds something else. Nothing was read and nothing was changed."
-            .to_string(),
-        meta: "not read · not changed".to_string(),
+        stage: String::new(),
+        reason: "No stack images in this folder.".to_string(),
+        meta: String::new(),
     }
 }
 
@@ -15789,6 +17389,99 @@ mod tests {
             std::thread::yield_now();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_preview_notice_without_a_rig_event_counts_as_a_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut controller = AppController::new();
+        controller.take_live_stack();
+        assert!(!controller.poll_rig());
+        let before = controller.notifications().len();
+
+        let live = controller.state.live_stack.as_mut().expect("the tab is on");
+        live.hold_diverged_preview(&dir.path().join("live"), "b.tif");
+        assert!(
+            controller.poll_rig(),
+            "the window has to hear of the notice"
+        );
+        assert_eq!(controller.notifications().len(), before + 1);
+        assert!(!controller.poll_rig(), "told once");
+    }
+
+    #[test]
+    fn rejected_drop_files_raise_one_notice_per_run() {
+        use focusforge_capture::folder_watch::Rejected;
+        use focusforge_capture::sequencer::Event;
+
+        use crate::notifications::{Kind, Source};
+
+        let folder = std::env::temp_dir();
+        let entry = |name: &str, reason: &str| {
+            Event::Rejected(Rejected {
+                path: if name.is_empty() {
+                    folder.clone()
+                } else {
+                    folder.join(name)
+                },
+                reason: reason.to_string(),
+            })
+        };
+        let summary = "2 files were already in the folder and are ignored";
+        let mut controller = AppController::new();
+        let before = controller.notifications().len();
+
+        // The files already there are expected: they raise nothing by themselves.
+        controller.rig_run_event_for_test(entry("", summary));
+        assert_eq!(controller.notifications().len(), before);
+        controller.end_rejection_notice();
+        assert_eq!(controller.notifications().len(), before);
+
+        controller.rig_run_event_for_test(entry("", summary));
+        controller.rig_run_event_for_test(entry(
+            "IMG_1.CR3",
+            "captured at 14:02:11.300, outside 14:05:00.000 \u{b1} 1.500 s",
+        ));
+        assert_eq!(controller.notifications().len(), before + 1);
+        let first = &controller.notifications()[before];
+        assert_eq!((first.kind, first.source), (Kind::Warning, Source::Run));
+        assert_eq!(first.title, "Some frames were not used");
+        assert_eq!(
+            first.message,
+            format!(
+                "IMG_1.CR3: captured at 14:02:11.300, outside 14:05:00.000 \u{b1} 1.500 s. \
+                 2 older files are ignored."
+            )
+        );
+        let unread = controller.unread_notifications();
+
+        controller.rig_run_event_for_test(entry("IMG_2.CR3", "no capture time"));
+        controller.rig_run_event_for_test(entry("IMG_3.CR3", "no capture time"));
+        assert_eq!(
+            controller.notifications().len(),
+            before + 1,
+            "one record per run"
+        );
+        assert_eq!(controller.unread_notifications(), unread);
+        let message = &controller.notifications()[before].message;
+        assert!(message.starts_with("IMG_1.CR3: "), "{message}");
+        assert!(message.contains("2 older files are ignored."), "{message}");
+        assert!(
+            message.ends_with(" 3 files so far."),
+            "the files already there are not counted: {message}"
+        );
+
+        controller.end_rejection_notice();
+        controller.rig_run_event_for_test(entry("IMG_4.CR3", "no capture time"));
+        assert_eq!(
+            controller.notifications().len(),
+            before + 2,
+            "a second run, a second record"
+        );
+        assert_eq!(
+            controller.notifications()[before + 1].message,
+            "IMG_4.CR3: no capture time."
+        );
     }
 }
 

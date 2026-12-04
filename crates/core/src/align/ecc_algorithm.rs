@@ -234,7 +234,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
             id: "mode".to_string(),
-            label: "Mode".to_string(),
+            label: "Corrects".to_string(),
             help: "Translation only follows a camera that shifts between \
                    shots, while Rotation + Scale also follows the slight turn \
                    and change of size that refocusing causes (focus \
@@ -244,11 +244,11 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 variants: vec![
                     EnumVariant {
                         id: "translation".to_string(),
-                        label: "Translation only".to_string(),
+                        label: "Shift only".to_string(),
                     },
                     EnumVariant {
                         id: "rotation-scale".to_string(),
-                        label: "Rotation + Scale".to_string(),
+                        label: "Shift, rotation and scale".to_string(),
                     },
                 ],
             },
@@ -260,7 +260,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "max-iterations".to_string(),
-            label: "Max Iterations".to_string(),
+            label: "Max iterations".to_string(),
             help: "The most correction steps alignment spends on each pyramid \
                    level of a frame, after which it keeps the best match \
                    found so far instead of failing, so raising it only costs \
@@ -294,7 +294,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "pyramid-depth".to_string(),
-            label: "Pyramid Depth".to_string(),
+            label: "Pyramid depth".to_string(),
             help: "How many reduced copies of each frame alignment works \
                    through before the full-size pass, where automatic picks \
                    the deepest that keeps the smallest copy at least 64 px \
@@ -313,7 +313,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "reference-policy".to_string(),
-            label: "Reference Policy".to_string(),
+            label: "Align each frame to".to_string(),
             help: "Whether every frame registers against one anchor frame, \
                    or chains hop-by-hop through its neighbours toward the \
                    reference."
@@ -322,11 +322,11 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 variants: vec![
                     EnumVariant {
                         id: "anchor".to_string(),
-                        label: "Anchor".to_string(),
+                        label: "The reference frame".to_string(),
                     },
                     EnumVariant {
                         id: "chain".to_string(),
-                        label: "Chain".to_string(),
+                        label: "Its neighbour".to_string(),
                     },
                 ],
             },
@@ -338,7 +338,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "reference-frame".to_string(),
-            label: "Reference Frame".to_string(),
+            label: "Reference frame".to_string(),
             help: "Which frame the stack registers against: the first, the \
                    middle, or the last."
                 .to_string(),

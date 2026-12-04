@@ -531,7 +531,7 @@ fn check_now_failure_shows_reason_only_here() {
         let view = controller.update_controls_view();
         assert!(view.result_visible, "{answer:?}");
         assert!(
-            view.failure.starts_with("Could not check for updates: ")
+            view.failure.starts_with("Couldn't check for updates: ")
                 && view.failure.contains(fragment),
             "{answer:?}: {:?}",
             view.failure
@@ -668,10 +668,7 @@ fn update_controls_save_error_keeps_file() {
     fs::write(invalid.join("settings.toml"), "updates = [oops").unwrap();
     let blocked = root.path().join("blocked");
     fs::write(&blocked, "a file where the directory should be").unwrap();
-    for (dir, fragment) in [
-        (&invalid, "not valid TOML"),
-        (&blocked, "could not create the config directory"),
-    ] {
+    for (dir, fragment) in [(&invalid, "not valid TOML"), (&blocked, "its folder")] {
         let before = fs::read(dir.join("settings.toml")).ok();
         let (mut controller, events, _) = window(dir);
         controller.set_update_check_on_start(false);

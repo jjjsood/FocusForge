@@ -41,6 +41,7 @@ plist="$app/Contents/Info.plist"
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist") == "$bundle_version" ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist") == "$bundle_version" ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist") == focusforge ]]
+[[ -n $(/usr/libexec/PlistBuddy -c 'Print :NSBluetoothAlwaysUsageDescription' "$plist") ]] || { echo "Info.plist lacks NSBluetoothAlwaysUsageDescription" >&2; exit 1; }
 identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
 echo "CFBundleIdentifier: $identifier"
 [[ $identifier == org.focusforge.FocusForge ]] || { echo "invalid bundle identifier: $identifier" >&2; exit 1; }

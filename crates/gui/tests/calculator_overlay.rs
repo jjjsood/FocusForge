@@ -15,6 +15,7 @@ use focusforge_core::params::{self, ParamValue, ParamValues};
 use focusforge_core::step_plan::{PLAN_PARAMS, StepPlan, plan};
 use focusforge_gui::calculator::{Calculator, CalculatorView};
 use focusforge_gui::input_map::Modifiers;
+use focusforge_gui::live_stack::RangeField;
 use focusforge_gui::{AppController, AppWindow, ChromeKey};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::ComponentHandle;
@@ -239,7 +240,7 @@ fn calculator_readout_matches_the_cli_plan() {
 
     // Lens again, with edits through the controller as the window drives it.
     let mut controller = AppController::new();
-    for (slot, text) in [(2, "2.8"), (1, "2"), (3, "0.5"), (4, "1"), (0, "2")] {
+    for (slot, text) in [(2, "2.8"), (1, "2"), (3, "50"), (4, "1"), (0, "2")] {
         controller.calculator_edit(slot, text);
     }
     let view = controller.calculator_view();
@@ -254,7 +255,7 @@ fn calculator_readout_matches_the_cli_plan() {
         ]
     );
     let mut calculator = Calculator::new();
-    for (slot, text) in [(2, "2.8"), (1, "2"), (3, "0.5"), (4, "1"), (0, "2")] {
+    for (slot, text) in [(2, "2.8"), (1, "2"), (3, "50"), (4, "1"), (0, "2")] {
         calculator.edit(slot, text);
     }
     assert_eq!(
@@ -262,7 +263,7 @@ fn calculator_readout_matches_the_cli_plan() {
         core_plan(&[
             ("aperture", "2.8"),
             ("magnification", "2"),
-            ("overlap", "0.5"),
+            ("overlap", "50"),
             ("range_mm", "1"),
             ("frame_seconds", "2"),
         ])
@@ -272,7 +273,7 @@ fn calculator_readout_matches_the_cli_plan() {
     // read-out keeps the true count, the drawing is capped.
     calculator.set_optics("Objective (NA)");
     calculator.edit(2, "0.95");
-    calculator.edit(3, "0.9");
+    calculator.edit(3, "90");
     calculator.edit(4, "1000");
     let view = calculator.view();
     assert_eq!(view.frames, calculator.plan().frames.to_string());
@@ -362,7 +363,7 @@ fn calculator_fields_follow_the_plan_params() {
         "CALCULATED lists the numerical aperture only with Lens"
     );
 
-    // No file size field and no Settle time in either optics.
+    // No file size field and no Wait before shot in either optics.
     for view in [calculator.view(), Calculator::new().view()] {
         for label in view
             .fields
@@ -372,7 +373,7 @@ fn calculator_fields_follow_the_plan_params() {
             .chain(view.entered.iter().map(|(c, _)| c.as_str()))
         {
             assert!(
-                !label.contains("Settle") && !label.contains("MB"),
+                !label.contains("Wait before shot") && !label.contains("MB"),
                 "{label}"
             );
         }
@@ -403,10 +404,10 @@ fn calculator_violation_keeps_the_last_plan() {
     let defaults = calculator.view();
     let line = |c: &Calculator, slot: usize| c.view().fields[slot].clone().unwrap().error;
 
-    calculator.edit(3, "0.95");
+    calculator.edit(3, "95");
     assert_eq!(
         line(&calculator, 3),
-        "value 0.95 is outside the allowed range [0, 0.9]"
+        "value 95 is outside the allowed range [0, 90]"
     );
     calculator.edit(1, "0.001");
     assert!(line(&calculator, 1).contains("outside the allowed range"));
@@ -421,22 +422,22 @@ fn calculator_violation_keeps_the_last_plan() {
     assert_eq!(*calculator.plan(), core_plan(&[]));
     assert_eq!(
         view.fields[3].as_ref().unwrap().text,
-        "0.95",
+        "95",
         "the entry stays as typed"
     );
 
     // Correcting an entry clears its line and re-plans.
-    calculator.edit(3, "0.5");
+    calculator.edit(3, "50");
     assert_eq!(line(&calculator, 3), "");
     assert!(!line(&calculator, 1).is_empty());
-    assert_eq!(*calculator.plan(), core_plan(&[("overlap", "0.5")]));
+    assert_eq!(*calculator.plan(), core_plan(&[("overlap", "50")]));
     assert_ne!(calculator.view().step, defaults.step);
 
     // A single comma is a decimal point; two commas do not parse.
-    calculator.edit(3, "0,25");
-    assert_eq!(calculator.view().fields[3].as_ref().unwrap().text, "0.25");
+    calculator.edit(3, "12,5");
+    assert_eq!(calculator.view().fields[3].as_ref().unwrap().text, "12.5");
     assert_eq!(line(&calculator, 3), "");
-    calculator.edit(3, "0,2,5");
+    calculator.edit(3, "1,2,5");
     assert_eq!(line(&calculator, 3), "Not a number");
 
     // The open window shows the line on its field.
@@ -444,51 +445,149 @@ fn calculator_violation_keeps_the_last_plan() {
     {
         let mut controller = rig.controller.lock().unwrap();
         controller.toggle_calculator();
-        controller.calculator_edit(3, "0.95");
+        controller.calculator_edit(3, "95");
     }
     rig.pump();
     use slint::Model;
     let field = rig.app.get_calculator_fields().row_data(3).unwrap();
-    assert_eq!(
-        field.error,
-        "value 0.95 is outside the allowed range [0, 0.9]"
-    );
+    assert_eq!(field.error, "value 95 is outside the allowed range [0, 90]");
+}
+
+/// Every accessible label in the window.
+fn labels(app: &AppWindow) -> Vec<String> {
+    ElementQuery::from_root(app)
+        .match_descendants()
+        .find_all()
+        .iter()
+        .filter_map(|e| e.accessible_label())
+        .map(|l| l.to_string())
+        .collect()
 }
 
 #[test]
 fn calculator_has_no_apply_action() {
-    let rig = rig_with(AppController::new());
-    rig.controller.lock().unwrap().toggle_calculator();
-    rig.controller
-        .lock()
-        .unwrap()
-        .calculator_set_optics("Objective (NA)");
-    slint::platform::update_timers_and_animations();
-    for objective in [false, true] {
-        if !objective {
-            rig.controller
-                .lock()
-                .unwrap()
-                .calculator_set_optics("Lens (f-stop)");
+    // A project tab and the Live stack tab open; "+" selected first, then
+    // the project tab.
+    let mut controller = common::controller_with_frames("calculator_no_apply", 2);
+    controller.take_live_stack();
+    let rig = rig_with(controller);
+    for project_tab in [false, true] {
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            if project_tab {
+                controller.select_project(0);
+            } else {
+                controller.select_plus();
+            }
+            if !controller.calculator_open() {
+                controller.toggle_calculator();
+            }
         }
-        let labels: Vec<String> = ElementQuery::from_root(&rig.app)
-            .match_descendants()
-            .find_all()
-            .iter()
-            .filter_map(|e| e.accessible_label())
-            .map(|l| l.to_string())
-            .collect();
-        assert!(
-            labels.iter().any(|l| l.contains("Step calculator")),
-            "{labels:?}"
-        );
-        for label in &labels {
+        for optics in ["Objective (NA)", "Lens (f-stop)"] {
+            rig.controller.lock().unwrap().calculator_set_optics(optics);
+            rig.pump();
+            let labels = labels(&rig.app);
             assert!(
-                !label.contains("Apply") && !label.contains("Fills Step"),
-                "unexpected {label:?}"
+                labels.iter().any(|l| l.contains("Step calculator")),
+                "{labels:?}"
             );
+            for label in &labels {
+                assert!(
+                    !label.contains("Apply") && !label.contains("Wait before shot"),
+                    "project tab {project_tab}, {optics}: unexpected {label:?}"
+                );
+            }
+            let view = rig.controller.lock().unwrap().calculator_view();
+            assert_eq!(view.fields.len(), 5, "{optics}");
         }
     }
+}
+
+/// The Live stack tab's Start, End and Step as typed.
+fn live_range(controller: &AppController) -> (String, String, String) {
+    let view = controller
+        .live_settings_view()
+        .expect("the Live stack tab is open");
+    (view.start.text, view.end.text, view.step.text)
+}
+
+#[test]
+fn calculator_apply_values() {
+    // Start empty, through the window's button, for a lens and an objective
+    // plan.
+    for (optics, range, entries) in [
+        ("Lens (f-stop)", "5", vec![("range_mm", "5")]),
+        (
+            "Objective (NA)",
+            "0.1",
+            vec![("optics", "objective"), ("range_mm", "0.1")],
+        ),
+    ] {
+        let rig = rig_with(AppController::new());
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            controller.take_live_stack();
+            controller.toggle_calculator();
+            controller.calculator_set_optics(optics);
+            controller.calculator_edit(4, range);
+        }
+        rig.pump();
+        let apply = ElementQuery::from_root(&rig.app)
+            .match_accessible_label("Apply values")
+            .find_first()
+            .expect("Apply values shows on the Live stack tab");
+        rig.click(&apply);
+        let controller = rig.controller.lock().unwrap();
+        let step = (core_plan(&entries).step_nm as f64 / 1000.0).to_string();
+        let end = format!("{:.3}", range.parse::<f64>().unwrap());
+        assert_eq!(
+            live_range(&controller),
+            ("0.000".to_string(), end, step),
+            "{optics}"
+        );
+        assert!(!controller.calculator_open(), "{optics}");
+    }
+
+    let mut controller = AppController::new();
+    controller.take_live_stack();
+
+    // Wait before shot is the tab's one `settle_s`, edited from either side.
+    controller.toggle_calculator();
+    let settle = controller.calculator_view().fields.len() - 1;
+    controller.calculator_edit(settle, "2.5");
+    let timing = |c: &AppController| c.live_settings_view().unwrap().timing[0].1.text.clone();
+    assert_eq!(timing(&controller), "2.5");
+    controller.live_edit_timing("settle_s", "4");
+    let view = controller.calculator_view();
+    assert_eq!(view.fields[settle].as_ref().unwrap().text, "4");
+    assert!(
+        view.entered
+            .contains(&("Wait before shot".to_string(), "4 s".to_string())),
+        "{:?}",
+        view.entered
+    );
+
+    // A set Start is kept and End follows it.
+    controller.live_edit_range(RangeField::Start, "-10");
+    controller.calculator_edit(4, "5");
+    controller.calculator_apply();
+    assert_eq!(
+        live_range(&controller),
+        ("-10".to_string(), "-5.000".to_string(), "422.4".to_string())
+    );
+    assert!(!controller.calculator_open());
+
+    // A Start that is not a number takes Step only; End stays.
+    controller.live_edit_range(RangeField::Start, "abc");
+    controller.live_edit_range(RangeField::End, "7");
+    controller.live_edit_range(RangeField::Step, "100");
+    controller.toggle_calculator();
+    controller.calculator_apply();
+    assert_eq!(
+        live_range(&controller),
+        ("abc".to_string(), "7".to_string(), "422.4".to_string())
+    );
+    assert!(controller.live_settings_view().unwrap().start.invalid);
 }
 
 /// A window over two stacks, the second tab active.
@@ -727,7 +826,7 @@ fn calculator_drawing_is_centred_at_two_window_sizes() {
     for (window, expected) in [((1440, 900), 1.2578), ((1920, 1200), 1.3)] {
         for objective in [false, true] {
             // The Overlap error grows the card by 20 px and the centred box with it.
-            for (entries, grow) in [(vec![], 0.0), (vec![(3, "0.95")], 20.0)] {
+            for (entries, grow) in [(vec![], 0.0), (vec![(3, "95")], 20.0)] {
                 let at = format!("{window:?} objective {objective} grow {grow}");
                 let rig = calculator_rig(window, objective, &entries);
                 let s = drawing_scale(&rig);
@@ -814,7 +913,7 @@ fn calculator_fields_stay_on_their_leader_lines() {
     ];
     for window in [(1200, 760), (1440, 900), (1600, 760), (1920, 1200)] {
         for objective in [false, true] {
-            for entries in [vec![], vec![(3, "0.95")]] {
+            for entries in [vec![], vec![(3, "95")]] {
                 let at = format!("{window:?} objective {objective} entries {entries:?}");
                 let rig = calculator_rig(window, objective, &entries);
                 let s = drawing_scale(&rig);
@@ -853,7 +952,7 @@ fn calculator_fields_stay_on_their_leader_lines() {
 #[test]
 fn calculator_scale_is_clamped_and_nothing_overlaps() {
     // Overlap and Depth range violation lines at once.
-    let entries = [(3, "0.95"), (4, "abc")];
+    let entries = [(3, "95"), (4, "abc")];
     for (window, expected) in [((1200, 760), 1.0), ((3840, 2160), 1.3)] {
         for objective in [false, true] {
             let at = format!("{window:?} objective {objective}");

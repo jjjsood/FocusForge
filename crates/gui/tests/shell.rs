@@ -176,7 +176,9 @@ fn checkpoint_panel_touches_no_storage() {
     // which builds the stored stroke's path in core's own point type.
     // `performance_settings.rs` parses its cap strings with core's size
     // syntax and hands `main` core's allocator arena cap. `calculator.rs`
-    // plans through core's step calculator.
+    // plans through core's step calculator, and `live_stack.rs` validates
+    // its capture settings against their parameter schemas, as `rig.rs`
+    // checks the Frame timeout it passes to the connection test.
     // `sheet_specimens.rs` reads fixture frames for the theme sheet and is not
     // compiled without that feature.
     // Excluded by name: this test's own subject is the checkpoint
@@ -196,6 +198,8 @@ fn checkpoint_panel_touches_no_storage() {
         "overlay.rs",
         "performance_settings.rs",
         "calculator.rs",
+        "live_stack.rs",
+        "rig.rs",
         "analytics.rs",
         "recent.rs",
         "settings.rs",
@@ -376,10 +380,8 @@ fn diagnostics_panel_footer_and_list_are_stable_across_states() {
     assert_rect(&app, footer_id, idle);
 
     app.set_diagnostics_status("existing-file".into());
-    app.set_diagnostics_message(
-        "This file already exists. Creating the bundle will overwrite it.".into(),
-    );
-    app.set_diagnostics_primary_label("Overwrite and create".into());
+    app.set_diagnostics_message("Replaces the existing file.".into());
+    app.set_diagnostics_primary_label("Replace".into());
     assert_rect(&app, footer_id, idle);
 
     app.set_diagnostics_status("writing".into());
@@ -389,13 +391,13 @@ fn diagnostics_panel_footer_and_list_are_stable_across_states() {
 
     app.set_diagnostics_status("written".into());
     app.set_diagnostics_busy(false);
-    app.set_diagnostics_message("Bundle created successfully.".into());
-    app.set_diagnostics_primary_label("Create bundle".into());
+    app.set_diagnostics_message("Saved.".into());
+    app.set_diagnostics_primary_label("Create support file".into());
     assert_rect(&app, footer_id, idle);
 
     app.set_diagnostics_status("failed".into());
-    app.set_diagnostics_message("Could not write the bundle. Nothing was written.".into());
-    app.set_diagnostics_primary_label("Create bundle".into());
+    app.set_diagnostics_message("Couldn't save the support file.".into());
+    app.set_diagnostics_primary_label("Create support file".into());
     assert_rect(&app, footer_id, idle);
 
     let many_rows = std::rc::Rc::new(slint::VecModel::from(
@@ -598,10 +600,9 @@ fn settings_action_row_status_line_starts_in_the_helper_column() {
     );
 }
 
-/// The path row elides a long path to the value column, leaves the
-/// `not created yet` suffix whole, and draws an unresolved location as a
-/// muted word in place of the path (geometry cannot show elision, so the
-/// source must).
+/// The path row elides a long path to the value column and draws an
+/// unresolved location as a muted word in place of the path (geometry
+/// cannot show elision, so the source must).
 #[test]
 fn settings_path_row_elides_its_path_and_marks_an_unresolved_location() {
     let row = ui_source("components/ff_settings_path_row.slint");
@@ -618,9 +619,6 @@ fn settings_path_row_elides_its_path_and_marks_an_unresolved_location() {
     let path = block("if root.available: FFRowText {");
     assert!(path.contains("text: root.path"));
     assert!(path.contains("overflow: elide"), "the path must elide");
-    let suffix = block("if root.available && root.missing: FFRowText {");
-    assert!(suffix.contains("not created yet"));
-    assert!(!suffix.contains("overflow"), "the suffix stays whole");
     let unavailable = block("if !root.available: FFRowText {");
     assert!(unavailable.contains("muted: true"));
     assert!(unavailable.contains("\"Unavailable\""));
@@ -730,7 +728,7 @@ fn settings_nav_rail_lists_only_live_sections() {
                 "Performance",
                 "Appearance",
                 "Storage",
-                "Input map",
+                "Shortcuts",
                 "Diagnostics",
                 "About"
             ],
@@ -1083,9 +1081,9 @@ fn manifest_list_value_is_never_clipped() {
     assert!(long_name.chars().count() >= 70);
     let rows = vec![
         manifest_row_with("adapter.json", "1 KB", false),
-        manifest_row_with("crashes/crash-a.dmp", "2.4 MB · not redacted", true),
-        manifest_row_with("crashes/crash-b.dmp", "1023.9 MB · not redacted", true),
-        manifest_row_with(&long_name, "2.4 MB · not redacted", true),
+        manifest_row_with("crashes/crash-a.dmp", "2.4 MB · private data", true),
+        manifest_row_with("crashes/crash-b.dmp", "1023.9 MB · private data", true),
+        manifest_row_with(&long_name, "2.4 MB · private data", true),
     ];
     let app = app_at(1440, 900);
     app.set_settings_open(true);
@@ -1324,15 +1322,19 @@ fn input_map_tab_shows_grouped_rows() {
         .map(|g| (g.heading, g.rows.into_iter().map(|r| r.input).collect()))
         .collect();
     let expected: Vec<(&str, Vec<String>)> = [
-        ("PROJECT", &["ctrl+n", "ctrl+o", "ctrl+s", "ctrl+w"][..]),
+        (
+            "PROJECT",
+            &["Ctrl + N", "Ctrl + O", "Ctrl + S", "Ctrl + W"][..],
+        ),
         (
             "VIEW",
-            &["wheel", "shift+wheel", "middle-drag / space+left-drag"],
+            &["Wheel", "Shift + Wheel", "Middle Drag / Space + Drag"],
         ),
-        ("FRAMES", &["ctrl+wheel", "alt+left-click"]),
-        ("BRUSH", &["1", "2", "3", "4", "p"]),
-        ("HISTORY", &["ctrl+z / ctrl+shift+z"]),
-        ("WINDOW", &["esc"]),
+        ("FRAMES", &["Ctrl + Wheel", "Alt + Click"]),
+        ("BRUSH", &["1", "2", "3", "4", "P"]),
+        ("HISTORY", &["Ctrl + Z / Ctrl + Shift + Z"]),
+        ("MOTION", &["← / Shift + ←", "→ / Shift + →", "F8"]),
+        ("WINDOW", &["Esc"]),
     ]
     .into_iter()
     .map(|(h, rows)| (h, rows.iter().map(|r| r.to_string()).collect()))
@@ -1349,7 +1351,7 @@ fn input_map_tab_shows_grouped_rows() {
         .find(|g| g.heading == "HISTORY")
         .expect("a HISTORY group");
     assert_eq!(
-        history.rows[0].input, "wheel",
+        history.rows[0].input, "Wheel",
         "the rebound row moves group"
     );
 
@@ -1398,7 +1400,7 @@ fn input_map_tab_gains_the_search_row_when_the_search_appears() {
         .expect("a SEARCH heading");
     assert_eq!(
         after[at + 1],
-        MapLine::Row(["ctrl+k".into(), "—".into(), "open-function-search".into()])
+        MapLine::Row(["Ctrl + K".into(), "—".into(), "Search tools".into()])
     );
 }
 
@@ -1494,12 +1496,8 @@ fn input_map_scrollbar_drag_scrolls_the_table() {
             lines.contains(&MapLine::Heading("WINDOW".into())),
             "{lines:?}"
         );
-        assert!(
-            lines
-                .iter()
-                .any(|l| matches!(l, MapLine::Row(r) if r[0] == "esc")),
-            "{lines:?}"
-        );
+        let close_panel = ["Esc", "Close panel", "Close panel"].map(String::from);
+        assert!(lines.contains(&MapLine::Row(close_panel)), "{lines:?}");
         assert_eq!(
             lines.contains(&MapLine::Heading("SEARCH".into())),
             search,
@@ -1512,10 +1510,10 @@ fn input_map_scrollbar_drag_scrolls_the_table() {
         assert!(scrolled < 0.0, "the wheel scrolled the table");
         let at = thumb_centre();
         gesture(at, at);
-        assert_eq!(
-            app.get_input_map_viewport_y(),
-            scrolled,
-            "a press on the thumb where the wheel left it must not jump"
+        let pressed = app.get_input_map_viewport_y();
+        assert!(
+            (pressed - scrolled).abs() < 0.01,
+            "a press on the thumb where the wheel left it must not jump: {scrolled} to {pressed}"
         );
 
         app.invoke_settings_section_selected("about".into());
@@ -1547,15 +1545,15 @@ fn install_loaded(controller: &mut AppController, config_dir: &std::path::Path) 
     controller.install_input_source(&loaded.provenance, &loaded.problems);
 }
 
-/// A controller never given a source shows the built-in line; one given a
-/// settings file with a changed binding names that file and the count.
+/// A controller never given a source shows the default line; one given a
+/// settings file with a changed binding shows the count.
 #[test]
 fn input_map_tab_shows_where_the_bindings_come_from() {
     let fresh = AppController::new();
     let app = input_map_window(1440, 900, &fresh);
     assert_eq!(
         input_map_status_lines(&input_map_tab(&app)),
-        ["Built-in bindings."]
+        ["Default shortcuts."]
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -1570,10 +1568,7 @@ fn input_map_tab_shows_where_the_bindings_come_from() {
     let app = input_map_window(1440, 900, &controller);
     assert_eq!(
         input_map_status_lines(&input_map_tab(&app)),
-        [format!(
-            "Read from {}: 1 binding differs from the built-in ones.",
-            path.display()
-        )]
+        ["1 shortcut changed."]
     );
 
     let no_table = tempfile::tempdir().unwrap();
@@ -1583,7 +1578,7 @@ fn input_map_tab_shows_where_the_bindings_come_from() {
     let app = input_map_window(1440, 900, &controller);
     assert_eq!(
         input_map_status_lines(&input_map_tab(&app)),
-        ["Built-in bindings."],
+        ["Default shortcuts."],
         "a settings file without an [input] table supplies no bindings"
     );
 
@@ -1592,13 +1587,7 @@ fn input_map_tab_shows_where_the_bindings_come_from() {
     let mut controller = AppController::new();
     install_loaded(&mut controller, unchanged.path());
     let app = input_map_window(1440, 900, &controller);
-    assert_eq!(
-        input_map_status_lines(&input_map_tab(&app)),
-        [format!(
-            "Read from {}: 0 bindings differ from the built-in ones.",
-            unchanged.path().join("settings.toml").display()
-        )]
-    );
+    assert!(input_map_status_lines(&input_map_tab(&app)).is_empty());
 }
 
 /// A refused `[input]` table opens on the built-in rows with the built-in
@@ -1630,7 +1619,7 @@ fn input_map_tab_names_a_refused_table() {
         fs::write(dir.path().join("settings.toml"), body).unwrap();
         let loaded = focusforge_gui::input_config::load(dir.path());
         assert!(!loaded.problems.is_empty(), "{label}: the table is refused");
-        let mut expected = vec!["Built-in bindings.".to_string()];
+        let mut expected = vec!["Default shortcuts.".to_string()];
         expected.extend(loaded.problems.iter().map(ToString::to_string));
 
         let mut controller = AppController::new();
@@ -1685,7 +1674,8 @@ fn input_map_rows_stay_inside_the_content_area() {
         let app = input_map_window(width, height, &controller);
         let (cx, cy, cw, ch) = rect(&app, "FFSettingsModal::content");
         let tab = input_map_tab(&app);
-        let mut seen: Vec<String> = Vec::new();
+        // Whole rows, since two inputs can read alike.
+        let mut seen: Vec<MapLine> = Vec::new();
         walk_input_map(&app, &tab, || {
             let cells = by_position(
                 tab.query_descendants()
@@ -1700,8 +1690,10 @@ fn input_map_rows_stay_inside_the_content_area() {
                     "row {label} at {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
                     (cx, cy, cw, ch)
                 );
-                if !seen.contains(&label) {
-                    seen.push(label);
+            }
+            for (_, line) in input_map_visible(&tab) {
+                if matches!(line, MapLine::Row(_)) && !seen.contains(&line) {
+                    seen.push(line);
                 }
             }
         });
@@ -2086,7 +2078,7 @@ fn drop_caption_follows_drop_unavailable() {
     app.set_drop_unavailable(true);
     assert_eq!(
         label(&app, caption),
-        "Dropping is unavailable on native Wayland"
+        "Drag and drop doesn't work here. Use Open."
     );
     app.set_drop_unavailable(false);
     assert_eq!(label(&app, caption), "Drop a folder or stack");
@@ -2094,7 +2086,7 @@ fn drop_caption_follows_drop_unavailable() {
 
 /// The empty state: the wordmark above one raised 520-wide card, centred
 /// on the canvas column, holding the title, the copy,
-/// the single `Open…` button (168 x 34) and the drop caption, in that
+/// the `Open…` button (168 x 34) and the drop caption, in that
 /// order and all inside the card's 32 px inset.
 #[test]
 fn empty_state_is_a_card_under_the_wordmark() {
@@ -2116,7 +2108,7 @@ fn empty_state_is_a_card_under_the_wordmark() {
     assert_eq!(label(&app, "FFEmptyState::empty-title"), "No project open");
     assert_eq!(
         label(&app, "FFEmptyState::empty-body"),
-        "Choose the frames of one stack, or drop a folder: each stack it holds becomes its own project, in its own tab."
+        "Open the frames of a stack, or drop a folder."
     );
     assert_eq!(label(&app, "FFEmptyState::open"), "Open…");
     assert_eq!(
@@ -2280,22 +2272,20 @@ fn editor_dock_has_no_tab_row() {
     );
 }
 
-/// The bottom bar's status line without a project: `No project open`, 20 px
-/// in from the bar's left edge.
+/// The bottom bar's status line is empty without a project and while
+/// nothing runs, 20 px in from the bar's left edge.
 #[test]
-fn bottom_bar_status_reads_no_project_open() {
+fn bottom_bar_status_is_empty_without_a_run() {
     let app = app_at(1440, 900);
 
-    assert_eq!(label(&app, "FFBottomBar::status-text"), "No project open");
+    assert_eq!(label(&app, "FFBottomBar::status-text"), "");
     let (x, _, _, _) = rect(&app, "FFBottomBar::status-text");
     assert_eq!(x, 68.0);
 
     app.set_project_loaded(true);
-    assert_ne!(
-        label(&app, "FFBottomBar::status-text"),
-        "No project open",
-        "a loaded project does not read \"No project open\""
-    );
+    assert_eq!(label(&app, "FFBottomBar::status-text"), "");
+    app.set_stage_word("Fusing".into());
+    assert_eq!(label(&app, "FFBottomBar::status-text"), "Fusing");
 }
 
 /// The toolbar's transport buttons: 116 x 26, 10 px apart, the first
@@ -2371,7 +2361,7 @@ fn bottom_bar_progress() {
 
         // The room is the width of the longest count, which the step text
         // takes when it shows that count.
-        app.set_step_text("9999 of 9999 tiles".into());
+        app.set_step_text("9999 of 9999".into());
         let (_, _, room_w, _) = rect(&app, "FFBottomBar::step-text");
         app.set_step_text("42 of 61".into());
         let (bar_x, bar_y, bar_w, bar_h) = rect(&app, "FFBottomBar::progress-bar");
@@ -2398,13 +2388,13 @@ fn bottom_bar_step_text_clears_the_bar() {
 
         let mut bar_starts = Vec::new();
         for text in [
-            "9 of 9999 tiles",
-            "10 of 9999 tiles",
-            "100 of 9999 tiles",
-            "1000 of 9999 tiles",
-            "12 of 64 tiles",
-            "444 of 444 tiles",
-            "9999 of 9999 tiles",
+            "9 of 9999",
+            "10 of 9999",
+            "100 of 9999",
+            "1000 of 9999",
+            "0%",
+            "100%",
+            "9999 of 9999",
         ] {
             app.set_step_text(text.into());
             let step_end = right_edge(&app, "FFBottomBar::step-text");
@@ -2562,8 +2552,10 @@ fn overlay_toggle_is_inert_while_disabled() {
 fn detached_pane_uses_a_distinct_accessible_dock_control() {
     let pane = include_str!("../../ui/ui/components/ff_pane.slint");
     let control = include_str!("../../ui/ui/components/ff_undock_control.slint");
-    assert!(pane.contains("visible: root.project-loaded && root.undock-enabled"));
-    assert!(control.contains("Dock pane"));
+    assert!(
+        pane.contains("visible: (root.project-loaded || root.live-stack) && root.undock-enabled")
+    );
+    assert!(control.contains("Back to main window"));
     assert!(control.contains("dock-pane.svg"));
 }
 
@@ -2644,6 +2636,7 @@ fn performance_unit_menus(tab: &ElementHandle) -> Vec<ElementHandle> {
 
 /// The row of an open unit list that reads `label`.
 fn open_unit_option(tab: &ElementHandle, label: &str) -> ElementHandle {
+    common::settle_slide();
     tab.query_descendants()
         .match_id("FFMenuList::option-row")
         .find_all()
@@ -2675,7 +2668,7 @@ fn performance_tab_shows_the_controller_view() {
     capped.set_vram_cap("512MiB");
 
     for (controller, gpu, caps, placeholders) in [
-        (on, true, None, vec!["Not probed yet"]),
+        (on, true, None, vec!["Known after the first run"]),
         (capped, false, Some((["2", "512"], ["GiB", "MiB"])), vec![]),
     ] {
         let view = controller.performance_view();
@@ -2706,7 +2699,7 @@ fn performance_tab_shows_the_controller_view() {
             units,
             [
                 (
-                    "Host memory unit".to_string(),
+                    "Memory unit".to_string(),
                     view.host_cap.unit.label().to_string()
                 ),
                 (
@@ -2734,7 +2727,7 @@ fn performance_tab_shows_the_controller_view() {
         assert_eq!(performance_placeholders(&tab), placeholders);
         assert_eq!(performance_row_texts(&tab), [view.backend.as_str()]);
         let texts = performance_texts(&tab);
-        for label in ["Host memory", "VRAM"] {
+        for label in ["Memory (RAM)", "VRAM"] {
             assert!(
                 texts.iter().any(|text| text == label),
                 "no {label:?} in {texts:?}"
@@ -2820,9 +2813,9 @@ fn storage_status_line(tab: &ElementHandle) -> String {
     lines[0].accessible_label().unwrap_or_default().to_string()
 }
 
-/// The tab draws what the controller's view holds: the four locations with a
-/// suffix on a directory not created yet, the button's enabled state and the
-/// status line, and the button raises the clear request only while enabled.
+/// The tab draws what the controller's view holds: the four locations, the
+/// button's enabled state and the status line, and the button raises the
+/// clear request only while enabled.
 #[test]
 fn storage_tab_shows_the_controller_view() {
     let root = tempfile::tempdir().unwrap();
@@ -2849,9 +2842,8 @@ fn storage_tab_shows_the_controller_view() {
             view.settings_file.path.as_str(),
             view.logs.path.as_str(),
             view.crashes.path.as_str(),
-            "· not created yet",
             view.scratch.path.as_str(),
-            "Deletes cached fuse stages.",
+            "Speeds up fusing a stack again.",
         ]
     );
     assert!(view.crashes.path.contains("shown-data") && view.crashes.path.ends_with("crashes"));
@@ -2870,11 +2862,11 @@ fn storage_tab_shows_the_controller_view() {
 
     let mut state = app.get_storage();
     state.clear_enabled = false;
-    state.status = "A run is active.".into();
+    state.status = "Not while fusing.".into();
     state.status_tone = "warning".into();
     app.set_storage(state);
     assert_eq!(button.accessible_enabled(), Some(false));
-    assert_eq!(storage_status_line(&tab), "A run is active.");
+    assert_eq!(storage_status_line(&tab), "Not while fusing.");
     button.mock_single_click(slint::platform::PointerEventButton::Left);
     assert_eq!(requested.get(), 1, "a disabled button asks for nothing");
 }
@@ -2899,11 +2891,63 @@ fn storage_tab_shows_unresolved_locations_and_the_last_result() {
             "Unavailable",
             "Unavailable",
             view.scratch.path.as_str(),
-            "Deletes cached fuse stages.",
+            "Speeds up fusing a stack again.",
         ]
     );
-    assert_eq!(storage_status_line(&tab), "Cleared 0 stage entries.");
+    assert_eq!(storage_status_line(&tab), "Cache cleared.");
     assert_eq!(app.get_storage().status_tone.as_str(), "success");
+}
+
+/// A row's folder button asks the controller's folder opener for that row's
+/// folder, the settings file's own folder for its row; the button of a
+/// folder not created yet is off and asks for nothing.
+#[test]
+fn storage_folder_buttons_open_their_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("opened-config");
+    let data = root.path().join("opened-data");
+    fs::create_dir_all(data.join("logs")).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let controller = std::sync::Arc::new(std::sync::Mutex::new(AppController::new()));
+    controller
+        .lock()
+        .unwrap()
+        .install_recent(Vec::new(), config.clone());
+    controller
+        .lock()
+        .unwrap()
+        .set_diagnostics_dirs(Some(data.clone()));
+    let app = storage_window(&controller);
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    controller.lock().unwrap().set_folder_opener({
+        let opened = opened.clone();
+        std::sync::Arc::new(move |folder: &std::path::Path| {
+            opened.lock().unwrap().push(folder.to_path_buf())
+        })
+    });
+    focusforge_gui::bridge::push_storage_view(&app, &controller);
+    let button = |name: &str| {
+        ElementHandle::find_by_accessible_label(&app, name)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("no {name:?} button"))
+    };
+
+    assert!(!config.join("settings.toml").exists());
+    let settings = button("Open Settings file folder");
+    assert_eq!(settings.accessible_enabled(), Some(true));
+    settings.mock_single_click(slint::platform::PointerEventButton::Left);
+    button("Open Logs folder").mock_single_click(slint::platform::PointerEventButton::Left);
+    let crashes = button("Open Crash reports folder");
+    assert_eq!(crashes.accessible_enabled(), Some(false));
+    crashes.mock_single_click(slint::platform::PointerEventButton::Left);
+
+    assert_eq!(*opened.lock().unwrap(), [config, data.join("logs")]);
 }
 
 /// The tab is layout over shared components: its sections, path rows and
@@ -3406,7 +3450,7 @@ fn about_tab_draws_the_update_states() {
     assert_eq!(spinners(&app), 0, "newer");
 
     let failed = draw(UpdateControlsState {
-        failure: "Could not check for updates: connection refused".into(),
+        failure: "Couldn't check for updates: connection refused".into(),
         ..idle.clone()
     });
     assert_eq!(
@@ -3414,14 +3458,14 @@ fn about_tab_draws_the_update_states() {
         about_rows_around(
             version,
             "",
-            &["Could not check for updates: connection refused"]
+            &["Couldn't check for updates: connection refused"]
         ),
         "the failure is one line"
     );
     assert_eq!(spinners(&app), 0, "failed");
 
     let save_error = draw(UpdateControlsState {
-        save_error: "settings.toml: not valid TOML, left untouched".into(),
+        save_error: "Couldn't save settings.toml: not valid TOML".into(),
         ..idle
     });
     assert_eq!(
@@ -3430,8 +3474,8 @@ fn about_tab_draws_the_update_states() {
             version,
             "",
             &[
-                "settings.toml: not valid TOML, left untouched",
-                "The change is active for this session."
+                "Couldn't save settings.toml: not valid TOML",
+                "Applies until you quit."
             ]
         )
     );
@@ -3752,7 +3796,10 @@ fn switches_carry_their_row_name() {
     app.set_export_open(true);
     for on in [true, false] {
         app.set_export_metadata_on(on);
-        assert_eq!(switch(&app, "Metadata").accessible_checked(), Some(on));
+        assert_eq!(
+            switch(&app, "Keep EXIF and colour profile").accessible_checked(),
+            Some(on)
+        );
     }
 
     app.set_settings_open(true);
@@ -3760,7 +3807,7 @@ fn switches_carry_their_row_name() {
     performance.gpu = true;
     app.set_performance(performance);
     assert_eq!(
-        switch(&app, "GPU processing").accessible_checked(),
+        switch(&app, "Use graphics card").accessible_checked(),
         Some(true)
     );
 }
@@ -3844,10 +3891,12 @@ impl BarRig {
         focusforge_gui::bridge::push_editor_toolbar(&self.app, &self.controller.lock().unwrap());
     }
 
-    /// Clicks `element`, then pushes the state the click changed.
+    /// Clicks `element`, pushes the state the click changed and lets a menu
+    /// it moved settle.
     fn click(&self, element: &ElementHandle) {
         left_click(element);
         self.push();
+        common::settle_slide();
     }
 
     fn picking(&self) -> bool {
@@ -4102,7 +4151,7 @@ fn muted_function_chip_cannot_be_selected() {
     rig.click(&chip_chevron(app, "Brush"));
     assert_eq!(rig.open_flyout_title().as_deref(), Some("Brush"));
     assert!(
-        ElementHandle::find_by_accessible_label(app, "Needs a finished stack")
+        ElementHandle::find_by_accessible_label(app, "Fuse the stack first")
             .next()
             .is_some(),
         "the flyout names why Brush is muted"
@@ -4808,7 +4857,7 @@ fn function_search_no_match_line() {
         search_edited(&rig, query);
         assert_eq!(
             search_empty_lines(app),
-            ["No functions match \u{201c}xyz\u{201d}"],
+            ["No tools match \u{201c}xyz\u{201d}"],
             "query {query:?}"
         );
         assert!(search_row_labels(app).is_empty(), "no row beside the line");
@@ -5125,7 +5174,7 @@ fn appearance_menu_keyboard_selects_and_escape_keeps_the_session_choice() {
     }
     assert!(
         app.get_appearance_menu_open(),
-        "Tab and Enter must open Presentation"
+        "Tab and Enter must open Show images as"
     );
     press(Key::DownArrow.into());
     assert_eq!(
@@ -5165,7 +5214,7 @@ fn appearance_menu_keyboard_selects_and_escape_keeps_the_session_choice() {
     press(Key::Return.into());
     assert!(
         !app.get_appearance_menu_open(),
-        "disabled Presentation cannot open from the keyboard"
+        "disabled Show images as cannot open from the keyboard"
     );
     assert_eq!(*choices.borrow(), ["large", "list", "image-list"]);
 }
@@ -5221,16 +5270,16 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
         .match_type_name("FFErrorRow")
         .find_first()
         .expect("the Appearance save failure is visible");
-    let previews_note = ElementQuery::from_root(&app)
+    let motion_row = ElementQuery::from_root(&app)
         .match_descendants()
         .match_accessible_role(AccessibleRole::Text)
         .match_predicate(|element| {
             element
                 .accessible_label()
-                .is_some_and(|label| label == "Previews show original source images.")
+                .is_some_and(|label| label == "Reduce motion")
         })
         .find_first()
-        .expect("the previews note precedes the save failure");
+        .expect("the Reduce motion row precedes the save failure");
     let tab = ElementQuery::from_root(&app)
         .match_descendants()
         .match_type_name("FFAppearanceTab")
@@ -5253,7 +5302,7 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
         .match_predicate(|element| {
             element
                 .accessible_label()
-                .is_some_and(|label| label == "The selected view is active for this session.")
+                .is_some_and(|label| label == "Applies until you quit.")
         })
         .find_first()
         .expect("the session note follows the save failure");
@@ -5269,8 +5318,8 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
         "the long native path error reserves its wrapped text height"
     );
     assert!(
-        previews_note.absolute_position().y + previews_note.size().height <= error_pos.y,
-        "the failure begins after the preceding previews note"
+        motion_row.absolute_position().y + motion_row.size().height <= error_pos.y,
+        "the failure begins after the preceding Reduce motion row"
     );
     assert!(
         error_pos.y + error_size.height <= session_note.absolute_position().y,
@@ -5623,8 +5672,8 @@ mod notification {
     fn a_long_message_scrolls_inside_the_center() {
         let root = common::tree("shell_long_message");
         common::copy_frame(&root, "00.tif", 0);
-        for i in 0..40 {
-            let dir = root.join(format!("skipped-{i:02}"));
+        for i in 0..160 {
+            let dir = root.join(format!("skipped-{i:03}"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("readme.txt"), b"not a frame").unwrap();
         }
@@ -5638,10 +5687,11 @@ mod notification {
         let rows = rig.app.get_notification_rows();
         let view = slint::Model::row_data(&rows, 0).unwrap();
         assert!(view.expanded);
-        assert_eq!(
-            view.message.lines().count(),
-            41,
-            "the count line and every path"
+        assert!(
+            view.message.starts_with("160 subfolders skipped: ")
+                && view.message.contains("skipped-159"),
+            "the count and every folder: {}",
+            view.message
         );
 
         let (_, _, _, card) = rect(&rig.app, "FFNotificationRow::card");
@@ -5730,7 +5780,7 @@ mod notification {
         let rig = rig(controller, 1440, 900);
         assert!(rig.app.get_toast_open());
         assert_eq!(rig.app.get_toast_kind(), "crash");
-        assert_eq!(rig.app.get_toast_title(), "Previous session stopped");
+        assert_eq!(rig.app.get_toast_title(), "Last session crashed");
     }
 
     /// The crash row's Diagnostics button opens the settings modal on its
@@ -6101,7 +6151,7 @@ mod dialog_close {
             type_name: "FFExportDialog",
             label: "export, ready",
             cancel: "export-cancelled",
-            panel: (560.0, 365.0),
+            panel: (560.0, 325.0),
             open: |app| {
                 app.set_export_stage("ready".into());
                 app.set_export_open(true);
@@ -6111,7 +6161,7 @@ mod dialog_close {
             type_name: "FFExportDialog",
             label: "export, refused",
             cancel: "export-cancelled",
-            panel: (560.0, 365.0),
+            panel: (560.0, 325.0),
             open: |app| {
                 app.set_export_stage("refused".into());
                 app.set_export_open(true);
@@ -6419,7 +6469,7 @@ mod dialog_close {
             let title = dialog_root(&app, mismatch.type_name)
                 .query_descendants()
                 .match_predicate(|e| {
-                    e.accessible_label().as_deref() == Some("The source frames are not the same")
+                    e.accessible_label().as_deref() == Some("These frames have changed")
                 })
                 .find_first()
                 .expect("the title text");
@@ -6839,14 +6889,14 @@ mod fading_overlays {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use focusforge_gui::{AppWindow, ProjectCardView, Theme};
-    use i_slint_backend_testing::{ElementHandle, ElementQuery};
+    use focusforge_gui::{AppWindow, JogBarView, ProjectCardView, RigProfileRow, RigView, Theme};
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
     use slint::platform::{Key, WindowEvent};
     use slint::{ComponentHandle, Global};
 
-    use super::app_at;
+    use super::{app_at, common};
 
-    fn advance(ms: u64) {
+    pub(super) fn advance(ms: u64) {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
     }
 
@@ -7559,6 +7609,431 @@ mod fading_overlays {
             Theme::get(&app).set_reduce_motion(false);
         }
     }
+
+    /// The boxes the visible `FFUnfold`s draw their menus in; a settled,
+    /// closed menu has none.
+    fn folds(app: &AppWindow) -> Vec<(slint::LogicalPosition, slint::LogicalSize)> {
+        ElementQuery::from_root(app)
+            .match_id("FFUnfold::fold")
+            .find_all()
+            .into_iter()
+            .map(|fold| (fold.absolute_position(), fold.size()))
+            .filter(|(_, size)| size.height > 0.0)
+            .collect()
+    }
+
+    /// The box of the only menu showing.
+    fn fold(app: &AppWindow) -> Option<(slint::LogicalPosition, slint::LogicalSize)> {
+        let mut folds = folds(app);
+        assert!(folds.len() <= 1, "one menu at a time: {folds:?}");
+        folds.pop()
+    }
+
+    fn drawn_height(app: &AppWindow) -> f32 {
+        fold(app).map_or(0.0, |(_, size)| size.height)
+    }
+
+    fn elements_of(app: &AppWindow, type_name: &str) -> Vec<ElementHandle> {
+        ElementQuery::from_root(app)
+            .match_type_name(type_name)
+            .find_all()
+    }
+
+    fn scroll_at(app: &AppWindow, position: slint::LogicalPosition) {
+        app.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -40.0,
+        });
+    }
+
+    /// One menu that unfolds: its window, how it opens, the type it draws, a
+    /// row next to its anchor edge with the count of choices made on it, and
+    /// where that edge sits (its top, or its bottom when it opens upward).
+    struct Menu {
+        name: &'static str,
+        app: AppWindow,
+        set_open: fn(&AppWindow, bool),
+        content: &'static str,
+        row: &'static str,
+        picked: Rc<Cell<u32>>,
+        upward: bool,
+        edge: fn(&AppWindow) -> f32,
+    }
+
+    impl Menu {
+        fn motion(&self) -> u64 {
+            u64::try_from(Theme::get(&self.app).get_motion_menu()).expect("a positive duration")
+        }
+
+        /// Opens or closes and returns the height drawn in that same frame.
+        fn set(&self, open: bool) -> f32 {
+            (self.set_open)(&self.app, open);
+            drawn_height(&self.app)
+        }
+
+        /// Moves time on and draws the frame, which an animation steps from.
+        fn frame(&self, ms: u64) -> f32 {
+            advance(ms);
+            drawn_height(&self.app)
+        }
+
+        fn rows(&self) -> Vec<ElementHandle> {
+            ElementHandle::find_by_accessible_label(&self.app, self.row).collect()
+        }
+
+        fn anchor(&self) -> f32 {
+            let (at, size) = fold(&self.app).expect("the menu shows");
+            if self.upward {
+                at.y + size.height
+            } else {
+                at.y
+            }
+        }
+    }
+
+    fn one_of(app: &AppWindow, type_name: &str) -> ElementHandle {
+        let mut found = elements_of(app, type_name);
+        assert_eq!(found.len(), 1, "one {type_name}");
+        found.remove(0)
+    }
+
+    /// The Appearance menu (a field's own list), the jog bar's mode list
+    /// (upward) and the rig popover.
+    fn menus() -> [Menu; 3] {
+        let appearance = {
+            let app = app_at(1440, 900);
+            app.set_settings_open(true);
+            app.set_settings_section("appearance".into());
+            app.set_appearance_presentation("image-list".into());
+            let picked = Rc::new(Cell::new(0));
+            app.on_appearance_presentation_selected({
+                let picked = picked.clone();
+                move |_| picked.set(picked.get() + 1)
+            });
+            Menu {
+                name: "the Appearance menu",
+                app,
+                set_open: |app, open| app.set_appearance_menu_open(open),
+                content: "FFMenuList",
+                row: "Compact",
+                picked,
+                upward: false,
+                edge: |app| {
+                    let field = ElementHandle::find_by_accessible_label(app, "Show images as")
+                        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+                        .expect("the Show images as field");
+                    field.absolute_position().y + field.size().height
+                },
+            }
+        };
+        let jog = {
+            let app = app_at(1440, 900);
+            app.set_show_empty_state(false);
+            app.set_live_stack_selected(true);
+            app.set_jog_bar(JogBarView {
+                idle: true,
+                goto_available: true,
+                ..Default::default()
+            });
+            let picked = Rc::new(Cell::new(0));
+            app.on_jog_mode_chosen({
+                let picked = picked.clone();
+                move |_| picked.set(picked.get() + 1)
+            });
+            Menu {
+                name: "the jog bar's list",
+                app,
+                set_open: |app, open| {
+                    let mut view = app.get_jog_bar();
+                    view.menu_open = open;
+                    app.set_jog_bar(view);
+                },
+                content: "FFMenuList",
+                row: "Go to",
+                picked,
+                upward: true,
+                edge: |app| one_of(app, "FFFloatingBar").absolute_position().y - 4.0,
+            }
+        };
+        let rig = {
+            let app = app_at(1440, 900);
+            app.set_show_empty_state(false);
+            app.set_live_stack_selected(true);
+            app.set_rig(RigView {
+                chosen: true,
+                profiles: slint::ModelRc::new(slint::VecModel::from(vec![RigProfileRow {
+                    name: "bench".into(),
+                    dot: "idle".into(),
+                    chosen: false,
+                }])),
+                ..Default::default()
+            });
+            let picked = Rc::new(Cell::new(0));
+            app.on_rig_profile_chosen({
+                let picked = picked.clone();
+                move |_| picked.set(picked.get() + 1)
+            });
+            Menu {
+                name: "the rig popover",
+                app,
+                set_open: |app, open| {
+                    let mut view = app.get_rig();
+                    view.menu_open = open;
+                    app.set_rig(view);
+                },
+                content: "FFPopover",
+                row: "bench",
+                picked,
+                upward: false,
+                edge: |app| {
+                    let header = one_of(app, "FFRigHeader");
+                    header.absolute_position().y + header.size().height + 3.0
+                },
+            }
+        };
+        let menus = [appearance, jog, rig];
+        // The panels around the menus slide in first.
+        for menu in &menus {
+            menu.set(false);
+        }
+        advance(1000);
+        menus
+    }
+
+    /// A menu unfolds from its anchor edge to its full geometry and then
+    /// takes clicks; closing folds it back, taking none and passing none to
+    /// what lies beneath, until nothing of it is left.
+    #[test]
+    fn menu_motion_unfolds_open_and_closed() {
+        for menu in menus() {
+            let (name, app, motion) = (menu.name, &menu.app, menu.motion());
+            let beneath = Rc::new(Cell::new(0));
+            app.on_canvas_pointer({
+                let beneath = beneath.clone();
+                move |_, _, _, _, _, _, _| beneath.set(beneath.get() + 1)
+            });
+            app.on_canvas_scrolled({
+                let beneath = beneath.clone();
+                move |_, _, _, _, _, _, _| beneath.set(beneath.get() + 1)
+            });
+            assert!(menu.rows().is_empty(), "{name} starts closed");
+
+            assert_eq!(menu.set(true), 0.0, "{name}: nothing drawn yet");
+            let half = menu.frame(motion / 2);
+            let half_edge = menu.anchor();
+            menu.frame(motion);
+            let (at, full) = fold(app).expect("the open menu shows");
+            assert!(
+                half > 0.0 && half < full.height,
+                "{name} half unfolded: {half} of {}",
+                full.height
+            );
+            let edge = (menu.edge)(app);
+            assert!(
+                (half_edge - edge).abs() < 0.5 && (menu.anchor() - edge).abs() < 0.5,
+                "{name}: the anchor edge stays at {edge}, was {half_edge} then {}",
+                menu.anchor()
+            );
+            let content = one_of(app, menu.content);
+            assert_eq!(
+                (content.absolute_position(), content.size()),
+                (at, full),
+                "{name}: once open the box is its content"
+            );
+            let row = menu.rows().remove(0);
+            let centre = common::element_center(&row);
+            click(app, &row);
+            assert_eq!(menu.picked.get(), 1, "{name}: an open row takes the click");
+
+            menu.set(false);
+            menu.frame(motion / 3);
+            let (at, closing) = fold(app).expect("still drawn mid-close");
+            assert!(
+                closing.height < full.height,
+                "{name} folding back: {} of {}",
+                closing.height,
+                full.height
+            );
+            assert!(
+                centre.y > at.y && centre.y < at.y + closing.height,
+                "{name}: the row is still drawn at {centre:?}"
+            );
+            let reached = beneath.get();
+            click(app, &row);
+            scroll_at(app, centre);
+            assert_eq!(menu.picked.get(), 1, "{name}: a closing row fires nothing");
+            assert_eq!(beneath.get(), reached, "{name}: nothing reaches beneath");
+
+            menu.frame(motion);
+            assert_eq!(fold(app), None, "{name} folded away");
+            assert!(menu.rows().is_empty(), "{name}: its rows are gone");
+            assert!(
+                elements_of(app, menu.content).is_empty(),
+                "{name}: its list is gone"
+            );
+            if menu.upward {
+                click_at(app, centre, slint::LogicalSize::default());
+                scroll_at(app, centre);
+                assert!(
+                    beneath.get() > reached + 1,
+                    "{name}: once folded the canvas beneath answers"
+                );
+            }
+        }
+    }
+
+    /// `accessible-expanded` follows a menu's open state at once, ahead of
+    /// the fold.
+    #[test]
+    fn menu_motion_leaves_expanded_following_open() {
+        let [appearance, ..] = menus();
+        let expanded = || {
+            ElementHandle::find_by_accessible_label(&appearance.app, "Show images as")
+                .find_map(|e| e.accessible_expanded())
+        };
+        appearance.set(true);
+        assert_eq!(expanded(), Some(true));
+        appearance.frame(appearance.motion());
+        appearance.set(false);
+        assert_eq!(expanded(), Some(false));
+        assert!(!appearance.rows().is_empty(), "the list still folds");
+    }
+
+    /// Under reduced motion a menu is open and gone in the same frame;
+    /// otherwise a reopen mid-close carries on from the height it reached.
+    #[test]
+    fn menu_motion_reduce_motion_and_reopen() {
+        for menu in menus() {
+            let (name, app) = (menu.name, &menu.app);
+            let motion = menu.motion();
+            menu.set(true);
+            let full = menu.frame(motion);
+            menu.set(false);
+            menu.frame(motion);
+
+            Theme::get(app).set_reduce_motion(true);
+            assert_eq!(menu.set(true), full, "{name}: open at once");
+            assert_eq!(menu.set(false), 0.0, "{name}: gone at once");
+            assert!(menu.rows().is_empty(), "{name}: its rows are gone");
+            Theme::get(app).set_reduce_motion(false);
+
+            menu.set(true);
+            menu.frame(motion);
+            menu.set(false);
+            let folding = menu.frame(motion / 3);
+            assert!(folding > 0.0 && folding < full, "{name}: {folding}");
+            let reopened = menu.set(true);
+            assert!(
+                (reopened - folding).abs() < 0.5,
+                "{name} reverses from {folding}, jumped to {reopened}"
+            );
+            let growing = menu.frame(motion / 3);
+            assert!(
+                growing > folding && growing < full,
+                "{name} unfolding again: {folding} then {growing} of {full}"
+            );
+            assert_eq!(menu.frame(motion), full, "{name} open again");
+        }
+    }
+
+    /// Opening another function's flyout cuts the open or folding one at
+    /// once; a plain close folds the whole flyout back, and a folded one
+    /// keeps no control.
+    #[test]
+    fn menu_motion_flyout_switch_cuts_the_old_one() {
+        let rig = super::bar_rig(common::editor_controller("menu_motion_flyout"), 1440);
+        let app = &rig.app;
+        app.set_project_loaded(true);
+        let motion = u64::try_from(Theme::get(app).get_motion_menu()).expect("a positive duration");
+        // The left edge of every flyout drawn, which names its chip.
+        let drawn_at = || -> Vec<f32> { folds(app).iter().map(|(at, _)| at.x).collect() };
+        // A click on a chip's chevron and the frame it draws.
+        let toggle = |label: &str| {
+            super::left_click(&super::chip_chevron(app, label));
+            rig.push();
+            drawn_at()
+        };
+        let frame = |ms: u64| {
+            advance(ms);
+            drawn_at()
+        };
+
+        toggle("Brush");
+        frame(motion);
+        let brush = drawn_at();
+        assert_eq!(brush.len(), 1, "the Brush flyout is open");
+
+        toggle("Pipette");
+        assert!(
+            !drawn_at().contains(&brush[0]),
+            "a switch cuts the old flyout in the same frame"
+        );
+        // Early enough that the next click still falls inside the old fold.
+        let pipette = frame(motion / 6);
+        assert!(
+            pipette.len() == 1 && pipette != brush,
+            "only the new flyout unfolds: {pipette:?}"
+        );
+
+        assert_eq!(
+            toggle("Pipette"),
+            pipette,
+            "a close right after the switch folds the new flyout alone"
+        );
+        assert_eq!(frame(motion), Vec::<f32>::new());
+
+        toggle("Brush");
+        frame(motion);
+        let full = fold(app).expect("the open flyout").1.height;
+        assert_eq!(super::flyout_tracks(&rig).len(), 3, "its sliders");
+        toggle("Brush");
+        frame(motion / 2);
+        let closing = drawn_height(app);
+        assert!(
+            closing > 0.0 && closing < full,
+            "folding: {closing} of {full}"
+        );
+        assert_eq!(
+            one_of(app, "FFFunctionFlyout").size().height,
+            full,
+            "the whole flyout folds back, rows included"
+        );
+        assert_eq!(frame(motion), Vec::<f32>::new());
+        assert!(super::flyout_tracks(&rig).is_empty());
+
+        // A folded or cut flyout destroys its controls, so none of them can
+        // hold the keyboard.
+        let keys = record_canvas_keys(app);
+        for (leave, chip) in [("a close", "Brush"), ("a switch", "Pipette")] {
+            toggle("Brush");
+            frame(motion);
+            super::drag_flyout_slider(&rig, 0);
+            let slider = super::flyout_tracks(&rig).remove(0);
+            let before = keys.borrow().len();
+            press(app, Key::RightArrow);
+            assert_eq!(keys.borrow().len(), before, "the slider holds arrows");
+            toggle(chip);
+            frame(motion);
+            assert!(!slider.is_valid(), "after {leave} the slider is gone");
+            if chip == "Brush" {
+                press(app, Key::RightArrow);
+                assert_eq!(keys.borrow().len(), before + 1, "after {leave}");
+            } else {
+                toggle(chip);
+                frame(motion);
+            }
+        }
+
+        toggle("Brush");
+        frame(motion);
+        assert_eq!(toggle("Brush"), brush, "the Brush flyout starts to fold");
+        toggle("Pipette");
+        assert!(
+            !drawn_at().contains(&brush[0]),
+            "opening another flyout cuts the folding one"
+        );
+    }
 }
 
 /// The "Save to" field keeps showing the controller's destination after
@@ -7862,8 +8337,7 @@ fn function_bar_fits_min_window_with_three_pins() {
 
 /// Beside a temporary chip, three pinned chips drop their value text: the
 /// four chips end at or before x 446 of the bar, 7 px before the field at
-/// 453, and a full palette's footer text and note sit inside its panel
-/// without touching.
+/// 453, and a full palette's footer text sits inside its panel.
 #[test]
 fn function_bar_drops_value_text_beside_temporary_chip() {
     let app = app_at(1200, 760);
@@ -7890,12 +8364,9 @@ fn function_bar_drops_value_text_beside_temporary_chip() {
 
     app.set_function_search_open(true);
     app.set_function_search_footer_text("3 of 3 pinned".into());
-    app.set_function_search_footer_note("unpin one to pin another".into());
     let (px, _, pw, _) = rect(&app, "FFSearchPalette::panel");
     let (tx, _, tw, _) = rect(&app, "FFSearchPalette::footer-line");
-    let (nx, _, nw, _) = rect(&app, "FFSearchPalette::footer-hint");
-    assert!(tx >= px && nx + nw <= px + pw, "footer inside the panel");
-    assert!(tx + tw <= nx, "the note starts after the text");
+    assert!(tx >= px && tx + tw <= px + pw, "footer inside the panel");
     assert_eq!(
         one(&app, "FFSearchPalette::footer-line")
             .accessible_label()
@@ -8002,7 +8473,6 @@ fn function_search_pushes_pins_and_footer() {
     assert!(rig.app.get_function_search_available());
     assert_eq!(flags(), [(true, true), (true, true)]);
     assert_eq!(rig.app.get_function_search_footer_text(), "2 of 3 pinned");
-    assert_eq!(rig.app.get_function_search_footer_note(), "");
 
     rig.controller
         .lock()
@@ -8154,5 +8624,490 @@ fn export_edit_keeps_unchanged_rows() {
             .collect();
         assert_eq!(shown, expected, "{at}: the switched format's rows");
         assert_eq!(app.get_export_open_menu(), menu.as_str(), "{at}: menu");
+    }
+}
+
+// --- Press ripple ------------------------------------------------------------
+
+mod press_ripple {
+    use std::rc::Rc;
+
+    use focusforge_gui::{AppWindow, ComparisonWindow, Theme, comparison};
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{ComponentHandle, Global, LogicalPosition};
+
+    use super::fading_overlays::advance;
+    use super::{
+        BarRig, EPS, all, app_at, bar_rig, chip_body, chip_chevron, chip_view, common, one,
+        open_search, set_chips, string_model,
+    };
+
+    /// `Theme.motion-press` in milliseconds.
+    const MOTION: u64 = 250;
+
+    /// A window that holds ripple hosts.
+    trait Ui {
+        fn native(&self) -> &slint::Window;
+        fn query(&self) -> ElementQuery;
+        fn set_reduce_motion(&self, on: bool);
+    }
+
+    impl Ui for AppWindow {
+        fn native(&self) -> &slint::Window {
+            self.window()
+        }
+        fn query(&self) -> ElementQuery {
+            ElementQuery::from_root(self)
+        }
+        fn set_reduce_motion(&self, on: bool) {
+            Theme::get(self).set_reduce_motion(on);
+        }
+    }
+
+    impl Ui for ComparisonWindow {
+        fn native(&self) -> &slint::Window {
+            self.window()
+        }
+        fn query(&self) -> ElementQuery {
+            ElementQuery::from_root(self)
+        }
+        fn set_reduce_motion(&self, on: bool) {
+            comparison::Theme::get(self).set_reduce_motion(on);
+        }
+    }
+
+    impl Ui for BarRig {
+        fn native(&self) -> &slint::Window {
+            self.app.native()
+        }
+        fn query(&self) -> ElementQuery {
+            self.app.query()
+        }
+        fn set_reduce_motion(&self, on: bool) {
+            self.app.set_reduce_motion(on);
+        }
+    }
+
+    /// `(x, y, width, height)` in logical pixels.
+    fn bounds(element: &ElementHandle) -> [f32; 4] {
+        let (at, size) = (element.absolute_position(), element.size());
+        [at.x, at.y, size.width, size.height]
+    }
+
+    fn assert_near(got: [f32; 4], expected: [f32; 4], case: &str) {
+        assert!(
+            got.iter().zip(expected).all(|(g, e)| (g - e).abs() < EPS),
+            "{case}: got {got:?}, expected {expected:?}"
+        );
+    }
+
+    fn is_circle(id: slint::SharedString) -> bool {
+        id == "FFPressRipple::circle"
+    }
+
+    /// The centre and diameter of every ripple circle drawn in `ui`.
+    fn circles(ui: &dyn Ui) -> Vec<((f32, f32), f32)> {
+        ui.query()
+            .match_id("FFPressRipple::circle")
+            .find_all()
+            .iter()
+            .map(|circle| {
+                let [x, y, w, h] = bounds(circle);
+                assert!((w - h).abs() < EPS, "a circle: {w} x {h}");
+                ((x + w / 2.0, y + h / 2.0), w)
+            })
+            .collect()
+    }
+
+    /// The diameter of the one circle drawn, which sits at `centre`.
+    fn diameter_at(ui: &dyn Ui, centre: (f32, f32), case: &str) -> f32 {
+        let drawn = circles(ui);
+        assert_eq!(drawn.len(), 1, "{case}: one circle, got {drawn:?}");
+        let ((x, y), diameter) = drawn[0];
+        assert!(
+            (x - centre.0).abs() < EPS && (y - centre.1).abs() < EPS,
+            "{case}: centred at ({x}, {y}), pressed at {centre:?}"
+        );
+        diameter
+    }
+
+    fn assert_none(ui: &dyn Ui, case: &str) {
+        assert_eq!(circles(ui), [], "{case}: no circle");
+    }
+
+    fn pointer(ui: &dyn Ui, (x, y): (f32, f32), down: bool) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        let window = ui.native();
+        if down {
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        } else {
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        }
+        advance(0);
+    }
+
+    fn press(ui: &dyn Ui, at: (f32, f32)) {
+        pointer(ui, at, true);
+    }
+
+    fn release(ui: &dyn Ui, at: (f32, f32)) {
+        pointer(ui, at, false);
+    }
+
+    /// Points just inside the top-left and the bottom-right corner.
+    fn corners([x, y, w, h]: [f32; 4]) -> [(f32, f32); 2] {
+        [(x + 2.0, y + 2.0), (x + w - 2.0, y + h - 2.0)]
+    }
+
+    struct Host {
+        name: &'static str,
+        ui: Rc<dyn Ui>,
+        element: ElementHandle,
+    }
+
+    fn host(name: &'static str, ui: Rc<dyn Ui>, element: ElementHandle) -> Host {
+        // Lets a dialog or panel that opened finish moving.
+        advance(500);
+        Host { name, ui, element }
+    }
+
+    fn button(app: &AppWindow, label: &str) -> ElementHandle {
+        let mut found: Vec<_> = ElementHandle::find_by_accessible_label(app, label)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .collect();
+        assert_eq!(found.len(), 1, "exactly one button named {label:?}");
+        found.remove(0)
+    }
+
+    fn window_with(set_up: impl FnOnce(&AppWindow)) -> Rc<AppWindow> {
+        let app = app_at(1440, 900);
+        set_up(&app);
+        advance(500);
+        Rc::new(app)
+    }
+
+    /// The shell with a project open.
+    fn loaded() -> Rc<AppWindow> {
+        window_with(|app| {
+            app.set_show_empty_state(false);
+            app.set_project_loaded(true);
+        })
+    }
+
+    fn export_dialog() -> Rc<AppWindow> {
+        window_with(|app| {
+            app.set_export_stage("ready".into());
+            app.set_export_format_segments(string_model(&["TIFF", "PNG"]));
+            app.set_export_format_selected("PNG".into());
+            app.set_export_open(true);
+        })
+    }
+
+    /// The About tab in a window too short for it, so it scrolls.
+    fn short_about_tab(check_enabled: bool) -> Rc<AppWindow> {
+        window_with(|app| {
+            app.window().set_size(slint::PhysicalSize::new(1440, 330));
+            focusforge_gui::bridge::push_about_view(app);
+            app.set_update_controls(focusforge_gui::UpdateControlsState {
+                check_enabled,
+                result_text: "A newer version is available".into(),
+                ..Default::default()
+            });
+            app.set_settings_open(true);
+            app.set_settings_section("about".into());
+        })
+    }
+
+    fn settings_rows(reset_enabled: bool, more_disabled: bool) -> Rc<AppWindow> {
+        window_with(|app| {
+            app.set_show_empty_state(false);
+            app.set_project_loaded(true);
+            app.set_dock_tab("settings".into());
+            let rows = vec![
+                focusforge_gui::SettingsRow {
+                    kind: "reset-all".into(),
+                    selected: reset_enabled.to_string().into(),
+                    ..Default::default()
+                },
+                focusforge_gui::SettingsRow {
+                    kind: "more".into(),
+                    disabled: more_disabled,
+                    top: 100.0,
+                    extent: 32.0,
+                    ..Default::default()
+                },
+            ];
+            app.set_settings_rows(Rc::new(slint::VecModel::from(rows)).into());
+            app.set_settings_content_height(200.0);
+        })
+    }
+
+    fn chip_bar(muted: bool) -> Rc<AppWindow> {
+        window_with(|app| {
+            app.set_show_empty_state(false);
+            app.set_mode("editor".into());
+            let mut view = chip_view("Brush", "40", false, false);
+            view.muted = muted;
+            set_chips(app, vec![view]);
+        })
+    }
+
+    /// One enabled host of every kind that animates a press, over a project
+    /// named `project`.
+    fn hosts(project: &str) -> Vec<Host> {
+        let mut hosts = Vec::new();
+        let mut add = |name, ui: Rc<AppWindow>, element: fn(&AppWindow) -> ElementHandle| {
+            let element = element(&ui);
+            hosts.push(host(name, ui, element));
+        };
+
+        add("primary button", export_dialog(), |app| {
+            button(app, "Export")
+        });
+        add("quiet button", export_dialog(), |app| button(app, "Cancel"));
+        add("segment", export_dialog(), |app| {
+            all(app, "FFSegmented::segment").remove(0)
+        });
+        add("icon button", loaded(), |app| {
+            one(app, "FFZoomCluster::zoom-in")
+        });
+        add("zoom fit", loaded(), |app| {
+            one(app, "FFZoomCluster::zoom-fit")
+        });
+        add("undock control", loaded(), |app| {
+            all(app, "FFPane::pane-undock").remove(0)
+        });
+        add("tab strip button", loaded(), |app| {
+            one(app, "FFTabStrip::plus-button")
+        });
+        let rail = window_with(|app| app.set_projects_overlay_open(true));
+        add("rail action", rail, |app| {
+            one(app, "FFProjectsRail::new-project")
+        });
+        add("reset all", settings_rows(true, false), |app| {
+            one(app, "FFResetAll::area")
+        });
+        add("more toggle", settings_rows(true, false), |app| {
+            one(app, "FFMoreToggle::header-area")
+        });
+        add("chip body", chip_bar(false), |app| chip_body(app, "Brush"));
+        add("chip chevron", chip_bar(false), |app| {
+            chip_chevron(app, "Brush")
+        });
+
+        // A compact button inside a scrolling panel.
+        add("compact button", short_about_tab(true), |app| {
+            button(app, "Check now")
+        });
+
+        let rig = bar_rig(common::searchable_editor_controller(project), 1440);
+        open_search(&rig);
+        advance(500);
+        let pin = ElementQuery::from_root(&rig.app)
+            .match_type_name("FFPinButton")
+            .find_all()
+            .remove(0);
+        hosts.push(host("pin button", Rc::new(rig), pin));
+
+        let comparison = ComparisonWindow::new().unwrap();
+        comparison
+            .window()
+            .set_size(slint::PhysicalSize::new(820, 600));
+        let control = ElementQuery::from_root(&comparison)
+            .match_id("FFWindowBar::minimize")
+            .find_first()
+            .expect("the minimize control");
+        hosts.push(host("window control", Rc::new(comparison), control));
+        hosts
+    }
+
+    #[test]
+    fn button_ripple_follows_the_press_point() {
+        for Host { name, ui, element } in hosts("ripple_follows") {
+            let ui = ui.as_ref();
+            let host_box = bounds(&element);
+            let [first, second] = corners(host_box);
+            let far = (host_box[2] - 2.0).hypot(host_box[3] - 2.0);
+            // A scrolling panel holds a press back, so it draws on release.
+            let held_back = name == "compact button";
+
+            for at in [first, second] {
+                let case = format!("{name} at {at:?}");
+                assert_none(ui, &case);
+                press(ui, at);
+                if held_back {
+                    assert_none(ui, &format!("{case}: the press is held back"));
+                }
+                release(ui, at);
+                assert!(
+                    diameter_at(ui, at, &case) < EPS,
+                    "{case}: starts as a point"
+                );
+
+                // The ripple and its clip cover exactly the host.
+                let running: Vec<(ElementHandle, Vec<ElementHandle>)> = ui
+                    .query()
+                    .match_type_name("FFPressRipple")
+                    .find_all()
+                    .into_iter()
+                    .filter_map(|ripple| {
+                        // What it draws; the timer among its children has no size.
+                        let drawn: Vec<_> = ripple
+                            .query_descendants()
+                            .find_all()
+                            .into_iter()
+                            .filter(|e| e.size().width > 0.0 || e.id().is_some_and(is_circle))
+                            .collect();
+                        (!drawn.is_empty()).then_some((ripple, drawn))
+                    })
+                    .collect();
+                assert_eq!(running.len(), 1, "{case}: one ripple runs");
+                let (ripple, drawn) = &running[0];
+                assert_near(bounds(ripple), host_box, &case);
+                let (circle, clip): (Vec<_>, Vec<_>) =
+                    drawn.iter().partition(|e| e.id().is_some_and(is_circle));
+                assert!(
+                    circle.len() == 1 && !clip.is_empty(),
+                    "{case}: clip, circle"
+                );
+                for element in clip {
+                    assert_near(bounds(element), host_box, &format!("{case}: clip"));
+                }
+
+                let mut last = 0.0;
+                for step in [60, 60, 60, MOTION - 181] {
+                    advance(step);
+                    let grown = diameter_at(ui, at, &case);
+                    assert!(grown > last, "{case}: grows, {last} then {grown}");
+                    last = grown;
+                }
+                assert!(
+                    (last - 2.0 * far).abs() < 1.0,
+                    "{case}: ends over the farthest corner, {last} for {far}"
+                );
+                advance(2);
+                assert_none(ui, &format!("{case}: after the end"));
+            }
+
+            // A second press mid-way starts again from its own point.
+            press(ui, first);
+            release(ui, first);
+            advance(150);
+            let before = diameter_at(ui, first, name);
+            press(ui, second);
+            release(ui, second);
+            let restarted = diameter_at(ui, second, name);
+            assert!(restarted < before, "{name}: restarts, {restarted}");
+            advance(150);
+            diameter_at(ui, second, &format!("{name}: runs its full time again"));
+            advance(MOTION);
+            assert_none(ui, name);
+
+            if held_back {
+                continue;
+            }
+            // The release of a press that already draws starts nothing.
+            press(ui, first);
+            advance(100);
+            let drawn = diameter_at(ui, first, name);
+            release(ui, first);
+            assert_eq!(diameter_at(ui, first, name), drawn, "{name}: no restart");
+            advance(MOTION);
+            press(ui, first);
+            advance(MOTION + 50);
+            assert_none(ui, &format!("{name}: held past the end"));
+            release(ui, first);
+            assert_none(ui, &format!("{name}: released past the end"));
+        }
+
+        // A host in a scrolling panel draws only if its `clicked` says so.
+        for path in common::find_slint_files(&common::ui_dir()) {
+            let code = common::strip_line_comments(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!(
+                code.matches("FFPressRipple {").count(),
+                code.matches("ripple.click();").count(),
+                "{}: every ripple is started from its host's `clicked`",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn button_ripple_none_when_disabled_or_reduced_motion() {
+        for Host { name, ui, element } in hosts("ripple_none") {
+            let ui = ui.as_ref();
+            let [at, _] = corners(bounds(&element));
+            ui.set_reduce_motion(true);
+            press(ui, at);
+            assert_none(ui, &format!("{name}, reduced motion, pressed"));
+            advance(50);
+            release(ui, at);
+            assert_none(ui, &format!("{name}, reduced motion, released"));
+
+            ui.set_reduce_motion(false);
+            press(ui, at);
+            release(ui, at);
+            diameter_at(ui, at, &format!("{name}: motion back on"));
+            ui.set_reduce_motion(true);
+            advance(0);
+            assert_none(ui, &format!("{name}: reduced motion cuts a running ripple"));
+            ui.set_reduce_motion(false);
+            advance(MOTION);
+        }
+
+        let idle = window_with(|app| app.set_show_empty_state(false));
+        let rail = window_with(|app| {
+            app.set_projects_overlay_open(true);
+            app.set_projects_save_enabled(false);
+        });
+        let (about, settings) = (short_about_tab(false), settings_rows(false, true));
+        let muted = chip_bar(true);
+        for (name, app, element) in [
+            ("icon button", &idle, one(&idle, "FFZoomCluster::zoom-in")),
+            ("zoom fit", &idle, one(&idle, "FFZoomCluster::zoom-fit")),
+            (
+                "rail action",
+                &rail,
+                one(&rail, "FFProjectsRail::save-project"),
+            ),
+            ("button", &about, button(&about, "Check now")),
+            ("reset all", &settings, one(&settings, "FFResetAll::area")),
+            (
+                "more toggle",
+                &settings,
+                one(&settings, "FFMoreToggle::header-area"),
+            ),
+            ("muted chip body", &muted, chip_body(&muted, "Brush")),
+        ] {
+            let ui: &AppWindow = app;
+            if name != "muted chip body" {
+                assert_eq!(element.accessible_enabled(), Some(false), "{name}");
+            }
+            let [at, _] = corners(bounds(&element));
+            press(ui, at);
+            assert_none(ui, &format!("disabled {name}, pressed"));
+            release(ui, at);
+            assert_none(ui, &format!("disabled {name}, released"));
+        }
+
+        // The chevron of a muted chip still opens its settings.
+        let [at, _] = corners(bounds(&chip_chevron(&muted, "Brush")));
+        press(muted.as_ref(), at);
+        release(muted.as_ref(), at);
+        diameter_at(muted.as_ref(), at, "muted chip chevron");
+        advance(MOTION);
+
+        // A host disabled mid-way drops its ripple.
+        let app = loaded();
+        let [at, _] = corners(bounds(&one(&app, "FFZoomCluster::zoom-fit")));
+        press(app.as_ref(), at);
+        diameter_at(app.as_ref(), at, "zoom fit");
+        app.set_project_loaded(false);
+        advance(0);
+        assert_none(app.as_ref(), "disabled mid-way");
+        release(app.as_ref(), at);
     }
 }

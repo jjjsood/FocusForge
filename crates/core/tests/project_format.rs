@@ -1467,6 +1467,70 @@ fn multithreaded_blobs_round_trip() {
     }
 }
 
+fn manifest_json(project_path: &Path) -> String {
+    let bytes = Index::read(project_path)
+        .unwrap()
+        .read_entry(project_path, "manifest.json")
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn project_without_rail_positions_opens_unchanged() {
+    let (_dir, sealed_path) = sealed("project_format_no_rail_positions");
+    let sealed_project = Project::open(&sealed_path).unwrap();
+    assert!(
+        sealed_project
+            .manifest()
+            .sources
+            .iter()
+            .all(|s| s.capture.is_none())
+    );
+    assert!(!manifest_json(&sealed_path).contains("capture"));
+
+    // An earlier release's project, copied: the committed file stays as it is.
+    let fixtures = common::fixtures_dir().join("projects");
+    let dir = tmp_dir("project_format_earlier_release");
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
+    for name in [
+        "valid.ffp",
+        "frames/00.tif",
+        "frames/01.tif",
+        "frames/02.tif",
+    ] {
+        std::fs::copy(fixtures.join(name), dir.join(name)).unwrap();
+    }
+    let path = dir.join("valid.ffp");
+    let before = Project::open(&path).unwrap();
+    assert_eq!(before.manifest().sources.len(), 3);
+    assert!(
+        before
+            .manifest()
+            .sources
+            .iter()
+            .all(|s| s.capture.is_none())
+    );
+
+    project::append_op_chain(
+        &path,
+        None,
+        vec![Op::frame_stroke(
+            0,
+            vec![Point { x: 4, y: 4 }, Point { x: 10, y: 8 }],
+            3.0,
+            0.0,
+        )],
+        None,
+        1,
+    )
+    .expect("an op append onto an earlier release's project must succeed");
+    let after = Project::open(&path).unwrap();
+    assert!(after.manifest().sources.iter().all(|s| s.capture.is_none()));
+    let fuse = after.fuse_state(&after.checkpoint().id).unwrap();
+    assert!(fuse.sources.iter().all(|s| s.capture.is_none()));
+    assert!(!manifest_json(&path).contains("capture"));
+}
+
 /// A held fused checkpoint over `planes`, 1000 x 700, with `ready` as its compressed composite.
 #[cfg(unix)]
 fn held_over(

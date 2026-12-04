@@ -15,7 +15,8 @@
 #                whole workspace, clippy only over the crates with a changed
 #                path, and none of the stages that only the full run needs:
 #                `build`, `check (no default features)`, `fixture e2e`,
-#                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`, `advisories`.
+#                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`,
+#                `capture backends`, `advisories`.
 #   --verbose    also stream every gate's output to the terminal. Unbounded:
 #                a caller with a fixed output budget will lose the summary.
 #   --tail N     lines of a failing gate's log to print inline (default 40,
@@ -281,6 +282,37 @@ build_gate_cli() {
   [ -f "$GATE_CLI" ] || [ -f "$GATE_CLI.exe" ]
 }
 
+# The capture crate is the hardware-neutral half of the capture boundary: a
+# serial, USB, Bluetooth or camera crate in its normal dependency graph means
+# a device leaked into the logic.
+capture_boundary() {
+  local tree hits
+  tree="$(cargo tree -p focusforge-capture -e normal --prefix none)" || return 1
+  hits="$(grep -E '^(serialport|tokio-serial|mio-serial|btleplug|bluer|rusb|nusb|hidapi|libusb)' <<<"$tree")"
+  [ -z "$hits" ] && return 0
+  echo "focusforge-capture depends on a hardware I/O crate:"
+  echo "$hits"
+  return 1
+}
+
+# Lints and tests the off-by-default capture features that no other stage
+# turns on (`--all-features` is not used: it pulls in gpu-tests).
+capture_backends() {
+  cargo clippy -p focusforge-capture-backends -p focusforge-cli \
+    --features focusforge-cli/capture-simulator,focusforge-capture-backends/simulator,focusforge-capture-backends/folder \
+    --all-targets -- -D warnings || return 1
+  cargo test -p focusforge-capture-backends --features simulator || return 1
+  cargo test -p focusforge-capture-backends --features folder,simulator || return 1
+  cargo test -p focusforge-capture-backends --features process,simulator || return 1
+  cargo test -p focusforge-cli --features capture-simulator \
+    --bin focusforge-cli --test capture_cli --test capture_run --test capture_search --test capture_setup || return 1
+  cargo test -p focusforge-cli --features capture-simulator,capture-process \
+    --test capture_process || return 1
+  cargo clippy -p focusforge-gui --features capture-simulator --all-targets -- -D warnings || return 1
+  cargo test -p focusforge-gui --features capture-simulator,capture-process \
+    --test capture_rig --test capture_motion --test capture_run || return 1
+}
+
 # --- static checks: seconds each, no side effects ---------------------------
 run_gate "rustfmt"          cargo fmt --all --check
 run_gate "licenses"         tools/check-licenses.sh
@@ -404,9 +436,13 @@ if [ "$STATIC_ONLY" -eq 0 ]; then
   # without running anything. ~35s on an already-compiled tree: ~24s of
   # `trace_cli`, whose tests run focusforge-cli over fixtures/mantis-512, and
   # ~9s of `editor_trace`, whose two traced tests need a graphics adapter and
-  # skip without one.
+  # skip without one, and the live preview's span test, which only compiles
+  # with the feature and runs in the `--lib` target.
   [ "$QUICK" -eq 1 ] || run_gate "trace feature"  sh -c 'cargo test -p focusforge-cli --features trace --test trace_cli \
-                                && cargo test -p focusforge-gui --features trace --test editor_trace'
+                                && cargo test -p focusforge-gui --features trace --test editor_trace \
+                                && cargo test -p focusforge-gui --features trace --lib live_stack::tests::live_preview_records'
+  [ "$QUICK" -eq 1 ] || run_gate "capture backends" capture_backends
+  run_gate "capture boundary" capture_boundary
   # The theme sheet is built out of the stages above; this one lints it and runs
   # its tests, when a UI path or workspace input changed.
   if [ "$QUICK" -eq 0 ]; then

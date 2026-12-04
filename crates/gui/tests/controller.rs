@@ -53,11 +53,29 @@ fn is_single_root_call(body: &str) -> bool {
     }
     let body = stripped.unwrap_or(body);
     let forward = body.strip_prefix("return ").unwrap_or(body);
-    if forward.starts_with("root.") && forward.ends_with(");") && forward.matches(';').count() == 1
-    {
-        return true;
-    }
-    is_bare_literal_assignment(body) || is_conditional_literal_reset(body)
+    is_root_forward(forward)
+        || is_bare_literal_assignment(body)
+        || is_conditional_literal_reset(body)
+}
+
+/// `<id ending in "ripple">.click();` followed by exactly one
+/// `root.<ident>(...);` forward: a button starts its press animation and
+/// forwards the click.
+fn is_ripple_click_then_forward(body: &str) -> bool {
+    body.split_once(".click();").is_some_and(|(id, rest)| {
+        id.ends_with("ripple")
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && is_root_forward(rest.trim_start())
+    })
+}
+
+/// Exactly one `root.<ident>(...);` statement.
+fn is_root_forward(statement: &str) -> bool {
+    statement.starts_with("root.")
+        && statement.ends_with(");")
+        && statement.matches(';').count() == 1
 }
 
 /// `self.<ident> = <literal>;` or `<child-id>.<ident> = <literal>;` --
@@ -232,6 +250,28 @@ fn is_single_root_call_allows_one_conditional_literal_reset() {
 }
 
 #[test]
+fn is_ripple_click_then_forward_allows_only_that_pair() {
+    assert!(is_ripple_click_then_forward(
+        "ripple.click();\n root.clicked();"
+    ));
+    assert!(is_ripple_click_then_forward(
+        "body-ripple.click(); root.segment-selected(label);"
+    ));
+    for body in [
+        "ripple.click(); root.clicked(); root.other();",
+        "ripple.click(); self.on = true;",
+        "root.clicked(); ripple.click();",
+        "ripple.click();",
+        "menu.click(); root.clicked();",
+        "ripple.close(); root.clicked();",
+        "root.other(); ripple.click(); root.clicked();",
+        "ripple.click(); other-ripple.click(); root.clicked();",
+    ] {
+        assert!(!is_ripple_click_then_forward(body), "must fail: {body}");
+    }
+}
+
+#[test]
 fn is_literal_token_accepts_only_true_false_strings_and_numbers() {
     assert!(is_literal_token("true"));
     assert!(is_literal_token("false"));
@@ -313,7 +353,10 @@ fn callbacks_are_one_line_forwards() {
         }
         let contents = fs::read_to_string(&path).unwrap();
         for (line, handler, body) in handler_bodies(&contents) {
-            if !is_single_root_call(&body) && !is_local_event_seam(&path, &handler) {
+            if !is_single_root_call(&body)
+                && !is_ripple_click_then_forward(&body)
+                && !is_local_event_seam(&path, &handler)
+            {
                 violations.push(format!("{}:{line}: {body:?}", path.display()));
             }
         }
@@ -384,6 +427,10 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("notification_center.slint"), "key-pressed(event)")
             | (Some("ff_field.slint"), "changed text")
             | (Some("calculator_overlay.slint"), "key-pressed(event)")
+            | (Some("rig_overlay.slint"), "key-pressed(event)")
+            | (Some("ff_segmented.slint"), "init")
+            | (Some("ff_segmented.slint"), "changed chosen")
+            | (Some("ff_press_ripple.slint"), "changed pressed")
     )
 }
 
@@ -670,8 +717,7 @@ fn function_registry_state_agrees_with_editor_enabled() {
                 Availability::Available
             } else {
                 Availability::Unavailable {
-                    reason: "Needs a finished stack",
-                    remedy: "Fuse the stack to get a result image, then retouch it here.",
+                    reason: "Fuse the stack first",
                 }
             };
             assert_eq!(f.availability(&state), expected, "{case}: {}", f.id);
@@ -1796,7 +1842,7 @@ fn input_map_scrollbar_drag_tracks_the_thumb() {
             "{content_height}/{viewport_height}: a thumb press must not jump"
         );
         assert_offset(
-            controller.input_map_scrollbar_dragged(press + 40.0, content_height, viewport_height),
+            controller.flickable_scrollbar_dragged(press + 40.0, content_height, viewport_height),
             start + 40.0 * content_height / viewport_height,
             "drag",
         );
@@ -1811,7 +1857,7 @@ fn input_map_scrollbar_drag_tracks_the_thumb() {
             None
         );
         assert_eq!(
-            controller.input_map_scrollbar_dragged(press + 80.0, content_height, viewport_height),
+            controller.flickable_scrollbar_dragged(press + 80.0, content_height, viewport_height),
             None,
             "a drag after the release must not scroll"
         );
@@ -1840,7 +1886,7 @@ fn input_map_scrollbar_track_press_jumps() {
             "track press",
         );
         assert_offset(
-            controller.input_map_scrollbar_dragged(press + 10.0, content_height, viewport_height),
+            controller.flickable_scrollbar_dragged(press + 10.0, content_height, viewport_height),
             expected + 10.0 * content_height / viewport_height,
             "drag after the track press",
         );
@@ -1862,12 +1908,12 @@ fn input_map_scrollbar_drag_clamps() {
         viewport_height,
     );
     assert_offset(
-        controller.input_map_scrollbar_dragged(-500.0, content_height, viewport_height),
+        controller.flickable_scrollbar_dragged(-500.0, content_height, viewport_height),
         0.0,
         "above the track",
     );
     assert_offset(
-        controller.input_map_scrollbar_dragged(5000.0, content_height, viewport_height),
+        controller.flickable_scrollbar_dragged(5000.0, content_height, viewport_height),
         content_height - viewport_height,
         "below the track",
     );
@@ -1886,14 +1932,130 @@ fn input_map_scrollbar_drag_clamps() {
             "content {fitting}: a press must not scroll"
         );
         assert_eq!(
-            controller.input_map_scrollbar_dragged(200.0, fitting, viewport_height),
+            controller.flickable_scrollbar_dragged(200.0, fitting, viewport_height),
             None,
             "content {fitting}: a drag must not scroll"
         );
         assert_eq!(
-            controller.input_map_scrollbar_dragged(200.0, content_height, viewport_height),
+            controller.flickable_scrollbar_dragged(200.0, content_height, viewport_height),
             None,
             "content {fitting}: the press must leave no grab"
+        );
+    }
+}
+
+/// The scrollbar of a pick-a-row dialog's list grabs its thumb where it is
+/// drawn, centres the thumb on a press of the bare track, and drags by the
+/// distance scaled by content over viewport height.
+#[test]
+fn choice_list_scrollbar_pointer_grabs_the_thumb_and_jumps_on_the_track() {
+    let (content_height, viewport_height) = (1320.0, 600.0);
+    let mut controller = AppController::new();
+    let (top, height) = input_map_thumb(0.0, content_height, viewport_height);
+    let on_thumb = top + height / 2.0;
+    assert_eq!(
+        controller.choice_list_scrollbar_pointer(
+            PointerKind::Down,
+            on_thumb,
+            0.0,
+            content_height,
+            viewport_height
+        ),
+        None,
+        "a thumb press must not jump"
+    );
+    assert_offset(
+        controller.flickable_scrollbar_dragged(on_thumb + 30.0, content_height, viewport_height),
+        30.0 * content_height / viewport_height,
+        "drag",
+    );
+    assert_eq!(
+        controller.choice_list_scrollbar_pointer(
+            PointerKind::Up,
+            on_thumb + 30.0,
+            0.0,
+            content_height,
+            viewport_height
+        ),
+        None
+    );
+
+    let press = 400.0;
+    assert_offset(
+        controller.choice_list_scrollbar_pointer(
+            PointerKind::Down,
+            press,
+            0.0,
+            content_height,
+            viewport_height,
+        ),
+        (press - height / 2.0) * content_height / viewport_height,
+        "track press",
+    );
+
+    let mut fitting = AppController::new();
+    assert_eq!(
+        fitting.choice_list_scrollbar_pointer(
+            PointerKind::Down,
+            10.0,
+            0.0,
+            viewport_height,
+            viewport_height
+        ),
+        None,
+        "a list that fits takes no press"
+    );
+}
+
+/// The Live stack Settings scrollbar drags by its thumb: the content moves by
+/// the dragged distance scaled by content over viewport height until the
+/// release. A press on the bare track neither scrolls nor grabs, and a panel
+/// that fits takes no press.
+#[test]
+fn live_settings_scrollbar_drags_by_its_thumb_only() {
+    let (content_height, viewport_height, start) = (930.0, 460.0, 100.0);
+    let (top, height) = input_map_thumb(start, content_height, viewport_height);
+    let press = top + height / 2.0;
+    let mut controller = AppController::new();
+    let pointer = |controller: &mut AppController, kind, mouse_y, content_height| {
+        controller.live_settings_scrollbar_pointer(
+            kind,
+            mouse_y,
+            -start,
+            content_height,
+            viewport_height,
+        );
+    };
+    pointer(&mut controller, PointerKind::Down, press, content_height);
+    assert_offset(
+        controller.flickable_scrollbar_dragged(press + 40.0, content_height, viewport_height),
+        start + 40.0 * content_height / viewport_height,
+        "drag",
+    );
+    pointer(
+        &mut controller,
+        PointerKind::Up,
+        press + 40.0,
+        content_height,
+    );
+    assert_eq!(
+        controller.flickable_scrollbar_dragged(press + 80.0, content_height, viewport_height),
+        None,
+        "a drag after the release must not scroll"
+    );
+
+    for (track, content) in [
+        (top - 10.0, content_height),
+        (top + height + 10.0, content_height),
+        (10.0, viewport_height),
+    ] {
+        // A grab still held must not survive a press that takes none.
+        pointer(&mut controller, PointerKind::Down, press, content_height);
+        pointer(&mut controller, PointerKind::Down, track, content);
+        assert_eq!(
+            controller.flickable_scrollbar_dragged(track + 40.0, content_height, viewport_height),
+            None,
+            "press at {track} over content {content} must not grab"
         );
     }
 }
@@ -2900,8 +3062,8 @@ fn diagnostics_bundle_write_repeats_without_an_extra_click() {
     run_scan(&mut controller, &events);
     let view = controller.diagnostics_view();
     assert_eq!(
-        view.primary_label, "Create bundle",
-        "the button must read \"Create bundle\" again, not \"Done\""
+        view.primary_label, "Create support file",
+        "the button must read \"Create support file\" again, not \"Done\""
     );
     assert!(
         !view.busy,
@@ -3328,10 +3490,7 @@ fn diagnostics_scan_unreadable_dir() {
         ],
         "an unreadable data directory must still surface the generated entries"
     );
-    assert_eq!(
-        view.note.as_deref(),
-        Some("No logs or crash evidence were found.")
-    );
+    assert_eq!(view.note.as_deref(), Some("Nothing to include."));
 }
 
 #[test]
@@ -3456,14 +3615,8 @@ fn crash_notice_counts_and_acknowledges() {
     controller.set_diagnostics_dirs(Some(data_dir.clone()));
     controller.scan_crash_notice();
     let record = crash_record(&controller).expect("unreported evidence is announced");
-    assert_eq!(record.title, "Previous session stopped");
-    assert!(
-        record
-            .message
-            .starts_with("A previous session stopped unexpectedly. 2 crash reports were detected"),
-        "{}",
-        record.message
-    );
+    assert_eq!(record.title, "Last session crashed");
+    assert_eq!(record.message, "FocusForge stopped unexpectedly last time.");
     assert_eq!(record.crash.as_ref().unwrap().ids.len(), 2);
     assert!(!record.read);
     assert_eq!(controller.notifications().len(), 1, "one record per scan");
@@ -3748,7 +3901,7 @@ fn a_default_fuse_of_mantis_512_parks_naming_the_unaligned_frames() {
         controller
             .notifications()
             .iter()
-            .all(|n| !n.title.ends_with("unaligned")),
+            .all(|n| !n.title.ends_with("not aligned")),
         "nothing is recorded before Keep"
     );
     assert_eq!(controller.checkpoint_count(), Some(0));
@@ -3768,11 +3921,11 @@ fn a_default_fuse_of_mantis_512_parks_naming_the_unaligned_frames() {
     let kept: Vec<_> = controller
         .notifications()
         .iter()
-        .filter(|n| n.title == "2 frames unaligned")
+        .filter(|n| n.title == "2 frames not aligned")
         .collect();
     assert_eq!(kept.len(), 1, "keeping records the count once");
     assert_eq!(kept[0].kind, focusforge_gui::notifications::Kind::Warning);
-    assert!(kept[0].message.contains("2 frames unaligned"));
+    assert_eq!(kept[0].message, "", "the title says it all");
     assert!(kept[0].project_title.is_some());
     let summary = controller.last_alignment().expect("a completed run");
     assert_eq!(
@@ -3973,7 +4126,7 @@ fn a_clean_run_raises_no_unaligned_notice() {
         controller
             .notifications()
             .iter()
-            .all(|n| !n.title.ends_with("unaligned")),
+            .all(|n| !n.title.ends_with("not aligned")),
         "a clean run records no unaligned notice"
     );
     assert_eq!(
@@ -6461,7 +6614,7 @@ fn refused_memory_limit_reopen_keeps_the_session() {
     assert_eq!(c.mode(), ShellMode::Editor);
     let warnings = memory_warnings(&c);
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("limit of 1 "), "{}", warnings[0]);
+    assert!(warnings[0].contains("memory limit (1)"), "{}", warnings[0]);
 
     c.set_host_memory_cap("1");
     assert!(!c.take_session_started(), "the same limit starts nothing");
@@ -12031,10 +12184,7 @@ fn function_flyout_opens_muted_with_nothing_fused() {
         .open_flyout()
         .expect("the chevron opens it with nothing fused");
     assert!(flyout.locked);
-    assert_eq!(
-        flyout.notice.map(|(reason, _)| reason),
-        Some("Needs a finished stack")
-    );
+    assert_eq!(flyout.notice, Some("Fuse the stack first"));
     assert!(c.function_chips().iter().all(|chip| chip.muted));
     assert_eq!(
         events.lock().unwrap().len(),
@@ -13046,7 +13196,7 @@ fn storage_clear_removes_only_stage_entries() {
 
     assert_eq!(
         storage_status(&controller),
-        ("Cleared 3 stage entries.".to_string(), StorageTone::Success)
+        ("Cache cleared.".to_string(), StorageTone::Success)
     );
     assert!(
         fs::read_dir(scratch.join("stage-cache"))
@@ -13061,7 +13211,7 @@ fn storage_clear_removes_only_stage_entries() {
 
     seed_stage_entry(scratch, "align", "0123456789abcdef.json");
     controller.clear_stage_cache();
-    assert_eq!(storage_status(&controller).0, "Cleared 1 stage entry.");
+    assert_eq!(storage_status(&controller).0, "Cache cleared.");
 }
 
 #[test]
@@ -13075,7 +13225,7 @@ fn storage_clear_on_an_empty_scratch_root() {
 
     assert_eq!(
         storage_status(&controller),
-        ("Cleared 0 stage entries.".to_string(), StorageTone::Success)
+        ("Cache cleared.".to_string(), StorageTone::Success)
     );
 }
 
@@ -13105,7 +13255,7 @@ fn storage_clear_is_refused_while_a_run_is_live() {
     assert!(!view.clear_enabled);
     assert_eq!(
         (view.status.as_str(), view.status_tone),
-        ("A run is active.", StorageTone::Warning)
+        ("Not while fusing.", StorageTone::Warning)
     );
     controller.clear_stage_cache();
     assert!(
@@ -13163,7 +13313,7 @@ fn storage_clear_failure_is_the_status_line() {
 
     let (status, tone) = storage_status(&controller);
     assert_eq!(tone, StorageTone::Failure);
-    assert_eq!(status, "Could not clear the cache: Permission denied.");
+    assert_eq!(status, "Couldn't clear the cache: Permission denied.");
     assert!(
         !status.contains(scratch.path().to_str().unwrap()),
         "the line names no path"
@@ -13189,7 +13339,7 @@ fn storage_clear_failure_line_names_the_cause_without_the_os_error_code() {
     assert_eq!(
         storage_status(&controller),
         (
-            "Could not clear the cache: File exists.".to_string(),
+            "Couldn't clear the cache: File exists.".to_string(),
             StorageTone::Failure
         )
     );
@@ -13535,10 +13685,7 @@ fn fixture_root_and_subfolder_reports_the_skipped_subfolder() {
         .first()
         .expect("the skipped subfolder must be reported");
     assert_eq!(record.title, "Some images were skipped");
-    assert_eq!(
-        record.message,
-        format!("1 subfolder skipped:\n{}", root.join("notes").display())
-    );
+    assert_eq!(record.message, "1 subfolder skipped: notes");
     let cards = controller.project_cards();
     let skipped = cards
         .iter()
@@ -16075,16 +16222,17 @@ fn raw_store_without_disk_space_falls_back_to_develop() {
     let warning = c
         .notifications()
         .iter()
-        .find(|n| n.title == "Not enough disk space for fast frame switching")
+        .find(|n| n.title == "Low disk space")
         .expect("the shortfall is published")
         .clone();
     assert_eq!(warning.kind, focusforge_gui::notifications::Kind::Warning);
     assert_eq!(
         warning.message,
         format!(
-            "{} has {:.1} GB free; keeping this project's RAW frames developed needs {:.1} GB. \
-             Switching frames develops each one on the way.",
-            root.display(),
+            "{} has {:.1} GB free, {:.1} GB needed. Switching frames will be slower.",
+            std::path::absolute(&root)
+                .expect("the scratch root is absolutizable")
+                .display(),
             free as f64 / 1e9,
             needed as f64 / 1e9
         )
@@ -16147,7 +16295,7 @@ fn a_jpeg_tab_starts_no_developed_fill() {
     assert!(
         c.notifications()
             .iter()
-            .all(|n| n.title != "Not enough disk space for fast frame switching"),
+            .all(|n| n.title != "Low disk space"),
         "no disk warning"
     );
 }

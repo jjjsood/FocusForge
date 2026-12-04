@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use focusforge_core::project::BrushMode;
 use focusforge_gui::input_map::{
     Action, ActionEvent, Binding, Button, DEFAULT_BINDINGS, Modifiers, PointerKind, Trigger,
+    key_caps,
 };
 use focusforge_gui::input_map::{InputGroupView, InputRowView, InputTable};
 use focusforge_gui::viewport::PaneRect;
@@ -145,9 +146,22 @@ fn defaults_match_the_settled_table() {
             None,
             Some(Action::OpenFunctionSearch),
         )])
+        .chain(
+            [
+                ('\u{F702}', false, "jog-back"),
+                ('\u{F703}', false, "jog-forward"),
+                ('\u{F702}', true, "jog-back-fine"),
+                ('\u{F703}', true, "jog-forward-fine"),
+                ('\u{F70B}', false, "stop-motion"),
+            ]
+            .map(|(key, shift, name)| {
+                let mods = Modifiers { shift, ..NONE };
+                (Trigger::Key { key, mods }, Some(action(name)), None)
+            }),
+        )
         .collect();
 
-    assert_eq!(DEFAULT_BINDINGS.len(), 15);
+    assert_eq!(DEFAULT_BINDINGS.len(), 20);
     assert_eq!(DEFAULT_BINDINGS.len(), expected.len());
     for (i, (binding, (trigger, stacking, editor))) in
         DEFAULT_BINDINGS.iter().zip(expected.iter()).enumerate()
@@ -164,13 +178,13 @@ fn defaults_match_the_settled_table() {
             .map(|row| (row.stacking, row.editor))
     };
     assert_eq!(
-        cells(false, "p"),
-        Some(("—".into(), "toggle-brush-preview".into()))
+        cells(false, "P"),
+        Some(("—".into(), "Brush preview".into()))
     );
-    assert_eq!(cells(false, "ctrl+k"), None);
+    assert_eq!(cells(false, "Ctrl + K"), None);
     assert_eq!(
-        cells(true, "ctrl+k"),
-        Some(("—".into(), "open-function-search".into()))
+        cells(true, "Ctrl + K"),
+        Some(("—".into(), "Search tools".into()))
     );
 
     assert_eq!(
@@ -204,10 +218,10 @@ fn defaults_match_the_settled_table() {
 #[test]
 fn modes_differ_only_by_declared_overrides() {
     // Only the Shift wheel row, the undo/redo rows, the paint drag and the
-    // key rows (mode, preview, function search) differ -- the table's
+    // key rows (mode, preview, function search, motion) differ -- the table's
     // explicit overrides. Every other row's stacking and editor columns must
     // match.
-    let overridden = [2usize, 5, 6, 8, 9, 10, 11, 12, 13, 14];
+    let overridden = [2usize, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
     let table = InputTable::default();
     for (i, binding) in table.bindings.iter().enumerate() {
         if overridden.contains(&i) {
@@ -227,6 +241,142 @@ fn modes_differ_only_by_declared_overrides() {
 // ---------------------------------------------------------------------
 // The config file.
 // ---------------------------------------------------------------------
+
+fn action(name: &str) -> Action {
+    name.parse().unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn named_key_triggers_round_trip() {
+    for (name, key) in [
+        ("arrow-left", '\u{F702}'),
+        ("arrow-right", '\u{F703}'),
+        ("esc", '\u{1B}'),
+        ("f8", '\u{F70B}'),
+        ("p", 'p'),
+        ("\u{e9}", '\u{e9}'),
+    ] {
+        for (prefix, ctrl, shift, alt) in [
+            ("", false, false, false),
+            ("shift+", false, true, false),
+            ("ctrl+alt+", true, false, true),
+        ] {
+            let spelling = format!("{prefix}{name}");
+            let mods = Modifiers {
+                ctrl,
+                shift,
+                alt,
+                ..NONE
+            };
+            let trigger = Trigger::Key { key, mods };
+            assert_eq!(spelling.parse::<Trigger>(), Ok(trigger), "{spelling}");
+            assert_eq!(trigger.to_string(), spelling);
+        }
+    }
+
+    let caps = |s: &str| key_caps(&s.parse().unwrap());
+    assert_eq!(caps("shift+arrow-left"), ["Shift", "\u{2190}"]);
+    assert_eq!(caps("arrow-right"), ["\u{2192}"]);
+    assert_eq!(caps("esc"), ["Esc"]);
+    assert_eq!(caps("f8"), ["F8"]);
+
+    let refusal = "arrow-up".parse::<Trigger>().unwrap_err().to_string();
+    assert!(
+        refusal.contains("arrow-left, arrow-right, esc, f8"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn motion_rows_show_in_their_own_group() {
+    let row = |input: &str, stacking: &str| InputRowView {
+        input: input.into(),
+        stacking: stacking.into(),
+        editor: "\u{2014}".into(),
+    };
+    for search in [false, true] {
+        let groups = InputTable::default().display_groups(search);
+        let [.., motion, window] = groups.as_slice() else {
+            panic!("{groups:?}");
+        };
+        assert_eq!(motion.heading, "MOTION");
+        assert_eq!(
+            motion.rows,
+            [
+                row("\u{2190} / Shift + \u{2190}", "Jog back / Jog back (fine)"),
+                row(
+                    "\u{2192} / Shift + \u{2192}",
+                    "Jog forward / Jog forward (fine)"
+                ),
+                row("F8", "Stop motion"),
+            ]
+        );
+        assert_eq!(window.heading, "WINDOW");
+        assert_eq!(
+            window.rows,
+            [InputRowView {
+                input: "Esc".into(),
+                stacking: "Close panel".into(),
+                editor: "Close panel".into(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn motion_actions_rebind_from_the_settings_file() {
+    let load = |rows: String| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.toml"), format!("[input]\n{rows}")).unwrap();
+        let loaded = input_config::load(dir.path());
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        loaded.table
+    };
+    let table = load(
+        row_toml("arrow-left", Some(action("jog-forward")), None)
+            + &row_toml("arrow-right", Some(action("jog-back")), None)
+            + &row_toml("f8", None, None),
+    );
+    let mut expected = InputTable::default();
+    expected.bindings[15].stacking = Some(action("jog-forward"));
+    expected.bindings[16].stacking = Some(action("jog-back"));
+    expected.bindings[19].stacking = None;
+    assert_eq!(table, expected);
+
+    let older = load(row_toml("wheel", Some(Action::Pan), Some(Action::Pan)));
+    assert_eq!(older.bindings.len(), 20);
+    assert_eq!(older.bindings[15..], DEFAULT_BINDINGS[15..]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let written = fs::read_to_string(input_config::write_defaults(dir.path()).unwrap()).unwrap();
+    let (header, rows) = written
+        .split_once("[[input.bindings]]")
+        .expect("binding rows after the header");
+    for name in [
+        "jog-back",
+        "jog-forward",
+        "jog-back-fine",
+        "jog-forward-fine",
+        "stop-motion",
+        "open-function-search",
+    ] {
+        assert!(
+            header.split([' ', ',', '.', '\n']).any(|word| word == name),
+            "header names {name}: {header}"
+        );
+    }
+    for (trigger, name) in [
+        ("arrow-left", "jog-back"),
+        ("arrow-right", "jog-forward"),
+        ("shift+arrow-left", "jog-back-fine"),
+        ("shift+arrow-right", "jog-forward-fine"),
+        ("f8", "stop-motion"),
+    ] {
+        let row = format!("trigger = \"{trigger}\"\nstacking = \"{name}\"");
+        assert!(rows.contains(&row), "{row}: {rows}");
+    }
+    assert_eq!(input_config::load(dir.path()).table, InputTable::default());
+}
 
 fn row_toml(trigger: &str, stacking: Option<Action>, editor: Option<Action>) -> String {
     let mut s = format!("\n[[input.bindings]]\ntrigger = \"{trigger}\"\n");
@@ -1024,9 +1174,9 @@ fn mode_actions_rebind_from_the_settings_file() {
         .iter()
         .find(|row| row.input == "1")
         .unwrap_or_else(|| panic!("a row for key 1: {rows:?}"));
-    assert_eq!(row.editor, "brush-mode-detail");
+    assert_eq!(row.editor, "Brush: Detail");
     let (line, refusals) = editor.input_source();
-    assert!(line.contains("1 binding differs"), "{line}");
+    assert_eq!(line, "1 shortcut changed.");
     assert!(refusals.is_empty());
 
     // A mode nobody defined is refused by name and line; the table stays whole.
@@ -1259,12 +1409,12 @@ fn headings(groups: &[InputGroupView]) -> Vec<&'static str> {
 fn input_map_row_follows_search_availability() {
     let mut c = AppController::new();
     let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 11 + 5);
+    assert_eq!(all_rows(&groups).len(), 14 + 5);
     assert!(!headings(&groups).contains(&"SEARCH"));
     assert!(
         all_rows(&groups)
             .iter()
-            .all(|row| row.editor != "open-function-search")
+            .all(|row| row.editor != "Search tools")
     );
     assert_eq!(DEFAULT_BINDINGS[14].trigger.to_string(), "ctrl+k");
     assert_eq!(DEFAULT_BINDINGS[14].stacking, None);
@@ -1275,26 +1425,26 @@ fn input_map_row_follows_search_availability() {
 
     c.set_function_bar_capacity(1);
     let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 12 + 5);
+    assert_eq!(all_rows(&groups).len(), 15 + 5);
     assert_eq!(
         headings(&groups),
         [
-            "PROJECT", "VIEW", "FRAMES", "BRUSH", "HISTORY", "SEARCH", "WINDOW"
+            "PROJECT", "VIEW", "FRAMES", "BRUSH", "HISTORY", "SEARCH", "MOTION", "WINDOW"
         ]
     );
     let search = &groups[5];
     assert_eq!(
         search.rows,
         [InputRowView {
-            input: "ctrl+k".into(),
+            input: "Ctrl + K".into(),
             stacking: "—".into(),
-            editor: "open-function-search".into(),
+            editor: "Search tools".into(),
         }]
     );
 
     c.set_function_bar_capacity(focusforge_gui::function_bar::PIN_LIMIT);
     let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 11 + 5);
+    assert_eq!(all_rows(&groups).len(), 14 + 5);
     assert!(!headings(&groups).contains(&"SEARCH"));
     assert_eq!(
         DEFAULT_BINDINGS[14].editor,
@@ -1534,7 +1684,7 @@ fn alt_is_only_the_pipette() {
     assert!(DEFAULT_BINDINGS.iter().all(|b| b.trigger != alt_wheel));
 
     let rows = all_rows(&table.display_groups(false));
-    assert_eq!(rows.len(), 11 + 5);
+    assert_eq!(rows.len(), 14 + 5);
     assert!(
         rows.iter()
             .all(|row| !row.input.to_lowercase().contains("alt + wheel")
@@ -1670,12 +1820,15 @@ fn paint_drag_is_a_hidden_table_row() {
     let rows = all_rows(&table.display_groups(false));
     assert_eq!(
         rows.len(),
-        11 + 5,
-        "eleven rebindable rows and five fixed ones"
+        14 + 5,
+        "fourteen rebindable rows and five fixed ones"
     );
     assert!(
-        rows.iter()
-            .all(|row| !format!("{} {} {}", row.input, row.stacking, row.editor).contains("paint")),
+        rows.iter().all(
+            |row| !format!("{} {} {}", row.input, row.stacking, row.editor)
+                .to_lowercase()
+                .contains("paint")
+        ),
         "the paint drag is not shown: {rows:?}"
     );
 
@@ -1730,9 +1883,9 @@ fn paint_drag_is_a_hidden_table_row() {
 /// callback body in one line to
 /// `AppController` and interpreting nothing in `.slint`, plus every modal
 /// scrim, the Projects overlay's background, the calculator, Analytics and
-/// function search overlays' backgrounds and the cover that swallows input
-/// over a fading element, whose `scroll-event` swallows the wheel with a bare
-/// `accept` and forwards nothing.
+/// function search overlays' backgrounds and the covers that swallow input
+/// over a fading or folding element, whose `scroll-event` swallows the wheel
+/// with a bare `accept` and forwards nothing.
 const RAW_GESTURE_CALLBACK_EXCEPTIONS: &[&str] = &[
     "canvas.slint",
     "comparison_window.slint",
@@ -1748,8 +1901,10 @@ const RAW_GESTURE_CALLBACK_EXCEPTIONS: &[&str] = &[
     "ff_manifest_list.slint",
     "ff_modal_panel.slint",
     "ff_appear.slint",
+    "ff_unfold.slint",
     "projects_overlay.slint",
     "calculator_overlay.slint",
+    "rig_overlay.slint",
     "analytics_overlay.slint",
     "function_search.slint",
 ];
@@ -1940,9 +2095,9 @@ fn input_modules_are_slint_free() {
             .filter(|t| !t.is_empty())
             .collect();
         for needle in ["Shared", "Model", "Image", "Brush", "Color", "Weak"] {
-            // The registry's own function is named Brush; `use slint` above
-            // still keeps the Slint type out of that file.
-            if file == "function_registry.rs" && needle == "Brush" {
+            // The registry's own function and the shortcut labels name the
+            // brush; `use slint` above still keeps the Slint type out.
+            if matches!(file, "function_registry.rs" | "input_map.rs") && needle == "Brush" {
                 continue;
             }
             assert!(
@@ -1969,17 +2124,20 @@ fn display_rows_group_by_action() {
         panic!("no row {input}: {groups:?}");
     };
     let shipped = InputTable::default();
-    assert_eq!(place(&shipped, "wheel"), ("VIEW", 0));
-    assert_eq!(place(&shipped, "shift+wheel"), ("VIEW", 1));
-    assert_eq!(place(&shipped, "ctrl+wheel"), ("FRAMES", 0));
-    assert_eq!(place(&shipped, "ctrl+z / ctrl+shift+z"), ("HISTORY", 0));
+    assert_eq!(place(&shipped, "Wheel"), ("VIEW", 0));
+    assert_eq!(place(&shipped, "Shift + Wheel"), ("VIEW", 1));
+    assert_eq!(place(&shipped, "Ctrl + Wheel"), ("FRAMES", 0));
+    assert_eq!(
+        place(&shipped, "Ctrl + Z / Ctrl + Shift + Z"),
+        ("HISTORY", 0)
+    );
     assert!(!headings(&shipped.display_groups(false)).contains(&"OTHER"));
 
     let mut rebound = InputTable::default();
     rebound.bindings[0].stacking = Some(Action::Undo);
-    assert_eq!(place(&rebound, "wheel"), ("HISTORY", 0), "stacking decides");
+    assert_eq!(place(&rebound, "Wheel"), ("HISTORY", 0), "stacking decides");
     assert_eq!(
-        place(&rebound, "ctrl+z / ctrl+shift+z"),
+        place(&rebound, "Ctrl + Z / Ctrl + Shift + Z"),
         ("HISTORY", 1),
         "rows keep table order inside a group"
     );
@@ -1987,7 +2145,7 @@ fn display_rows_group_by_action() {
     let mut editor_only = InputTable::default();
     editor_only.bindings[2].stacking = None;
     assert_eq!(
-        place(&editor_only, "shift+wheel"),
+        place(&editor_only, "Shift + Wheel"),
         ("BRUSH", 0),
         "with no stacking action the editor action decides"
     );
@@ -2001,7 +2159,7 @@ fn display_rows_group_by_action() {
     assert_eq!(
         last.rows,
         [InputRowView {
-            input: "ctrl+wheel".into(),
+            input: "Ctrl + Wheel".into(),
             stacking: "—".into(),
             editor: "—".into(),
         }]
@@ -2024,20 +2182,20 @@ fn fixed_shortcuts_listed_not_rebindable() {
     assert_eq!(
         first.rows,
         [
-            fixed("ctrl+n", "new-project"),
-            fixed("ctrl+o", "open-project"),
-            fixed("ctrl+s", "save-project"),
-            fixed("ctrl+w", "close-project"),
+            fixed("Ctrl + N", "New project"),
+            fixed("Ctrl + O", "Open project"),
+            fixed("Ctrl + S", "Save project"),
+            fixed("Ctrl + W", "Close project"),
         ]
     );
     let last = groups.last().expect("groups");
     assert_eq!(last.heading, "WINDOW");
-    assert_eq!(last.rows, [fixed("esc", "close-panel")]);
+    assert_eq!(last.rows, [fixed("Esc", "Close panel")]);
 
     for b in &table.bindings {
         let trigger = b.trigger.to_string();
         assert!(
-            !["ctrl+n", "ctrl+o", "ctrl+s", "ctrl+w", "esc"].contains(&trigger.as_str()),
+            !["ctrl+n", "ctrl+o", "ctrl+s", "ctrl+w"].contains(&trigger.as_str()),
             "{trigger} is in the rebindable table"
         );
     }

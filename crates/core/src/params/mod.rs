@@ -58,15 +58,45 @@ pub enum ParamKind {
     Enum {
         variants: Vec<EnumVariant>,
     },
+    /// Free text. `required` is a front-end marker: `check` never reads
+    /// it, the owner of the value refuses an empty one.
+    Text {
+        required: bool,
+    },
+    /// A folder path, written and checked as text; a front end offers a
+    /// folder chooser beside it. `required` is read as for `Text`.
+    Folder {
+        required: bool,
+    },
+    /// A device a front end can search for, written and checked as text.
+    /// With `auto`, an absent value lets the backend pick the one device;
+    /// without it the value is required.
+    Device {
+        auto: bool,
+    },
 }
 
 impl ParamKind {
+    /// Whether this is a text, folder or device row whose owner refuses an
+    /// empty value.
+    pub fn is_required_text(&self) -> bool {
+        matches!(
+            self,
+            ParamKind::Text { required: true }
+                | ParamKind::Folder { required: true }
+                | ParamKind::Device { auto: false }
+        )
+    }
+
     fn kind_name(&self) -> &'static str {
         match self {
             ParamKind::Float { .. } => "float",
             ParamKind::Int { .. } => "int",
             ParamKind::Bool => "bool",
             ParamKind::Enum { .. } => "enum",
+            ParamKind::Text { .. } => "text",
+            ParamKind::Folder { .. } => "folder",
+            ParamKind::Device { .. } => "device",
         }
     }
 }
@@ -226,6 +256,9 @@ pub enum ParamValue {
     Float(f64),
     Bool(bool),
     Enum(String),
+    /// Declared last: a string always deserializes as `Enum`, so a `Text`
+    /// descriptor accepts both.
+    Text(String),
 }
 
 impl ParamValue {
@@ -264,6 +297,7 @@ impl ParamValue {
             ParamValue::Float(_) => "float",
             ParamValue::Bool(_) => "bool",
             ParamValue::Enum(_) => "enum",
+            ParamValue::Text(_) => "text",
         }
     }
 
@@ -305,6 +339,9 @@ impl ParamValue {
                 }
             },
             ParamKind::Enum { .. } => ParamValue::Enum(text.to_string()),
+            ParamKind::Text { .. } | ParamKind::Folder { .. } | ParamKind::Device { .. } => {
+                ParamValue::Text(text.to_string())
+            }
         };
         if let Err(violation) = check(desc, &value) {
             return Err(ParamError::new(vec![violation]));
@@ -422,6 +459,10 @@ fn check_kind(
                 })
             }
         }
+        (
+            ParamKind::Text { .. } | ParamKind::Folder { .. } | ParamKind::Device { .. },
+            ParamValue::Text(_) | ParamValue::Enum(_),
+        ) => Ok(()),
         (kind, value) => Err(ParamViolation::TypeMismatch {
             id: desc.id.clone(),
             expected: kind.kind_name(),
@@ -967,6 +1008,105 @@ mod tests {
         let int_desc = int_desc("radius", 0, 10, 3);
         assert!(matches!(
             check(&int_desc, &ParamValue::Float(2.0)),
+            Err(ParamViolation::TypeMismatch { .. })
+        ));
+    }
+
+    fn text_desc(id: &str, required: bool, default: &str) -> ParamDesc {
+        ParamDesc {
+            id: id.to_string(),
+            label: id.to_string(),
+            help: format!("{id} help"),
+            kind: ParamKind::Text { required },
+            default: ParamValue::Text(default.to_string()),
+            advanced: false,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+        }
+    }
+
+    #[test]
+    fn text_parse_keeps_the_text_as_is() {
+        let desc = text_desc("port", true, "");
+        assert_eq!(
+            ParamValue::parse(&desc, " /dev/x ").unwrap(),
+            ParamValue::Text(" /dev/x ".to_string())
+        );
+        assert_eq!(
+            ParamValue::parse(&desc, "").unwrap(),
+            ParamValue::Text(String::new())
+        );
+    }
+
+    #[test]
+    fn folder_descriptor_reads_and_checks_like_text_but_names_itself_a_folder() {
+        let mut desc = text_desc("frames", true, "");
+        desc.kind = ParamKind::Folder { required: true };
+        assert_eq!(
+            ParamValue::parse(&desc, "/data/frames").unwrap(),
+            ParamValue::Text("/data/frames".to_string())
+        );
+        assert!(check(&desc, &ParamValue::Text("a".to_string())).is_ok());
+        match check(&desc, &ParamValue::Int(1)) {
+            Err(ParamViolation::TypeMismatch { expected, .. }) => assert_eq!(expected, "folder"),
+            other => panic!("expected a folder mismatch, got {other:?}"),
+        }
+        let json = serde_json::to_string(&desc.kind).unwrap();
+        assert_eq!(json, r#"{"kind":"folder","required":true}"#);
+    }
+
+    #[test]
+    fn device_descriptor_reads_and_checks_like_text_but_names_itself_a_device() {
+        let mut desc = text_desc("port", true, "");
+        for auto in [true, false] {
+            desc.kind = ParamKind::Device { auto };
+            assert_eq!(
+                ParamValue::parse(&desc, "/dev/ttyUSB0").unwrap(),
+                ParamValue::Text("/dev/ttyUSB0".to_string())
+            );
+            assert!(check(&desc, &ParamValue::Text("a".to_string())).is_ok());
+            match check(&desc, &ParamValue::Int(1)) {
+                Err(ParamViolation::TypeMismatch { expected, .. }) => {
+                    assert_eq!(expected, "device");
+                }
+                other => panic!("expected a device mismatch, got {other:?}"),
+            }
+            let json = serde_json::to_string(&desc.kind).unwrap();
+            assert_eq!(json, format!(r#"{{"kind":"device","auto":{auto}}}"#));
+        }
+    }
+
+    #[test]
+    fn only_a_device_without_auto_counts_as_required_text() {
+        assert!(!ParamKind::Device { auto: true }.is_required_text());
+        assert!(ParamKind::Device { auto: false }.is_required_text());
+    }
+
+    #[test]
+    fn text_descriptor_accepts_text_and_a_deserialized_string() {
+        for required in [true, false] {
+            let desc = text_desc("port", required, "");
+            assert!(check(&desc, &ParamValue::Text("a".to_string())).is_ok());
+            let reloaded: ParamValue = serde_json::from_str("\"a\"").unwrap();
+            assert_eq!(reloaded, ParamValue::Enum("a".to_string()));
+            assert!(check(&desc, &reloaded).is_ok());
+            for value in [ParamValue::Int(1), ParamValue::Bool(true)] {
+                match check(&desc, &value) {
+                    Err(ParamViolation::TypeMismatch { expected, .. }) => {
+                        assert_eq!(expected, "text");
+                    }
+                    other => panic!("expected a text mismatch, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enum_descriptor_refuses_a_text_value() {
+        let desc = enum_desc("mode", &[("fast", "Fast")], "fast");
+        assert!(matches!(
+            check(&desc, &ParamValue::Text("fast".to_string())),
             Err(ParamViolation::TypeMismatch { .. })
         ));
     }

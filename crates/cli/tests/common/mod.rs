@@ -186,6 +186,45 @@ pub fn only_project(dir: &Path) -> PathBuf {
     found.pop().unwrap()
 }
 
+/// The run folders `<prefix>-…` directly in `parent`, sorted by name; none
+/// when `parent` does not exist.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn run_dirs(parent: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{prefix}-")))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The one `<prefix>-…` run folder in `parent`; fails the test when there are
+/// none or several.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn only_run_dir(parent: &Path, prefix: &str) -> PathBuf {
+    let mut found = run_dirs(parent, prefix);
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one {prefix}-… in {parent:?}: {found:?}"
+    );
+    found.pop().unwrap()
+}
+
 /// `<path>.partial`, the sibling an export writes before renaming into place.
 ///
 /// `#[allow(dead_code)]`: not every test binary in this crate calls this

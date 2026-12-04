@@ -663,7 +663,6 @@ fn analytics_opens_without_a_stack() {
     assert_eq!(rig.app.get_analytics_state(), "waiting");
     assert_eq!(rig.app.get_analytics_rows().row_count(), 0);
     assert_eq!(labelled(&rig, "No stack loaded"), 1);
-    assert_eq!(labelled(&rig, "Load a stack to analyse it."), 1);
     assert_eq!(spinners(&rig), 0, "the waiting panel has no spinner");
     assert!(
         rig.controller

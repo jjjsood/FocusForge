@@ -17,6 +17,7 @@ import { FFMoreToggle } from "../../components/ff_more_toggle.slint";
 import { FFRowLabel } from "../../components/ff_row_label.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
 import { FFDisabledScrim } from "../../components/ff_disabled_scrim.slint";
+import { FFUnfold } from "../../components/ff_unfold.slint";
 
 /// One row of the panel's flat list -- the `.slint` twin of
 /// `crate::settings_panel::SettingsRow`. `kind` is one of `"heading"`,
@@ -258,26 +259,33 @@ export component FFSettingsPanel inherits Rectangle {
                 x: 0px;
                 y: row.top;
                 width: 100%;
-                visible: row.menu-open;
 
-                if row.kind == "picker": FFMenuList {
+                if row.kind == "picker": FFUnfold {
                     x: 0px;
                     y: ShellGeometry.param-label-height + ShellGeometry.field-height;
                     width: ShellGeometry.panel-content-width;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    selected: row.selected;
-                    option-selected(picked) => { root.algorithm-selected(row.section, picked); }
+                    shown: row.menu-open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        selected: row.selected;
+                        option-selected(picked) => { root.algorithm-selected(row.section, picked); }
+                    }
                 }
 
-                if row.kind == "enum": FFMenuList {
+                if row.kind == "enum": FFUnfold {
                     x: 0px;
                     y: ShellGeometry.param-label-height + ShellGeometry.field-height;
                     width: ShellGeometry.panel-content-width;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    selected: row.selected;
-                    option-selected(picked) => { root.param-text-edited(row.section, row.id, picked); }
+                    shown: row.menu-open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        selected: row.selected;
+                        option-selected(picked) => { root.param-text-edited(row.section, row.id, picked); }
+                    }
                 }
             }
         }

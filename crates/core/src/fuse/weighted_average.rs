@@ -141,7 +141,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
             id: "radius".to_string(),
-            label: "Radius".to_string(),
+            label: "Sharpness radius (px)".to_string(),
             help: "How far, in pixels, each pixel looks around itself to judge \
                    how sharp it is."
                 .to_string(),
@@ -154,7 +154,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "weight-exponent".to_string(),
-            label: "Sharp-source preference".to_string(),
+            label: "Prefer sharpest frame".to_string(),
             help: "How strongly the sharpest frame is preferred where frames \
                    overlap: low values blend smoothly, high values lean \
                    toward picking the sharpest source."

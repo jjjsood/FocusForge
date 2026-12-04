@@ -348,7 +348,7 @@ fn a_fusion_only_change_reads_from_cache_while_aligning() {
         .insert("levels".to_string(), ParamValue::Int(3));
     assert_eq!(
         align_stage_text(&request),
-        ("from cache".to_string(), "cached".to_string()),
+        ("reused".to_string(), "cached".to_string()),
         "a fusion parameter is not part of the alignment identity"
     );
 
@@ -1068,10 +1068,7 @@ fn a_failed_run_names_the_damaged_file_first() {
         .message
         .split_once('\n')
         .expect("the record is a lead line, then the raw error");
-    assert_eq!(
-        lead,
-        "03.tif could not be read. It may be damaged, or it changed after the folder was opened."
-    );
+    assert_eq!(lead, "03.tif can't be read. It may be damaged or changed.");
     for banned in ["IFD", "tag", "/"] {
         assert!(!lead.contains(banned), "{banned:?} in {lead:?}");
     }
@@ -1241,15 +1238,15 @@ fn align_progress_text_counts_frames() {
 }
 
 #[test]
-fn fuse_progress_text_counts_tiles() {
+fn fuse_progress_text_is_the_percent_of_tiles_fused() {
     use focusforge_gui::job::{RunState, progress_text};
 
     for (done, total, expected) in [
-        (0, 10, "0 of 10 tiles"),
-        (4, 10, "4 of 10 tiles"),
-        (9, 10, "9 of 10 tiles"),
-        (175, 176, "175 of 176 tiles"),
-        (0, 1, "0 of 1 tile"),
+        (0, 10, "0%"),
+        (4, 10, "40%"),
+        (9, 10, "90%"),
+        (175, 176, "99%"),
+        (0, 1, "0%"),
         (0, 0, ""),
         (10, 10, ""),
         (11, 10, ""),
@@ -1462,11 +1459,11 @@ fn a_cached_alignment_reads_as_reused() {
         assert_eq!(snapshot.align_total, 0);
         let running = RunState::Running;
         assert_eq!(stage_word(&running, Some(&snapshot)), "Aligning");
-        assert_eq!(progress_text(&running, Some(&snapshot)), "from cache");
+        assert_eq!(progress_text(&running, Some(&snapshot)), "reused");
         assert_eq!(bar_fraction(Some(&snapshot)), 0.0);
         assert_eq!(
             phase_line(&running, Some(&snapshot)).as_deref(),
-            Some("aligning, from cache")
+            Some("aligning, reused")
         );
         for held in [RunState::Paused, RunState::Cancelling] {
             assert_eq!(progress_text(&held, Some(&snapshot)), "");
@@ -1501,7 +1498,7 @@ fn a_computed_alignment_shows_no_reuse_text() {
     );
     assert_eq!(
         progress_text(&RunState::Running, Some(&fuse_progress(2, 10))),
-        "2 of 10 tiles"
+        "20%"
     );
     assert_eq!(progress_text(&RunState::Running, None), "");
 }
@@ -1527,10 +1524,7 @@ fn progress_text_without_a_total_is_the_name_only() {
     // computed stage set a total) -- the reuse text, never `0 of <n>`, and
     // never a rendered `0 of 0`.
     let cached = align_progress(0, 0);
-    assert_eq!(
-        progress_text(&RunState::Running, Some(&cached)),
-        "from cache"
-    );
+    assert_eq!(progress_text(&RunState::Running, Some(&cached)), "reused");
     assert_eq!(bar_fraction(Some(&cached)), 0.0);
 
     // A fuse snapshot with no total yet -- the plan's totals not credited --
@@ -1546,7 +1540,7 @@ fn progress_text_without_a_total_is_the_name_only() {
     finished_align_then_fusing.align_total = 8;
     assert_eq!(
         progress_text(&RunState::Running, Some(&finished_align_then_fusing)),
-        "0 of 10 tiles"
+        "0%"
     );
 }
 
@@ -4499,13 +4493,12 @@ fn a_close_asks_with_unsaved_ops() {
     // An opened tab with two strokes and nothing in memory asks.
     let mut c = controller_with_frames("close_asks_opened", 2);
     fuse_and_settle(&mut c);
-    let path = save_to_proposed(&mut c);
-    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+    save_to_proposed(&mut c);
     paint_strokes(&mut c, 2);
     c.request_close(0);
     let copy = c.pending_close().expect("two strokes ask");
     assert_eq!(copy.body, "2 unsaved brush strokes.");
-    assert_eq!(copy.info, format!("Saving adds them to {file}."));
+    assert_eq!(copy.info, "");
     assert_eq!(copy.secondary_label, "Save and close");
     assert_eq!(copy.confirm_label, "Close anyway");
     c.cancel_close();
@@ -4528,16 +4521,15 @@ fn a_close_asks_with_unsaved_ops() {
     c.request_close(0);
     let copy = c.pending_close().expect("a stroke and a checkpoint ask");
     assert_eq!(copy.body, "1 unsaved brush stroke, 1 unsaved checkpoint.");
-    assert_eq!(copy.info, "Saving asks where to write the project file.");
+    assert_eq!(copy.info, "");
 
     // A queued delete alone asks.
-    let (mut c, path) = two_saved("close_asks_delete");
-    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+    let (mut c, _) = two_saved("close_asks_delete");
     delete_listed(&mut c, |entry| !entry.selected);
     c.request_close(0);
     let copy = c.pending_close().expect("a queued delete asks");
     assert_eq!(copy.body, "1 checkpoint to delete.");
-    assert_eq!(copy.info, format!("Saving writes these changes to {file}."));
+    assert_eq!(copy.info, "");
 
     // A deleted in-memory row is neither a checkpoint nor a delete.
     let mut c = controller_with_frames("close_asks_deleted_held", 2);
@@ -5032,7 +5024,7 @@ fn performance_backend_line_survives_the_run() {
     assert_eq!(controller.fusion_backend(), None, "the observer is gone");
     assert_eq!(
         controller.performance_view().backend,
-        "cpu — depth-map has no GPU implementation"
+        "Processor (Focus map runs on it only)"
     );
 }
 
@@ -5065,7 +5057,7 @@ fn the_performance_tab_is_refreshed_when_a_run_settles() {
 
     assert_eq!(
         app.get_performance().backend,
-        "cpu — depth-map has no GPU implementation",
+        "Processor (Focus map runs on it only)",
         "the backend row must not stay stale after the run"
     );
 }
@@ -5097,7 +5089,7 @@ fn the_storage_tab_is_refreshed_when_a_run_settles() {
         !app.get_storage().clear_enabled,
         "a live run refuses the clear"
     );
-    assert_eq!(app.get_storage().status.as_str(), "A run is active.");
+    assert_eq!(app.get_storage().status.as_str(), "Not while fusing.");
 
     common::settle_via_job_timer(&controller, Duration::from_secs(120));
 
@@ -5118,11 +5110,11 @@ fn the_unaligned_notice_names_the_count() {
     assert_eq!(job::unaligned_notice(0), None);
     assert_eq!(
         job::unaligned_notice(1).as_deref(),
-        Some("1 frame unaligned")
+        Some("1 frame not aligned")
     );
     assert_eq!(
         job::unaligned_notice(4).as_deref(),
-        Some("4 frames unaligned")
+        Some("4 frames not aligned")
     );
 }
 
@@ -7937,7 +7929,7 @@ fn stage_view_shows_no_stale_image() {
     observer.tick(&fuse_progress(0, 4));
     assert_eq!(
         card_text(&view(&observer, false)),
-        Some(("Fusing", "The result builds here tile by tile.")),
+        Some(("Fusing", "")),
         "fusion before the first preview shows no aligned frame"
     );
     assert!(
@@ -7953,10 +7945,7 @@ fn stage_view_shows_no_stale_image() {
         observer.tick(&align_progress(0, 0));
         assert_eq!(
             card_text(&view(&observer, false)),
-            Some((
-                "Alignment reused",
-                "Frames were aligned in an earlier run. Fusing starts next."
-            )),
+            Some(("Already aligned", "")),
             "{source:?}"
         );
     }
@@ -10980,8 +10969,26 @@ fn job_view_once_still(controller: &mut AppController) -> focusforge_gui::JobVie
 
 #[test]
 fn job_view_is_rebuilt_only_on_change() {
-    let mut controller = controller_with_two_tabs("job_view_on_change");
-    start_and_hold_at_pause(&mut controller, Duration::from_secs(60));
+    let mut controller = common::tiled_controller("job_view_on_change", 2);
+    open_mantis64_tab(&mut controller, "job_view_on_change_b", 2);
+    controller.select_project(0);
+    controller.hold_fuse_after_for_test(Some(1));
+    assert!(controller.start_fuse());
+    let start = Instant::now();
+    let first_unit = loop {
+        let view = controller.job_view();
+        if view.stage_word == "Fusing" && view.fraction > 0.0 {
+            break view;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no fused unit: {view:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(first_unit.step_text, "25%");
+    controller.pause_or_resume();
+    assert_eq!(controller.job_view().state, job::RunState::Paused);
     let held = job_view_once_still(&mut controller);
     assert_eq!(held, controller.job_view(), "held at pause");
     for _ in 0..3 {
@@ -10995,9 +11002,28 @@ fn job_view_is_rebuilt_only_on_change() {
         Some(job::RunState::Running),
         "resuming changes the run state"
     );
-    // A pause pressed late in a run is held at a full bar that no later stage
-    // moves, so the next change waited for is the run finishing, not progress.
-    common::wait_for_settle(&mut controller, Duration::from_secs(60))
+    controller.hold_fuse_after_for_test(Some(2));
+    let start = Instant::now();
+    let advanced = loop {
+        if let Some(view) = controller.job_view_if_changed()
+            && view.state == job::RunState::Running
+            && view.stage_word == "Fusing"
+            && view.fraction > held.fraction
+        {
+            break view;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no view with more progress: {:?}",
+            controller.job_view()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(advanced.step_text, "50%");
+    assert_eq!(advanced, controller.job_view(), "progress inside the run");
+    assert_eq!(controller.job_view_if_changed(), None, "held again");
+    controller.hold_fuse_after_for_test(None);
+    common::wait_for_settle(&mut controller, Duration::from_secs(120))
         .expect("the resumed run completes");
     assert_eq!(
         controller.job_view_if_changed(),

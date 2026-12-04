@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The bottom bar: the only band that spans the dock. Holds the status line,
-// the run's progress, the overlay controls and the zoom cluster.
+// The bottom bar: the only band that spans the dock. Holds the status line, the
+// run's progress or the rail's message, the overlay controls and the zoom cluster.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -10,23 +10,30 @@ import { FFProgressBar } from "../components/ff_progress_bar.slint";
 import { FFToggle } from "../components/ff_toggle.slint";
 import { FFSlider } from "../components/ff_slider.slint";
 import { FFRowText } from "../components/ff_row_text.slint";
+import { FFErrorRow } from "../components/ff_error_row.slint";
 
 export component FFBottomBar inherits Rectangle {
     in property <string> zoom-readout: "";
     in property <bool> project-loaded: false;
+    // The Live stack tab is selected: the stage word shows without a project.
+    in property <bool> live-stack: false;
     callback zoom-in-requested();
     callback zoom-out-requested();
     callback zoom-fit-requested();
 
-    // The run's own words, empty when there is none to report -- an empty
-    // `stage-word` falls back to "No job running" below rather than a blank
-    // slot, so an open project with nothing running still reads as such.
+    // The run's own words, empty when there is none to report.
     in property <string> stage-word: "";
     in property <string> step-text: "";
     // 0.0..1.0 of the whole job -- passed straight to `FFProgressBar`.
     in property <float> bar-fraction: 0.0;
     // "running" | "held" | "failed" -- `FFProgressBar`'s own tone vocabulary.
     in property <string> bar-tone: "running";
+
+    // The rail's message, drawn on the Live stack tab after the status line, in
+    // place of the progress bar, while it is set.
+    in property <string> rail-message: "";
+    // "busy" | "info" | "failure" -- `FFErrorRow`'s own tone vocabulary.
+    in property <string> rail-tone: "info";
 
     // The overlay controls, shown in both modes; the toggle and slider are
     // greyed and inert while the active tab has no finished fuse.
@@ -42,20 +49,21 @@ export component FFBottomBar inherits Rectangle {
     height: ShellGeometry.bottom-bar-height;
     background: Theme.surface-raised;
 
-    // The status line, centred on the bar. Without a project it reads `No
-    // project open` in `text.disabled`; with one open and nothing to report
-    // it reads `No job running`; otherwise it is the run's own stage word,
-    // bold, in the failure colour once the run has failed.
+    property <bool> status-active: root.project-loaded || root.live-stack;
+    property <bool> rail-shown: root.live-stack && root.rail-message != "";
+
+    // The status line, centred on the bar: empty without a project or with
+    // nothing to report, otherwise the run's own stage word, bold, in the
+    // failure colour once the run has failed.
     status-text := Text {
         x: Theme.space-4 + Theme.space-1;
         y: 0px;
         height: parent.height;
-        text: !root.project-loaded ? "No project open"
-            : root.stage-word == "" ? "No job running" : root.stage-word;
-        color: !root.project-loaded ? Theme.text-disabled
+        text: root.status-active ? root.stage-word : "";
+        color: !root.status-active ? Theme.text-disabled
             : root.bar-tone == "failed" ? Theme.status-failure : Theme.text-primary;
         font-size: Theme.text-body.size;
-        font-weight: root.project-loaded ? Theme.text-title.weight : Theme.text-body.weight;
+        font-weight: root.status-active ? Theme.text-title.weight : Theme.text-body.weight;
         vertical-alignment: center;
     }
 
@@ -63,7 +71,7 @@ export component FFBottomBar inherits Rectangle {
         x: status-text.x + status-text.width + Theme.space-4;
         y: 0px;
         height: parent.height;
-        visible: root.project-loaded && root.step-text != "";
+        visible: root.status-active && root.step-text != "";
         text: root.step-text;
         color: Theme.text-secondary;
         font-size: Theme.text-value.size;
@@ -75,19 +83,29 @@ export component FFBottomBar inherits Rectangle {
     // bar's left edge holds still while the count gains digits.
     step-text-room := FFRowText {
         visible: false;
-        text: "9999 of 9999 tiles";
+        text: "9999 of 9999";
     }
 
-    // Starts `Theme.space-4` after the step text's room and stretches with
-    // the window so its right edge stays `Theme.space-4` before the overlay
-    // caption at every width, never a fixed literal.
+    // Starts `Theme.space-4` after the step text, or after its room while the
+    // text is shorter, and stretches with the window so its right edge stays
+    // `Theme.space-4` before the overlay caption at every width.
     progress-bar := FFProgressBar {
-        x: step-text.x + step-text-room.width + Theme.space-4;
+        x: step-text.x + max(step-text.width, step-text-room.width) + Theme.space-4;
         y: (parent.height - self.height) / 2;
-        width: overlay-caption.x - Theme.space-4 - self.x;
-        visible: root.project-loaded;
+        width: max(0px, overlay-caption.x - Theme.space-4 - self.x);
+        visible: root.status-active && !root.rail-shown;
         fraction: root.bar-fraction;
         tone: root.bar-tone;
+    }
+
+    if root.rail-shown: rail-row := FFErrorRow {
+        x: (root.step-text == "" ? status-text.x + status-text.width
+            : step-text.x + step-text.width) + Theme.space-4;
+        y: (parent.height - self.height) / 2;
+        width: overlay-caption.x - Theme.space-4 - self.x;
+        show-icon: true;
+        tone: root.rail-tone;
+        message: root.rail-message;
     }
 
     // The 1 px rule along the bar's top edge, full window width.

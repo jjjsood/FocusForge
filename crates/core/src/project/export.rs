@@ -179,7 +179,7 @@ pub static TIFF_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                     },
                     EnumVariant {
                         id: "deflate".to_string(),
-                        label: "Deflate".to_string(),
+                        label: "ZIP".to_string(),
                     },
                 ],
             },
@@ -230,7 +230,7 @@ pub static PNG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                     },
                     EnumVariant {
                         id: "default".to_string(),
-                        label: "Default".to_string(),
+                        label: "Normal".to_string(),
                     },
                     EnumVariant {
                         id: "best".to_string(),

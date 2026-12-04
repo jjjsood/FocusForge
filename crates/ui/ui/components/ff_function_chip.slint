@@ -5,6 +5,7 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 // A 1 px edge drawn as straight segments, `dash-on` long with `dash-off`
 // between, on the outline of the box it fills.
@@ -83,6 +84,23 @@ export component FFFunctionChip inherits Rectangle {
         : root.muted ? Theme.border-default
         : root.hot ? Theme.border-strong : transparent;
 
+    body-ripple := FFPressRipple {
+        pressed: body-area.pressed;
+        pressed-x: body-area.pressed-x;
+        pressed-y: body-area.pressed-y;
+        x: body-area.x;
+        width: body-area.width;
+        // An unavailable function cannot be selected.
+        enabled: !root.muted;
+    }
+    chevron-ripple := FFPressRipple {
+        pressed: chevron-area.pressed;
+        pressed-x: chevron-area.pressed-x;
+        pressed-y: chevron-area.pressed-y;
+        x: chevron-area.x;
+        width: chevron-area.width;
+    }
+
     row := HorizontalLayout {
         padding-left: ShellGeometry.function-chip-inset-left;
         padding-right: ShellGeometry.function-chip-inset-right;
@@ -148,7 +166,10 @@ export component FFFunctionChip inherits Rectangle {
         accessible-label: root.label;
         accessible-checkable: true;
         accessible-checked: root.active;
-        clicked => { root.selected(); }
+        clicked => {
+            body-ripple.click();
+            root.selected();
+        }
     }
     chevron-area := TouchArea {
         x: body-area.width;
@@ -157,6 +178,9 @@ export component FFFunctionChip inherits Rectangle {
         accessible-label: root.label + " settings";
         accessible-expandable: true;
         accessible-expanded: root.open;
-        clicked => { root.flyout-toggled(); }
+        clicked => {
+            chevron-ripple.click();
+            root.flyout-toggled();
+        }
     }
 }

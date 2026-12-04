@@ -12,18 +12,18 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
 1. Click **Projects** (`FFTabStrip::projects-button`) while the launch's refusal is up.
    Expect: (within 30 s) Must not: the Projects overview opens; a dialog titled "These frames cannot be read" with the text "00.tif is a BigTIFF file, which FocusForge cannot read. Save the frames as standard TIFF and open them again." and a **Close** button stays on top; the text holds no folder path.
 2. Click **Fuse stack** (`FFToolbar::fuse-button`) while the dialog is up.
-   Expect: Must not: a fuse starts; the dialog stays on screen and the bottom bar status still reads "No job running".
+   Expect: Must not: a fuse starts; the dialog stays on screen and the bottom bar still shows no status text.
 3. Click **Close** within the refusal (`click "Close" AppWindow::refusal-dialog`).
    Expect: the dialog is gone and the tab strip shows one tab, "mantis8-64", and no tab for either BigTIFF folder.
 4. Click **Projects** (`FFTabStrip::projects-button`).
-   Expect: the overview shows the count "3 · 2 did not open"; the card "mantis8-64" reads "3 frames · no checkpoint yet" and carries the "CURRENT" chip; two cards are headed "Not a project", named "one-bigtiff" and "all-bigtiff", each with the line "not read · not changed".
+   Expect: the overview shows the count "3 · 2 did not open"; the card "mantis8-64" reads "3 frames · no checkpoint yet" and carries the "CURRENT" chip; two cards are headed "Not a project", named "one-bigtiff" and "all-bigtiff".
 5. Click the card "one-bigtiff" (`FFProjectCard::card-area` 1).
    Expect: Must not: a tab opens or the overview closes; the count still reads "3 · 2 did not open" and the tab strip shows one tab.
 6. Click **Projects** (`FFTabStrip::projects-button`).
    Expect: the overview is gone and the toolbar shows **Fuse stack** (`FFToolbar::fuse-button`).
 ## The readable 8-bit folder shows its frames
 7. Click **Images** (`FFDockTabs::images-tab`).
-   Expect: the dock header reads "3 frames · 0 excluded" and the list shows 3 rows named "00.tif", "01.tif" and "02.tif", each with a small picture; no row reads "Preview unavailable".
+   Expect: the dock header reads "3 frames · 0 excluded" and the list shows 3 rows named "00.tif", "01.tif" and "02.tif", each with a small picture; no row reads "No preview".
 8. Click the second frame row (`FFImageRow::area` 1).
    Expect: the left pane label (`FFCanvas::pane-left`) reads "01.tif" and the pane shows a picture; the text "Cannot show this frame" is nowhere on screen.
 9. Click the third frame row (`FFImageRow::area` 2).
@@ -38,7 +38,7 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
 13. Click **STACKING** (`FFModeSwitch::stacking-half`).
    Expect: the right pane (`FFCanvas::pane-right`) shows a filled composite and the CHECKPOINTS list holds 1 row.
 14. Click **Notifications** (`FFIconBar::bell`).
-   Expect: Must not: a row titled "Setup failed" is listed; the center reads "1 notification · this session" with one row titled "2 frames unaligned".
+   Expect: Must not: a row titled "Setup failed" is listed; the center reads "1 notification" with one row titled "2 frames not aligned".
 15. Click **Notifications** (`FFIconBar::bell`).
    Expect: the center is gone.
 ## Close the project and reach the empty start
@@ -53,4 +53,4 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
 20. Click **Projects** (`FFTabStrip::projects-button`).
    Expect: the overview is gone and the canvas shows the title "No project open" and a filled **Open…** button (`FFEmptyState::open`).
 21. Click **Fuse stack** (`FFToolbar::fuse-button`) with no project open.
-   Expect: Must not: a fuse starts or a dialog opens; **Fuse stack** is greyed out (read with `buttons AppWindow::toolbar`: its line starts with `x`) and the bottom bar status reads "No project open".
+   Expect: Must not: a fuse starts or a dialog opens; **Fuse stack** is greyed out (read with `buttons AppWindow::toolbar`: its line starts with `x`) and the bottom bar shows no status text.

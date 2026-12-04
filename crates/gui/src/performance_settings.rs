@@ -264,12 +264,11 @@ pub struct PerformanceView {
 /// The start of every `job::resolve_backend` line.
 const BACKEND_PREFIX: &str = "fusion backend: ";
 /// Shown in the VRAM number before any run has tried the GPU.
-pub const NOT_PROBED: &str = "Not probed yet";
+pub const NOT_PROBED: &str = "Known after the first run";
 /// The VRAM row without an adapter.
 pub const UNAVAILABLE: &str = "Unavailable";
 /// Shown while an edited VRAM cap waits for the next launch.
-pub const VRAM_PENDING_NOTE: &str =
-    "Caps only lower the probed budgets. Changes apply from the next start.";
+pub const VRAM_PENDING_NOTE: &str = "Applies after restart.";
 
 /// Builds the tab's view. `host_budget` is the uncapped derived host budget in
 /// bytes, the default the host row shows and the most it takes;
@@ -325,13 +324,42 @@ pub fn view(
     PerformanceView {
         gpu: settings.gpu,
         gpu_enabled: device != DeviceState::NoAdapter,
-        backend: backend_line
-            .map(|line| line.strip_prefix(BACKEND_PREFIX).unwrap_or(line))
-            .unwrap_or_default()
-            .to_string(),
+        backend: backend_line.map(backend_text).unwrap_or_default(),
         host_cap: field(&settings.max_host_memory, host_notes, Some(host_budget), ""),
         vram_cap,
         note: if vram_pending { VRAM_PENDING_NOTE } else { "" },
+    }
+}
+
+/// The Backend row's words for a `job::resolve_backend` line: which
+/// processor the last run used and, for the CPU, why.
+fn backend_text(line: &str) -> String {
+    let account = line.strip_prefix(BACKEND_PREFIX).unwrap_or(line);
+    if let Some(gpu) = account.strip_prefix("gpu") {
+        return match gpu.split_once("adapter selected: ") {
+            Some((_, adapter)) => {
+                let name = adapter.split(" (backend=").next().unwrap_or(adapter);
+                format!("Graphics card ({name})")
+            }
+            None => "Graphics card".to_string(),
+        };
+    }
+    let Some(reason) = account.strip_prefix("cpu — ") else {
+        return account.to_string();
+    };
+    if reason == "GPU processing is off" {
+        "Processor (graphics card off)".to_string()
+    } else if reason.starts_with("the GPU device was lost") {
+        "Processor (graphics card stopped responding)".to_string()
+    } else if let Some(id) = reason.strip_suffix(" has no GPU implementation") {
+        format!(
+            "Processor ({} runs on it only)",
+            crate::checkpoints::algorithm_label(id)
+        )
+    } else if reason.starts_with("only a software adapter") || reason.starts_with("no usable GPU") {
+        "Processor (no graphics card found)".to_string()
+    } else {
+        "Processor".to_string()
     }
 }
 
@@ -896,8 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn performance_settings_view_drops_the_backend_prefix() {
-        let line = "fusion backend: cpu — GPU processing is off";
+    fn performance_settings_view_words_the_backend_line() {
         let show = |line| {
             view(
                 &PerformanceSettings::default(),
@@ -910,8 +937,36 @@ mod tests {
             )
             .backend
         };
-        assert_eq!(show(Some(line)), "cpu — GPU processing is off");
-        assert_eq!(show(Some("no prefix")), "no prefix");
+        for (line, text) in [
+            (
+                "fusion backend: cpu — GPU processing is off",
+                "Processor (graphics card off)",
+            ),
+            (
+                "fusion backend: cpu — the GPU device was lost earlier in this session",
+                "Processor (graphics card stopped responding)",
+            ),
+            (
+                "fusion backend: gpu — adapter selected: Radeon RX 7600 (backend=Vulkan, \
+                 driver=radv, driver_info=Mesa); using the GPU path",
+                "Graphics card (Radeon RX 7600)",
+            ),
+            (
+                "fusion backend: cpu — only a software adapter (llvmpipe) is available; \
+                 continuing on the CPU path",
+                "Processor (no graphics card found)",
+            ),
+            (
+                "fusion backend: cpu — depth-map has no GPU implementation",
+                "Processor (Focus map runs on it only)",
+            ),
+            (
+                "fusion backend: cpu — readback failed; continuing on the CPU path",
+                "Processor",
+            ),
+        ] {
+            assert_eq!(show(Some(line)), text, "{line}");
+        }
         assert_eq!(show(None), "");
     }
 

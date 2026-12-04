@@ -152,3 +152,9 @@ pub mod analytics;
 
 /// The step calculator's state and views.
 pub mod calculator;
+
+/// The Live stack tab's state.
+pub mod live_stack;
+
+/// The Live stack tab's capture rig and its worker.
+pub mod rig;

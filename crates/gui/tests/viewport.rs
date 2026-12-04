@@ -461,7 +461,7 @@ fn unequal_panes_use_smaller_fit_for_controller_readout_and_bounds() {
     controller.set_pane_geometry(tall, wide);
     controller.fit();
 
-    assert_eq!(controller.zoom_readout(), "39.1 %");
+    assert_eq!(controller.zoom_readout(), "39.1%");
     assert!(!controller.at_min_zoom());
     assert!(!controller.at_max_zoom());
 
@@ -669,8 +669,9 @@ fn gestures_come_from_the_input_map() {
     // `AppController`, the same as the canvas's own gesture table -- this
     // single-dispatch-point rule governs the canvas's rebindable zoom/pan/
     // drag gestures specifically, not every interactive widget in the crate.
-    // Every modal scrim and the Projects, calculator and function search
-    // overlays' backgrounds swallow the wheel with a bare `accept`, forwarding nothing.
+    // Every modal scrim, the Projects, calculator and function search overlays'
+    // backgrounds and the covers over a fading or folding element swallow the
+    // wheel with a bare `accept`, forwarding nothing.
     let raw_gesture_callback_exceptions = [
         "canvas.slint",
         "comparison_window.slint",
@@ -686,8 +687,10 @@ fn gestures_come_from_the_input_map() {
         "ff_manifest_list.slint",
         "ff_modal_panel.slint",
         "ff_appear.slint",
+        "ff_unfold.slint",
         "projects_overlay.slint",
         "calculator_overlay.slint",
+        "rig_overlay.slint",
         "analytics_overlay.slint",
         "function_search.slint",
     ];
@@ -729,14 +732,14 @@ fn readout_tracks_the_viewport() {
     let p = pane(512.0, 512.0);
 
     let vp = fit(img, p);
-    assert_eq!(vp.readout(), "50 %");
+    assert_eq!(vp.readout(), "50%");
 
     let mut vp = vp;
     vp.zoom_steps(-1, (256.0, 256.0), img, p);
-    assert_eq!(vp.readout(), "25 %");
+    assert_eq!(vp.readout(), "25%");
 
     vp.zoom_steps(2, (256.0, 256.0), img, p);
-    assert_eq!(vp.readout(), "67 %");
+    assert_eq!(vp.readout(), "67%");
 
     let big = image(8192, 5464);
     let bp = pane(566.0, 748.0);
@@ -744,7 +747,7 @@ fn readout_tracks_the_viewport() {
     for _ in 0..40 {
         max.zoom_steps(1, (283.0, 374.0), big, bp);
     }
-    assert_eq!(max.readout(), "500 %");
+    assert_eq!(max.readout(), "500%");
 }
 
 #[test]
@@ -833,11 +836,11 @@ fn step_lands_on_whole_numbers_at_the_half_and_quarter_stops() {
     let img = image(1024, 1024);
     let p = pane(512.0, 512.0);
     let vp = fit(img, p);
-    assert_eq!(vp.readout(), "50 %");
+    assert_eq!(vp.readout(), "50%");
     assert_eq!(vp.draw(img, p).unwrap().step.get(), 2);
     let mut vp = vp;
     vp.zoom_steps(-1, (256.0, 256.0), img, p);
-    assert_eq!(vp.readout(), "25 %");
+    assert_eq!(vp.readout(), "25%");
     assert_eq!(vp.draw(img, p).unwrap().step.get(), 4);
 }
 
@@ -962,7 +965,7 @@ fn rendering_switches_at_one_to_one() {
 
     let mut vp = vp;
     vp.zoom_steps(2, (256.0, 256.0), img, p); // 50 -> 67 -> 100
-    assert_eq!(vp.readout(), "100 %");
+    assert_eq!(vp.readout(), "100%");
     assert!(
         vp.draw(img, p).unwrap().pixelated,
         "at or above 100% must be pixelated"

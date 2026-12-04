@@ -1,12 +1,12 @@
 # Manage the frame list before and after a checkpoint
 Start: --open fixtures/mantis-512/frames --settings-section appearance
 
-A menu field and its options are clicked by id, never by label: `click-id FFMenu::root` opens the field, `click-id FFMenuList::option-area <N>` picks option N (counted from 0, top first); a lookup by the label ("Presentation", "List", "Name", "Capture time") finds no button.
+A menu field and its options are clicked by id, never by label: `click-id FFMenu::root` opens the field, `click-id FFMenuList::option-area <N>` picks option N (counted from 0, top first); a lookup by the label ("Show images as", "Compact", "Name", "Capture time") finds no button.
 ## Compact list
-1. Click **Presentation** (`FFMenu::root`, by id: `click-id FFMenu::root`).
-   Expect: a list opens under the field with the lines "List", "Image list" and "Large previews"; "Image list" is checked.
-2. Click **List** (`FFMenuList::option-area` 0, by id: `click-id FFMenuList::option-area 0`).
-   Expect: the list is gone and the Presentation field reads "List".
+1. Click **Show images as** (`FFMenu::root`, by id: `click-id FFMenu::root`).
+   Expect: a list opens under the field with the lines "Compact", "With thumbnails" and "Large previews"; "With thumbnails" is checked.
+2. Click **Compact** (`FFMenuList::option-area` 0, by id: `click-id FFMenuList::option-area 0`).
+   Expect: the list is gone and the "Show images as" field reads "Compact".
 3. Click **Close settings** (`FFSettingsModal::close`).
    Expect: the Settings window is gone (a window drawn see-through is still fading out: shoot again after 2 s); the Images dock lists 00.tif to 07.tif one compact line each, with no preview images.
 ## Header and selection
@@ -61,20 +61,20 @@ A menu field and its options are clicked by id, never by label: `click-id FFMenu
 26. Click **Include**, the crossed-out eye icon (`FFImageRow::list-exclude-button` 0). The icons show only while the pointer is on the row "01.tif": when they are gone, hover the row (`FFImageRow::area` 2) first.
    Expect: no dialog opens and the dock header ends with "· 0 excluded".
 27. Click **Remove**, the red trash icon (`FFImageRow::list-remove-button` 0) on the row "01.tif", hovering the row first (`FFImageRow::area` 2) when its icons are gone.
-   Expect: a dialog titled "Remove and fuse again?" opens with the line "The whole stack is fused from scratch. This project already holds 1 checkpoint, and confirming keeps every one of them." and the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and re-fuse**, beside a **Close dialog** icon button at its top-right corner.
+   Expect: a dialog titled "Remove and fuse again?" opens with the line "The stack is fused again from the start. Your 1 checkpoint stays." and the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and fuse again**, beside a **Close dialog** icon button at its top-right corner.
 28. Click **Cancel** (`AppWindow::frame-warning`).
    Expect: Must not: the "01.tif" row is removed or a second checkpoint is added; the dialog is gone, the row "01.tif" is still listed and the CHECKPOINTS list shows 1 row.
 29. Hover the row "01.tif" (`FFImageRow::area` 2), then click it. The icons show only while the pointer is on the row.
    Expect: the left pane label (`FFCanvas::pane-left`) reads "01.tif"; the row shows the eye icon and the red trash icon.
 30. Click **Remove**, the red trash icon (`FFImageRow::list-remove-button` 0) on the row "01.tif".
-   Expect: the dialog titled "Remove and fuse again?" is shown with the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and re-fuse** and the **Close dialog** icon button at its top-right corner.
+   Expect: the dialog titled "Remove and fuse again?" is shown with the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and fuse again** and the **Close dialog** icon button at its top-right corner.
 31. Click **Close dialog** (`AppWindow::frame-warning`), the icon button at the dialog's top-right corner.
    Expect: Must not: the "01.tif" row is removed or a second checkpoint is added; the dialog is gone, the row "01.tif" is still listed and the CHECKPOINTS list shows 1 row.
 32. Click the row "01.tif" (`FFImageRow::area` 2).
    Expect: the left pane label (`FFCanvas::pane-left`) reads "01.tif"; the row shows the eye icon and the red trash icon.
 33. Click **Remove**, the red trash icon (`FFImageRow::list-remove-button` 0) on the row "01.tif".
-   Expect: the dialog titled "Remove and fuse again?" is shown with the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and re-fuse**.
-34. Click **Remove and re-fuse** (`AppWindow::frame-warning`).
+   Expect: the dialog titled "Remove and fuse again?" is shown with the buttons **Cancel**, **New project instead**, **Exclude instead** and **Remove and fuse again**.
+34. Click **Remove and fuse again** (`AppWindow::frame-warning`).
    Expect: the "Remove and fuse again?" dialog is gone and the "Keep this fused result?" dialog is shown (within 60 s).
 35. Click **Keep** (`AppWindow::divergence-warning`).
    Expect: the dialog is gone; the CHECKPOINTS list shows 2 rows; the dock list no longer has "01.tif" and the frame row under 00.tif reads "02.tif" (within 60 s).

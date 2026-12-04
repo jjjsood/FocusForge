@@ -7,7 +7,8 @@
 // text drawn only while the input itself is empty; typing replaces it.
 // `input-type` restricts the accepted characters (`InputType.number`: digits
 // only). `takes-pushed-text-on-commit` re-applies `text` after each commit, so
-// a value the caller pushes back replaces what the user typed.
+// a value the caller pushes back replaces what the user typed. `large` is the
+// taller, display-sized variant for a profile name.
 
 import { Theme } from "../theme.slint";
 
@@ -17,6 +18,7 @@ export component FFTextField inherits Rectangle {
     in property <bool> enabled: true;
     in property <InputType> input-type: InputType.text;
     in property <bool> takes-pushed-text-on-commit: false;
+    in property <bool> large: false;
     in property <string> tone: "neutral"; // "neutral" | "warning" | "failure"
     in property <length> field-width: 110px;
     // Pushed back by the caller in response to `cursor-moved`, so text
@@ -43,14 +45,17 @@ export component FFTextField inherits Rectangle {
         input.text = root.text;
     }
 
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+
     width: root.field-width + (root.emphasised ? 4px : 0px);
-    height: root.emphasised ? 32px : 28px;
+    height: root.large ? (root.emphasised ? 40px : 36px) : (root.emphasised ? 32px : 28px);
     forward-focus: input;
-    background: Theme.surface-raised;
+    background: Theme.surface-disabled.mix(Theme.surface-raised, root.disabled-mix);
     border-radius: Theme.radius-sm;
     border-width: root.emphasised ? 2px : 1px;
     border-color: root.outline;
-    opacity: root.enabled ? 1.0 : 0.5;
     clip: true;
 
     if input.text == "" && root.placeholder != "": Text {
@@ -58,8 +63,8 @@ export component FFTextField inherits Rectangle {
         width: root.viewport-width;
         height: parent.height;
         text: root.placeholder;
-        color: Theme.text-muted;
-        font-size: Theme.text-body.size;
+        color: Theme.text-disabled.mix(Theme.text-muted, root.disabled-mix);
+        font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -70,8 +75,9 @@ export component FFTextField inherits Rectangle {
         height: parent.height;
         text: root.text;
         enabled: root.enabled;
-        color: Theme.text-primary;
-        font-size: Theme.text-body.size;
+        color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
+        font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
+        font-weight: root.large ? Theme.text-display.weight : Theme.text-body.weight;
         vertical-alignment: center;
         single-line: true;
         input-type: root.input-type;

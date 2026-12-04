@@ -166,7 +166,7 @@ fn auto_levels(ctx: &StackContext) -> ParamValue {
 static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![ParamDesc {
         id: "levels".to_string(),
-        label: "Levels".to_string(),
+        label: "Detail levels".to_string(),
         help: "How many layers of detail are compared and blended; the automatic \
                value suits the image size."
             .to_string(),

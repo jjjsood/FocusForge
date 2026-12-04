@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Live stack dock's info panel under the rig header: position and the planned run.
+
+import { Theme } from "../../theme.slint";
+import { FFReadout } from "../../components/ff_readout.slint";
+import { FFBadge } from "../../components/ff_badge.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+
+export struct LiveInfo {
+    position: string,
+    // `estimated` for a rail that counts its steps; empty otherwise.
+    chip: string,
+    connected: bool,
+    frames: string,
+    duration: string,
+    depth-range: string,
+    // Why the plan has no frames, in place of frames and duration; empty otherwise.
+    plan-error: string,
+}
+
+export component FFLiveInfoPanel inherits Rectangle {
+    in property <LiveInfo> info;
+
+    property <length> frames-width: 56px;
+    property <length> duration-width: 84px;
+
+    VerticalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        padding-top: Theme.space-3;
+        padding-bottom: Theme.space-3;
+        spacing: Theme.space-3;
+
+        HorizontalLayout {
+            FFReadout {
+                label: "Position";
+                value: root.info.position;
+                large: true;
+                tone: root.info.connected ? "primary" : "disabled";
+            }
+            VerticalLayout {
+                alignment: end;
+                padding-bottom: Theme.space-1 / 2;
+                if root.info.chip != "": FFBadge { chip: true; disabled: !root.info.connected; text: root.info.chip; }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+
+            if root.info.plan-error == "": FFReadout {
+                width: root.frames-width;
+                label: "Frames";
+                value: root.info.frames;
+            }
+            if root.info.plan-error == "": FFReadout {
+                width: root.duration-width;
+                label: "Duration";
+                value: root.info.duration;
+            }
+            if root.info.plan-error != "": FFReadout {
+                width: root.frames-width + Theme.space-2 + root.duration-width;
+                label: "Planned run";
+                value: root.info.plan-error;
+                tone: "warning";
+            }
+            FFReadout {
+                label: "Depth range";
+                value: root.info.depth-range;
+            }
+        }
+    }
+    FFDivider {
+        y: parent.height - self.height;
+    }
+}

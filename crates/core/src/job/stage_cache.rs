@@ -166,7 +166,8 @@ fn key_param_value(value: &ParamValue) -> KeyParamValue {
         ParamValue::Int(i) => KeyParamValue::Int(*i),
         ParamValue::Float(f) => KeyParamValue::FloatBits(f.to_bits()),
         ParamValue::Bool(b) => KeyParamValue::Bool(*b),
-        ParamValue::Enum(s) => KeyParamValue::Enum(s.clone()),
+        // A `Text` reloads as `Enum` from a saved file, so both key the same.
+        ParamValue::Enum(s) | ParamValue::Text(s) => KeyParamValue::Enum(s.clone()),
     }
 }
 
@@ -820,6 +821,20 @@ mod tests {
             strip_byte_counts: vec![100, 100],
             raw_identity: None,
         }
+    }
+
+    #[test]
+    fn a_text_value_and_the_enum_it_reloads_as_key_the_same() {
+        let key = |value: ParamValue| {
+            let mut params = ParamValues::new();
+            params.insert("port".to_string(), value);
+            let identity = AlignIdentity::new("a", params, FailurePolicy::Strict, Vec::new());
+            StageKey::align(&sample_fingerprint(2), &identity).canonical_bytes()
+        };
+        assert_eq!(
+            key(ParamValue::Text("x".to_string())),
+            key(ParamValue::Enum("x".to_string()))
+        );
     }
 
     fn sample_fingerprint(n: usize) -> StackFingerprint {

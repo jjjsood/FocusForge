@@ -171,10 +171,10 @@ fn validate(parsed: ConfigFile, src: &str, path: PathBuf) -> Loaded {
         // and a partial or out-of-order file must never shift or delete an
         // unrelated row.
         //
-        // A trigger that parses but names none of the table's fifteen known
+        // A trigger that parses but names none of the table's twenty known
         // triggers is refused the same way an unparseable spelling is: this
         // table's rows are display-indexed (`InputTable::display_groups`,
-        // `DEFAULT_BINDINGS`'s fixed fifteen-slot layout), so a trigger this
+        // `DEFAULT_BINDINGS`'s fixed twenty-slot layout), so a trigger this
         // table has no row for cannot be shown in the settings modal, and
         // silently accepting it would show a table that does not match the
         // active bindings. Refusing is final -- "rebind" means reassigning
@@ -289,7 +289,8 @@ const HEADER: &str = "\
 # Accepted actions: zoom-at-cursor, step-source-frame, pan-horizontal, pan,
 # brush-size, brush-softness, undo, redo, pick-source-under-pointer, paint,
 # brush-mode-normal, brush-mode-lighten, brush-mode-darken, brush-mode-detail,
-# toggle-brush-preview.
+# toggle-brush-preview, open-function-search, jog-back, jog-forward,
+# jog-back-fine, jog-forward-fine, stop-motion.
 #
 # Omit `stacking` or `editor` to leave that mode with no binding.
 ";

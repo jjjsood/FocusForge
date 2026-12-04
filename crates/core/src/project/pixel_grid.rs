@@ -28,10 +28,10 @@ pub enum GridMismatch {
 impl fmt::Display for GridMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::SourceFrames => "different source frames",
+            Self::SourceFrames => "different frames",
             Self::Alignment => "different alignment",
             Self::Crop => "different crop",
-            Self::Dimensions => "different dimensions",
+            Self::Dimensions => "different size",
         })
     }
 }
@@ -365,12 +365,9 @@ mod tests {
 
     #[test]
     fn reasons_render_as_plain_language() {
-        assert_eq!(
-            GridMismatch::SourceFrames.to_string(),
-            "different source frames"
-        );
+        assert_eq!(GridMismatch::SourceFrames.to_string(), "different frames");
         assert_eq!(GridMismatch::Alignment.to_string(), "different alignment");
         assert_eq!(GridMismatch::Crop.to_string(), "different crop");
-        assert_eq!(GridMismatch::Dimensions.to_string(), "different dimensions");
+        assert_eq!(GridMismatch::Dimensions.to_string(), "different size");
     }
 }

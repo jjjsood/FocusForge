@@ -32,7 +32,7 @@ pub(crate) struct ActiveTabParams<'a> {
     pub ctx: Option<&'a StackContext>,
     pub errors: &'a BTreeMap<String, ParamViolation>,
     pub menu_open: Option<&'a str>,
-    /// The sections whose `More...` fold-out the user opened.
+    /// The sections whose `More` fold-out the user opened.
     pub expanded: &'a BTreeSet<String>,
     pub fuse_id: &'a str,
     pub fuse_values: &'a ParamValues,
@@ -196,7 +196,7 @@ pub enum RowKind {
     /// enabled state, the same convention [`RowKind::Bool`] uses for its own
     /// value.
     ResetAll,
-    /// A section's `More...` header: the band that opens and closes the
+    /// A section's `More` header: the band that opens and closes the
     /// advanced rows below it. `SettingsRow::selected` carries
     /// `"true"`/`"false"` for open, and `SettingsRow::extent` the height of
     /// the band including the rows it holds.
@@ -259,7 +259,7 @@ pub struct SettingsRow {
     /// Whether the row's control is inert and drawn disabled: every row of
     /// the ALIGN section while its `Enabled` switch is off.
     pub disabled: bool,
-    /// Whether the row sits inside an open `More...` fold-out, on its tint.
+    /// Whether the row sits inside an open `More` fold-out, on its tint.
     pub nested: bool,
     /// A [`RowKind::More`] row's band height, its own header while closed and
     /// the header plus every nested row while open; `0` on any other kind.
@@ -343,7 +343,7 @@ pub const PARAM_ROW_FIELD: f32 = 45.0;
 /// on one line; [`PARAM_ROW_BOOL_GAP`] follows it.
 pub const PARAM_ROW_BOOL: f32 = 20.0;
 /// `ShellGeometry.param-row-bool-gap`: the space under a toggle row, so the
-/// next row or `More...` header starts one grid step below the toggle.
+/// next row or `More` header starts one grid step below the toggle.
 pub const PARAM_ROW_BOOL_GAP: f32 = 12.0;
 /// `ShellGeometry.param-row-enum`: `FFMenu`'s closed row plus its trailing
 /// gap.
@@ -379,9 +379,9 @@ pub const PANEL_BOTTOM_BUFFER: f32 = 16.0;
 pub const RESET_ALL_TOP_GAP: f32 = 32.0;
 /// `ShellGeometry.reset-all-height`: the reset-all control's own height.
 pub const RESET_ALL_HEIGHT: f32 = 32.0;
-/// `ShellGeometry.more-height`: a `More...` header band.
+/// `ShellGeometry.more-height`: a `More` header band.
 pub const MORE_HEIGHT: f32 = 32.0;
-/// `ShellGeometry.more-gap`: the space under a `More...` header, between it
+/// `ShellGeometry.more-gap`: the space under a `More` header, between it
 /// and its first row (open) or the next section (closed), and under an open
 /// fold-out's last row.
 pub const MORE_GAP: f32 = 12.0;
@@ -402,6 +402,9 @@ pub fn control_kind(kind: &ParamKind) -> RowKind {
         ParamKind::Int { .. } => RowKind::Int,
         ParamKind::Bool => RowKind::Bool,
         ParamKind::Enum { .. } => RowKind::Enum,
+        ParamKind::Text { .. } | ParamKind::Folder { .. } | ParamKind::Device { .. } => {
+            unreachable!("no algorithm parameter is text")
+        }
     }
 }
 
@@ -545,7 +548,7 @@ pub fn violation_text(violation: &ParamViolation) -> String {
     match violation {
         ParamViolation::UnknownKey { .. } => violation.to_string(),
         ParamViolation::Auto { source, .. } => {
-            format!("auto value rejected: {}", violation_text(source))
+            format!("Can't set automatically: {}", violation_text(source))
         }
         // The core message quotes the unparsable text and names the target
         // kind for a CLI reader; a field beside its own value needs neither.
@@ -613,7 +616,7 @@ struct PickerOption {
 /// Builds the whole panel's flat row list, Prepare, Align, Fuse, then Finish: each
 /// section's heading, its algorithm picker (Align/Fuse only), one row per
 /// plain [`ParamDesc`] in declaration order with a [`RowKind::Error`] row
-/// trailing any field in violation, then a `More...` header over the advanced
+/// trailing any field in violation, then a `More` header over the advanced
 /// ones. With no tab active the panel still renders, collapsed, seeded like a
 /// fresh unsaved tab but with no [`StackContext`].
 pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow> {
@@ -666,10 +669,17 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
         menu_open,
         expanded,
     };
+    // The window has no defect mask file picker, so the mask's grow radius
+    // stays a command-line setting.
+    let prepare: Vec<ParamDesc> =
+        project_schema(&focusforge_core::project::PREPARE_PARAMS, fuse_id)
+            .into_iter()
+            .filter(|desc| desc.id != "defect-grow-radius")
+            .collect();
     let mut rows = section_rows(
         "prepare",
         "PREPARE",
-        &project_schema(&focusforge_core::project::PREPARE_PARAMS, fuse_id),
+        &prepare,
         project_values,
         &section_ctx,
         None,
@@ -823,7 +833,7 @@ fn section_rows(
         let (choice_ids, choices): (Vec<String>, Vec<String>) =
             options.into_iter().map(|o| (o.id, o.label)).unzip();
         rows.push(SettingsRow {
-            label: "Algorithm".to_string(),
+            label: "Method".to_string(),
             value_text: selected_label.to_string(),
             choices,
             choice_ids,
@@ -1142,6 +1152,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "no algorithm parameter is text")]
+    fn control_kind_has_no_control_for_a_text_parameter() {
+        control_kind(&ParamKind::Text { required: false });
+    }
+
+    #[test]
     fn logarithmic_float_positions_by_decade() {
         // epsilon-px: min 1e-9, max 1.0, default 1e-4.
         let kind = float_desc(1e-9, 1.0, true);
@@ -1313,7 +1329,7 @@ mod tests {
         };
         let text = violation_text(&auto);
         assert!(!text.contains("pyramid-depth"), "got: {text}");
-        assert!(text.contains("auto value rejected"));
+        assert!(text.contains("Can't set automatically"));
         assert!(text.contains("value 99 is outside"));
     }
 

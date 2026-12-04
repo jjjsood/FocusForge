@@ -1,0 +1,63 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-jog 1  "jog 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-jog \- Move the rail by a step, or a fine step, and print the new position
+.SH SYNOPSIS
+\fBfocusforge\-cli capture jog\fR [\fB\-\-backend\fR] [\fB\-\-simulator\-frames\fR] [\fB\-\-profile\fR] [\fB\-\-confirm\-driver\fR] [\fB\-\-profile\-dir\fR] [\fB\-\-fine\fR] [\fB\-\-set\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-by\fR> 
+.SH DESCRIPTION
+Move the rail by a step, or a fine step, and print the new position.
+.PP
+A jog that would leave the rail\*(Aqs travel is refused and the rail stays. A step below the rail\*(Aqs minimum step is raised to it, with a note.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<NAME>\fR
+The capture backend; beats the profile\*(Aqs
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+wemacro
+.IP \(bu 2
+grbl
+.IP \(bu 2
+process
+.RE
+.TP
+\fB\-\-simulator\-frames\fR \fI<DIR>\fR
+Source frames of the simulator backend, sorted by name; beats the profile\*(Aqs `frames` setting
+.TP
+\fB\-\-profile\fR \fI<NAME>\fR
+A saved hardware profile
+.TP
+\fB\-\-confirm\-driver\fR
+Run the external driver a `process` profile names without asking, and remember it by path and content
+.TP
+\fB\-\-profile\-dir\fR \fI<DIR>\fR
+The folder of profiles; default: `capture\-profiles` in the per\-user configuration folder
+.TP
+\fB\-\-by\fR \fI<N>\fR
+Number of steps; negative moves toward the low end
+.TP
+\fB\-\-fine\fR
+Use the fine step
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH EXTRA
+Parameters (\-\-set KEY=VALUE):
+  jog_step_um    Coarse step (µm) (default 100, 1 to 10000)
+  fine_jog_step_um Fine step (µm) (default 2, 0.1 to 100)
+.SH VERSION
+v0.3.0

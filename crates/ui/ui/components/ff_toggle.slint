@@ -19,10 +19,14 @@ export component FFToggle inherits Rectangle {
     width: 36px;
     height: 20px;
     border-radius: root.height / 2;
-    background: root.on ? Theme.accent-default : root.recessed ? Theme.surface-base : Theme.surface-overlay;
+    property <color> track-fill: root.on ? Theme.accent-default : root.recessed ? Theme.surface-base : Theme.surface-overlay;
+    property <color> knob-fill: root.outlined && !root.on ? Theme.text-muted : Theme.text-on-accent;
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    background: root.track-fill.transparentize(0.5 * root.disabled-mix);
     border-width: root.outlined && !root.on ? 1px : 0px;
-    border-color: Theme.border-strong;
-    opacity: root.disabled ? 0.5 : 1.0;
+    border-color: Theme.border-strong.transparentize(0.5 * root.disabled-mix);
 
     knob := Rectangle {
         width: 16px;
@@ -30,7 +34,7 @@ export component FFToggle inherits Rectangle {
         y: 2px;
         x: root.on ? parent.width - self.width - 2px : 2px;
         border-radius: self.height / 2;
-        background: root.outlined && !root.on ? Theme.text-muted : Theme.text-on-accent;
+        background: root.knob-fill.transparentize(0.5 * root.disabled-mix);
         animate x { duration: Theme.motion-fast; easing: ease-out; }
     }
 

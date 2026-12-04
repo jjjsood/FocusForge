@@ -47,6 +47,7 @@
 
 pub mod append;
 pub mod blob;
+pub mod capture_log;
 pub mod checkpoint;
 pub mod container;
 pub mod error;
@@ -81,8 +82,8 @@ use container::{ContainerWriter, Index};
 pub use error::ProjectError;
 pub use export::{export_checkpoint, export_held, export_pending};
 pub use manifest::{
-    AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
-    SourceResolution, required_format_version,
+    AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SecondAxisValue,
+    SourceCapture, SourceRef, SourceResolution, required_format_version,
 };
 use manifest::{FORMAT_VERSION, FormatProbe};
 pub use pixel_grid::{GridMismatch, PixelGrid};
@@ -331,7 +332,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "equalize-max-gain".to_string(),
-            label: "Max brightness gain".to_string(),
+            label: "Max brightness boost (\u{00D7})".to_string(),
             help: "Only used when brightness equalization is on: the largest \
                    change in brightness a frame may get in either direction, \
                    so 1.25 allows gains from 0.8 to 1.25."
@@ -977,7 +978,7 @@ impl Project {
     }
 
     /// Points every recorded source at `folder`, by file name, in memory
-    /// only -- nothing is written to the `.ffp`. What a `Locate frames…`
+    /// only -- nothing is written to the `.ffp`. What a `Find frames…`
     /// resolution applies once the folder has been verified
     /// ([`check_sources`]) against the sources' recorded content.
     pub fn relocate_sources(&mut self, folder: PathBuf) {
@@ -1382,7 +1383,7 @@ mod tests {
         assert_eq!(on.default, ParamValue::Bool(false));
 
         let bound = desc("equalize-max-gain");
-        assert_eq!(bound.label, "Max brightness gain");
+        assert_eq!(bound.label, "Max brightness boost (\u{00D7})");
         assert_eq!(
             bound.kind,
             ParamKind::Float {

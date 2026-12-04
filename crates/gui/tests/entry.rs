@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use focusforge_gui::entry::{GuiProject, ImportRefused};
-use focusforge_gui::job::{JPEG_EXTENSIONS, PNG_EXTENSIONS, TIFF_EXTENSIONS};
+use focusforge_gui::job::PNG_EXTENSIONS;
 use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{AppController, EntryError, OpenAs, OpenOutcome, ShellMode};
 use slint::ComponentHandle;
@@ -527,7 +527,7 @@ fn picked_images_refusals_change_nothing() {
                 .to_string(),
         );
     }
-    assert!(refusals[0].ends_with("not a folder of frames or a FocusForge project"));
+    assert_eq!(refusals[0], "Not a stack folder or a FocusForge project.");
     assert_eq!(
         refusals[1],
         "These files are in different folders. A stack's frames share one folder."
@@ -536,7 +536,7 @@ fn picked_images_refusals_change_nothing() {
         refusals[2],
         "These files mix camera RAW and TIFF. A stack is one kind of file."
     );
-    assert!(refusals[3].ends_with("not a folder of frames or a FocusForge project"));
+    assert_eq!(refusals[3], "Not a stack folder or a FocusForge project.");
     assert_eq!(
         refusals[4],
         "These files are in different folders. A stack's frames share one folder."
@@ -558,8 +558,7 @@ fn picked_images_refusals_change_nothing() {
 // ---------------------------------------------------------------------
 
 /// The refusal body for a folder holding nothing the open path reads: it
-/// names every accepted source family (checked against the extension
-/// constants the open path scans with), names no PNG, and leaves the
+/// names every accepted source family, no PNG extension, and leaves the
 /// way out to the dialog's button.
 fn assert_no_readable_frames_body(controller: &AppController, outcome: OpenOutcome) {
     match outcome {
@@ -570,16 +569,9 @@ fn assert_no_readable_frames_body(controller: &AppController, outcome: OpenOutco
     let body = controller
         .last_refusal()
         .expect("a refusal message must be recorded");
-    for extension in TIFF_EXTENSIONS.iter().chain(JPEG_EXTENSIONS) {
-        assert!(
-            body.contains(&format!(".{extension}")),
-            "the body must name .{extension}: {body}"
-        );
+    for family in ["TIFF", "JPEG", "RAW"] {
+        assert!(body.contains(family), "the body must name {family}: {body}");
     }
-    assert!(
-        body.contains("RAW"),
-        "the body must name camera RAW: {body}"
-    );
     for extension in PNG_EXTENSIONS {
         assert!(
             !body.to_lowercase().contains(&format!(".{extension}")),
@@ -589,7 +581,7 @@ fn assert_no_readable_frames_body(controller: &AppController, outcome: OpenOutco
     assert!(!body.contains("PNG"), "{body}");
     assert!(!body.contains("16-bit"), "{body}");
     assert!(
-        !body.contains("Pick another folder"),
+        !body.contains("Choose another folder"),
         "the button carries the offer, not the body: {body}"
     );
 }
@@ -636,7 +628,7 @@ fn unreadable_folder_is_refused_with_its_read_error() {
     // The exact same call the entry path makes, so the expected message
     // carries the OS's own real error text rather than a guessed one.
     let read_err = std::fs::read_dir(&*root).unwrap_err();
-    let expected = format!("{0}: {0}: {read_err}", root.display());
+    let expected = format!("{}: {read_err}", root.display());
 
     let mut controller = AppController::new();
     let path = root.to_path_buf();
@@ -911,13 +903,7 @@ fn a_path_that_is_neither_a_folder_nor_a_project_is_refused_by_name() {
     let refusal = controller
         .last_refusal()
         .expect("a refusal message must be recorded");
-    assert_eq!(
-        refusal,
-        format!(
-            "{}: not a folder of frames or a FocusForge project",
-            bad.display()
-        )
-    );
+    assert_eq!(refusal, "Not a stack folder or a FocusForge project.");
 }
 
 #[test]
@@ -945,7 +931,7 @@ fn skipped_subfolders_are_reported_not_failed() {
 }
 
 #[test]
-fn two_skipped_subfolders_make_one_record_naming_both_paths() {
+fn two_skipped_subfolders_make_one_record_naming_both_folders() {
     let root = tree("entry_two_skipped");
     copy_frame_from("mantis-512", &root.join("subject"), "00.tif", 0);
     for name in ["thumbs", "notes"] {
@@ -961,10 +947,9 @@ fn two_skipped_subfolders_make_one_record_naming_both_paths() {
     assert_eq!(record.title, "Some images were skipped");
     assert!(record.message.starts_with("2 subfolders skipped"));
     for name in ["thumbs", "notes"] {
-        let full = root.join(name).display().to_string();
         assert!(
-            record.message.contains(&full),
-            "{full} in {}",
+            record.message.contains(name),
+            "{name} in {}",
             record.message
         );
     }
@@ -1038,7 +1023,7 @@ fn drop_caption_names_the_drop_and_the_wayland_line() {
         "the caption names what a drop accepts"
     );
     assert!(
-        contents.contains("Dropping is unavailable on native Wayland"),
+        contents.contains("Drag and drop doesn't work here. Use Open."),
         "the caption says so where dropping does not work"
     );
     assert!(
@@ -1060,6 +1045,9 @@ fn push_tabs(app: &focusforge_gui::AppWindow, controller: &AppController) {
             unsaved: t.unsaved,
             selected: t.selected,
             run_mark_icon: t.run_mark_icon.into(),
+            leading_icon: t.leading_icon.into(),
+            badge: t.badge.into(),
+            badge_live: t.badge_live,
         })
         .collect();
     app.set_project_tabs(std::rc::Rc::new(slint::VecModel::from(tabs)).into());
@@ -1995,10 +1983,9 @@ fn import_no_frames_text_names_every_kind() {
     };
     assert!(matches!(refused, ImportRefused::NoFrames { .. }));
     let text = refused.to_string();
-    for extension in TIFF_EXTENSIONS.iter().chain(JPEG_EXTENSIONS) {
-        assert!(text.contains(&format!(".{extension}")), "{text}");
+    for family in ["TIFF", "JPEG", "RAW"] {
+        assert!(text.contains(family), "{text}");
     }
-    assert!(text.contains("RAW"), "{text}");
     assert!(!text.contains("TIFF images"), "{text}");
     for extension in PNG_EXTENSIONS {
         assert!(!text.to_lowercase().contains(extension), "{text}");
@@ -2224,6 +2211,9 @@ fn a_double_click_on_a_close_glyph_closes_one_tab() {
                         unsaved: t.unsaved,
                         selected: t.selected,
                         run_mark_icon: t.run_mark_icon.into(),
+                        leading_icon: t.leading_icon.into(),
+                        badge: t.badge.into(),
+                        badge_live: t.badge_live,
                     })
                     .collect();
                 let flags = (c.tab_scroll_x(), c.tabs_overflow());
