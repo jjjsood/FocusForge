@@ -699,10 +699,12 @@ fn capture_test_measures_and_stores_the_drop_folder_clock_offset() {
             "{after} vs {rounded}"
         );
         assert!(after.starts_with(before.trim_end().lines().next().unwrap()));
-        assert!(
-            after.contains(&format!("dir = {:?}", path_arg(&drop))),
-            "{after}"
-        );
+        // The folder's line stays as saved, however TOML quotes the path.
+        let folder_line = before
+            .lines()
+            .find(|l| l.starts_with("dir = "))
+            .expect("the saved profile names the folder");
+        assert!(after.contains(folder_line), "{after}");
         dropper.join().unwrap();
 
         // The text run: the offset in the frame step, the files left behind as one line.

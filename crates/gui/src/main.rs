@@ -3033,9 +3033,11 @@ mod tests {
     #[test]
     fn fuse_tabs_press_for_a_later_open_waits_for_that_tab() {
         i_slint_backend_testing::init_no_event_loop();
+        // Declared before the window, whose callbacks keep the controller and
+        // its mapped frames alive: a mapped file cannot be removed on Windows.
+        let dir = tempfile::tempdir().unwrap();
         let app = AppWindow::new().unwrap();
         app.window().set_size(slint::PhysicalSize::new(1440, 900));
-        let dir = tempfile::tempdir().unwrap();
         let (first, second) = (
             mantis_folder(dir.path(), "first", 3),
             mantis_folder(dir.path(), "second", 3),

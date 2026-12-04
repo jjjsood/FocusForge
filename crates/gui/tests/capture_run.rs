@@ -131,6 +131,17 @@ impl Run {
         assert_eq!(self.toolbar(), "running");
     }
 
+    /// Starts a capture and waits for its run folder, which the rig worker
+    /// makes after the toolbar already reads running.
+    fn start_in_new_folder(&self) -> PathBuf {
+        let before = run_folders(&self.parent()).len();
+        self.start();
+        wait_for(&self.w, "the run folder", |_| {
+            run_folders(&self.parent()).len() > before
+        });
+        self.folder()
+    }
+
     /// Waits until the running pass has logged at least `shots`.
     fn wait_shot(&self, shots: usize) {
         wait_for(&self.w, "the shot", |c| shot(&c.capture_view()) >= shots);
@@ -445,8 +456,7 @@ fn capture_run_view_panic_stop_and_resume() {
         c.live_edit_range(RangeField::End, "7.1");
         c.live_step_reshoot(2);
     });
-    run.start();
-    let log = run.folder().join(CAPTURE_LOG);
+    let log = run.start_in_new_folder().join(CAPTURE_LOG);
     wait_for(&run.w, "two logged shots", |_| {
         capture_log::read(&log).is_ok_and(|log| log.shots.len() >= 2)
     });
@@ -1530,8 +1540,8 @@ impl Run {
     /// Starts the run and stops it once the log in its folder (or in `below`
     /// within it) holds two shots, short of all `total`; returns that folder.
     fn stop_midway(&self, below: Option<&str>, total: usize) -> PathBuf {
-        self.start();
-        let folder = below.map_or_else(|| self.folder(), |name| self.folder().join(name));
+        let made = self.start_in_new_folder();
+        let folder = below.map_or_else(|| made.clone(), |name| made.join(name));
         let log = folder.join(CAPTURE_LOG);
         wait_for(&self.w, "two logged shots", |_| {
             capture_log::read(&log).is_ok_and(|log| log.shots.len() >= 2)
@@ -2303,7 +2313,11 @@ fn capture_folder_state_typed_parent_re_reads() {
     // focus re-read leaves the first parent empty.
     let other = run.config.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::rename(&folder, other.join(folder.file_name().unwrap())).unwrap();
+    let moved = other.join(folder.file_name().unwrap());
+    // Windows refuses the move while the preview still has a frame open.
+    wait_for(&run.w, "the run folder to move", |_| {
+        std::fs::rename(&folder, &moved).is_ok()
+    });
     act_open(&run.w, |c| c.set_window_focused(0, true));
     assert_eq!(run.toolbar(), "idle");
 

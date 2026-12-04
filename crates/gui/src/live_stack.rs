@@ -2526,27 +2526,22 @@ mod tests {
         }
     }
 
-    fn idle_preview(dir: &tempfile::TempDir, align: bool) -> LiveStack {
+    fn idle_preview(align: bool) -> LiveStack {
         let mut live = ranged("", "", "");
-        live.preview = Some(idle_live_preview(&dir.path().join("live"), align));
+        live.preview = Some(idle_live_preview(align));
         live
     }
 
-    fn idle_live_preview(folder: &Path, align: bool) -> LivePreview {
-        let (created, made) = mpsc::channel();
-        let preview = LivePreview::spawn(
-            folder.to_path_buf(),
-            crate::job::host_budget(),
+    /// A preview whose worker folds nothing and makes no folder, so nothing of
+    /// it can outlive the test's temporary folder.
+    fn idle_live_preview(align: bool) -> LivePreview {
+        let (batches, inbox) = mpsc::channel();
+        LivePreview {
+            batches,
+            state: Arc::default(),
+            worker: thread::spawn(move || inbox.iter().for_each(drop)),
             align,
-            None,
-            LIVE_WRITE_INTERVAL,
-            move || created.send(()).expect("the test waits for the folder"),
-        );
-        // A worker creating its folder after its directory is removed brings
-        // it back.
-        made.recv_timeout(Duration::from_secs(60))
-            .expect("the preview makes its folder");
-        preview
+        }
     }
 
     /// `preview` takes the fold report of `file`.
@@ -2568,9 +2563,9 @@ mod tests {
     }
 
     impl LiveStack {
-        /// An idle preview under `folder` whose fold of `frame` did not register.
-        pub(crate) fn hold_diverged_preview(&mut self, folder: &Path, frame: &str) {
-            let preview = idle_live_preview(folder, true);
+        /// An idle preview whose fold of `frame` did not register.
+        pub(crate) fn hold_diverged_preview(&mut self, frame: &str) {
+            let preview = idle_live_preview(true);
             let diverged = AlignStatus::Diverged(DivergenceReason::WeakMatch);
             fold_reported(&preview, frame, FoldAlignment::Solved(diverged), None);
             self.preview = Some(preview);
@@ -2601,8 +2596,7 @@ mod tests {
 
     #[test]
     fn gap_cells_sit_exactly_on_the_draw_above_and_below_full_size() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let live = idle_preview(&dir, false);
+        let live = idle_preview(false);
         let run = CaptureRun {
             report: Some(report(1, &[gap(Some((MM, 2 * MM)), &[(128, 192)])], &[])),
             ..CaptureRun::default()
@@ -2626,8 +2620,7 @@ mod tests {
 
     #[test]
     fn gap_cells_name_a_gap_at_a_visible_cell_or_by_its_frames() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let live = idle_preview(&dir, false);
+        let live = idle_preview(false);
         let gaps = [
             gap(None, &[(448, 0), (192, 128)]),
             gap(Some((MM, 2 * MM)), &[(448, 448)]),
@@ -2648,8 +2641,7 @@ mod tests {
 
     #[test]
     fn gap_cells_map_through_the_inverse_of_the_earlier_frames_alignment() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let live = idle_preview(&dir, true);
+        let live = idle_preview(true);
         let preview = live.preview.as_ref().expect("a preview");
         let run = CaptureRun {
             shots: vec![shot(0, MM, Some("a.tif")), shot(0, 2 * MM, Some("b.tif"))],
@@ -2673,8 +2665,7 @@ mod tests {
 
     #[test]
     fn frame_list_marks_a_diverged_frame() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let live = idle_preview(&dir, true);
+        let live = idle_preview(true);
         let preview = live.preview.as_ref().expect("a preview");
         let diverged = FoldAlignment::Solved(AlignStatus::Diverged(DivergenceReason::WeakMatch));
         for (file, alignment) in [
@@ -2703,8 +2694,7 @@ mod tests {
 
     #[test]
     fn live_notices_come_once_per_run_per_kind() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut live = idle_preview(&dir, true);
+        let mut live = idle_preview(true);
         let converged = FoldAlignment::Solved(AlignStatus::Converged);
         let diverged = FoldAlignment::Solved(AlignStatus::Diverged(DivergenceReason::WeakMatch));
         let preview = |live: &LiveStack| live.preview.as_ref().expect("a preview").state.clone();
@@ -2756,10 +2746,7 @@ mod tests {
         assert!(live.take_notices().is_empty(), "told once");
 
         // A new stack of the same run tells nothing again.
-        let second = dir.path().join("second");
-        let delivered = live.take_deliveries(vec![CaptureDelivery::NewStack], |align| {
-            idle_live_preview(&second, align)
-        });
+        let delivered = live.take_deliveries(vec![CaptureDelivery::NewStack], idle_live_preview);
         assert!(delivered);
         fold(
             &live,
@@ -2770,7 +2757,7 @@ mod tests {
         assert!(live.take_notices().is_empty(), "the run was told already");
 
         // A fresh Start capture tells each again.
-        live.start_run(Some(idle_live_preview(&dir.path().join("third"), true)));
+        live.start_run(Some(idle_live_preview(true)));
         assert!(live.take_notices().is_empty(), "nothing folded yet");
         fold(
             &live,
@@ -2785,22 +2772,6 @@ mod tests {
             ["A frame could not be aligned", "Preview is slower now"]
         );
         assert_eq!(again[0].frame.as_deref(), Some("g.tif"));
-
-        // Each dropped preview's worker still removes its folder, which would
-        // race the removal of `dir`.
-        drop(live);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        for root in ["live", "second", "third"] {
-            let root = dir.path().join(root);
-            while std::fs::read_dir(&root)
-                .expect("the preview root")
-                .next()
-                .is_some()
-            {
-                assert!(Instant::now() < deadline, "a preview folder stayed");
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
     }
 
     #[test]
@@ -3910,35 +3881,14 @@ mod tests {
 
     #[test]
     fn live_preview_of_a_new_stack_reads_the_align_switch() {
-        let dir = tempfile::tempdir().unwrap();
-        let (created, folders) = mpsc::channel();
-        let preview = |align| {
-            let created = created.clone();
-            let made = move || created.send(()).expect("the test waits for the folder");
-            let root = dir.path().join("live");
-            LivePreview::spawn(
-                root,
-                crate::job::host_budget(),
-                align,
-                None,
-                LIVE_WRITE_INTERVAL,
-                made,
-            )
-        };
         let mut live = LiveStack::new(PathBuf::from("/pictures/FocusForge/live-stack-1"));
         assert!(live.align_frames(), "on by default");
-        live.start_preview(Some(preview(true)));
+        live.start_preview(Some(idle_live_preview(true)));
         for aligns in [false, true] {
             live.toggle_align_frames();
             assert_eq!(live.preview_aligned(), !aligns, "the running preview");
-            live.take_deliveries(vec![CaptureDelivery::NewStack], preview);
+            live.take_deliveries(vec![CaptureDelivery::NewStack], idle_live_preview);
             assert_eq!(live.preview_aligned(), aligns, "the new stack's preview");
-        }
-        // A worker creating its folder after `dir` is removed brings `dir` back.
-        for _ in 0..3 {
-            folders
-                .recv_timeout(Duration::from_secs(60))
-                .expect("each preview makes its folder");
         }
     }
 

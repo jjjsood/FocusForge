@@ -17393,14 +17393,13 @@ mod tests {
 
     #[test]
     fn a_preview_notice_without_a_rig_event_counts_as_a_change() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let mut controller = AppController::new();
         controller.take_live_stack();
         assert!(!controller.poll_rig());
         let before = controller.notifications().len();
 
         let live = controller.state.live_stack.as_mut().expect("the tab is on");
-        live.hold_diverged_preview(&dir.path().join("live"), "b.tif");
+        live.hold_diverged_preview("b.tif");
         assert!(
             controller.poll_rig(),
             "the window has to hear of the notice"

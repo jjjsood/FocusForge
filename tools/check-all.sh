@@ -250,6 +250,10 @@ test_tmp_residue() {
   [ -z "$left" ] && return 0
   echo "the workspace test run left these behind in ${dir#"$REPO"/}:"
   ls -lA "$dir"
+  # What a folder still holds tells which test made it.
+  (cd "$dir" && for entry in * .[!.]*; do
+    [ -e "$entry" ] && find "$entry" | head -n 10
+  done)
   return 1
 }
 
