@@ -395,10 +395,6 @@ mod sequence {
     #[test]
     fn a_pause_and_resume_from_another_thread_reissues_the_prerun() {
         let targets = &ASCENDING[..4];
-        let slow = Settings {
-            settle: ms(60),
-            ..settings()
-        };
         let ctl = Controller::grbl([STEPS; 3]);
         let rig = rig(&ctl, &coolant());
         let out = tempfile::tempdir().unwrap();
@@ -406,14 +402,8 @@ mod sequence {
         let paused = Arc::new(AtomicBool::new(false));
         let paused_at: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
         let helper = {
-            let (ctl, control, paused) = (ctl.clone(), Arc::clone(&control), Arc::clone(&paused));
+            let (control, paused) = (Arc::clone(&control), Arc::clone(&paused));
             std::thread::spawn(move || {
-                while ctl.lines().iter().filter(|l| *l == "M8").count() < 2 {
-                    std::thread::sleep(ms(1));
-                }
-                // Lands inside the settle wait of the next shot.
-                std::thread::sleep(ms(20));
-                control.pause();
                 while !paused.load(Ordering::SeqCst) {
                     std::thread::sleep(ms(1));
                 }
@@ -422,14 +412,28 @@ mod sequence {
             })
         };
         let mut logged = Vec::new();
-        let summary = sequencer::run(&rig, targets, &slow, out.path(), false, &control, |e| {
-            note(&ctl, &mut logged, &e);
-            if e == Event::Paused {
-                let shots = ctl.lines().iter().filter(|l| *l == "M8").count();
-                *paused_at.lock().unwrap() = Some((motion(&ctl).len(), shots));
-                paused.store(true, Ordering::SeqCst);
-            }
-        })
+        let summary = sequencer::run(
+            &rig,
+            targets,
+            &settings(),
+            out.path(),
+            false,
+            &control,
+            |e| {
+                note(&ctl, &mut logged, &e);
+                // Paused from the event, so the pause cannot miss the run.
+                if matches!(e, Event::Shot { done: 2, .. }) {
+                    std::thread::scope(|s| {
+                        s.spawn(|| control.pause());
+                    });
+                }
+                if e == Event::Paused {
+                    let shots = ctl.lines().iter().filter(|l| *l == "M8").count();
+                    *paused_at.lock().unwrap() = Some((motion(&ctl).len(), shots));
+                    paused.store(true, Ordering::SeqCst);
+                }
+            },
+        )
         .expect("the run completes");
         helper.join().unwrap();
         assert_eq!(summary.taken, 4);

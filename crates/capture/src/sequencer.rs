@@ -290,16 +290,19 @@ impl RunControl {
         *self.flow() == Flow::Paused
     }
 
-    /// Blocks while paused; true if it had to.
-    pub(crate) fn wait_while_paused(&self) -> bool {
-        let flow = self.flow();
-        let paused = *flow == Flow::Paused;
+    /// Blocks while paused, after calling `on_pause`; true if it was paused.
+    /// The flow is read once, so no pause blocks unannounced.
+    pub(crate) fn wait_while_paused(&self, on_pause: impl FnOnce()) -> bool {
+        if !self.is_paused() {
+            return false;
+        }
+        on_pause();
         drop(
             self.changed
-                .wait_while(flow, |f| *f == Flow::Paused)
+                .wait_while(self.flow(), |f| *f == Flow::Paused)
                 .expect("run control is never poisoned"),
         );
-        paused
+        true
     }
 
     /// Sleeps until `deadline`; false when a stop ended the wait early.
@@ -664,11 +667,7 @@ fn shoot(
         if done.contains(&index) {
             continue;
         }
-        let announced = control.is_paused();
-        if announced {
-            on_event(Event::Paused);
-        }
-        let paused = control.wait_while_paused() || announced;
+        let paused = control.wait_while_paused(|| on_event(Event::Paused));
         if control.is_stopped() {
             return Err(SequenceError::Stopped {
                 done: done.len(),

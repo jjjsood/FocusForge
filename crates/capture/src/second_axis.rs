@@ -405,11 +405,7 @@ pub fn run(
     };
     let mut stacks = Vec::new();
     for (index, folder) in folders.iter().enumerate().skip(first) {
-        let announced = control.is_paused();
-        if announced {
-            on_event(Event::Paused);
-        }
-        let paused = control.wait_while_paused() || announced;
+        let paused = control.wait_while_paused(|| on_event(Event::Paused));
         if control.is_stopped() {
             return Err(stopped(index).into());
         }
