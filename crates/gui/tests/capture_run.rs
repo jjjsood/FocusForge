@@ -1406,7 +1406,6 @@ fn capture_run_view_preview_aligns_as_the_switch_stood_at_its_start() {
     );
 
     // The next fresh preview reads the switch.
-    std::fs::rename(run.folder(), run.config.path().join("first")).unwrap();
     run.press("Start capture");
     run.ended();
     run.assert_preview_of_log(&run.folder(), 3, false);
@@ -2309,12 +2308,15 @@ fn capture_folder_state_focus_re_reads_both_ways() {
 fn capture_folder_state_typed_parent_re_reads() {
     let run = Run::new(SLOW, 0, 4);
     let folder = run.stop_midway(None, 5);
+    // A restart lets go of the run's frames; Windows moves no folder holding an
+    // open one.
+    let run = run.restarted();
     // The run moves to another parent while the window is not looking, then a
     // focus re-read leaves the first parent empty.
     let other = run.config.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     let moved = other.join(folder.file_name().unwrap());
-    // Windows refuses the move while the preview still has a frame open.
+    // The dropped preview may still be closing its last frame.
     wait_for(&run.w, "the run folder to move", |_| {
         std::fs::rename(&folder, &moved).is_ok()
     });

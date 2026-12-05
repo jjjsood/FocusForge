@@ -873,7 +873,10 @@ mod driver {
         w.press("Run and connect");
         settle(&w);
         let list = std::fs::read_to_string(drivers_list(config.path())).unwrap();
-        assert!(list.contains(&driver.display().to_string()), "{list}");
+        // The list holds the resolved path; a Windows temporary folder may be
+        // named by its short form.
+        let resolved = driver.canonicalize().unwrap();
+        assert!(list.contains(&resolved.display().to_string()), "{list}");
         assert!(list.contains(&hash), "{list}");
         assert!(
             !matches!(status(&w), RigStatus::DriverUnconfirmed { .. }),

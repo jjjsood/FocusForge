@@ -250,9 +250,16 @@ test_tmp_residue() {
   [ -z "$left" ] && return 0
   echo "the workspace test run left these behind in ${dir#"$REPO"/}:"
   ls -lA "$dir"
-  # What a folder still holds tells which test made it.
+  # What a folder still holds, and how its files start, tells which test made
+  # it: a capture log's first line names the run's targets.
   (cd "$dir" && for entry in * .[!.]*; do
-    [ -e "$entry" ] && find "$entry" | head -n 10
+    [ -e "$entry" ] || continue
+    find "$entry" | head -n 10
+    find "$entry" -type f | head -n 3 | while IFS= read -r file; do
+      printf '%s starts: ' "$file"
+      head -n 1 "$file" | head -c 300 | LC_ALL=C tr -cd '[:print:]'
+      echo
+    done
   done)
   return 1
 }
