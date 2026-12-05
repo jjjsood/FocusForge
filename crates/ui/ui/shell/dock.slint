@@ -6,6 +6,8 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
+import { FFRunSummary } from "../components/ff_run_summary.slint";
+import { FFPanePlaceholder } from "../components/ff_pane_placeholder.slint";
 import { FFModeSwitch } from "dock/mode_switch.slint";
 import { FFCheckpointPanel, CheckpointEntryView, CheckpointStickyView } from "dock/checkpoint_panel.slint";
 export { CheckpointEntryView, CheckpointStickyView }
@@ -13,7 +15,29 @@ import { FFDockTabs } from "dock/dock_tabs.slint";
 import { FFSettingsPanel, SettingsRow, SectionHeadView } from "dock/settings_panel.slint";
 export { SettingsRow, SectionHeadView }
 import { FFImagesPanel, ImageRowView } from "dock/images_panel.slint";
+import { GapTag } from "../components/ff_gap_cell.slint";
 export { ImageRowView }
+import { FFLiveSettingsPanel, LiveSettings, LiveFindRange, LiveRangeField, LiveTimingRow, LiveTurntable, LiveTurntableField } from "dock/live_settings_panel.slint";
+export { LiveSettings, LiveFindRange, LiveRangeField, LiveTimingRow, LiveTurntable, LiveTurntableField }
+import { RunSummaryRow, RunSummaryLine, RunSummaryGap } from "../components/ff_run_summary.slint";
+export { RunSummaryRow, RunSummaryLine, RunSummaryGap }
+import { FFRigHeader, RigView, RigProfileRow } from "dock/rig_header.slint";
+export { RigView, RigProfileRow }
+import { FFLiveInfoPanel, LiveInfo } from "dock/live_info_panel.slint";
+export { LiveInfo }
+
+// The running or ended capture's card; none while `heading` is empty.
+export struct LiveRunCard {
+    heading: string,
+    status-icon: string,
+    title: string,
+    quiet-title: bool,
+    lines: [RunSummaryLine],
+    positions: [string],
+    gaps: [RunSummaryGap],
+    gap-lines-shown: int,
+    closing-lines: [RunSummaryLine],
+}
 
 export component FFDock inherits Rectangle {
     callback mode-selected(string);
@@ -26,6 +50,33 @@ export component FFDock inherits Rectangle {
     // has nothing to show, and draws the line `No project open.` in its
     // place instead.
     in property <bool> project-loaded: false;
+    // The Live stack tab is selected: the dock holds only its Images and
+    // Settings tabs, with no mode switch and no checkpoints.
+    in property <bool> live-stack: false;
+    in property <LiveSettings> live-settings;
+    in property <LiveInfo> live-info;
+    callback live-range-edited(string, string);
+    callback live-timing-edited(string, string);
+    callback live-second-axis-edited(string, string);
+    callback live-reshoot-stepped(int);
+    callback live-align-frames-toggled();
+    callback live-output-folder-requested();
+    callback live-output-folder-edited(string);
+    callback live-find-range-opened();
+    callback live-find-range-closed();
+    callback live-find-range-edited(string, string);
+    callback live-search-pressed(bool);
+    callback live-use-range-pressed();
+    in-out property <length> live-settings-viewport-y;
+    callback live-settings-scrollbar-pointer(int, length, length, length, length);
+    callback live-settings-scrollbar-dragged(length, length, length);
+    in property <RigView> rig;
+    callback rig-menu-toggled();
+    callback rig-action-pressed();
+    callback rig-profile-chosen(string);
+    callback rig-test-pressed();
+    callback rig-settings-requested();
+    callback rig-new-profile-requested();
     // The checkpoints panel's own empty-state line, shown in place of the
     // row list below while it is empty. Set from Rust in `src/bridge.rs`.
     in property <string> checkpoint-line: "None yet — fuse a stack";
@@ -80,6 +131,23 @@ export component FFDock inherits Rectangle {
     in property <int> images-drag-target-row: -1;
     in property <bool> images-enabled: true;
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
+    // The Live stack tab's Images list: the capture's frames and their flags.
+    in property <[ImageRowView]> live-frames: [];
+    in property <[[GapTag]]> live-frame-flags: [];
+    in property <length> live-frames-content-height: 0px;
+    in property <string> live-frames-header: "";
+    in property <string> live-frames-note: "";
+    in-out property <length> live-frames-viewport-y: 0px;
+    in-out property <bool> live-frames-at-end: true;
+    in property <bool> live-next-run-shown: true;
+    in property <LiveRunCard> live-run-card;
+    in-out property <length> live-run-gaps-viewport-y: 0px;
+    in-out property <length> live-run-positions-viewport-y: 0px;
+    callback live-run-scrollbar-pointer(int, length, length, length, length);
+    callback live-run-gaps-scrollbar-dragged(length, length, length);
+    callback live-run-positions-scrollbar-dragged(length, length, length);
+    callback live-frames-scrollbar-pointer(int, length, length, length, length);
+    callback live-frames-scrollbar-dragged(length, length, length);
     callback images-add-frames-requested();
     callback images-sort-menu-toggled();
     callback images-sort-selected(string);
@@ -100,6 +168,7 @@ export component FFDock inherits Rectangle {
     // row in stacking mode, right under the checkpoint rule in editor mode
     // -- the dock tab row is hidden there (below), and the legend it
     // uncovers replaces it with no gap of its own.
+    property <bool> live-list-shown: root.dock-tab == "images" && root.live-frames.length > 0;
     property <length> content-top: root.mode == "stacking"
         ? dock-tabs.y + dock-tabs.height + Theme.space-2
         : dock-tabs.y;
@@ -114,12 +183,14 @@ export component FFDock inherits Rectangle {
         alignment: start;
 
         mode-switch := FFModeSwitch {
+            visible: !root.live-stack;
             editor-enabled: root.editor-enabled;
             mode: root.mode;
             mode-selected(m) => { root.mode-selected(m); }
         }
 
         checkpoint-panel := FFCheckpointPanel {
+            visible: !root.live-stack;
             line: root.checkpoint-line;
             export-enabled: root.checkpoint-export-enabled;
             rows: root.checkpoint-rows;
@@ -230,7 +301,7 @@ export component FFDock inherits Rectangle {
         x: ShellGeometry.dock-content-inset + Theme.space-1;
         y: checkpoint-rule.y + checkpoint-rule.height + Theme.space-4;
         height: Theme.text-body.size * Theme.text-body.line-height;
-        visible: !root.project-loaded;
+        visible: !root.project-loaded && !root.live-stack;
         text: "No project open.";
         color: Theme.text-disabled;
         font-size: Theme.text-body.size;
@@ -241,11 +312,112 @@ export component FFDock inherits Rectangle {
     // The rule under the checkpoint panel, full dock width -- 1 px of
     // `border.default`.
     checkpoint-rule := Rectangle {
+        visible: !root.live-stack;
         x: 0px;
         y: checkpoint-panel.y + checkpoint-panel.height;
         width: parent.width;
         height: 1px;
         background: Theme.border-default;
+    }
+
+    if root.live-stack: VerticalLayout {
+        x: ShellGeometry.dock-content-inset;
+        y: Theme.space-2;
+        width: parent.width - 2 * ShellGeometry.dock-content-inset;
+        height: parent.height - self.y;
+        spacing: Theme.space-3;
+        // The frame list takes the height the rest leaves.
+        alignment: root.live-list-shown ? LayoutAlignment.stretch : LayoutAlignment.start;
+
+        // The rig header is drawn last, over the tabs, so its popover covers
+        // them; this keeps its place and the info panel's.
+        Rectangle {
+            // A card keeps its side inset from the info panel too.
+            height: rig-header.height + info-panel.height - Theme.space-2 - Theme.space-3
+                + (root.live-next-run-shown || root.live-run-card.heading != "" ? Theme.space-2 : Theme.space-1);
+        }
+        // One card at a time over the tabs.
+        if root.live-next-run-shown: FFRunSummary {
+            heading: "NEXT RUN";
+            note: "from Settings";
+            empty-title: "Range not set yet";
+            empty-body: "Set it in Settings or with the jog bar.";
+            rows: root.live-settings.summary;
+        }
+        if root.live-run-card.heading != "": FFRunSummary {
+            heading: root.live-run-card.heading;
+            status-icon: root.live-run-card.status-icon;
+            title: root.live-run-card.title;
+            quiet-title: root.live-run-card.quiet-title;
+            lines: root.live-run-card.lines;
+            gaps: root.live-run-card.gaps;
+            gap-lines-shown: root.live-run-card.gap-lines-shown;
+            closing-lines: root.live-run-card.closing-lines;
+            gaps-viewport-y <=> root.live-run-gaps-viewport-y;
+            positions: root.live-run-card.positions;
+            positions-viewport-y <=> root.live-run-positions-viewport-y;
+            scrollbar-pointer(kind, y, cy, ch, vh) => { root.live-run-scrollbar-pointer(kind, y, cy, ch, vh); }
+            positions-scrollbar-dragged(y, ch, vh) => { root.live-run-positions-scrollbar-dragged(y, ch, vh); }
+            gaps-scrollbar-dragged(y, ch, vh) => { root.live-run-gaps-scrollbar-dragged(y, ch, vh); }
+        }
+        FFDockTabs {
+            shown: true;
+            active: root.dock-tab;
+            tab-selected(t) => { root.dock-tab-selected(t); }
+        }
+        if root.dock-tab == "images" && root.live-frames.length == 0: FFPanePlaceholder {
+            width: parent.width;
+            compact: true;
+            content-inset: Theme.space-6;
+            title: "No frames yet";
+            body: "";
+        }
+        if root.live-list-shown: Rectangle {
+            vertical-stretch: 1;
+
+            live-list := FFImagesPanel {
+                x: 0px;
+                y: -Theme.space-1;
+                width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
+                height: parent.height - self.y - ShellGeometry.dock-content-inset;
+                mutable: false;
+                rows: root.live-frames;
+                row-flags: root.live-frame-flags;
+                content-height: root.live-frames-content-height;
+                header-text: root.live-frames-header;
+                header-note: root.live-frames-note;
+                tooltip-max-width: root.tooltip-max-width;
+                list-viewport-y <=> root.live-frames-viewport-y;
+                follows-end: true;
+                at-end <=> root.live-frames-at-end;
+                other-key-pressed(event) => { return root.images-other-key-pressed(event); }
+                other-key-released(event) => { return root.images-other-key-released(event); }
+                scrollbar-pointer(kind, y) => {
+                    root.live-frames-scrollbar-pointer(kind, y, self.list-viewport-y, root.live-frames-content-height, self.viewport-height);
+                }
+                scrollbar-dragged(y) => {
+                    root.live-frames-scrollbar-dragged(y, root.live-frames-content-height, self.viewport-height);
+                }
+            }
+        }
+        if root.dock-tab == "settings": FFLiveSettingsPanel {
+            settings: root.live-settings;
+            range-edited(field, text) => { root.live-range-edited(field, text); }
+            timing-edited(id, text) => { root.live-timing-edited(id, text); }
+            second-axis-edited(id, text) => { root.live-second-axis-edited(id, text); }
+            reshoot-stepped(delta) => { root.live-reshoot-stepped(delta); }
+            align-frames-toggled => { root.live-align-frames-toggled(); }
+            output-folder-requested => { root.live-output-folder-requested(); }
+            output-folder-edited(text) => { root.live-output-folder-edited(text); }
+            find-range-opened => { root.live-find-range-opened(); }
+            find-range-closed => { root.live-find-range-closed(); }
+            find-range-edited(field, text) => { root.live-find-range-edited(field, text); }
+            search-pressed(stop) => { root.live-search-pressed(stop); }
+            use-range-pressed => { root.live-use-range-pressed(); }
+            viewport-y <=> root.live-settings-viewport-y;
+            scrollbar-pointer(kind, y, cy, ch, vh) => { root.live-settings-scrollbar-pointer(kind, y, cy, ch, vh); }
+            scrollbar-dragged(y, ch, vh) => { root.live-settings-scrollbar-dragged(y, ch, vh); }
+        }
     }
 
     // The 1 px rule at x 1180 that separates the dock from the toolbar and
@@ -256,5 +428,28 @@ export component FFDock inherits Rectangle {
         width: 1px;
         height: parent.height;
         background: Theme.border-default;
+    }
+
+    info-panel := FFLiveInfoPanel {
+        x: 0px;
+        y: rig-header.height;
+        width: parent.width;
+        height: self.preferred-height;
+        visible: root.live-stack;
+        info: root.live-info;
+    }
+
+    rig-header := FFRigHeader {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        visible: root.live-stack;
+        rig: root.rig;
+        menu-toggled => { root.rig-menu-toggled(); }
+        action-pressed => { root.rig-action-pressed(); }
+        profile-chosen(name) => { root.rig-profile-chosen(name); }
+        test-pressed => { root.rig-test-pressed(); }
+        settings-requested => { root.rig-settings-requested(); }
+        new-profile-requested => { root.rig-new-profile-requested(); }
     }
 }

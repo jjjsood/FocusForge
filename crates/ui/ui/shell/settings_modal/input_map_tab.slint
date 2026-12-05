@@ -48,7 +48,7 @@ export component FFInputMapTab inherits Rectangle {
                     spacing: ShellGeometry.settings-paragraph-gap;
                     padding-bottom: Theme.space-3;
 
-                    FFStatusText {
+                    if root.input-source != "": FFStatusText {
                         text: root.input-source;
                         wrap: word-wrap;
                     }

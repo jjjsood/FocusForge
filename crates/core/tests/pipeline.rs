@@ -71,7 +71,9 @@ fn mantis_64_frames(count: usize) -> Vec<PathBuf> {
 }
 
 fn scratch(label: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pipeline_{label}"));
+    let dir = std::path::absolute(env!("CARGO_TARGET_TMPDIR"))
+        .expect("the tmp dir is absolutizable")
+        .join(format!("pipeline_{label}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     dir

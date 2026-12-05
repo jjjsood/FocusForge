@@ -2,6 +2,7 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 component WindowControl inherits Rectangle {
     in property <image> icon;
@@ -19,7 +20,16 @@ component WindowControl inherits Rectangle {
 
     area := TouchArea {
         enabled: root.enabled;
-        clicked => { root.triggered(); }
+        clicked => {
+            ripple.click();
+            root.triggered();
+        }
+    }
+    ripple := FFPressRipple {
+        pressed: area.pressed;
+        pressed-x: area.pressed-x;
+        pressed-y: area.pressed-y;
+        enabled: root.enabled;
     }
     Image {
         source: root.icon;

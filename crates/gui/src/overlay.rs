@@ -41,9 +41,9 @@ impl FailureKind {
 
     pub fn headline(self) -> &'static str {
         match self {
-            FailureKind::Failed => "Did not stack",
+            FailureKind::Failed => "Stacking failed",
             FailureKind::Cancelled => "Cancelled",
-            FailureKind::SourcesMissing => "Sources missing",
+            FailureKind::SourcesMissing => "Frames missing",
             FailureKind::NotAProject => "Not a project",
         }
     }
@@ -52,18 +52,16 @@ impl FailureKind {
     pub fn action_label(self) -> &'static str {
         match self {
             FailureKind::Failed | FailureKind::Cancelled => "Run again",
-            FailureKind::SourcesMissing => "Locate frames…",
+            FailureKind::SourcesMissing => "Find frames…",
             FailureKind::NotAProject => "",
         }
     }
 }
 
-/// The `Sources missing` card's reason and the missing-sources dialog's
+/// The `Frames missing` card's reason and the missing-sources dialog's
 /// first body sentence -- one counted string, built once, read by both.
 pub fn sources_missing_sentence(missing: usize, total: usize) -> String {
-    format!(
-        "A project remembers its frames by path. {missing} of {total} cannot be found in this location."
-    )
+    format!("{missing} of {total} frames are missing.")
 }
 
 /// The missing-sources dialog's own title.
@@ -75,8 +73,7 @@ pub const SOURCES_MISSING_TITLE: &str = "The frames are no longer there";
 /// is nothing to show.
 pub fn sources_missing_body(missing: usize, total: usize) -> String {
     format!(
-        "{}\n\nHistory and Z-Map are complete. Fused results still show; edited checkpoints and \
-         re-fusing need the frames.",
+        "{}\n\nResults still show. Retouching and fusing again need the frames.",
         sources_missing_sentence(missing, total)
     )
 }
@@ -103,16 +100,14 @@ pub fn grouping_body(stack_sizes: &[usize]) -> String {
 }
 
 /// The fingerprint-mismatch dialog's own title.
-pub const MISMATCH_TITLE: &str = "The source frames are not the same";
+pub const MISMATCH_TITLE: &str = "These frames have changed";
 
 /// The fingerprint-mismatch dialog's full body: the recorded frame count
-/// plus the fixed Z-Map-consequence paragraph.
+/// and what opening anyway risks.
 pub fn mismatch_body(frame_count: usize) -> String {
     format!(
-        "The project was made over {frame_count} frames. The frames in this location give a \
-         different fingerprint.\n\nThe Z-Map records, for every pixel, which frame it came from \
-         — by that frame's place in the row. If the row is wrong, every retouch points at the \
-         wrong frame."
+        "These are not the {frame_count} frames this project was made from. Opening anyway can \
+         make the brush paint from the wrong frames."
     )
 }
 

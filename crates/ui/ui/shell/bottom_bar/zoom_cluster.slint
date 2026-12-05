@@ -5,6 +5,7 @@
 
 import { Theme } from "../../theme.slint";
 import { FFIconButton } from "../../components/ff_icon_button.slint";
+import { FFPressRipple } from "../../components/ff_press_ripple.slint";
 
 // The zoom button box is 32px square (`Theme.icon-md` plus a full
 // `Theme.space-2` pad on every side), so the cluster's own height follows
@@ -25,6 +26,10 @@ export component FFZoomCluster inherits Rectangle {
     callback zoom-in-requested();
     callback zoom-out-requested();
     callback zoom-fit-requested();
+
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.project-loaded ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
 
     width: 216px;
     height: zoom-group.height;
@@ -57,14 +62,13 @@ export component FFZoomCluster inherits Rectangle {
             y: 0px;
             width: 56px;
             height: zoom-group.height;
-            // Dimmed the same way the zoom buttons are.
-            opacity: root.project-loaded ? 1.0 : 0.5;
             // A project-less window has nothing to report a percentage
             // for -- an em dash rather than a blank space, matching the
             // app's own "no binding here" convention
             // (`crate::input_map::Binding`'s `None` column).
             text: root.readout == "" ? "—" : root.readout;
-            color: Theme.text-secondary;
+            // The same ink as the disabled zoom buttons.
+            color: Theme.text-disabled.mix(Theme.text-secondary, root.disabled-mix);
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
             horizontal-alignment: center;
@@ -88,19 +92,30 @@ export component FFZoomCluster inherits Rectangle {
         y: 0px;
         width: 80px;
         height: zoom-group.height;
-        background: fit-area.has-hover && root.project-loaded ? Theme.surface-hover : Theme.surface-overlay;
+        property <color> enabled-fill: root.project-loaded && fit-area.has-hover
+            ? Theme.surface-hover : Theme.surface-overlay;
+        background: Theme.surface-overlay.with-alpha(0.5).mix(self.enabled-fill, root.disabled-mix);
         border-radius: Theme.radius-sm;
-        opacity: root.project-loaded ? 1.0 : 0.5;
         accessible-role: button;
         accessible-enabled: root.project-loaded;
 
         fit-area := TouchArea {
             enabled: root.project-loaded;
-            clicked => { root.zoom-fit-requested(); }
+            clicked => {
+                ripple.click();
+                root.zoom-fit-requested();
+            }
+        }
+        ripple := FFPressRipple {
+            pressed: fit-area.pressed;
+            pressed-x: fit-area.pressed-x;
+            pressed-y: fit-area.pressed-y;
+            enabled: root.project-loaded;
+            radius: Theme.radius-sm;
         }
         Text {
             text: "Fit";
-            color: Theme.text-primary;
+            color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
             font-size: Theme.text-body.size;
             font-weight: Theme.text-body.weight;
             horizontal-alignment: center;

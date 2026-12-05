@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A floating card opened from a header control: its content stacks top down.
+
+import { Theme } from "../theme.slint";
+
+export component FFPopover inherits Rectangle {
+    height: content.preferred-height;
+    background: Theme.surface-raised;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    drop-shadow-color: Theme.shadow-floating-color;
+    drop-shadow-offset-y: Theme.shadow-floating-offset-y;
+    drop-shadow-blur: Theme.shadow-floating-blur;
+
+    // Swallows clicks between rows so they never reach what lies beneath.
+    TouchArea { }
+
+    content := VerticalLayout {
+        padding: Theme.space-1;
+        alignment: start;
+
+        @children
+    }
+}

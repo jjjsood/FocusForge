@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// A section's `More...` header: a flat tinted strip that opens and closes
+// A section's `More` header: a flat tinted strip that opens and closes
 // the advanced rows below it. Its own `height` is the header while closed and
 // the header plus the rows it holds while open; the strip tint reaches down
 // behind those rows.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 export component FFMoreToggle inherits Rectangle {
     in property <bool> open: false;
@@ -20,11 +21,20 @@ export component FFMoreToggle inherits Rectangle {
 
     background: !root.disabled && (root.hovered || header-area.has-hover) ? Theme.border-default : Theme.surface-hover;
 
+    ripple := FFPressRipple {
+        pressed: header-area.pressed;
+        pressed-x: header-area.pressed-x;
+        pressed-y: header-area.pressed-y;
+        y: 0px;
+        height: ShellGeometry.more-height;
+        enabled: !root.disabled;
+    }
+
     Text {
         x: Theme.space-3;
         y: 0px;
         height: ShellGeometry.more-height;
-        text: "More...";
+        text: "More";
         color: root.disabled ? Theme.text-disabled : Theme.text-primary;
         font-size: Theme.text-value.size;
         font-weight: Theme.text-value.weight;
@@ -59,8 +69,11 @@ export component FFMoreToggle inherits Rectangle {
         height: ShellGeometry.more-height;
         enabled: !root.disabled;
         accessible-role: button;
-        accessible-label: "More...";
+        accessible-label: "More";
         accessible-enabled: !root.disabled;
-        clicked => { root.toggled(); }
+        clicked => {
+            ripple.click();
+            root.toggled();
+        }
     }
 }

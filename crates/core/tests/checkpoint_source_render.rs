@@ -1083,7 +1083,7 @@ fn append_refuses_bad_checkpoint_source() {
         (&unknown, "is not in this project"),
         (&deleted, "was deleted"),
         (&shifted, "has different crop"),
-        (&other, "has different source frames"),
+        (&other, "has different frames"),
         (&wide, "holds f32 samples, not 16-bit"),
     ];
     for (reference, reason) in cases {

@@ -3873,6 +3873,80 @@ mod tests {
     }
 
     #[test]
+    fn live_planes_keep_the_picture_only_within_one_preview() {
+        let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+            return;
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let (composite, zmap) = golden_plane_files(&fixtures);
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let pair = |folder: &str, n: u32| {
+            let folder = scratch.path().join(folder);
+            std::fs::create_dir_all(&folder).expect("the folder is made");
+            let to = (
+                folder.join(format!("composite-{n}.tif")),
+                folder.join(format!("zmap-{n}.tif")),
+            );
+            std::fs::copy(&composite, &to.0).expect("the composite copies");
+            std::fs::copy(&zmap, &to.1).expect("the Z-Map copies");
+            to
+        };
+        let draw = draw_of((0, 0, 64, 64), 1);
+        let mut renderer = CanvasRenderer::new();
+        renderer.attach_device(shared.device().clone(), shared.queue().clone());
+        let draws = |renderer: &mut CanvasRenderer| {
+            assert!(renderer.redraw_planes(&draw, None, None).is_some());
+        };
+        let shown = |renderer: &CanvasRenderer| renderer.composite_pane.image.is_some();
+        let live = |renderer: &mut CanvasRenderer, (composite, zmap): &(PathBuf, PathBuf)| {
+            renderer
+                .set_live_planes(composite, zmap)
+                .expect("the pair opens");
+        };
+        let project = pair("project", 1);
+
+        live(&mut renderer, &pair("run", 1));
+        draws(&mut renderer);
+        live(&mut renderer, &pair("run", 2));
+        assert!(shown(&renderer), "the next write of one preview");
+        assert!(renderer.composite_pane.stale);
+        draws(&mut renderer);
+        assert!(!renderer.composite_pane.stale, "the new pair is drawn");
+
+        live(&mut renderer, &pair("next-run", 1));
+        assert!(!shown(&renderer), "another run's preview");
+        draws(&mut renderer);
+        renderer
+            .set_planes(&project.0, Some(&project.1))
+            .expect("the project's planes open");
+        assert!(!shown(&renderer), "a project after a preview");
+        draws(&mut renderer);
+        live(&mut renderer, &pair("next-run", 2));
+        assert!(!shown(&renderer), "a preview after a project");
+
+        draws(&mut renderer);
+        let other = pair("other-project", 1);
+        renderer
+            .set_planes(&project.0, Some(&project.1))
+            .expect("the project's planes open");
+        draws(&mut renderer);
+        renderer
+            .set_planes(&other.0, Some(&other.1))
+            .expect("the other project's planes open");
+        assert!(!shown(&renderer), "one project after another");
+
+        draws(&mut renderer);
+        let gone = scratch.path().join("gone/composite-1.tif");
+        assert!(renderer.set_live_planes(&gone, &gone).is_err());
+        assert!(!shown(&renderer), "a preview whose pair does not open");
+        live(&mut renderer, &pair("run", 3));
+        draws(&mut renderer);
+        let missing = scratch.path().join("run/composite-4.tif");
+        assert!(renderer.set_live_planes(&missing, &missing).is_err());
+        assert!(shown(&renderer), "the same preview keeps its picture");
+    }
+
+    #[test]
     fn pan_reads_only_the_exposed_strip() {
         let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
             return;
@@ -4268,6 +4342,9 @@ pub struct CanvasRenderer {
     zmap: Option<Arc<ZMapReader>>,
     /// The files [`Self::set_planes`] last opened.
     planes: Option<(PlaneFile, Option<PlaneFile>)>,
+    /// The folder of the open planes when [`Self::set_live_planes`] opened
+    /// them.
+    live_folder: Option<PathBuf>,
     /// What [`Self::set_clip_source`] last built `clip` from.
     clip_source: Option<(PathBuf, Vec<u32>)>,
     /// The highlight clip the open composite narrows with, for a RAW document.
@@ -4312,6 +4389,7 @@ impl CanvasRenderer {
             composite: None,
             zmap: None,
             planes: None,
+            live_folder: None,
             clip_source: None,
             clip: None,
             composite_pane: PaneTexture::default(),
@@ -4339,6 +4417,17 @@ impl CanvasRenderer {
         let stamp = self.next_stamp();
         self.composite_pane = PaneTexture::fresh(stamp);
         self.composite_backdrop = PaneTexture::fresh(stamp);
+    }
+
+    /// Keeps the composite pane and its backdrop on screen as stale and
+    /// refuses every job issued so far for them.
+    fn retire_planes(&mut self) {
+        self.preview_inputs += 1;
+        self.pending_installs.clear();
+        self.patch_tail = None;
+        let stamp = self.next_stamp();
+        self.composite_pane.retire(stamp);
+        self.composite_backdrop.retire(stamp);
     }
 
     /// Empties the frame pane and refuses every job issued so far for it.
@@ -4417,6 +4506,33 @@ impl CanvasRenderer {
         Some((self.device.as_ref()?.clone(), self.queue.as_ref()?.clone()))
     }
 
+    /// [`Self::set_planes`] for a pair a live preview wrote into its own
+    /// folder: a composite of the size of the one open from that folder leaves
+    /// the pane's picture up until the new one is drawn. Planes from anywhere
+    /// else are dropped first.
+    pub(crate) fn set_live_planes(
+        &mut self,
+        composite: &Path,
+        zmap: &Path,
+    ) -> Result<(), CanvasRendererError> {
+        let folder = composite.parent().map(Path::to_path_buf);
+        if self.live_folder != folder {
+            self.clear_planes();
+        }
+        let before = self.source_size(Pane::Composite);
+        let opened = self.open_planes(composite, Some(zmap))?;
+        self.live_folder = folder;
+        if !opened {
+            return Ok(());
+        }
+        if self.source_size(Pane::Composite) == before {
+            self.retire_planes();
+        } else {
+            self.reset_planes();
+        }
+        Ok(())
+    }
+
     /// Opens `composite`, and `zmap` when given, as this renderer's planes,
     /// replacing whichever were open before. Files already open (same paths,
     /// sizes and write times) stay as they are, with the reads in flight for
@@ -4429,10 +4545,23 @@ impl CanvasRenderer {
         composite_path: &Path,
         zmap_path: Option<&Path>,
     ) -> Result<(), CanvasRendererError> {
+        if self.open_planes(composite_path, zmap_path)? {
+            self.reset_planes();
+        }
+        Ok(())
+    }
+
+    /// Opens the plane files; false when they are the ones already open. The
+    /// caller then empties or retires the composite pane.
+    fn open_planes(
+        &mut self,
+        composite_path: &Path,
+        zmap_path: Option<&Path>,
+    ) -> Result<bool, CanvasRendererError> {
         let files = PlaneFile::of(composite_path)
             .map(|composite| (composite, zmap_path.and_then(PlaneFile::of)));
         if files.is_some() && files == self.planes {
-            return Ok(());
+            return Ok(false);
         }
         let composite = TiffStack::open_staged(composite_path).map_err(|source| {
             CanvasRendererError::Composite {
@@ -4449,9 +4578,9 @@ impl CanvasRenderer {
         });
         self.composite = Some(Arc::new(composite));
         self.planes = files;
+        self.live_folder = None;
         self.forget_clip();
-        self.reset_planes();
-        Ok(())
+        Ok(true)
     }
 
     /// Sets the first source frame and equalization gains the open
@@ -4489,6 +4618,7 @@ impl CanvasRenderer {
         self.composite = None;
         self.zmap = None;
         self.planes = None;
+        self.live_folder = None;
         self.forget_clip();
         self.reset_planes();
     }

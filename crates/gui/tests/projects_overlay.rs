@@ -255,11 +255,11 @@ fn live_card_meta_names_the_phase() {
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&align_progress(0, 0))).as_deref(),
-        Some("aligning, from cache")
+        Some("aligning, reused")
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&fuse_progress(4, 10))).as_deref(),
-        Some("fusing, 4 of 10 tiles")
+        Some("fusing, 40%")
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&fuse_progress(0, 0))).as_deref(),
@@ -271,7 +271,7 @@ fn live_card_meta_names_the_phase() {
     );
     assert_eq!(
         job::phase_line(&RunState::Running, Some(&fuse_progress(10, 10))).as_deref(),
-        Some("writing")
+        Some("finishing")
     );
 
     let mut controller = controller_with_frames("live_card_meta", 2);
@@ -475,12 +475,12 @@ fn four_failure_cards_have_their_shapes() {
     assert!(!not_a_project.opened, "the only unopened card");
 
     let sources_missing = card_by_kind(&cards, "sources-missing");
-    assert_eq!(sources_missing.headline, "Sources missing");
-    assert_eq!(sources_missing.action_label, "Locate frames…");
+    assert_eq!(sources_missing.headline, "Frames missing");
+    assert_eq!(sources_missing.action_label, "Find frames…");
     assert!(sources_missing.opened, "merged onto its own open project");
 
     let failed = card_by_kind(&cards, "failed");
-    assert_eq!(failed.headline, "Did not stack");
+    assert_eq!(failed.headline, "Stacking failed");
     assert_eq!(failed.action_label, "Run again");
     assert!(!failed.reason.is_empty());
     assert!(failed.opened, "merged onto its own open project");
@@ -511,7 +511,7 @@ fn a_failed_stack_updates_the_open_tab_not_a_second_card() {
     let cards = controller.project_cards();
     assert_eq!(cards.len(), 1, "one tab, one card -- no duplicate");
     let failure = card_by_kind(&cards, "failed");
-    assert_eq!(failure.headline, "Did not stack");
+    assert_eq!(failure.headline, "Stacking failed");
     assert!(failure.opened);
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The Analytics overlay: the overlap bar and one sharp-area row per frame, or
-// the count's waiting and failure states.
+// The Analytics overlay: the overlap bar and sharp-area rows per frame, rows per
+// swept position of a capture-range sweep, or the waiting and failure states.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -9,6 +9,7 @@ import { FFAppear } from "../components/ff_appear.slint";
 import { FFOverlayFrame } from "../components/ff_overlay_frame.slint";
 import { FFSectionHeading } from "../components/ff_section_heading.slint";
 import { FFStatusText } from "../components/ff_status_text.slint";
+import { FFRowText } from "../components/ff_row_text.slint";
 import { FFAnalyticsRow } from "../components/ff_analytics_row.slint";
 import { FFOverlapBar, OverlapSegmentView } from "../components/ff_overlap_bar.slint";
 import { FFOverlapLegend } from "../components/ff_overlap_legend.slint";
@@ -23,16 +24,19 @@ export struct AnalyticsRowView {
     count: int,
     // "pending" | "partial" | "final"
     value-state: string,
+    tinted: bool,
 }
 
 export component FFAnalyticsOverlay inherits FFAppear {
     in property <bool> open: false;
-    // "waiting" | "counting" | "rows" | "failed"; `rows` is empty in the
-    // waiting and failed states.
+    // "waiting" | "no-sweep" | "counting" | "rows" | "capture" | "failed";
+    // `rows` is empty in the waiting, no-sweep and failed states.
     in property <string> state: "waiting";
     in property <[AnalyticsRowView]> rows: [];
     in property <[OverlapSegmentView]> segments: [];
     in property <string> error: "";
+    // The capture state's proposed range line; empty for none.
+    in property <string> proposal: "";
     // One tooltip per frame boundary, empty while counting.
     in property <[string]> boundary-tooltips: [];
     // The marked frame index; -1 for none.
@@ -48,6 +52,8 @@ export component FFAnalyticsOverlay inherits FFAppear {
     // One frame has no neighbour to compare with: an info panel replaces the
     // headings and the list.
     property <bool> too-few: (root.state == "rows" || root.state == "counting") && root.rows.length == 1;
+    property <bool> listed: root.state == "rows" || root.state == "counting" || root.state == "capture";
+    property <bool> finished: root.state == "rows" || root.state == "capture";
     property <length> list-top: root.bar-shown ? ShellGeometry.overlap-block-height : 0px;
 
     // The entry motion runs once the overlay is open on finished rows, after
@@ -68,13 +74,13 @@ export component FFAnalyticsOverlay inherits FFAppear {
         }
     }
     changed state => {
-        if (root.state != "rows") {
+        if (!root.finished) {
             root.entered = false;
         }
     }
     Timer {
         interval: Theme.entry-wait;
-        running: root.open && root.state == "rows" && !root.entered;
+        running: root.open && root.finished && !root.entered;
         triggered => { root.entered = true; }
     }
 
@@ -98,7 +104,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
             x: Theme.space-4;
             y: 34px;
             height: 16px;
-            text: "Share of sharp areas that neighbouring images have in common";
+            text: "Sharp areas shared by neighbouring images";
         }
         if root.bar-shown: FFOverlapLegend {
             x: parent.width - self.width - Theme.space-4;
@@ -117,18 +123,26 @@ export component FFAnalyticsOverlay inherits FFAppear {
             sweep-span: parent.width;
             frame-chosen(k) => { root.frame-chosen(k); }
         }
-        if (root.state == "rows" || root.state == "counting") && !root.too-few: FFSectionHeading {
+        if root.listed && !root.too-few: FFSectionHeading {
             x: Theme.space-4;
             y: 18px + root.list-top;
             label: "SHARP AREAS PER IMAGE";
             flat: true;
             strong: true;
         }
-        if (root.state == "rows" || root.state == "counting") && !root.too-few: FFStatusText {
+        if root.listed && !root.too-few: FFStatusText {
             x: Theme.space-4;
             y: 34px + root.list-top;
             height: 16px;
-            text: "Image areas that are sharpest in this image";
+            text: "Areas sharpest in each image";
+        }
+        if root.state == "capture" && root.proposal != "": FFRowText {
+            x: parent.width - self.width - Theme.space-4;
+            y: 34px;
+            height: 16px;
+            text: root.proposal;
+            accent: true;
+            hint: true;
         }
 
         scroller := Flickable {
@@ -148,6 +162,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
                     fraction: row.fraction;
                     count: row.count;
                     value-state: row.value-state;
+                    tinted: row.tinted;
                     selected: i == root.selected-frame;
                     entered: root.drawn;
                     sweep-lag: Theme.sweep-stagger * i;
@@ -174,7 +189,15 @@ export component FFAnalyticsOverlay inherits FFAppear {
             framed: false;
             show-spinner: false;
             title: "No stack loaded";
-            caption: "Load a stack to analyse it.";
+        }
+        if root.state == "no-sweep": FFLoadingPanel {
+            x: (parent.width - self.width) / 2;
+            y: scroller.y + (scroller.height - self.height) / 2;
+            width: parent.width - 2 * Theme.space-4;
+            framed: false;
+            show-spinner: false;
+            title: "No sweep yet";
+            caption: "Run Find range to analyse it.";
         }
         if root.too-few: FFLoadingPanel {
             x: (parent.width - self.width) / 2;
@@ -183,7 +206,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
             framed: false;
             show-spinner: false;
             title: "Not enough images";
-            caption: "Analytics compares neighbouring images. Load at least two.";
+            caption: "Load at least two images.";
         }
         if root.state == "failed": FFLoadingPanel {
             x: (parent.width - self.width) / 2;

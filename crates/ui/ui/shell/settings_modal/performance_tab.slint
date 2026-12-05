@@ -14,6 +14,7 @@ import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFSettingsRow } from "../../components/ff_settings_row.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
+import { FFUnfold } from "../../components/ff_unfold.slint";
 
 export struct PerformanceCap {
     text: string,
@@ -77,11 +78,11 @@ export component FFPerformanceTab inherits Rectangle {
             heading: "PROCESSING";
 
             FFSettingsRow {
-                label: "GPU processing";
+                label: "Use graphics card";
                 align-end: true;
 
                 FFToggle {
-                    name: "GPU processing";
+                    name: "Use graphics card";
                     on: root.performance.gpu;
                     disabled: !root.performance.gpu-enabled;
                     toggled => { root.gpu-toggled(!root.performance.gpu); }
@@ -89,7 +90,7 @@ export component FFPerformanceTab inherits Rectangle {
             }
 
             FFSettingsRow {
-                label: "Backend";
+                label: "Last run used";
 
                 FFRowText {
                     text: root.performance.backend;
@@ -102,10 +103,10 @@ export component FFPerformanceTab inherits Rectangle {
             spacing: Theme.space-4;
 
             FFSettingsSection {
-                heading: "LIMITS";
+                heading: "MEMORY LIMITS";
 
                 FFSettingsRow {
-                    label: "Host memory";
+                    label: "Memory (RAM)";
                     align-end: true;
                     divider: root.performance.host-cap.limit == "";
 
@@ -116,7 +117,7 @@ export component FFPerformanceTab inherits Rectangle {
                         tone: root.performance.host-cap.invalid ? "failure" : "neutral";
                         unavailable: !root.performance.host-cap.enabled;
                         scroll-offset: root.performance.host-cap.scroll-offset;
-                        unit-name: "Host memory unit";
+                        unit-name: "Memory unit";
                         unit-open: root.host-unit-open;
                         unit-focused-index: root.host-pending-index;
                         external-list: true;
@@ -203,32 +204,40 @@ export component FFPerformanceTab inherits Rectangle {
     }
 
     // Drawn last so an open list covers the row below its field.
-    if root.host-unit-open: FFMenuList {
+    FFUnfold {
         x: host-size.absolute-position.x - root.absolute-position.x + host-size.unit-x;
         y: host-size.absolute-position.y - root.absolute-position.y + host-size.height;
         width: host-size.unit-width;
-        choices: ["MiB", "GiB"];
-        choice-ids: ["MiB", "GiB"];
-        show-choice-ids: false;
-        selected: root.performance.host-cap.unit;
-        focused-index: root.host-pending-index;
-        option-selected(unit) => {
-            root.host-unit-selected(unit);
-            host-size.take-pushed-text();
+        shown: root.host-unit-open;
+
+        FFMenuList {
+            choices: ["MiB", "GiB"];
+            choice-ids: ["MiB", "GiB"];
+            show-choice-ids: false;
+            selected: root.performance.host-cap.unit;
+            focused-index: root.host-pending-index;
+            option-selected(unit) => {
+                root.host-unit-selected(unit);
+                host-size.take-pushed-text();
+            }
         }
     }
-    if root.vram-unit-open: FFMenuList {
+    FFUnfold {
         x: vram-size.absolute-position.x - root.absolute-position.x + vram-size.unit-x;
         y: vram-size.absolute-position.y - root.absolute-position.y + vram-size.height;
         width: vram-size.unit-width;
-        choices: ["MiB", "GiB"];
-        choice-ids: ["MiB", "GiB"];
-        show-choice-ids: false;
-        selected: root.performance.vram-cap.unit;
-        focused-index: root.vram-pending-index;
-        option-selected(unit) => {
-            root.vram-unit-selected(unit);
-            vram-size.take-pushed-text();
+        shown: root.vram-unit-open;
+
+        FFMenuList {
+            choices: ["MiB", "GiB"];
+            choice-ids: ["MiB", "GiB"];
+            show-choice-ids: false;
+            selected: root.performance.vram-cap.unit;
+            focused-index: root.vram-pending-index;
+            option-selected(unit) => {
+                root.vram-unit-selected(unit);
+                vram-size.take-pushed-text();
+            }
         }
     }
 }

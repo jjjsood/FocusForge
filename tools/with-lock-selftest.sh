@@ -156,6 +156,7 @@ if [ "$windows" = 1 ]; then
 else
   mkdir -p "$NO_FLOCK_PATH"
   for command in bash basename cat chmod dirname env git grep ln mkdir mktemp ps python3 rm sh sleep touch true; do
+    # portability-exempt: not reached on Windows, which keeps the inherited PATH above
     ln -s "$(type -P "$command")" "$NO_FLOCK_PATH/$command"
   done
 fi

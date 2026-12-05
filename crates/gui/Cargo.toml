@@ -10,6 +10,14 @@ publish = false
 workspace = true
 
 [features]
+default = ["capture-wemacro", "capture-grbl", "capture-process", "capture-ccapi", "capture-folder"]
+capture-wemacro = ["focusforge-capture-backends/wemacro"]
+capture-grbl = ["focusforge-capture-backends/grbl"]
+capture-process = ["focusforge-capture-backends/process"]
+capture-ccapi = ["focusforge-capture-backends/ccapi"]
+capture-folder = ["focusforge-capture-backends/folder"]
+# The simulated rig, for the tests that open a rig without hardware.
+capture-simulator = ["focusforge-capture-backends/simulator"]
 trace = ["focusforge-diagnostics/trace"]
 # A timed trigger that destroys the graphics device mid-session, for the
 # lost-device response's own tests.
@@ -33,6 +41,8 @@ slint = { version = "~1.19", default-features = false, features = [
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 thiserror = "2.0.20"
+focusforge-capture = { path = "../capture" }
+focusforge-capture-backends = { path = "../capture-backends" }
 focusforge-core = { path = "../core" }
 focusforge-ui = { path = "../ui" }
 focusforge-ui-comparison = { path = "../ui-comparison" }
@@ -80,3 +90,16 @@ tempfile = "3"
 zip = { version = "9.0.4", default-features = false }
 # Corrupting a blob's compressed bytes without breaking its zstd framing.
 zstd = "0.14"
+
+# Opens the simulated rig, so it builds only with that backend.
+[[test]]
+name = "capture_rig"
+required-features = ["capture-simulator"]
+
+[[test]]
+name = "capture_motion"
+required-features = ["capture-simulator"]
+
+[[test]]
+name = "capture_run"
+required-features = ["capture-simulator"]

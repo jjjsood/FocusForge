@@ -477,7 +477,7 @@ fn role_first_display_names() {
         .expect("weight-exponent is declared")
         .label
         .clone();
-    assert_eq!(exponent, "Sharp-source preference");
+    assert_eq!(exponent, "Prefer sharpest frame");
 }
 
 #[test]

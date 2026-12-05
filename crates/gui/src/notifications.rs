@@ -140,6 +140,8 @@ pub struct Notifications {
     selected: Option<u64>,
     expanded: bool,
     published: u64,
+    /// Banners due for events no record is kept of.
+    announced: Vec<Banner>,
 }
 
 impl Default for Notifications {
@@ -155,6 +157,7 @@ impl Default for Notifications {
             selected: None,
             expanded: false,
             published: 0,
+            announced: Vec::new(),
         }
     }
 }
@@ -361,16 +364,21 @@ impl Notifications {
         self.set_focused(!self.focused_windows.is_empty());
     }
 
-    /// The native banner due for every record marked for one, each handed out
-    /// once.
+    /// Marks a native banner for `record` while the app is in the background,
+    /// without keeping the record: no toast and no center row.
+    pub fn announce(&mut self, record: &Notification) {
+        if !self.focused {
+            self.announced.push(banner(record));
+        }
+    }
+
+    /// The native banner due for every announced event and every record marked
+    /// for one, each handed out once.
     pub fn take_native(&mut self) -> Vec<Banner> {
-        let mut banners = Vec::new();
+        let mut banners = std::mem::take(&mut self.announced);
         for record in &mut self.records {
             if std::mem::take(&mut record.native) {
-                banners.push(Banner {
-                    title: record.title.clone(),
-                    body: context_line(record),
-                });
+                banners.push(banner(record));
             }
         }
         banners
@@ -405,6 +413,13 @@ impl Notifications {
                 return;
             }
         }
+    }
+}
+
+fn banner(record: &Notification) -> Banner {
+    Banner {
+        title: record.title.clone(),
+        body: context_line(record),
     }
 }
 

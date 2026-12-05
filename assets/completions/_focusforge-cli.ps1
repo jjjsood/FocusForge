@@ -42,6 +42,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('review', 'review', [CompletionResultType]::ParameterValue, 'Report one record per result found under a directory of projects, or a batch run''s output directory: identity, outcome, sharpness ratio and Z-Map spread, with a failed stack a visible record rather than a missing file. Reads a run manifest when one is present, otherwise a non-recursive listing of `*.ffp` files; never groups frames itself and writes nothing')
             [CompletionResult]::new('cache', 'cache', [CompletionResultType]::ParameterValue, 'Remove every entry from the stage cache under `.scratch/stage-cache/`. Never touches `.scratch/resume/` or any project')
             [CompletionResult]::new('diagnostics', 'diagnostics', [CompletionResultType]::ParameterValue, 'Package this installation''s logs, crash reports, system summary, graphics adapter record, effective configuration and version into one ZIP, listing every file before writing it. The home directory and the user name are redacted out of every text entry, image data is never included, and nothing is sent anywhere')
+            [CompletionResult]::new('capture', 'capture', [CompletionResultType]::ParameterValue, 'Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder')
             [CompletionResult]::new('check-update', 'check-update', [CompletionResultType]::ParameterValue, 'Ask the release server whether a newer FocusForge release exists')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
@@ -317,6 +318,283 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
+        'focusforge-cli;capture' {
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('plan', 'plan', [CompletionResultType]::ParameterValue, 'Compute the focus step, frame count, duration and disk need of a capture')
+            [CompletionResult]::new('watch', 'watch', [CompletionResultType]::ParameterValue, 'Stack the frames that arrive in a folder, one at a time')
+            [CompletionResult]::new('run', 'run', [CompletionResultType]::ParameterValue, 'Run a rail capture: move, settle, shoot and log every position')
+            [CompletionResult]::new('search', 'search', [CompletionResultType]::ParameterValue, 'Find the capture range from the sharpness of a coarse sweep')
+            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'List the runs in an output folder that did not shoot every position')
+            [CompletionResult]::new('devices', 'devices', [CompletionResultType]::ParameterValue, 'List the devices a backend''s port or device setting can name')
+            [CompletionResult]::new('test', 'test', [CompletionResultType]::ParameterValue, 'Test the connection: move the rail 1 mm, fire the trigger, wait for a frame')
+            [CompletionResult]::new('jog', 'jog', [CompletionResultType]::ParameterValue, 'Move the rail by a step, or a fine step, and print the new position')
+            [CompletionResult]::new('profile', 'profile', [CompletionResultType]::ParameterValue, 'Save, list, show and remove hardware profiles')
+            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'focusforge-cli;capture;plan' {
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the plan as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;watch' {
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--frames', '--frames', [CompletionResultType]::ParameterName, 'Stop after this many accepted frames')
+            [CompletionResult]::new('--idle-timeout', '--idle-timeout', [CompletionResultType]::ParameterName, 'Stop after this many seconds without a new accepted frame')
+            [CompletionResult]::new('--settle-timeout', '--settle-timeout', [CompletionResultType]::ParameterName, 'Report a file that stays unreadable this many seconds after its size stopped changing')
+            [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'Write the live composite here when the watch stops')
+            [CompletionResult]::new('--output', '--output', [CompletionResultType]::ParameterName, 'Write the live composite here when the watch stops')
+            [CompletionResult]::new('--zmap', '--zmap', [CompletionResultType]::ParameterName, 'Also write the live Z-Map here')
+            [CompletionResult]::new('--align', '--align', [CompletionResultType]::ParameterName, 'Align each frame to the first before folding it in')
+            [CompletionResult]::new('--cpu', '--cpu', [CompletionResultType]::ParameterName, 'Align on the CPU even when a usable GPU adapter is available. Only in builds with GPU support')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Report one JSON object per line')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;run' {
+            [CompletionResult]::new('--backend', '--backend', [CompletionResultType]::ParameterName, 'The capture backend; beats the profile''s')
+            [CompletionResult]::new('--simulator-frames', '--simulator-frames', [CompletionResultType]::ParameterName, 'Source frames of the simulator backend, sorted by name; beats the profile''s `frames` setting')
+            [CompletionResult]::new('--profile', '--profile', [CompletionResultType]::ParameterName, 'A saved hardware profile')
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('--start', '--start', [CompletionResultType]::ParameterName, 'First rail position in millimetres; not needed with `--resume`')
+            [CompletionResult]::new('--end', '--end', [CompletionResultType]::ParameterName, 'Last rail position in millimetres; not needed with `--resume`')
+            [CompletionResult]::new('--step', '--step', [CompletionResultType]::ParameterName, 'Distance between two shots in millimetres; not needed with `--resume`')
+            [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'The output folder: each run makes its own `live-stack-<date-time>` subfolder here for the frames and `capture-log.ndjson`')
+            [CompletionResult]::new('--out', '--out', [CompletionResultType]::ParameterName, 'The output folder: each run makes its own `live-stack-<date-time>` subfolder here for the frames and `capture-log.ndjson`')
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--resume', '--resume', [CompletionResultType]::ParameterName, 'Continue the run that did not finish, found in the output folder or its subfolders, shooting only the positions missing from its log and then its re-shoot passes. The run''s own range and second-axis plan apply. With several unfinished runs, `NAME` (a subfolder name) picks one')
+            [CompletionResult]::new('--confirm-driver', '--confirm-driver', [CompletionResultType]::ParameterName, 'Run the external driver a `process` profile names without asking, and remember it by path and content')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the summary as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;search' {
+            [CompletionResult]::new('--backend', '--backend', [CompletionResultType]::ParameterName, 'The capture backend; beats the profile''s')
+            [CompletionResult]::new('--simulator-frames', '--simulator-frames', [CompletionResultType]::ParameterName, 'Source frames of the simulator backend, sorted by name; beats the profile''s `frames` setting')
+            [CompletionResult]::new('--profile', '--profile', [CompletionResultType]::ParameterName, 'A saved hardware profile')
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('--from', '--from', [CompletionResultType]::ParameterName, 'First rail position of the sweep in millimetres')
+            [CompletionResult]::new('--to', '--to', [CompletionResultType]::ParameterName, 'Last rail position of the sweep in millimetres')
+            [CompletionResult]::new('--step', '--step', [CompletionResultType]::ParameterName, 'Distance between two sweep positions in millimetres')
+            [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'The output folder: each sweep makes its own `search-<date-time>` subfolder here for the frames and `capture-log.ndjson`')
+            [CompletionResult]::new('--out', '--out', [CompletionResultType]::ParameterName, 'The output folder: each sweep makes its own `search-<date-time>` subfolder here for the frames and `capture-log.ndjson`')
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--confirm-driver', '--confirm-driver', [CompletionResultType]::ParameterName, 'Run the external driver a `process` profile names without asking, and remember it by path and content')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;status' {
+            [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'The output folder to look in')
+            [CompletionResult]::new('--out', '--out', [CompletionResultType]::ParameterName, 'The output folder to look in')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the runs as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;devices' {
+            [CompletionResult]::new('--transport', '--transport', [CompletionResultType]::ParameterName, 'How the rail is reached, for a backend that has a transport: `usb` (the default) or `bluetooth`')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;test' {
+            [CompletionResult]::new('--backend', '--backend', [CompletionResultType]::ParameterName, 'The capture backend; beats the profile''s')
+            [CompletionResult]::new('--simulator-frames', '--simulator-frames', [CompletionResultType]::ParameterName, 'Source frames of the simulator backend, sorted by name; beats the profile''s `frames` setting')
+            [CompletionResult]::new('--profile', '--profile', [CompletionResultType]::ParameterName, 'A saved hardware profile')
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('-o', '-o', [CompletionResultType]::ParameterName, 'Where the test''s frame lands; default: a temporary folder, removed afterwards')
+            [CompletionResult]::new('--out', '--out', [CompletionResultType]::ParameterName, 'Where the test''s frame lands; default: a temporary folder, removed afterwards')
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--confirm-driver', '--confirm-driver', [CompletionResultType]::ParameterName, 'Run the external driver a `process` profile names without asking, and remember it by path and content')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Print the steps, the result sentence (`summary`) and the outcome as one JSON object')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;jog' {
+            [CompletionResult]::new('--backend', '--backend', [CompletionResultType]::ParameterName, 'The capture backend; beats the profile''s')
+            [CompletionResult]::new('--simulator-frames', '--simulator-frames', [CompletionResultType]::ParameterName, 'Source frames of the simulator backend, sorted by name; beats the profile''s `frames` setting')
+            [CompletionResult]::new('--profile', '--profile', [CompletionResultType]::ParameterName, 'A saved hardware profile')
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('--by', '--by', [CompletionResultType]::ParameterName, 'Number of steps; negative moves toward the low end')
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--confirm-driver', '--confirm-driver', [CompletionResultType]::ParameterName, 'Run the external driver a `process` profile names without asking, and remember it by path and content')
+            [CompletionResult]::new('--fine', '--fine', [CompletionResultType]::ParameterName, 'Use the fine step')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;profile' {
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('save', 'save', [CompletionResultType]::ParameterValue, 'Save a profile, replacing one of the same name')
+            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List the saved profiles')
+            [CompletionResult]::new('show', 'show', [CompletionResultType]::ParameterValue, 'Print a profile''s file')
+            [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Delete a profile')
+            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'focusforge-cli;capture;profile;save' {
+            [CompletionResult]::new('--backend', '--backend', [CompletionResultType]::ParameterName, 'The backend id; whether this build has it is checked when the profile is used')
+            [CompletionResult]::new('--backend-set', '--backend-set', [CompletionResultType]::ParameterName, 'A setting of the backend: `--backend-set KEY=VALUE`, repeatable')
+            [CompletionResult]::new('--trigger', '--trigger', [CompletionResultType]::ParameterName, 'The backend that fires the camera instead of the backend''s own trigger')
+            [CompletionResult]::new('--trigger-set', '--trigger-set', [CompletionResultType]::ParameterName, 'A setting of the trigger backend: `--trigger-set KEY=VALUE`, repeatable')
+            [CompletionResult]::new('--frames', '--frames', [CompletionResultType]::ParameterName, 'The backend that delivers the frames instead of the backend''s own frame source')
+            [CompletionResult]::new('--frames-set', '--frames-set', [CompletionResultType]::ParameterName, 'A setting of the frame-source backend: `--frames-set KEY=VALUE`, repeatable')
+            [CompletionResult]::new('--set', '--set', [CompletionResultType]::ParameterName, 'Set a parameter: `--set key=value`, repeatable. A repeated key is last-wins')
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'focusforge-cli;capture;profile;list' {
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'focusforge-cli;capture;profile;show' {
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'focusforge-cli;capture;profile;remove' {
+            [CompletionResult]::new('--profile-dir', '--profile-dir', [CompletionResultType]::ParameterName, 'The folder of profiles; default: `capture-profiles` in the per-user configuration folder')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Log errors only')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
+            break
+        }
+        'focusforge-cli;capture;profile;help' {
+            [CompletionResult]::new('save', 'save', [CompletionResultType]::ParameterValue, 'Save a profile, replacing one of the same name')
+            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List the saved profiles')
+            [CompletionResult]::new('show', 'show', [CompletionResultType]::ParameterValue, 'Print a profile''s file')
+            [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Delete a profile')
+            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'focusforge-cli;capture;profile;help;save' {
+            break
+        }
+        'focusforge-cli;capture;profile;help;list' {
+            break
+        }
+        'focusforge-cli;capture;profile;help;show' {
+            break
+        }
+        'focusforge-cli;capture;profile;help;remove' {
+            break
+        }
+        'focusforge-cli;capture;profile;help;help' {
+            break
+        }
+        'focusforge-cli;capture;help' {
+            [CompletionResult]::new('plan', 'plan', [CompletionResultType]::ParameterValue, 'Compute the focus step, frame count, duration and disk need of a capture')
+            [CompletionResult]::new('watch', 'watch', [CompletionResultType]::ParameterValue, 'Stack the frames that arrive in a folder, one at a time')
+            [CompletionResult]::new('run', 'run', [CompletionResultType]::ParameterValue, 'Run a rail capture: move, settle, shoot and log every position')
+            [CompletionResult]::new('search', 'search', [CompletionResultType]::ParameterValue, 'Find the capture range from the sharpness of a coarse sweep')
+            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'List the runs in an output folder that did not shoot every position')
+            [CompletionResult]::new('devices', 'devices', [CompletionResultType]::ParameterValue, 'List the devices a backend''s port or device setting can name')
+            [CompletionResult]::new('test', 'test', [CompletionResultType]::ParameterValue, 'Test the connection: move the rail 1 mm, fire the trigger, wait for a frame')
+            [CompletionResult]::new('jog', 'jog', [CompletionResultType]::ParameterValue, 'Move the rail by a step, or a fine step, and print the new position')
+            [CompletionResult]::new('profile', 'profile', [CompletionResultType]::ParameterValue, 'Save, list, show and remove hardware profiles')
+            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'focusforge-cli;capture;help;plan' {
+            break
+        }
+        'focusforge-cli;capture;help;watch' {
+            break
+        }
+        'focusforge-cli;capture;help;run' {
+            break
+        }
+        'focusforge-cli;capture;help;search' {
+            break
+        }
+        'focusforge-cli;capture;help;status' {
+            break
+        }
+        'focusforge-cli;capture;help;devices' {
+            break
+        }
+        'focusforge-cli;capture;help;test' {
+            break
+        }
+        'focusforge-cli;capture;help;jog' {
+            break
+        }
+        'focusforge-cli;capture;help;profile' {
+            [CompletionResult]::new('save', 'save', [CompletionResultType]::ParameterValue, 'Save a profile, replacing one of the same name')
+            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List the saved profiles')
+            [CompletionResult]::new('show', 'show', [CompletionResultType]::ParameterValue, 'Print a profile''s file')
+            [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Delete a profile')
+            break
+        }
+        'focusforge-cli;capture;help;profile;save' {
+            break
+        }
+        'focusforge-cli;capture;help;profile;list' {
+            break
+        }
+        'focusforge-cli;capture;help;profile;show' {
+            break
+        }
+        'focusforge-cli;capture;help;profile;remove' {
+            break
+        }
+        'focusforge-cli;capture;help;help' {
+            break
+        }
         'focusforge-cli;check-update' {
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit the JSON report instead of human-readable text')
             [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Increase log detail (repeatable)')
@@ -341,6 +619,7 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             [CompletionResult]::new('review', 'review', [CompletionResultType]::ParameterValue, 'Report one record per result found under a directory of projects, or a batch run''s output directory: identity, outcome, sharpness ratio and Z-Map spread, with a failed stack a visible record rather than a missing file. Reads a run manifest when one is present, otherwise a non-recursive listing of `*.ffp` files; never groups frames itself and writes nothing')
             [CompletionResult]::new('cache', 'cache', [CompletionResultType]::ParameterValue, 'Remove every entry from the stage cache under `.scratch/stage-cache/`. Never touches `.scratch/resume/` or any project')
             [CompletionResult]::new('diagnostics', 'diagnostics', [CompletionResultType]::ParameterValue, 'Package this installation''s logs, crash reports, system summary, graphics adapter record, effective configuration and version into one ZIP, listing every file before writing it. The home directory and the user name are redacted out of every text entry, image data is never included, and nothing is sent anywhere')
+            [CompletionResult]::new('capture', 'capture', [CompletionResultType]::ParameterValue, 'Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder')
             [CompletionResult]::new('check-update', 'check-update', [CompletionResultType]::ParameterValue, 'Ask the release server whether a newer FocusForge release exists')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
@@ -401,6 +680,61 @@ Register-ArgumentCompleter -Native -CommandName 'focusforge-cli' -ScriptBlock {
             break
         }
         'focusforge-cli;help;diagnostics' {
+            break
+        }
+        'focusforge-cli;help;capture' {
+            [CompletionResult]::new('plan', 'plan', [CompletionResultType]::ParameterValue, 'Compute the focus step, frame count, duration and disk need of a capture')
+            [CompletionResult]::new('watch', 'watch', [CompletionResultType]::ParameterValue, 'Stack the frames that arrive in a folder, one at a time')
+            [CompletionResult]::new('run', 'run', [CompletionResultType]::ParameterValue, 'Run a rail capture: move, settle, shoot and log every position')
+            [CompletionResult]::new('search', 'search', [CompletionResultType]::ParameterValue, 'Find the capture range from the sharpness of a coarse sweep')
+            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'List the runs in an output folder that did not shoot every position')
+            [CompletionResult]::new('devices', 'devices', [CompletionResultType]::ParameterValue, 'List the devices a backend''s port or device setting can name')
+            [CompletionResult]::new('test', 'test', [CompletionResultType]::ParameterValue, 'Test the connection: move the rail 1 mm, fire the trigger, wait for a frame')
+            [CompletionResult]::new('jog', 'jog', [CompletionResultType]::ParameterValue, 'Move the rail by a step, or a fine step, and print the new position')
+            [CompletionResult]::new('profile', 'profile', [CompletionResultType]::ParameterValue, 'Save, list, show and remove hardware profiles')
+            break
+        }
+        'focusforge-cli;help;capture;plan' {
+            break
+        }
+        'focusforge-cli;help;capture;watch' {
+            break
+        }
+        'focusforge-cli;help;capture;run' {
+            break
+        }
+        'focusforge-cli;help;capture;search' {
+            break
+        }
+        'focusforge-cli;help;capture;status' {
+            break
+        }
+        'focusforge-cli;help;capture;devices' {
+            break
+        }
+        'focusforge-cli;help;capture;test' {
+            break
+        }
+        'focusforge-cli;help;capture;jog' {
+            break
+        }
+        'focusforge-cli;help;capture;profile' {
+            [CompletionResult]::new('save', 'save', [CompletionResultType]::ParameterValue, 'Save a profile, replacing one of the same name')
+            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List the saved profiles')
+            [CompletionResult]::new('show', 'show', [CompletionResultType]::ParameterValue, 'Print a profile''s file')
+            [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Delete a profile')
+            break
+        }
+        'focusforge-cli;help;capture;profile;save' {
+            break
+        }
+        'focusforge-cli;help;capture;profile;list' {
+            break
+        }
+        'focusforge-cli;help;capture;profile;show' {
+            break
+        }
+        'focusforge-cli;help;capture;profile;remove' {
             break
         }
         'focusforge-cli;help;check-update' {

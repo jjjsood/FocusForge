@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Live stack tab's Settings: RANGE, TURNTABLE, TIMING and OUTPUT of one shoot.
+
+import { Theme } from "../../theme.slint";
+import { ShellGeometry } from "../../geometry.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
+import { FFRowLabel } from "../../components/ff_row_label.slint";
+import { FFRowText } from "../../components/ff_row_text.slint";
+import { FFField } from "../../components/ff_field.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+import { FFIconButton } from "../../components/ff_icon_button.slint";
+import { FFStatusText } from "../../components/ff_status_text.slint";
+import { FFStepper } from "../../components/ff_stepper.slint";
+import { FFButton } from "../../components/ff_button.slint";
+import { FFErrorRow } from "../../components/ff_error_row.slint";
+import { FFInsetCard } from "../../components/ff_inset_card.slint";
+import { FFProgressBar } from "../../components/ff_progress_bar.slint";
+import { FFScrollbar } from "../../components/ff_scrollbar.slint";
+import { FFToggle } from "../../components/ff_toggle.slint";
+import { RunSummaryRow } from "../../components/ff_run_summary.slint";
+
+export struct LiveRangeField {
+    text: string,
+    invalid: bool,
+}
+
+export struct LiveTimingRow {
+    id: string,
+    label: string,
+    text: string,
+    // The violation line under the field; empty while the entry is valid.
+    error: string,
+}
+
+export struct LiveFindRange {
+    // The connected rig can sweep: the row takes input.
+    available: bool,
+    // Why the row is greyed on a connected rig; empty otherwise.
+    refusal: string,
+    // The search card stands in the row's place.
+    open: bool,
+    // "idle" | "running" | "proposed" | "refused".
+    state: string,
+    from: LiveRangeField,
+    to: LiveRangeField,
+    step: LiveRangeField,
+    search-enabled: bool,
+    // `Searching <k> of <n>`; empty while there is no progress to show.
+    swept: string,
+    fraction: float,
+    subject: string,
+    proposal: string,
+    error: string,
+}
+
+export struct LiveTurntableField {
+    id: string,
+    label: string,
+    text: string,
+    invalid: bool,
+}
+
+export struct LiveTurntable {
+    // The connected rig reports a second axis.
+    shown: bool,
+    // `Unit <unit> · travel <lo> to <hi>`.
+    caption: string,
+    unit: string,
+    start: LiveTurntableField,
+    step: LiveTurntableField,
+    count: LiveTurntableField,
+    stacks-at: string,
+    // Why an entry or the plan is refused; empty otherwise.
+    error: string,
+}
+
+export struct LiveSettings {
+    start: LiveRangeField,
+    end: LiveRangeField,
+    step: LiveRangeField,
+    // The muted line under Step; empty while there is none.
+    step-caption: string,
+    find-range: LiveFindRange,
+    turntable: LiveTurntable,
+    timing: [LiveTimingRow],
+    reshoot-label: string,
+    reshoot-text: string,
+    reshoot-can-decrement: bool,
+    reshoot-can-increment: bool,
+    align-frames: bool,
+    output-folder: string,
+    output-folder-invalid: bool,
+    // The muted line under the output folder; empty while there is none.
+    output-folder-note: string,
+    // The NEXT RUN rows; empty while the range is not valid.
+    summary: [RunSummaryRow],
+}
+
+// A labelled text entry.
+component LabeledField inherits FFRowLabel {
+    in property <string> text;
+    in property <bool> invalid;
+    in property <string> unit;
+    in property <string> surface;
+    callback edited(string);
+
+    spacing: Theme.space-1;
+
+    FFField {
+        editable: true;
+        surface: root.surface;
+        unit: root.unit;
+        text: root.text;
+        invalid: root.invalid;
+        edited(text) => { root.edited(text); }
+    }
+}
+
+// A rule with its heading below.
+component SectionBreak inherits VerticalLayout {
+    in property <string> label;
+    in property <length> heading-height;
+
+    VerticalLayout {
+        padding-top: Theme.space-3;
+        padding-bottom: Theme.space-3;
+        FFDivider { }
+    }
+    FFSectionHeading {
+        flat: true;
+        height: root.heading-height;
+        label: root.label;
+    }
+}
+
+// Scrolls when the sections are taller than the dock.
+export component FFLiveSettingsPanel inherits Rectangle {
+    in property <LiveSettings> settings;
+    // ("start" | "end" | "step", text) per keystroke.
+    callback range-edited(string, string);
+    // (parameter id, text) per keystroke.
+    callback timing-edited(string, string);
+    // (parameter id, text) per keystroke.
+    callback second-axis-edited(string, string);
+    callback reshoot-stepped(int);
+    callback align-frames-toggled();
+    callback output-folder-requested();
+    // The whole path per keystroke.
+    callback output-folder-edited(string);
+    callback find-range-opened();
+    callback find-range-closed();
+    // ("from" | "to" | "step", text) per keystroke.
+    callback find-range-edited(string, string);
+    // Carries whether the button read Stop.
+    callback search-pressed(bool);
+    callback use-range-pressed();
+    // The scroll position, minus the offset.
+    in-out property <length> viewport-y <=> scroller.content-y;
+    // (kind, y, content y, content height, viewport height)
+    callback scrollbar-pointer(int, length, length, length, length);
+    // (y, content height, viewport height)
+    callback scrollbar-dragged(length, length, length);
+
+    property <length> timing-field-width: 64px;
+    property <length> column-width: (root.width - 2 * Theme.space-1 - Theme.space-2) / 2;
+    // A heading's band ends this far above the section's first row.
+    property <length> heading-height: ShellGeometry.settings-heading-height - Theme.space-1;
+    property <LiveFindRange> search: root.settings.find-range;
+    property <LiveTurntable> turntable: root.settings.turntable;
+
+    preferred-height: sections.preferred-height;
+    min-height: 0px;
+    // The position outlives the panel in the window; a new panel opens at the top.
+    init => { root.viewport-y = 0px; }
+
+    scroller := Flickable {
+        width: 100%;
+        height: 100%;
+        // Wrapped lines never widen the content.
+        content-width: self.width;
+
+        sections := VerticalLayout {
+            padding-left: Theme.space-1;
+            padding-right: Theme.space-1;
+            spacing: 0px;
+            alignment: start;
+
+            FFSectionHeading {
+                flat: true;
+                height: root.heading-height;
+                label: "RANGE";
+            }
+            VerticalLayout {
+                spacing: Theme.space-2;
+
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+
+                    LabeledField {
+                        width: root.column-width;
+                        label-text: "Start (mm)";
+                        text: root.settings.start.text;
+                        invalid: root.settings.start.invalid;
+                        edited(text) => { root.range-edited("start", text); }
+                    }
+                    LabeledField {
+                        width: root.column-width;
+                        label-text: "End (mm)";
+                        text: root.settings.end.text;
+                        invalid: root.settings.end.invalid;
+                        edited(text) => { root.range-edited("end", text); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+
+                    VerticalLayout {
+                        width: root.column-width;
+                        spacing: Theme.space-1;
+                        FFRowLabel { label-text: "Step (µm)"; }
+                        VerticalLayout {
+                            spacing: ShellGeometry.violation-line-gap;
+
+                            FFField {
+                                editable: true;
+                                text: root.settings.step.text;
+                                invalid: root.settings.step.invalid;
+                                edited(text) => { root.range-edited("step", text); }
+                            }
+                            if root.settings.step-caption != "": FFStatusText {
+                                height: ShellGeometry.violation-line-height;
+                                text: root.settings.step-caption;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: Theme.space-1;
+
+                    FFInsetCard {
+                        open: root.search.open;
+                        opener-text: "Find range";
+                        opener-icon: @image-url("../../../../../assets/icons/search.svg");
+                        opener-enabled: root.search.available;
+                        opener-width: root.column-width;
+                        title: "FIND RANGE";
+                        close-name: "Close Find range";
+                        opened => { root.find-range-opened(); }
+                        closed => { root.find-range-closed(); }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+
+                            LabeledField {
+                                width: (parent.width - parent.spacing) / 2;
+                                label-text: "From (mm)";
+                                surface: "raised";
+                                text: root.search.from.text;
+                                invalid: root.search.from.invalid;
+                                edited(text) => { root.find-range-edited("from", text); }
+                            }
+                            LabeledField {
+                                width: (parent.width - parent.spacing) / 2;
+                                label-text: "To (mm)";
+                                surface: "raised";
+                                text: root.search.to.text;
+                                invalid: root.search.to.invalid;
+                                edited(text) => { root.find-range-edited("to", text); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+
+                            LabeledField {
+                                width: (parent.width - parent.spacing) / 2;
+                                label-text: "Step (µm)";
+                                surface: "raised";
+                                text: root.search.step.text;
+                                invalid: root.search.step.invalid;
+                                edited(text) => { root.find-range-edited("step", text); }
+                            }
+                            VerticalLayout {
+                                width: (parent.width - parent.spacing) / 2;
+                                alignment: end;
+
+                                FFButton {
+                                    property <bool> running: root.search.state == "running";
+                                    height: ShellGeometry.field-height;
+                                    bordered: true;
+                                    enabled: self.running || root.search.search-enabled;
+                                    text: self.running ? "Stop" : "Search";
+                                    has-icon: true;
+                                    icon-source: self.running
+                                        ? @image-url("../../../../../assets/icons/square.svg")
+                                        : @image-url("../../../../../assets/icons/search.svg");
+                                    clicked => { root.search-pressed(self.running); }
+                                }
+                            }
+                        }
+                        if root.search.swept != "": VerticalLayout {
+                            spacing: Theme.space-1;
+
+                            HorizontalLayout {
+                                FFRowLabel { label-text: root.search.swept; }
+                                if root.search.subject != "": FFStatusText {
+                                    text: root.search.subject;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            FFProgressBar {
+                                thickness: 4px;
+                                track: Theme.surface-raised;
+                                fraction: root.search.fraction;
+                            }
+                        }
+                        if root.search.proposal != "": HorizontalLayout {
+                            spacing: Theme.space-2;
+
+                            VerticalLayout {
+                                spacing: Theme.space-1;
+                                FFRowLabel { label-text: "Proposed range"; }
+                                FFRowText { text: root.search.proposal; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                FFButton {
+                                    height: ShellGeometry.field-height;
+                                    bordered: true;
+                                    text: "Use range";
+                                    clicked => { root.use-range-pressed(); }
+                                }
+                            }
+                        }
+                        if root.search.error != "": FFErrorRow {
+                            show-icon: true;
+                            wrap-message: true;
+                            message: root.search.error;
+                        }
+                    }
+                    if !root.search.open && root.search.refusal != "": FFStatusText {
+                        tone: "disabled";
+                        wrap: word-wrap;
+                        text: root.search.refusal;
+                    }
+                }
+            }
+
+            if root.turntable.shown: VerticalLayout {
+                SectionBreak { label: "TURNTABLE"; heading-height: root.heading-height; }
+                VerticalLayout {
+                    spacing: Theme.space-2;
+
+                    FFStatusText {
+                        height: ShellGeometry.param-label-height;
+                        text: root.turntable.caption;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+
+                        LabeledField {
+                            width: root.column-width;
+                            label-text: root.turntable.start.label;
+                            unit: root.turntable.unit;
+                            text: root.turntable.start.text;
+                            invalid: root.turntable.start.invalid;
+                            edited(text) => { root.second-axis-edited(root.turntable.start.id, text); }
+                        }
+                        LabeledField {
+                            width: root.column-width;
+                            label-text: root.turntable.step.label;
+                            unit: root.turntable.unit;
+                            text: root.turntable.step.text;
+                            invalid: root.turntable.step.invalid;
+                            edited(text) => { root.second-axis-edited(root.turntable.step.id, text); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+
+                        LabeledField {
+                            width: root.column-width;
+                            label-text: root.turntable.count.label;
+                            text: root.turntable.count.text;
+                            invalid: root.turntable.count.invalid;
+                            edited(text) => { root.second-axis-edited(root.turntable.count.id, text); }
+                        }
+                        FFRowLabel {
+                            width: root.column-width;
+                            spacing: Theme.space-1;
+                            label-text: "Stacks at";
+                            FFRowText {
+                                height: ShellGeometry.field-height;
+                                overflow: elide;
+                                text: root.turntable.stacks-at;
+                            }
+                        }
+                    }
+                    if root.turntable.error != "": FFErrorRow {
+                        show-icon: true;
+                        wrap-message: true;
+                        message: root.turntable.error;
+                    }
+                }
+            }
+
+            SectionBreak { label: "TIMING"; heading-height: root.heading-height; }
+            VerticalLayout {
+                spacing: Theme.space-2;
+
+                for row in root.settings.timing: VerticalLayout {
+                    spacing: ShellGeometry.violation-line-gap;
+
+                    HorizontalLayout {
+                        FFRowLabel {
+                            alignment: center;
+                            label-text: row.label;
+                        }
+                        FFField {
+                            width: root.timing-field-width;
+                            editable: true;
+                            text: row.text;
+                            invalid: row.error != "";
+                            edited(text) => { root.timing-edited(row.id, text); }
+                        }
+                    }
+                    if row.error != "": FFStatusText {
+                        tone: "failure";
+                        wrap: word-wrap;
+                        text: row.error;
+                    }
+                }
+            }
+
+            SectionBreak { label: "OUTPUT"; heading-height: root.heading-height; }
+            VerticalLayout {
+                spacing: Theme.space-2;
+
+                VerticalLayout {
+                    spacing: Theme.space-1;
+
+                    FFRowLabel { label-text: "Output folder"; }
+                    VerticalLayout {
+                        spacing: ShellGeometry.violation-line-gap;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+
+                            FFField {
+                                editable: true;
+                                text: root.settings.output-folder;
+                                invalid: root.settings.output-folder-invalid;
+                                edited(text) => { root.output-folder-edited(text); }
+                            }
+                            FFIconButton {
+                                pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
+                                icon: @image-url("../../../../../assets/icons/folder.svg");
+                                filled: true;
+                                name: "Choose output folder";
+                                triggered => { root.output-folder-requested(); }
+                            }
+                        }
+                        FFStatusText {
+                            height: ShellGeometry.violation-line-height;
+                            text: root.settings.output-folder-note;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: ShellGeometry.violation-line-gap;
+
+                    HorizontalLayout {
+                        FFRowLabel {
+                            alignment: center;
+                            label-text: root.settings.reshoot-label;
+                        }
+                        FFStepper {
+                            name: root.settings.reshoot-label;
+                            text: root.settings.reshoot-text;
+                            can-decrement: root.settings.reshoot-can-decrement;
+                            can-increment: root.settings.reshoot-can-increment;
+                            decremented => { root.reshoot-stepped(-1); }
+                            incremented => { root.reshoot-stepped(1); }
+                        }
+                    }
+                }
+            }
+
+            SectionBreak { label: "PREVIEW"; heading-height: root.heading-height; }
+            HorizontalLayout {
+                height: ShellGeometry.field-height;
+
+                FFRowLabel {
+                    alignment: center;
+                    label-text: "Align frames";
+                }
+                VerticalLayout {
+                    alignment: center;
+
+                    FFToggle {
+                        name: "Align frames";
+                        on: root.settings.align-frames;
+                        toggled => { root.align-frames-toggled(); }
+                    }
+                }
+            }
+        }
+    }
+    FFScrollbar {
+        x: parent.width + ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset - self.width;
+        height: parent.height;
+        content-height: scroller.content-height;
+        viewport-height: scroller.height;
+        offset: -scroller.content-y;
+        pointer(kind, y) => { root.scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height); }
+        dragged(y) => { root.scrollbar-dragged(y, scroller.content-height, scroller.height); }
+    }
+}

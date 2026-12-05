@@ -4,8 +4,18 @@
 // its content placed as this component's children.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "ff_appear.slint";
 import { FFIconButton } from "ff_icon_button.slint";
+
+// A dimmed area that takes the pointer from whatever it covers.
+component ModalScrim inherits Rectangle {
+    background: Theme.surface-canvas.with-alpha(0.6);
+
+    TouchArea {
+        scroll-event(e) => { accept }
+    }
+}
 
 export component FFModalPanel inherits FFAppear {
     in property <bool> modal-open: false;
@@ -27,16 +37,19 @@ export component FFModalPanel inherits FFAppear {
     width: 100%;
     height: 100%;
 
-    Rectangle {
+    // The scrim's two pieces leave the strip's right end, where the window
+    // buttons sit, undimmed and clickable.
+    ModalScrim {
+        x: 0px;
+        y: 0px;
+        width: parent.width - (ShellGeometry.base-width - ShellGeometry.glyph-first-x);
+        height: ShellGeometry.strip-height;
+    }
+    ModalScrim {
+        x: 0px;
+        y: ShellGeometry.strip-height;
         width: 100%;
-        height: 100%;
-        background: Theme.surface-canvas.with-alpha(0.6);
-
-        TouchArea {
-            width: 100%;
-            height: 100%;
-            scroll-event(e) => { accept }
-        }
+        height: parent.height - self.y;
     }
 
     panel := Rectangle {

@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The Rig settings overlay: a profile's name and its Rail, Trigger and Frames columns.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFAppear } from "../components/ff_appear.slint";
+import { FFOverlayFrame } from "../components/ff_overlay_frame.slint";
+import { FFSectionHeading } from "../components/ff_section_heading.slint";
+import { FFRowLabel } from "../components/ff_row_label.slint";
+import { FFRowText } from "../components/ff_row_text.slint";
+import { FFStatusGlyph } from "../components/ff_status_glyph.slint";
+import { FFBadge } from "../components/ff_badge.slint";
+import { FFField } from "../components/ff_field.slint";
+import { FFMenu } from "../components/ff_menu.slint";
+import { FFIconButton } from "../components/ff_icon_button.slint";
+import { FFActionRow } from "../components/ff_action_row.slint";
+import { FFErrorRow } from "../components/ff_error_row.slint";
+import { FFButton } from "../components/ff_button.slint";
+import { FFDivider } from "../components/ff_divider.slint";
+import { FFSegmented } from "../components/ff_segmented.slint";
+import { FFToggle } from "../components/ff_toggle.slint";
+import { FFTextField } from "../components/ff_text_field.slint";
+import { FFInsetCard } from "../components/ff_inset_card.slint";
+import { FFDisabledScrim } from "../components/ff_disabled_scrim.slint";
+
+export struct RigSettingRowView {
+    key: string,
+    text: string,
+    // Added in this editor: its key is a field.
+    added: bool,
+    // The backend's refusal of the row; empty while valid.
+    error: string,
+}
+
+export struct RigFieldView {
+    id: string,
+    // The group heading drawn above the field; empty inside a group.
+    heading: string,
+    label: string,
+    unit: string,
+    text: string,
+    error: string,
+    required: bool,
+    // `field`, `toggle` or `enum`.
+    control: string,
+    // An enum's variant labels and the selected one's label.
+    segments: [string],
+    selected: string,
+    on: bool,
+    removable: bool,
+    // A folder path: a chooser button sits beside the field.
+    folder: bool,
+    // A device with an Auto switch on a line above the field; `auto` is the
+    // switch, and a field on Auto is disabled.
+    has-auto: bool,
+    auto: bool,
+    // The line under the field; empty when there is none.
+    note: string,
+    note-failed: bool,
+    // A device search button sits beside the field. It is a spinner while the
+    // search runs, and greyed while the search is refused.
+    search: bool,
+    search-enabled: bool,
+    searching: bool,
+}
+
+export struct RigColumnView {
+    // `backend`, `trigger` or `frames`.
+    name: string,
+    title: string,
+    number: string,
+    // `filled`, `missing` or `waiting`.
+    badge: string,
+    enabled: bool,
+    // The chosen kind's id; empty is the rail's own.
+    kind: string,
+    kind-label: string,
+    choices: [string],
+    choice-ids: [string],
+    // The refusal under the kind menu; empty while valid.
+    error: string,
+    // Frames naming the trigger's kind: its note, else empty.
+    linked-note: string,
+    takes-rows: bool,
+    fields: [RigFieldView],
+    rows: [RigSettingRowView],
+}
+
+export struct RigEditorView {
+    open: bool,
+    // A profile not saved yet: it has no connection.
+    new: bool,
+    title: string,
+    name: string,
+    // The refusal under the name field; empty while the name is valid.
+    name-error: string,
+    test-enabled: bool,
+    columns: [RigColumnView],
+    // `backend`, `trigger`, `frames` or empty.
+    open-menu: string,
+    can-save: bool,
+    delete-enabled: bool,
+    // What the footer says: the save error, the reason Save is refused, or the
+    // first value still to fill in.
+    footer: string,
+    footer-failed: bool,
+    // Delete waits for confirmation.
+    delete-asked: bool,
+}
+
+// One settings row with its rule underneath.
+component Row inherits Rectangle {
+    in property <bool> rule: true;
+    height: ShellGeometry.settings-row-height;
+
+    @children
+    if root.rule: FFDivider {
+        y: parent.height - 1px;
+        width: parent.width;
+    }
+}
+
+// A refusal under its row.
+component Refusal inherits VerticalLayout {
+    in property <string> message;
+    padding-top: Theme.space-1;
+    padding-bottom: Theme.space-2;
+    FFErrorRow {
+        show-icon: true;
+        wrap-message: true;
+        message: root.message;
+    }
+}
+
+// The line under a field: muted, or a failure.
+component FieldNote inherits VerticalLayout {
+    in property <string> message;
+    in property <bool> failed;
+    if root.failed: Refusal { message: root.message; }
+    if !root.failed: VerticalLayout {
+        padding-top: Theme.space-1;
+        padding-bottom: Theme.space-2;
+        FFRowText {
+            muted: true;
+            wrap: word-wrap;
+            text: root.message;
+        }
+    }
+}
+
+// One key/value settings row: the key (a field while newly added), its value
+// and a remove ×.
+component SettingRow inherits Row {
+    in property <RigSettingRowView> setting;
+    in property <length> key-width;
+    callback edited(string, string);
+    callback removed();
+
+    if root.setting.added: FFField {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: root.key-width - Theme.space-2;
+        editable: true;
+        invalid: root.setting.error != "";
+        text: root.setting.key;
+        edited(key) => { root.edited(key, root.setting.text); }
+    }
+    if !root.setting.added: FFRowText {
+        x: 0px;
+        width: root.key-width - Theme.space-2;
+        muted: true;
+        text: root.setting.key;
+        overflow: elide;
+    }
+    FFField {
+        x: root.key-width;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - self.x - Theme.space-8 - Theme.space-1;
+        editable: true;
+        invalid: root.setting.error != "";
+        text: root.setting.text;
+        edited(text) => { root.edited(root.setting.key, text); }
+    }
+    FFIconButton {
+        x: parent.width - self.width;
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../../../../assets/icons/x.svg");
+        quiet: true;
+        name: "Remove setting";
+        triggered => { root.removed(); }
+    }
+}
+
+// One typed setting: its label, control and remove ×. A device with an Auto
+// switch takes two lines, the switch above the field.
+component FieldRow inherits Row {
+    in property <RigFieldView> field;
+    in property <length> value-x;
+    callback edited(string);
+    callback removed();
+    callback folder-requested();
+    callback auto-toggled(bool);
+    callback search-pressed();
+
+    property <length> button-width: root.field.folder || root.field.search
+        ? ShellGeometry.field-height + Theme.space-1 : 0px;
+    property <length> control-width: root.width - root.value-x
+        - (root.field.removable ? Theme.space-8 + Theme.space-1 : 0px)
+        - root.button-width;
+
+    height: root.field.has-auto ? 2 * ShellGeometry.settings-row-height : ShellGeometry.settings-row-height;
+
+    if root.field.has-auto: Rectangle {
+        y: 0px;
+        width: parent.width;
+        height: ShellGeometry.settings-row-height;
+        auto-switch := FFToggle {
+            x: root.value-x;
+            y: (parent.height - self.height) / 2;
+            name: "Auto " + root.field.label;
+            on: root.field.auto;
+            toggled => { root.auto-toggled(!root.field.auto); }
+        }
+        FFRowText {
+            x: auto-switch.x + auto-switch.width + Theme.space-2;
+            width: self.preferred-width;
+            muted: true;
+            text: "Auto";
+        }
+    }
+    Rectangle {
+        y: root.field.has-auto ? ShellGeometry.settings-row-height : 0px;
+        width: parent.width;
+        height: ShellGeometry.settings-row-height;
+        FFRowLabel {
+            x: 0px;
+            y: (parent.height - self.preferred-height) / 2;
+            width: min(self.preferred-width, root.value-x - Theme.space-2);
+            label-text: root.field.label;
+            required: root.field.required;
+        }
+        if root.field.control == "field": FFField {
+            x: root.value-x;
+            y: (parent.height - self.height) / 2;
+            width: root.control-width;
+            editable: !root.field.auto;
+            disabled: root.field.auto;
+            invalid: root.field.error != "";
+            unit: root.field.unit;
+            text: root.field.text;
+            edited(text) => { root.edited(text); }
+        }
+        if root.field.folder: FFIconButton {
+            x: root.value-x + root.control-width + Theme.space-1;
+            y: (parent.height - self.height) / 2;
+            pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
+            icon: @image-url("../../../../assets/icons/folder.svg");
+            filled: true;
+            name: "Choose folder";
+            triggered => { root.folder-requested(); }
+        }
+        if root.field.search: FFIconButton {
+            x: root.value-x + root.control-width + Theme.space-1;
+            y: (parent.height - self.height) / 2;
+            pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
+            icon: @image-url("../../../../assets/icons/search.svg");
+            filled: true;
+            busy: root.field.searching;
+            enabled: root.field.search-enabled;
+            name: root.field.searching ? "Stop search" : "Search devices";
+            triggered => { root.search-pressed(); }
+        }
+        if root.field.control == "toggle": FFToggle {
+            x: root.value-x;
+            y: (parent.height - self.height) / 2;
+            name: root.field.label;
+            on: root.field.on;
+            toggled => { root.edited(root.field.on ? "false" : "true"); }
+        }
+        if root.field.control == "enum": FFSegmented {
+            x: root.value-x;
+            y: (parent.height - self.height) / 2;
+            width: root.control-width;
+            segments: root.field.segments;
+            selected: root.field.selected;
+            segment-selected(label) => { root.edited(label); }
+        }
+        if root.field.removable: FFIconButton {
+            x: parent.width - self.width;
+            y: (parent.height - self.height) / 2;
+            icon: @image-url("../../../../assets/icons/x.svg");
+            quiet: true;
+            name: "Remove " + root.field.label;
+            triggered => { root.removed(); }
+        }
+    }
+}
+
+// One column: its numbered badge, kind menu and the kind's settings, greyed
+// until the column before it is filled.
+component RigColumn inherits Rectangle {
+    in property <RigColumnView> column;
+    in property <string> open-menu;
+    callback menu-toggled();
+    callback kind-chosen(string);
+    callback field-edited(string, string);
+    callback field-removed(string);
+    callback folder-requested(string);
+    callback auto-toggled(string, bool);
+    callback search-pressed(string);
+    callback row-added();
+    callback row-edited(int, string, string);
+    callback row-removed(int);
+
+    property <length> value-x: 132px;
+
+    VerticalLayout {
+        alignment: start;
+
+        Row {
+            rule: false;
+            badge := FFBadge {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                step-state: root.column.badge;
+                text: root.column.number;
+            }
+            FFSectionHeading {
+                x: badge.x + badge.width + Theme.space-2;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - self.x;
+                height: Theme.space-4;
+                flat: true;
+                label: root.column.title;
+            }
+        }
+        Row {
+            rule: root.column.error == "";
+            z: root.open-menu == root.column.name ? 2 : menu.list-drawn ? 1 : 0;
+            menu := FFMenu {
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                name: root.column.title;
+                label: root.column.kind-label;
+                choices: root.column.choices;
+                choice-ids: root.column.choice-ids;
+                selected: root.column.kind;
+                open: root.open-menu == root.column.name;
+                disabled: !root.column.enabled;
+                invalid: root.column.error != "";
+                toggled => { root.menu-toggled(); }
+                option-selected(id) => { root.kind-chosen(id); }
+            }
+        }
+        if root.column.error != "": Refusal { message: root.column.error; }
+        if root.column.linked-note != "": VerticalLayout {
+            padding-top: Theme.space-2;
+            FFInsetCard {
+                linked: true;
+                note: root.column.linked-note;
+            }
+        }
+        for fld in root.column.fields: VerticalLayout {
+            if fld.heading != "": FFSectionHeading {
+                height: Theme.space-6;
+                flat: true;
+                label: fld.heading;
+            }
+            FieldRow {
+                field: fld;
+                value-x: root.value-x;
+                rule: fld.error == "" && fld.note == "";
+                edited(text) => { root.field-edited(fld.id, text); }
+                removed => { root.field-removed(fld.id); }
+                folder-requested => { root.folder-requested(fld.id); }
+                auto-toggled(on) => { root.auto-toggled(fld.id, on); }
+                search-pressed => { root.search-pressed(fld.id); }
+            }
+            if fld.error != "": Refusal { message: fld.error; }
+            if fld.note != "": FieldNote {
+                message: fld.note;
+                failed: fld.note-failed;
+            }
+        }
+        for row[index] in root.column.rows: VerticalLayout {
+            SettingRow {
+                setting: row;
+                key-width: root.value-x;
+                rule: row.error == "";
+                edited(key, text) => { root.row-edited(index, key, text); }
+                removed => { root.row-removed(index); }
+            }
+            if row.error != "": Refusal { message: row.error; }
+        }
+        if root.column.takes-rows: Row {
+            rule: false;
+            FFActionRow {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("../../../../assets/icons/plus.svg");
+                label: "Add setting";
+                clicked => { root.row-added(); }
+            }
+        }
+    }
+
+    if !root.column.enabled: TouchArea {
+        z: 3;
+    }
+    if !root.column.enabled: FFDisabledScrim {
+        z: 3;
+    }
+}
+
+export component FFRigOverlay inherits FFAppear {
+    in property <RigEditorView> view;
+    // Whether the tab it belongs to is the active one.
+    in property <bool> active: true;
+    callback close-requested();
+    callback save-requested();
+    callback delete-requested();
+    callback test-pressed();
+    callback menu-toggled(string);
+    callback kind-chosen(string, string);
+    callback field-edited(string, string, string);
+    callback field-removed(string, string);
+    callback folder-requested(string, string);
+    callback auto-toggled(string, string, bool);
+    callback search-pressed(string, string);
+    callback row-added(string);
+    callback row-edited(string, int, string, string);
+    callback row-removed(string, int);
+    callback name-edited(string);
+
+    property <length> column-gap: Theme.space-8;
+    property <length> column-width: (frame.width - 2 * Theme.space-4 - 2 * root.column-gap) / 3;
+    property <length> band-height: Theme.space-12 * 2;
+    property <length> test-width: 160px;
+
+    forward-focus: keys;
+
+    shown: root.view.open && root.active;
+    fade-out: true;
+    slide: true;
+
+    TouchArea {
+        scroll-event(event) => { accept }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+
+        frame := FFOverlayFrame {
+            title: "Rig";
+            subtitle: root.view.title;
+            close-requested => { root.close-requested(); }
+
+            FFSectionHeading {
+                x: Theme.space-4;
+                y: Theme.space-1;
+                width: 360px;
+                height: Theme.space-4;
+                flat: true;
+                label: "PROFILE NAME";
+            }
+            FFTextField {
+                x: Theme.space-4;
+                y: Theme.space-6;
+                field-width: 360px;
+                large: true;
+                placeholder: "Name the profile";
+                text: root.view.name;
+                tone: root.view.name-error != "" ? "failure" : "neutral";
+                edited(text) => { root.name-edited(text); }
+            }
+            if root.view.name-error != "": VerticalLayout {
+                x: Theme.space-4;
+                y: Theme.space-6 + Theme.space-12 - Theme.space-1;
+                width: 360px;
+                FFErrorRow {
+                    show-icon: true;
+                    wrap-message: true;
+                    message: root.view.name-error;
+                }
+            }
+
+            if !root.view.new: VerticalLayout {
+                x: frame.width - Theme.space-4 - root.test-width;
+                y: Theme.space-6;
+                width: root.test-width;
+                height: Theme.space-12;
+                alignment: center;
+                FFButton {
+                    compact: true;
+                    has-icon: true;
+                    icon-source: @image-url("../../../../assets/icons/activity.svg");
+                    text: "Test connection";
+                    enabled: root.view.test-enabled;
+                    clicked => { root.test-pressed(); }
+                }
+            }
+
+            for col[i] in root.view.columns: RigColumn {
+                x: Theme.space-4 + i * (root.column-width + root.column-gap);
+                y: root.band-height;
+                width: root.column-width;
+                height: parent.height - root.band-height;
+                column: col;
+                open-menu: root.view.open-menu;
+                menu-toggled => { root.menu-toggled(col.name); }
+                kind-chosen(id) => { root.kind-chosen(col.name, id); }
+                field-edited(id, text) => { root.field-edited(col.name, id, text); }
+                field-removed(id) => { root.field-removed(col.name, id); }
+                folder-requested(id) => { root.folder-requested(col.name, id); }
+                auto-toggled(id, on) => { root.auto-toggled(col.name, id, on); }
+                search-pressed(id) => { root.search-pressed(col.name, id); }
+                row-added => { root.row-added(col.name); }
+                row-edited(index, key, text) => { root.row-edited(col.name, index, key, text); }
+                row-removed(index) => { root.row-removed(col.name, index); }
+            }
+        }
+
+        if root.view.footer != "" && !root.view.footer-failed: FFRowText {
+            x: Theme.space-4;
+            y: frame.footer-y + (frame.footer-height - self.height) / 2;
+            width: frame.width - 2 * Theme.space-4 - 260px;
+            muted: true;
+            text: root.view.footer;
+            overflow: elide;
+        }
+        if root.view.footer != "" && root.view.footer-failed: FFErrorRow {
+            x: Theme.space-4;
+            y: frame.footer-y + (frame.footer-height - self.height) / 2;
+            width: frame.width - 2 * Theme.space-4 - 260px;
+            show-icon: true;
+            message: root.view.footer;
+        }
+        HorizontalLayout {
+            x: frame.width - Theme.space-4 - self.width;
+            y: frame.footer-y + (frame.footer-height - self.height) / 2;
+            width: self.preferred-width;
+            height: self.preferred-height;
+            spacing: Theme.space-2;
+
+            if !root.view.new: FFIconButton {
+                icon: @image-url("../../../../assets/icons/trash.svg");
+                quiet: true;
+                name: "Delete";
+                enabled: root.view.delete-enabled;
+                triggered => { root.delete-requested(); }
+            }
+            VerticalLayout {
+                alignment: center;
+                FFButton {
+                    width: Theme.space-8 * 2;
+                    compact: true;
+                    text: "Cancel";
+                    clicked => { root.close-requested(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                FFButton {
+                    width: Theme.space-12 * 2;
+                    compact: true;
+                    // Greyed, it takes the neutral fill.
+                    kind: root.view.can-save ? "primary" : "default";
+                    dim-label-only: true;
+                    text: "Save";
+                    enabled: root.view.can-save;
+                    clicked => { root.save-requested(); }
+                }
+            }
+        }
+    }
+}

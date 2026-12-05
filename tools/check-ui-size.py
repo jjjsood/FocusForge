@@ -29,7 +29,7 @@ from pathlib import Path
 # Each budget: the file's size on the current tree plus 10 %, rounded up to 100,000 B.
 # (package, generated file, budget in bytes, build that must produce it)
 BUDGETS: list[tuple[str, str, int, str]] = [
-    ("focusforge-ui", "app.rs", 19600000, "tests"),
+    ("focusforge-ui", "app.rs", 26600000, "tests"),
     ("focusforge-ui-comparison", "comparison_window.rs", 1100000, "tests"),
     ("focusforge-ui-theme-sheet", "theme_sheet.rs", 33000000, "theme-sheet"),
 ]

@@ -59,6 +59,7 @@ export component FFSettingsModal inherits FFModalPanel {
 
     in property <StorageState> storage;
     callback storage-clear-requested();
+    callback storage-open-requested(string);
 
     in property <AboutState> about;
     in property <UpdateControlsState> update-controls;
@@ -73,7 +74,7 @@ export component FFSettingsModal inherits FFModalPanel {
     in property <string> diagnostics-destination: "";
     in property <string> diagnostics-status: "idle";
     in property <string> diagnostics-message: "";
-    in property <string> diagnostics-primary-label: "Create bundle";
+    in property <string> diagnostics-primary-label: "Create support file";
     in property <bool> diagnostics-busy: false;
     in property <bool> diagnostics-loading: false;
     in property <length> diagnostics-manifest-scroll-offset: 0px;
@@ -131,7 +132,7 @@ export component FFSettingsModal inherits FFModalPanel {
             clicked => { root.settings-section-selected("storage"); }
         }
         FFNavRailEntry {
-            label: "Input map";
+            label: "Shortcuts";
             icon-source: @image-url("../../../../assets/icons/keyboard.svg");
             selected: root.settings-section == "input-map";
             clicked => { root.settings-section-selected("input-map"); }
@@ -277,6 +278,7 @@ export component FFSettingsModal inherits FFModalPanel {
                 storage: root.storage;
 
                 clear-requested => { root.storage-clear-requested(); }
+                open-requested(row) => { root.storage-open-requested(row); }
             }
         }
 

@@ -8,14 +8,17 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::align::stack_context;
+use common::align::{XorShift32, blurred_scene, stack_context};
 
-use focusforge_core::algorithm::{AlgorithmError, TileCtx, TileReader};
-use focusforge_core::align::{Transform, WarpingReader};
+use focusforge_core::algorithm::{AlgorithmError, AlignContext, AlignStatus, TileCtx, TileReader};
+use focusforge_core::align::{FailurePolicy, Transform, WarpingReader, align_stack};
+use focusforge_core::fuse::live::{FoldAlignment, LiveDepthMap, LiveFold};
 use focusforge_core::fuse::{FusionConsumer, FusionGeometry, Plane, build, metrics};
-use focusforge_core::io::{Rect, TiffStack};
+use focusforge_core::gpu::{AlignBackend, EccMomentSession, EccSessionRequest};
+use focusforge_core::io::{FrameDesc, FrameReader, Rect, TiffSpec, TiffStack, TiffWriter};
 use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
 use focusforge_core::registry;
 use focusforge_core::tile::plan::{TilePlan, TileSupport};
@@ -982,6 +985,87 @@ fn streamed_context_matches_the_resident_context() {
     }
 }
 
+fn depth_map_values(score_radius: i64, smoothing_radius: i64) -> ParamValues {
+    let mut values = ParamValues::new();
+    values.insert("score-radius".to_string(), ParamValue::Int(score_radius));
+    values.insert(
+        "smoothing-radius".to_string(),
+        ParamValue::Int(smoothing_radius),
+    );
+    values
+}
+
+fn read_back(path: &std::path::Path, width: u32, height: u32) -> Vec<u16> {
+    TiffStack::open_files(&[path.to_path_buf()])
+        .expect("output must reopen")
+        .read_tile(
+            0,
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        )
+        .expect("output read")
+        .samples
+}
+
+#[test]
+fn live_depth_map_matches_batch_for_every_prefix() {
+    let stack = TiffStack::open(common::mantis_512_dir()).expect("mantis-512 must open");
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let frames: Vec<Vec<u16>> = (0..stack.len())
+        .map(|f| stack.read_tile(f, full).expect("frame read").samples)
+        .collect();
+    let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("live_depth_map_prefix");
+    std::fs::create_dir_all(&out_dir).expect("output dir");
+
+    for (tile_size, score_radius, smoothing_radius) in [(704, 4, 8), (128, 4, 8), (128, 2, 3)] {
+        let values = depth_map_values(score_radius, smoothing_radius);
+        let mut live = LiveDepthMap::new(width, height, spp, &values, tile_size)
+            .expect("live stack must plan");
+        for n in 1..=frames.len() {
+            live.fold(&stack, n - 1).expect("fold");
+            assert_eq!(live.frame_count(), n);
+            let composite = out_dir.join("live.tif");
+            let zmap = out_dir.join("live-zmap.tif");
+            live.write(&composite, Some(&zmap)).expect("write");
+
+            let label = format!("live-ref-{tile_size}-{score_radius}-{smoothing_radius}-{n}");
+            let batch = run_fusion_over(
+                StackContext::new(n, width, height, spp),
+                &MemoryFrames {
+                    ctx: StackContext::new(n, width, height, spp),
+                    frames: frames[..n].to_vec(),
+                },
+                "depth-map",
+                &label,
+                tile_size,
+                &values,
+                None,
+            );
+            let case =
+                format!("tile {tile_size}, radii {score_radius}/{smoothing_radius}, {n} frames");
+            assert!(
+                read_back(&zmap, width, height) == batch.zmap,
+                "{case}: Z-Maps differ"
+            );
+            assert!(
+                read_back(&composite, width, height) == batch.composite,
+                "{case}: composites differ"
+            );
+        }
+    }
+}
+
 /// Frames served as `f32` only; the `u16` read fails, so a fusion that
 /// still reads `u16` cannot pass.
 struct WideFrames<'a> {
@@ -1060,6 +1144,37 @@ impl TileReader for FlatWide {
 }
 
 #[test]
+fn live_depth_map_cell_scores_ignore_tile_size() {
+    let stack = TiffStack::open(common::mantis_512_dir()).expect("mantis-512 must open");
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+
+    let mut reference: Option<Vec<f32>> = None;
+    for tile_size in [128, 704] {
+        for smoothing_radius in [8, 3] {
+            let values = depth_map_values(4, smoothing_radius);
+            let mut live = LiveDepthMap::new(width, height, spp, &values, tile_size)
+                .expect("live stack must plan");
+            let report = live.fold(&stack, 0).expect("fold");
+            assert_eq!(live.cells().len(), 64);
+            assert_eq!(report.cell_scores.len(), 64);
+            match &reference {
+                None => reference = Some(report.cell_scores),
+                Some(expected) => {
+                    for (cell, (a, b)) in expected.iter().zip(&report.cell_scores).enumerate() {
+                        let tolerance = 1e-6 * a.abs().max(b.abs());
+                        assert!(
+                            (a - b).abs() <= tolerance,
+                            "cell {cell} at tile {tile_size}, smoothing {smoothing_radius}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn f32_fusion_matches_the_u16_run_on_widened_frames() {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("mantis-512 must open");
     let wide = WideFrames { inner: &stack };
@@ -1117,5 +1232,470 @@ fn f32_fusion_clips_once_at_the_output() {
             "{algo_id}: expected {expected}, got {:?}",
             &result.composite[..3]
         );
+    }
+}
+
+/// A `side`-square view of [`blurred_scene`] moved by `offset`, sharp in the
+/// vertical band `focus` thirds from the left.
+fn drifted_frame(side: u32, spp: u32, offset: (f64, f64), focus: f64) -> Vec<u16> {
+    let mut samples = Vec::with_capacity((side * side * spp) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let sigma = (f64::from(x) / f64::from(side) * 3.0 - focus).abs();
+            let value = blurred_scene(f64::from(x) - offset.0, f64::from(y) - offset.1, sigma);
+            for channel in 0..spp {
+                let gain = 1.0 - 0.1 * f64::from(channel);
+                samples.push(((0.5 + 0.45 * value) * gain * 60_000.0) as u16);
+            }
+        }
+    }
+    samples
+}
+
+/// `samples` written as a one-frame TIFF.
+fn frame_file(dir: &Path, name: &str, size: (u32, u32, u32), samples: &[u16]) -> PathBuf {
+    let path = dir.join(name);
+    let (width, height, samples_per_pixel) = size;
+    let spec = TiffSpec {
+        width,
+        height,
+        samples_per_pixel,
+        description: None,
+    };
+    let mut writer = TiffWriter::create(&path, spec).expect("frame create");
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    writer.write_tile(whole, samples).expect("frame write");
+    writer.finish().expect("frame finish");
+    path
+}
+
+fn open_one(path: &PathBuf) -> Box<dyn FrameReader> {
+    Box::new(TiffStack::open_files(std::slice::from_ref(path)).expect("frame opens"))
+}
+
+/// The composite and Z-Map `live` writes.
+fn written(live: &LiveDepthMap, dir: &Path) -> (Vec<u16>, Vec<u16>) {
+    let (composite, zmap) = (dir.join("written.tif"), dir.join("written-zmap.tif"));
+    live.write(&composite, Some(&zmap)).expect("write");
+    let (width, height) = live.dimensions();
+    (
+        read_back(&composite, width, height),
+        read_back(&zmap, width, height),
+    )
+}
+
+/// The default aligner's parameters, anchored at the first frame.
+fn anchored_at_first(ctx: &StackContext) -> ParamValues {
+    let aligner = registry::default_align().expect("an aligner is registered");
+    let explicit = [("reference-policy", "anchor"), ("reference-frame", "first")]
+        .map(|(id, value)| (id.to_string(), ParamValue::Enum(value.to_string())))
+        .into_iter()
+        .collect();
+    params::resolved_values(&params::resolve(aligner.params(), &explicit, ctx).expect("resolve"))
+}
+
+#[test]
+fn live_aligned_fold_equals_a_warped_fold_of_anchor_registrations() {
+    let (side, spp, tile_size) = (256, 3, 96);
+    let drift = [(0.0, 0.0), (3.4, -2.2), (-5.7, 4.1), (7.3, 6.6)];
+    let dir = common::target_tmp();
+    let paths: Vec<PathBuf> = drift
+        .iter()
+        .enumerate()
+        .map(|(k, &offset)| {
+            let samples = drifted_frame(side, spp, offset, k as f64);
+            frame_file(dir.path(), &format!("{k}.tif"), (side, side, spp), &samples)
+        })
+        .collect();
+    let values = depth_map_values(4, 8);
+    let new_live =
+        || LiveDepthMap::new(side, side, spp, &values, tile_size).expect("live stack must plan");
+    let aligner = registry::default_align().expect("an aligner is registered");
+
+    let mut aligned = LiveFold::new(new_live(), true);
+    let mut unaligned = LiveFold::new(new_live(), false);
+    let mut plain = new_live();
+    assert!(aligned.aligns() && !unaligned.aligns());
+    for n in 1..=paths.len() {
+        aligned.fold(open_one(&paths[n - 1])).expect("aligned fold");
+        let off = unaligned.fold(open_one(&paths[n - 1])).expect("fold");
+        let stack = TiffStack::open_files(&paths[..n]).expect("prefix opens");
+        let direct = plain.fold(&stack, n - 1).expect("direct fold");
+        assert_eq!(
+            (off.tiles_updated, off.cell_scores),
+            (direct.tiles_updated, direct.cell_scores),
+            "{n} frames, alignment off: reports differ"
+        );
+        assert!(
+            written(unaligned.live(), dir.path()) == written(&plain, dir.path()),
+            "{n} frames: alignment off differs from LiveDepthMap::fold"
+        );
+
+        let ctx = StackContext::new(n, side, side, spp);
+        let alignment = align_stack(
+            aligner,
+            ctx,
+            &stack,
+            &anchored_at_first(&ctx),
+            FailurePolicy::IdentityFallback,
+        )
+        .expect("align");
+        assert_eq!(alignment.failure_count(), 0, "{n} frames");
+        let transforms: Vec<Transform> = alignment.frames.iter().map(|f| f.transform).collect();
+        assert_eq!(transforms[0], Transform::identity());
+        for (transform, offset) in transforms.iter().zip(drift) {
+            let (x, y) = transform.map_point(128.0, 128.0).expect("in domain");
+            let error = (x - 128.0 - offset.0).hypot(y - 128.0 - offset.1);
+            assert!(error < 0.5, "offset {offset:?} missed by {error} px");
+        }
+        let warped = WarpingReader::new(&stack, (side, side), spp, transforms);
+        let mut reference = new_live();
+        for frame in 0..n {
+            reference.fold(&warped, frame).expect("warped fold");
+        }
+        let got = written(aligned.live(), dir.path());
+        assert!(
+            got == written(&reference, dir.path()),
+            "{n} frames: differs from the warped fold of the registrations"
+        );
+        // The batch fusion honours the warp's coverage mask, so the live one
+        // must too.
+        let batch = run_fusion_over(
+            ctx,
+            &warped,
+            "depth-map",
+            &format!("live-aligned-{n}"),
+            tile_size,
+            &values,
+            None,
+        );
+        assert!(got.1 == batch.zmap, "{n} frames: Z-Map differs from batch");
+        assert!(
+            got.0 == batch.composite,
+            "{n} frames: composite differs from batch"
+        );
+    }
+    assert!(
+        written(aligned.live(), dir.path()).0 != written(unaligned.live(), dir.path()).0,
+        "the translated frames fold the same aligned and not"
+    );
+}
+
+/// `drift.len()` frames of `side` x `side` with `spp` samples, each moved by
+/// its offset and sharp in a band that moves from frame to frame.
+fn drifted_files(dir: &Path, side: u32, spp: u32, drift: &[(f64, f64)]) -> Vec<PathBuf> {
+    drift
+        .iter()
+        .enumerate()
+        .map(|(k, &offset)| {
+            let samples = drifted_frame(side, spp, offset, k as f64);
+            frame_file(dir, &format!("{k}.tif"), (side, side, spp), &samples)
+        })
+        .collect()
+}
+
+/// An align backend that counts the levels offered to it and either declines
+/// them or, once `lose` is set, reports a lost device.
+struct CountingBackend {
+    offered: AtomicUsize,
+    lose: AtomicBool,
+}
+
+impl CountingBackend {
+    fn leak() -> &'static Self {
+        Box::leak(Box::new(CountingBackend {
+            offered: AtomicUsize::new(0),
+            lose: AtomicBool::new(false),
+        }))
+    }
+
+    fn offered(&self) -> usize {
+        self.offered.load(Ordering::SeqCst)
+    }
+}
+
+impl AlignBackend for CountingBackend {
+    fn min_ecc_region_px(&self) -> u64 {
+        1
+    }
+
+    fn open_ecc(
+        &self,
+        _request: &EccSessionRequest<'_>,
+    ) -> Result<Option<Box<dyn EccMomentSession>>, AlgorithmError> {
+        self.offered.fetch_add(1, Ordering::SeqCst);
+        if self.lose.load(Ordering::SeqCst) {
+            return Err(AlgorithmError::BackendLost {
+                detail: "the device was lost".to_string(),
+            });
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn live_aligned_offers_solves_to_a_declining_backend_and_equals_the_cpu_fold() {
+    let (side, spp, tile_size) = (256, 3, 96);
+    let drift = [(0.0, 0.0), (3.4, -2.2), (-5.7, 4.1), (7.3, 6.6)];
+    let dir = common::target_tmp();
+    let paths = drifted_files(dir.path(), side, spp, &drift);
+    let values = depth_map_values(4, 8);
+    let new_live =
+        || LiveDepthMap::new(side, side, spp, &values, tile_size).expect("live stack must plan");
+    let backend = CountingBackend::leak();
+
+    let mut offered_fold = LiveFold::new(new_live(), true).with_align_backend(Some(backend));
+    let mut cpu_fold = LiveFold::new(new_live(), true);
+    for (k, path) in paths.iter().enumerate() {
+        let before = backend.offered();
+        offered_fold.fold(open_one(path)).expect("offered fold");
+        cpu_fold.fold(open_one(path)).expect("cpu fold");
+        if k == 0 {
+            assert_eq!(backend.offered(), 0, "the first frame registers nothing");
+        } else {
+            assert!(backend.offered() > before, "frame {k} offered no solve");
+        }
+    }
+    assert!(
+        written(offered_fold.live(), dir.path()) == written(cpu_fold.live(), dir.path()),
+        "a backend that declines every level changed the fold"
+    );
+}
+
+#[test]
+fn live_fold_reports_its_alignment_outcome() {
+    let (side, tile_size) = (256, 96);
+    let drift = [
+        (0.0, 0.0),
+        (2.6, -1.8),
+        (-4.3, 3.2),
+        (5.1, 4.4),
+        (-2.2, -3.7),
+    ];
+    let dir = common::target_tmp();
+    for spp in [1, 3] {
+        let paths = drifted_files(dir.path(), side, spp, &drift);
+        let values = depth_map_values(3, 6);
+        let new_live = || {
+            LiveDepthMap::new(side, side, spp, &values, tile_size).expect("live stack must plan")
+        };
+        let mut off = LiveFold::new(new_live(), false);
+        let mut aligned = LiveFold::new(new_live(), true);
+        for (k, path) in paths.iter().enumerate() {
+            let report = off.fold(open_one(path)).expect("fold");
+            assert_eq!(
+                report.alignment,
+                FoldAlignment::NotAligned,
+                "spp {spp}, frame {k}"
+            );
+            assert_eq!(report.device_lost, None, "spp {spp}, frame {k}");
+            let report = aligned.fold(open_one(path)).expect("aligned fold");
+            match (k, report.alignment) {
+                (0, FoldAlignment::Reference) => {}
+                (1.., FoldAlignment::Solved(status)) => assert!(
+                    !matches!(status, AlignStatus::Diverged(_)),
+                    "spp {spp}, frame {k}: {status:?}"
+                ),
+                (_, other) => panic!("spp {spp}, frame {k}: {other:?}"),
+            }
+            assert_eq!(report.device_lost, None, "spp {spp}, frame {k}");
+        }
+    }
+}
+
+#[test]
+fn live_aligned_falls_back_to_the_cpu_when_the_device_is_lost() {
+    let (side, spp, tile_size) = (256, 1, 96);
+    let drift = [
+        (0.0, 0.0),
+        (2.6, -1.8),
+        (-4.3, 3.2),
+        (5.1, 4.4),
+        (-2.2, -3.7),
+    ];
+    let dir = common::target_tmp();
+    let paths = drifted_files(dir.path(), side, spp, &drift);
+    let values = depth_map_values(3, 6);
+    let new_live =
+        || LiveDepthMap::new(side, side, spp, &values, tile_size).expect("live stack must plan");
+    let backend = CountingBackend::leak();
+
+    let mut fold = LiveFold::new(new_live(), true).with_align_backend(Some(backend));
+    let mut cpu_fold = LiveFold::new(new_live(), true);
+    let mut offered_at_loss = 0;
+    for (k, path) in paths.iter().enumerate() {
+        if k == 2 {
+            backend.lose.store(true, Ordering::SeqCst);
+        }
+        let report = fold
+            .fold(open_one(path))
+            .unwrap_or_else(|err| panic!("frame {k}: {err}"));
+        assert_eq!(
+            report.device_lost.as_deref(),
+            (k == 2).then_some("the device was lost"),
+            "frame {k}"
+        );
+        cpu_fold.fold(open_one(path)).expect("cpu fold");
+        assert_eq!(fold.live().frame_count(), k + 1, "a frame was skipped");
+        if k == 2 {
+            offered_at_loss = backend.offered();
+            assert!(offered_at_loss > 0, "the loss was never offered a solve");
+        }
+    }
+    assert_eq!(
+        backend.offered(),
+        offered_at_loss,
+        "a solve was offered after the loss"
+    );
+    assert!(
+        written(fold.live(), dir.path()) == written(cpu_fold.live(), dir.path()),
+        "the fold after a lost device differs from the CPU-only fold"
+    );
+}
+
+/// Frames that open but cannot be read.
+struct Unreadable(Box<dyn FrameReader>);
+
+impl TileReader for Unreadable {
+    fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        Err(AlgorithmError::Failed {
+            algorithm: "unreadable".to_string(),
+            detail: "no sample can be read".to_string(),
+        })
+    }
+}
+
+impl FrameReader for Unreadable {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn frame(&self, index: usize) -> &FrameDesc {
+        self.0.frame(index)
+    }
+}
+
+#[test]
+fn live_aligned_reports_a_diverged_registration() {
+    let side = 256;
+    let dir = common::target_tmp();
+    let size = (side, side, 1);
+    // A frame that is mostly noise: its solve settles on a wrong fit, which
+    // the validation rejects.
+    let mut rng = XorShift32(0xBEEF_0042);
+    let noisy: Vec<u16> = drifted_frame(side, 1, (6.0, -4.0), 0.0)
+        .iter()
+        .map(|&s| (0.2 * f64::from(s) + 0.8 * f64::from(rng.next() % 60_000)) as u16)
+        .collect();
+    let paths = [
+        frame_file(
+            dir.path(),
+            "0.tif",
+            size,
+            &drifted_frame(side, 1, (0.0, 0.0), 0.0),
+        ),
+        frame_file(dir.path(), "1.tif", size, &noisy),
+        frame_file(
+            dir.path(),
+            "2.tif",
+            size,
+            &drifted_frame(side, 1, (3.4, -2.2), 2.0),
+        ),
+    ];
+    let stack = TiffStack::open_files(&paths).expect("stack opens");
+    let ctx = StackContext::new(3, side, side, 1);
+    let aligner = registry::default_align().expect("an aligner is registered");
+    let cfg = anchored_at_first(&ctx);
+    let solve = |frame| {
+        aligner
+            .align_frame(&AlignContext::new(ctx, 0, &stack), frame, &cfg)
+            .expect("a failed solve is an outcome")
+    };
+    let (failed, good) = (solve(1), solve(2));
+    assert!(
+        matches!(failed.status, AlignStatus::Diverged(_)),
+        "{:?}",
+        failed.status
+    );
+    assert_ne!(
+        failed.transform,
+        Transform::identity(),
+        "the fallback would not show"
+    );
+    assert!(!matches!(good.status, AlignStatus::Diverged(_)));
+    assert_ne!(good.transform, Transform::identity());
+
+    let values = depth_map_values(4, 8);
+    let new_live = || LiveDepthMap::new(side, side, 1, &values, 96).expect("live stack must plan");
+    let mut fold = LiveFold::new(new_live(), true);
+    let reports: Vec<_> = paths
+        .iter()
+        .map(|path| fold.fold(open_one(path)).expect("fold"))
+        .collect();
+    assert_eq!(reports[0].alignment, FoldAlignment::Reference);
+    assert_eq!(reports[1].alignment, FoldAlignment::Solved(failed.status));
+    assert_eq!(reports[1].transform, Transform::identity());
+    assert!(matches!(
+        reports[2].alignment,
+        FoldAlignment::Solved(status) if !matches!(status, AlignStatus::Diverged(_))
+    ));
+    let transforms = vec![Transform::identity(), Transform::identity(), good.transform];
+    let warped = WarpingReader::new(&stack, (side, side), 1, transforms);
+    let mut reference = new_live();
+    for frame in 0..3 {
+        reference.fold(&warped, frame).expect("warped fold");
+    }
+    assert!(written(fold.live(), dir.path()) == written(&reference, dir.path()));
+
+    // An error from the aligner is no failed solve: the fold ends with it,
+    // before any tile takes the frame.
+    let err = fold
+        .fold(Box::new(Unreadable(open_one(&paths[2]))))
+        .expect_err("an unreadable frame");
+    assert!(err.to_string().contains("no sample can be read"), "{err}");
+    assert_eq!(fold.live().frame_count(), 3);
+    fold.fold(open_one(&paths[2]))
+        .expect("no tile took the unreadable frame");
+}
+
+#[test]
+fn live_aligned_refuses_a_frame_of_another_size() {
+    let dir = common::target_tmp();
+    let file = |name: &str, (width, height, spp): (u32, u32, u32)| {
+        let samples: Vec<u16> = (0..width * height * spp)
+            .map(|at| (at.wrapping_mul(7919) % 60_000) as u16)
+            .collect();
+        frame_file(dir.path(), name, (width, height, spp), &samples)
+    };
+    let good = file("good.tif", (64, 48, 1));
+    let others = [
+        (file("wider.tif", (80, 48, 1)), "80 x 48 with 1"),
+        (file("taller.tif", (64, 56, 1)), "64 x 56 with 1"),
+        (file("colour.tif", (64, 48, 3)), "64 x 48 with 3"),
+    ];
+    for align in [false, true] {
+        let live = LiveDepthMap::new(64, 48, 1, &depth_map_values(4, 8), 96).expect("plan");
+        let mut fold = LiveFold::new(live, align);
+        for taken in 0..2 {
+            for (path, size) in &others {
+                let err = fold.fold(open_one(path)).expect_err("another size");
+                let text = err.to_string();
+                assert!(
+                    text.contains(size) && text.contains("stack of 64 x 48 with 1"),
+                    "align {align}, after {taken}: {text}"
+                );
+                assert_eq!(fold.live().frame_count(), taken);
+            }
+            fold.fold(open_one(&good)).expect("the stack's own size");
+        }
     }
 }

@@ -13,13 +13,22 @@ name = "focusforge-cli"
 path = "src/main.rs"
 
 [features]
-default = ["gpu"]
+default = ["gpu", "capture-wemacro", "capture-grbl", "capture-process", "capture-ccapi", "capture-folder"]
 gpu = ["dep:focusforge-gpu", "focusforge-gpu/gpu"]
 gpu-tests = ["gpu", "focusforge-gpu/gpu-tests"]
 trace = ["focusforge-diagnostics/trace"]
+capture = ["dep:focusforge-capture", "dep:focusforge-capture-backends"]
+capture-simulator = ["capture", "focusforge-capture-backends/simulator"]
+capture-wemacro = ["capture", "focusforge-capture-backends/wemacro"]
+capture-grbl = ["capture", "focusforge-capture-backends/grbl"]
+capture-process = ["capture", "focusforge-capture-backends/process"]
+capture-ccapi = ["capture", "focusforge-capture-backends/ccapi"]
+capture-folder = ["capture", "focusforge-capture-backends/folder"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+focusforge-capture = { path = "../capture", optional = true }
+focusforge-capture-backends = { path = "../capture-backends", optional = true }
 focusforge-core = { path = "../core" }
 focusforge-diagnostics = { path = "../diagnostics" }
 focusforge-gpu = { path = "../gpu", optional = true }

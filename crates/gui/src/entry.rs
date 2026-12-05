@@ -91,7 +91,7 @@ pub struct PendingOpen {
     pub path: PathBuf,
     pub file_name: String,
     /// The manifest's own recorded sources -- `PendingProject` exposes none
-    /// of its manifest, only its mismatch, so `Locate frames…` on this
+    /// of its manifest, only its mismatch, so `Find frames…` on this
     /// dialog verifies against this copy instead ([`verify_folder`]).
     pub sources: Vec<SourceRef>,
 }
@@ -163,12 +163,10 @@ pub enum OpenOutcome {
 pub enum EntryError {
     /// Names the formats read. This `Display` is the refusal dialog's whole
     /// body; the dialog's button offers the way out.
-    #[error(
-        "FocusForge reads TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) and camera RAW files. This folder holds none."
-    )]
+    #[error("No TIFF, JPEG or RAW images in this folder.")]
     NoReadableFrames { path: PathBuf },
     /// Any other failure reading the folder's frames.
-    #[error("{}: {source}", path.display())]
+    #[error("{source}")]
     Read {
         path: PathBuf,
         // Boxed: `TiffError` is larger on Windows, where an `OsString` is 32 bytes.
@@ -186,7 +184,7 @@ pub enum EntryError {
     },
     /// Nothing this entry path recognises: not a folder, not a `.ffp`, not
     /// TIFF, JPEG or camera RAW frames.
-    #[error("{}: not a folder of frames or a FocusForge project", path.display())]
+    #[error("Not a stack folder or a FocusForge project.")]
     Unreadable { path: PathBuf },
     /// A file set holding more than one kind of frame; `kinds` names them.
     #[error("These files mix {kinds}. A stack is one kind of file.")]
@@ -211,15 +209,9 @@ pub enum EntryError {
 fn refusal_message(source: &ProjectError) -> String {
     match source {
         ProjectError::NotAProject { .. } => "This file is not a FocusForge project.".to_string(),
-        ProjectError::Truncated { .. } => {
-            "The file was cut short — it ends before the project does.".to_string()
-        }
-        ProjectError::Io { source, .. } => {
-            format!("The file could not be read: {source}")
-        }
-        _ => "The project file is damaged: part of its saved history no longer reads back as it \
-              was written."
-            .to_string(),
+        ProjectError::Truncated { .. } => "The project file is incomplete.".to_string(),
+        ProjectError::Io { source, .. } => format!("The project file can't be read: {source}"),
+        _ => "The project file is damaged.".to_string(),
     }
 }
 
@@ -242,7 +234,7 @@ fn unreadable_frame_message(file: &Path, err: &TiffError) -> String {
             format!("{name} is not a TIFF file, though its name says so.")
         }
         TiffError::Io { source, .. } => format!("{name} could not be read: {source}."),
-        _ => format!("{name} is damaged: its TIFF header does not read."),
+        _ => format!("{name} is damaged."),
     }
 }
 
@@ -274,7 +266,7 @@ fn probe_tiff_frames<'a>(
 pub enum ImportRefused {
     /// Nothing in the import resolves to a folder or a TIFF, JPEG or camera
     /// RAW frame.
-    #[error("No TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) or camera RAW images to add")]
+    #[error("No TIFF, JPEG or RAW images to add")]
     NoFrames { path: PathBuf },
     /// The import and the active tab's frames hold more than one kind of
     /// frame; `kinds` names them.
@@ -726,19 +718,19 @@ impl LocateRefused {
     pub fn message(&self) -> String {
         if self.changed > 0 {
             format!(
-                "{} of {} frames in this folder differ from the ones this project was made over",
+                "{} of {} images here are not this project's frames",
                 self.changed, self.total
             )
         } else {
             format!(
-                "{} of {} cannot be found in this folder",
+                "{} of {} frames are not in this folder",
                 self.missing, self.total
             )
         }
     }
 }
 
-/// What a `Locate frames…` resolution verifies against: the pending
+/// What a `Find frames…` resolution verifies against: the pending
 /// mismatch's own recorded sources, or an already-open tab's -- named by
 /// its own stable id, never a strip index that a close or reorder can
 /// shift out from under a verification still running on its own thread.
@@ -749,7 +741,7 @@ pub enum LocateTarget {
 }
 
 /// Reopens `path` without hashing its head's Z-Map and relocates its
-/// sources to `folder` -- what a verified `Locate frames…` resolution
+/// sources to `folder` -- what a verified `Find frames…` resolution
 /// applies to a pending mismatch: a folder [`verify_folder`] accepted
 /// matches the project's own recorded content, only at a different
 /// location, so nothing is recorded as a mismatch.

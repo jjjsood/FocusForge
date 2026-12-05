@@ -249,9 +249,7 @@ fn processing_refuses_when_retained_preview_bytes_consume_the_host_cap() {
     assert!(!controller.any_job_running());
     assert_eq!(
         controller.last_refusal(),
-        Some(
-            "Source previews use the available host memory. Close or change the source view before starting processing."
-        )
+        Some("The image previews use all free memory. Close or change them, then try again.")
     );
 }
 
@@ -1668,7 +1666,7 @@ fn relinking_refreshes_the_rows_metadata() {
     ));
     assert!(common::frame_rows(&controller).iter().all(|r| r.unresolved));
 
-    // The open tab itself carries the `Sources missing` failure.
+    // The open tab itself carries the `Frames missing` failure.
     let tab_id = controller.tab_id_at(0).expect("the opened tab");
     common::locate_and_settle(
         &mut controller,
@@ -1709,7 +1707,7 @@ fn a_source_deleted_after_load_is_refused_on_fuse_then_shown_unresolved() {
     assert!(!controller.start_fuse());
     let refusal = controller.last_refusal().expect("the fuse is refused");
     assert!(
-        refusal.contains("01.tif") && refusal.contains("is no longer on disk"),
+        refusal == "01.tif is missing. Put it back to fuse again.",
         "{refusal}"
     );
     let rows = controller.images_panel().rows;
@@ -1933,6 +1931,7 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
         strokes: "".into(),
         badges: Default::default(),
         collapsed: false,
+        warning: "".into(),
         top: 0.0,
         height: 0.0,
         index: 0,
@@ -2579,6 +2578,7 @@ fn elided_filename_tooltip_uses_available_window_width_before_wrapping() {
             strokes: "".into(),
             badges: Default::default(),
             collapsed: false,
+            warning: "".into(),
             top: 0.0,
             height: ROW_HEIGHT,
             index: 0,
@@ -2651,6 +2651,7 @@ fn constrained_filename_tooltip_balances_wrapped_lines_within_the_viewport() {
             strokes: "".into(),
             badges: Default::default(),
             collapsed: false,
+            warning: "".into(),
             top: 0.0,
             height: ROW_HEIGHT,
             index: 0,
@@ -4506,7 +4507,7 @@ fn frame_set_warning_footer_fits_every_button() {
         (
             "Exclude instead",
             "New project instead",
-            "Remove and re-fuse",
+            "Remove and fuse again",
             640.0,
         ),
         ("Keep existing", "", "Replace", 480.0),
@@ -4750,6 +4751,7 @@ fn source_row_actions_and_panel_header_buttons_carry_their_names() {
                 strokes: "".into(),
                 badges: Default::default(),
                 collapsed: false,
+                warning: "".into(),
                 top: 0.0,
                 height: list_preview_row_height(presentation),
                 index: 0,
@@ -5052,7 +5054,7 @@ fn editor_rows_on_a_long_op_chain_match_the_pin() {
             .iter()
             .find(|row| row.kind == RowKind::Hidden)
             .expect("the 8x8 rows are hidden");
-        assert_eq!(hidden.name, "4 hidden: different dimensions");
+        assert_eq!(hidden.name, "4 hidden: different size");
         assert_eq!(
             rows.iter().filter(|row| row.selected).count(),
             1,
@@ -5062,7 +5064,7 @@ fn editor_rows_on_a_long_op_chain_match_the_pin() {
     }
     assert_eq!(
         digests,
-        [10_805_298_889_855_248_593, 18_202_350_346_985_657_001],
+        [7_890_132_746_852_871_757, 13_948_066_686_418_514_293],
         "rows, hidden counts and selection match the pin at 50 and 500 retouches"
     );
 }
@@ -5280,7 +5282,7 @@ fn hidden_checkpoints_line() {
     assert_eq!(hidden.len(), 1, "one combined line");
     assert_eq!(
         hidden[0].name,
-        "2 hidden: 1 different source frames, 1 different alignment"
+        "2 hidden: 1 different frames, 1 different alignment"
     );
     assert_eq!(
         hidden[0].height, 44.0,
@@ -5296,7 +5298,7 @@ fn hidden_checkpoints_line() {
         .iter()
         .find(|row| row.kind == RowKind::Hidden)
         .expect("the three-frame fuse is hidden");
-    assert_eq!(hidden.name, "1 hidden: different source frames");
+    assert_eq!(hidden.name, "1 hidden: different frames");
     assert_eq!(hidden.height, 26.0);
     let keys: Vec<_> = results_of(&controller)
         .into_iter()
@@ -6183,12 +6185,12 @@ fn shown_render(controller: &mut AppController) -> PathBuf {
     }
 }
 
-/// The export dialog's context and subject lines, closed again.
-fn export_copy_of(controller: &mut AppController) -> (String, String) {
+/// The export dialog's context line, closed again.
+fn export_copy_of(controller: &mut AppController) -> String {
     controller.checkpoint_export_requested();
     let copy = controller
         .export_copy()
-        .map(|(context, what)| (context.to_string(), what.to_string()))
+        .map(str::to_string)
         .expect("the export dialog is open");
     controller.cancel_export();
     copy

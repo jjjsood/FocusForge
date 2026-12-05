@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A whole-number value between a minus and a plus button, in a field box.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFIconButton } from "ff_icon_button.slint";
+
+export component FFStepper inherits Rectangle {
+    in property <string> text: "";
+    // False at the lower bound: minus is inert.
+    in property <bool> can-decrement: true;
+    // False at the upper bound: plus is inert.
+    in property <bool> can-increment: true;
+    in property <string> name: "";
+    callback decremented();
+    callback incremented();
+
+    width: 104px;
+    height: ShellGeometry.field-height;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-default;
+    background: Theme.surface-overlay;
+    accessible-role: spinbox;
+    accessible-label: root.name;
+    accessible-value: root.text;
+
+    FFIconButton {
+        x: 0px;
+        pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
+        icon: @image-url("../../../../assets/icons/minus.svg");
+        quiet: true;
+        name: "Decrease " + root.name;
+        enabled: root.can-decrement;
+        triggered => { root.decremented(); }
+    }
+    Text {
+        x: ShellGeometry.field-height;
+        width: parent.width - 2 * ShellGeometry.field-height;
+        height: 100%;
+        text: root.text;
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    FFIconButton {
+        x: parent.width - self.width;
+        pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
+        icon: @image-url("../../../../assets/icons/plus.svg");
+        quiet: true;
+        name: "Increase " + root.name;
+        enabled: root.can-increment;
+        triggered => { root.incremented(); }
+    }
+}

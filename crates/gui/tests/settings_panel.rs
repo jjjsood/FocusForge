@@ -279,7 +279,7 @@ fn the_align_rows_are_disabled_exactly_while_the_switch_is_off() {
     }
     let mut controller = AppController::new();
     open_mantis_512(&mut controller);
-    // The open fold-out's `More...` header and nested rows grey as well.
+    // The open fold-out's `More` header and nested rows grey as well.
     controller.toggle_section_more("align");
 
     let (align, others) = split(&controller);
@@ -313,7 +313,7 @@ fn the_defect_rows_are_disabled_exactly_while_the_switch_is_off() {
             .unwrap_or_else(|| panic!("no {id} row"))
             .disabled
     };
-    let defect_rows = ["hot-pixels", "hot-pixel-threshold", "defect-grow-radius"];
+    let defect_rows = ["hot-pixels", "hot-pixel-threshold"];
 
     for id in defect_rows {
         assert!(disabled(&controller, id), "{id}: off with the switch");
@@ -341,7 +341,6 @@ fn the_defect_rows_are_disabled_exactly_while_the_switch_is_off() {
         disabled(&controller, "hot-pixel-threshold"),
         "the threshold needs detection"
     );
-    assert!(!disabled(&controller, "defect-grow-radius"));
 
     controller.set_param_value("prepare", "defect-removal", ParamValue::Bool(false));
     assert!(!disabled(&controller, "defect-removal"));
@@ -440,7 +439,7 @@ fn a_loaded_stack_resolves_its_auto_hooks() {
     );
 }
 
-/// The Pyramid Depth row reads what `stack --dry-run` prints for the same
+/// The Pyramid depth row reads what `stack --dry-run` prints for the same
 /// frames: 0 for a 64 px frame, 3 for a 512 px frame, neither an explicit
 /// choice.
 #[test]
@@ -1877,7 +1876,7 @@ fn reopened_project_remembers_only_its_sealed_method() {
     );
 }
 
-// -- The per-section `More...` fold-out. --
+// -- The per-section `More` fold-out. --
 
 /// The ids of `section`'s picker options, in shown order.
 fn picker_ids(rows: &[SettingsRow], section: &str) -> Vec<String> {
@@ -1896,7 +1895,7 @@ fn every_fuse_id() -> Vec<String> {
     methods.iter().map(|a| a.id().to_string()).collect()
 }
 
-/// What the Fuse picker lists, `More...` open or not: [`every_fuse_id`]
+/// What the Fuse picker lists, `More` open or not: [`every_fuse_id`]
 /// without the test-only methods.
 fn listed_fuse_ids() -> Vec<String> {
     every_fuse_id()
@@ -1911,15 +1910,15 @@ fn more_rows<'a>(rows: &'a [SettingsRow], section: &str) -> Vec<&'a SettingsRow>
         .collect()
 }
 
-/// The prepare section's parameter ids, in schema order.
-const PREPARE_IDS: [&str; 7] = [
+/// The prepare section's parameter ids, in schema order, without the
+/// defect mask's grow radius: the window has no mask file to grow.
+const PREPARE_IDS: [&str; 6] = [
     "equalize",
     "equalize-max-gain",
     "equalize-target",
     "defect-removal",
     "hot-pixels",
     "hot-pixel-threshold",
-    "defect-grow-radius",
 ];
 
 fn field_ids(rows: &[SettingsRow], section: &str) -> Vec<String> {
@@ -2062,7 +2061,7 @@ fn the_target_row_follows_max_gain_under_more() {
     assert_eq!(
         row_index(&rows, "prepare", "equalize-target"),
         row_index(&rows, "prepare", "equalize-max-gain") + 1,
-        "the target row follows Max brightness gain"
+        "the target row follows Max brightness boost"
     );
     assert_eq!(target.label, "Target brightness (stops)");
     assert_eq!(
@@ -2192,14 +2191,14 @@ fn fuse_picker_lists_every_method_in_both_more_states() {
     assert_eq!(
         collapsed,
         listed_fuse_ids(),
-        "More... closed lists every method"
+        "More closed lists every method"
     );
     assert_eq!(collapsed.last().map(String::as_str), Some("depth-map"));
 
     controller.toggle_section_more("fuse");
     let rows = controller.settings_panel().rows;
     let open = picker_ids(&rows, "fuse");
-    assert_eq!(open, collapsed, "More... open lists the same methods");
+    assert_eq!(open, collapsed, "More open lists the same methods");
     let picker = rows
         .iter()
         .find(|r| r.kind == RowKind::Picker && r.section == "fuse")
@@ -2211,7 +2210,7 @@ fn fuse_picker_lists_every_method_in_both_more_states() {
     );
 }
 
-/// Per method: pick it, change the one field only `More...` shows, switch away
+/// Per method: pick it, change the one field only `More` shows, switch away
 /// and back, and read the equalization switch each method starts with.
 #[test]
 fn settings_journey_per_method() {
@@ -2236,7 +2235,7 @@ fn settings_journey_per_method() {
         let display = registry::find(id).expect("registered").display_name();
         assert!(
             picker_ids(&controller.settings_panel().rows, "fuse").contains(&id.to_string()),
-            "{id}: listed with Fuse's More... closed"
+            "{id}: listed with Fuse's More closed"
         );
         controller.set_fuse_algorithm(id);
         assert!(!has_field(&controller, field), "{id}: {field} hides");
@@ -2381,8 +2380,13 @@ fn prepare_and_finish_sections_hold_the_project_settings() {
 fn section_membership_comes_from_core() {
     use focusforge_core::project::{FINISH_PARAMS, PREPARE_PARAMS};
 
+    // The defect mask's grow radius stays a command-line setting.
     let ids = |group: &[focusforge_core::params::ParamDesc]| -> Vec<String> {
-        group.iter().map(|d| d.id.clone()).collect()
+        group
+            .iter()
+            .map(|d| d.id.clone())
+            .filter(|id| id != "defect-grow-radius")
+            .collect()
     };
     let mut controller = AppController::new();
     open_mantis_512(&mut controller);
@@ -2607,7 +2611,7 @@ impl MountedPanel {
         self.controller.lock().unwrap().settings_panel().rows
     }
 
-    /// The mounted `More...` strip of `section`; the mounted strips follow the
+    /// The mounted `More` strip of `section`; the mounted strips follow the
     /// panel's `More` rows in order.
     fn strip(&self, section: &str) -> i_slint_backend_testing::ElementHandle {
         let index = self
@@ -2669,6 +2673,7 @@ fn more_strip_closes_after_opening_in_every_section() {
         .position(|r| r.section == "fuse")
         .expect("Fuse has a picker");
     panel.click(element_center(&panel.elements("FFMenu::area")[fuse_menu]));
+    common::settle_slide();
     let rows = panel.rows();
     let wanted = rows
         .iter()
@@ -2782,10 +2787,7 @@ fn reset_all_and_switches_report_their_state() {
         let reset = find("FFResetAll::area");
         assert_eq!(reset.len(), 1, "one Reset All in the panel");
         assert_eq!(reset[0].accessible_role(), Some(AccessibleRole::Button));
-        assert_eq!(
-            reset[0].accessible_label().as_deref(),
-            Some("Reset All to Default")
-        );
+        assert_eq!(reset[0].accessible_label().as_deref(), Some("Reset all"));
         reset[0].accessible_enabled()
     };
     assert_eq!(reset_enabled(), Some(false), "disabled while at defaults");
@@ -2849,7 +2851,7 @@ fn reset_all_and_switches_report_their_state() {
     assert_eq!(mores.len(), of_kind(&["more"]).len());
     for more in &mores {
         assert_eq!(more.accessible_role(), Some(AccessibleRole::Button));
-        assert_eq!(more.accessible_label().as_deref(), Some("More..."));
+        assert_eq!(more.accessible_label().as_deref(), Some("More"));
     }
 
     controller.reset_all_sections();

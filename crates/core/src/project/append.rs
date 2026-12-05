@@ -15,13 +15,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::blob::{self, Plane, PlaneBlob, StagedBlob};
+use super::capture_log::CaptureLogWarning;
 use super::checkpoint::{Checkpoint, FuseRecord};
 use super::error::ProjectError;
 use super::manifest::{
     AlignRecord, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
 };
 use super::render::unpaintable_reason;
-use super::seal::{is_raw_path, now_unix, record, source_ref};
+use super::seal::{attach_captures, is_raw_path, now_unix, record, source_ref};
 use super::{HASH_ALGORITHM, Op, Project, SealedProject, full_blob, fused_extent};
 use crate::align::Registration;
 use crate::io::RawPrecision;
@@ -120,6 +121,7 @@ pub(super) fn append_onto(
     for path in request.sources {
         sources.push(source_ref(path, &project_dir)?);
     }
+    let capture_warnings = attach_captures(&mut sources, request.sources);
 
     let composite = match composite {
         Some(ready) => {
@@ -150,6 +152,7 @@ pub(super) fn append_onto(
             colour_index,
             precision,
         },
+        capture_warnings,
     )
 }
 
@@ -179,6 +182,7 @@ struct FusedWrite<'a> {
 fn write_fused(
     project: &mut Project,
     write: FusedWrite<'_>,
+    capture_warnings: Vec<CaptureLogWarning>,
 ) -> Result<SealedProject, ProjectError> {
     let FusedWrite {
         parent,
@@ -288,6 +292,7 @@ fn write_fused(
         composite: composite_record,
         zmap: zmap_record,
         checkpoint: checkpoint_id,
+        capture_warnings,
     })
 }
 
@@ -471,6 +476,7 @@ pub(super) fn append_ops_on(
         composite,
         zmap,
         checkpoint: checkpoint_id,
+        capture_warnings: Vec::new(),
     })
 }
 

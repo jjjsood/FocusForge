@@ -1,25 +1,25 @@
 # Source image presentations
 Start: --open fixtures/mantis-512/frames --settings-section appearance --dock-tab images
 
-Use a fresh settings directory. Presentation choices belong to the open Appearance modal. Reopen Settings with the Settings icon in the icon bar (bottom-left); Appearance remains selected. Source instances are numbered in visible order. For each drag, resolve the second visible preview image (`FFImageRow::large-identity`, instance 1) immediately before starting, and drop at its centre. The filename or timestamp below that preview is not the drop target. Use the logical coordinates returned by `get_element_properties` for every drag target: centre = absolutePosition + size / 2. Never multiply these coordinates by the window scale factor or derive them from screenshot pixels. Keep the pointer inside the source viewport. A normal filename click also places the pointer over that source before locating its eye or delete button. A row height is the distance between the tops of two neighbouring rows: the difference of the y in absolutePosition that `get_element_properties` returns for `FFImageRow::area` instances 0 and 1.
+Use a fresh settings directory. The "Show images as" choices belong to the open Appearance modal. Reopen Settings with the Settings icon in the icon bar (bottom-left); Appearance remains selected. Source instances are numbered in visible order. For each drag, resolve the second visible preview image (`FFImageRow::large-identity`, instance 1) immediately before starting, and drop at its centre. The filename or timestamp below that preview is not the drop target. Use the logical coordinates returned by `get_element_properties` for every drag target: centre = absolutePosition + size / 2. Never multiply these coordinates by the window scale factor or derive them from screenshot pixels. Keep the pointer inside the source viewport. A normal filename click also places the pointer over that source before locating its eye or delete button. A row height is the distance between the tops of two neighbouring rows: the difference of the y in absolutePosition that `get_element_properties` returns for `FFImageRow::area` instances 0 and 1.
 
-## Appearance and List
-1. Click **Presentation** (`FFMenu::root`).
-   Expect: List, Image list and Large previews appear; Image list is checked.
-2. Click **Presentation** (`FFMenu::root`) again.
-   Expect: Must not: the presentation changes; the list closes and Presentation still reads Image list.
-3. Click **Presentation** (`FFMenu::root`).
-   Expect: List, Image list and Large previews appear; Image list is checked.
-4. Click **List** (`FFMenuList::option-area` 0).
-   Expect: the menu closes and Presentation reads List.
+## Appearance and Compact
+1. Click **Show images as** (`FFMenu::root`).
+   Expect: Compact, With thumbnails and Large previews appear; With thumbnails is checked.
+2. Click **Show images as** (`FFMenu::root`) again.
+   Expect: Must not: the choice changes; the list closes and "Show images as" still reads With thumbnails.
+3. Click **Show images as** (`FFMenu::root`).
+   Expect: Compact, With thumbnails and Large previews appear; With thumbnails is checked.
+4. Click **Compact** (`FFMenuList::option-area` 0).
+   Expect: the menu closes and "Show images as" reads Compact.
 5. Click **Close settings** (`FFSettingsModal::close`).
    Expect: the modal disappears (a modal drawn see-through is still fading out: shoot again after 2 s); source rows are 26 px high.
 6. Click **Settings** (`FFIconBar::settings`, icon bar at the bottom-left).
-   Expect: Settings opens on Appearance with List selected.
-7. Click **Presentation** (`FFMenu::root`).
-   Expect: the three presentation choices appear.
+   Expect: Settings opens on Appearance with Compact selected.
+7. Click **Show images as** (`FFMenu::root`).
+   Expect: the three "Show images as" choices appear.
 8. Click **Large previews** (`FFMenuList::option-area` 2).
-   Expect: the menu closes and Presentation reads Large previews.
+   Expect: the menu closes and "Show images as" reads Large previews.
 9. Click **Close settings** (`FFSettingsModal::close`).
    Expect: source rows are 200 px high with a 224×149 aspect-fit image.
 
@@ -41,12 +41,12 @@ Use a fresh settings directory. Presentation choices belong to the open Appearan
 17. Click **Remove**, the single visible delete button on the hovered second source (`FFImageRow::large-remove-button`, instance 0). Only the hovered row mounts its action buttons: hover its timestamp area (`FFImageRow::large-timestamp-slot` 1) right before the click, and again if the click finds no element; do not use source-row instance 1 for this button.
    Expect: source count decreases by one; no confirmation appears before a first checkpoint.
 
-## Back to Image list
+## Back to With thumbnails
 18. Click **Settings** (`FFIconBar::settings`, icon bar at the bottom-left).
    Expect: Settings opens on Appearance with Large previews selected.
-19. Click **Presentation** (`FFMenu::root`).
-   Expect: the three presentation choices appear.
-20. Click **Image list** (`FFMenuList::option-area` 1).
-   Expect: the menu closes and Presentation reads Image list.
+19. Click **Show images as** (`FFMenu::root`).
+   Expect: the three "Show images as" choices appear.
+20. Click **With thumbnails** (`FFMenuList::option-area` 1).
+   Expect: the menu closes and "Show images as" reads With thumbnails.
 21. Click **Close settings** (`FFSettingsModal::close`).
    Expect: rows return to 120 px; remaining source order and exclusion state persist.

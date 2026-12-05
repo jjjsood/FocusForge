@@ -1,0 +1,62 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-test 1  "test 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-test \- Test the connection: move the rail 1 mm, fire the trigger, wait for a frame
+.SH SYNOPSIS
+\fBfocusforge\-cli capture test\fR [\fB\-\-backend\fR] [\fB\-\-simulator\-frames\fR] [\fB\-\-profile\fR] [\fB\-\-confirm\-driver\fR] [\fB\-\-profile\-dir\fR] [\fB\-o\fR|\fB\-\-out\fR] [\fB\-\-set\fR] [\fB\-\-json\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Test the connection: move the rail 1 mm, fire the trigger, wait for a frame.
+.PP
+Prints a line per step, then `result: <what happened>` and `outcome: <id>`; exits 1 unless `ok`. The rail returns to its start. A rig without a frame source passes with the frame step not checked; a trigger that cannot fire ends `capability\-missing`. The wait is `frame_timeout_s`.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<NAME>\fR
+The capture backend; beats the profile\*(Aqs
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+wemacro
+.IP \(bu 2
+grbl
+.IP \(bu 2
+process
+.RE
+.TP
+\fB\-\-simulator\-frames\fR \fI<DIR>\fR
+Source frames of the simulator backend, sorted by name; beats the profile\*(Aqs `frames` setting
+.TP
+\fB\-\-profile\fR \fI<NAME>\fR
+A saved hardware profile
+.TP
+\fB\-\-confirm\-driver\fR
+Run the external driver a `process` profile names without asking, and remember it by path and content
+.TP
+\fB\-\-profile\-dir\fR \fI<DIR>\fR
+The folder of profiles; default: `capture\-profiles` in the per\-user configuration folder
+.TP
+\fB\-o\fR, \fB\-\-out\fR \fI<DIR>\fR
+Where the test\*(Aqs frame lands; default: a temporary folder, removed afterwards
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-\-json\fR
+Print the steps, the result sentence (`summary`) and the outcome as one JSON object
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH EXTRA
+Parameters (\-\-set KEY=VALUE):
+  frame_timeout_s Max wait for frame (s) (default 30, 0.1 to 3600)
+.SH VERSION
+v0.3.0

@@ -28,7 +28,7 @@ export component FFDiagnosticsPanel inherits Rectangle {
     // "idle" | "existing-file" | "writing" | "written" | "failed"
     in property <string> status: "idle";
     in property <string> message: "";
-    in property <string> primary-label: "Create bundle";
+    in property <string> primary-label: "Create support file";
     in property <bool> busy: false;
     in property <bool> loading: false;
     in property <length> manifest-scroll-offset: 0px;
@@ -81,12 +81,12 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 }
 
                 FFSettingsRow {
-                    label: "Include minidumps";
+                    label: "Include crash memory dumps";
                     align-end: true;
                     divider: false;
 
                     FFToggle {
-                        name: "Include minidumps";
+                        name: "Include crash memory dumps";
                         on: root.include-minidumps;
                         disabled: root.busy;
                         toggled => { root.minidumps-toggled(!root.include-minidumps); }
@@ -94,7 +94,7 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 }
 
                 FFStatusText {
-                    text: "Not redacted — binary memory contents. Marked in the list above.";
+                    text: "May contain private data.";
                     tone: "warning";
                     wrap: word-wrap;
                     opacity: root.include-minidumps ? 1.0 : 0.0;

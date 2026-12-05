@@ -257,6 +257,9 @@ fn overflow_layout_matches_the_arithmetic_and_arrows_click() {
             unsaved: false,
             selected: false,
             run_mark_icon: "".into(),
+            leading_icon: "".into(),
+            badge: "".into(),
+            badge_live: false,
         })
         .collect();
     app.set_project_tabs(Rc::new(slint::VecModel::from(tabs)).into());

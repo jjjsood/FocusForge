@@ -29,6 +29,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::blob::FileStamp;
+use super::capture_log::PositionProvenance;
 use super::checkpoint::{BrushMode, History, Op, StrokeSource};
 use crate::align::Registration;
 use crate::io::RawPrecision;
@@ -212,6 +213,29 @@ pub struct SourceRef {
     /// `[device, inode]` when the hash was taken; `None` where the platform
     /// has no stable file id.
     pub file_id: Option<[u64; 2]>,
+    /// Where the rail stood when this frame was shot; `None` for a frame
+    /// without a capture log entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<SourceCapture>,
+}
+
+/// A frame's physical position from the capture log. Metadata only: it never
+/// enters the stack fingerprint or any plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCapture {
+    /// Rail position in nanometres.
+    pub position_nm: i64,
+    pub provenance: PositionProvenance,
+    /// A second axis (for example a turntable angle) when the run logged one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_axis: Option<SecondAxisValue>,
+}
+
+/// An integer position on a second axis, with the unit it is counted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondAxisValue {
+    pub value: i64,
+    pub unit: String,
 }
 
 impl SourceRef {

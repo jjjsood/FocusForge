@@ -68,13 +68,22 @@ pub enum Trigger {
     Key { key: char, mods: Modifiers },
 }
 
+/// The keys spelled and drawn by name: Slint's character, the table's
+/// spelling, the cap.
+const NAMED_KEYS: [(char, &str, &str); 4] = [
+    ('\u{F702}', "arrow-left", "\u{2190}"),
+    ('\u{F703}', "arrow-right", "\u{2192}"),
+    ('\u{1B}', "esc", "Esc"),
+    ('\u{F70B}', "f8", "F8"),
+];
+
 /// A trigger spelling `Trigger::from_str` refused, by name -- names the
 /// accepted device tokens so the message is self-documenting.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "unknown trigger {spelling:?} -- accepted device tokens: wheel, left-drag, middle-drag, \
-     right-drag, left-click, middle-click, right-click, or a single character, each optionally \
-     prefixed by ctrl+/shift+/alt+/space+ in that order"
+     right-drag, left-click, middle-click, right-click, arrow-left, arrow-right, esc, f8, or a \
+     single character, each optionally prefixed by ctrl+/shift+/alt+/space+ in that order"
 )]
 pub struct TriggerParseError {
     pub spelling: String,
@@ -138,6 +147,9 @@ impl FromStr for Trigger {
                 mods,
             }),
             "" => Err(err()),
+            _ if let Some(&(key, ..)) = NAMED_KEYS.iter().find(|(_, name, _)| *name == device) => {
+                Ok(Trigger::Key { key, mods })
+            }
             _ => {
                 let mut chars = device.chars();
                 match (chars.next(), chars.next()) {
@@ -171,20 +183,29 @@ impl fmt::Display for Trigger {
             Trigger::Wheel(_) => write!(f, "wheel"),
             Trigger::Drag { button, .. } => write!(f, "{}-drag", button_token(*button)),
             Trigger::Click { button, .. } => write!(f, "{}-click", button_token(*button)),
-            Trigger::Key { key, .. } => write!(f, "{key}"),
+            Trigger::Key { key, .. } => match NAMED_KEYS.iter().find(|(c, ..)| c == key) {
+                Some((_, name, _)) => write!(f, "{name}"),
+                None => write!(f, "{key}"),
+            },
         }
     }
 }
 
 /// The caps a trigger is drawn as: modifiers in `Ctrl`, `Shift`, `Alt`,
-/// `Space` order, then the key upper-cased or `Click`, `Drag` or `Wheel`,
-/// with `Middle` or `Right` ahead of a non-left button.
+/// `Space` order, then the key upper-cased (a named key as its cap) or
+/// `Click`, `Drag` or `Wheel`, with `Middle` or `Right` ahead of a non-left button.
 pub fn key_caps(trigger: &Trigger) -> Vec<String> {
     let (mods, device) = match trigger {
         Trigger::Wheel(mods) => (*mods, "Wheel".to_string()),
         Trigger::Drag { button, mods } => (*mods, button_cap(*button, "Drag")),
         Trigger::Click { button, mods } => (*mods, button_cap(*button, "Click")),
-        Trigger::Key { key, mods } => (*mods, key.to_uppercase().to_string()),
+        Trigger::Key { key, mods } => {
+            let cap = NAMED_KEYS
+                .iter()
+                .find(|(c, ..)| c == key)
+                .map_or_else(|| key.to_uppercase().to_string(), |&(.., cap)| cap.into());
+            (*mods, cap)
+        }
     };
     [
         (mods.ctrl, "Ctrl"),
@@ -208,7 +229,7 @@ fn button_cap(button: Button, gesture: &str) -> String {
     }
 }
 
-/// The sixteen actions the table can name.
+/// The twenty-one actions the table can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     ZoomAtCursor,
@@ -227,10 +248,15 @@ pub enum Action {
     BrushModeDetail,
     ToggleBrushPreview,
     OpenFunctionSearch,
+    JogBack,
+    JogForward,
+    JogBackFine,
+    JogForwardFine,
+    StopMotion,
 }
 
 impl Action {
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 21] = [
         Action::ZoomAtCursor,
         Action::StepSourceFrame,
         Action::PanHorizontal,
@@ -247,6 +273,11 @@ impl Action {
         Action::BrushModeDetail,
         Action::ToggleBrushPreview,
         Action::OpenFunctionSearch,
+        Action::JogBack,
+        Action::JogForward,
+        Action::JogBackFine,
+        Action::JogForwardFine,
+        Action::StopMotion,
     ];
 }
 
@@ -256,7 +287,8 @@ impl Action {
     "unknown action {spelling:?} -- accepted actions: zoom-at-cursor, step-source-frame, \
      pan-horizontal, pan, brush-size, brush-softness, undo, redo, \
      pick-source-under-pointer, paint, brush-mode-normal, brush-mode-lighten, \
-     brush-mode-darken, brush-mode-detail, toggle-brush-preview, open-function-search"
+     brush-mode-darken, brush-mode-detail, toggle-brush-preview, open-function-search, \
+     jog-back, jog-forward, jog-back-fine, jog-forward-fine, stop-motion"
 )]
 pub struct ActionParseError {
     pub spelling: String,
@@ -283,6 +315,11 @@ impl FromStr for Action {
             "brush-mode-detail" => Ok(Action::BrushModeDetail),
             "toggle-brush-preview" => Ok(Action::ToggleBrushPreview),
             "open-function-search" => Ok(Action::OpenFunctionSearch),
+            "jog-back" => Ok(Action::JogBack),
+            "jog-forward" => Ok(Action::JogForward),
+            "jog-back-fine" => Ok(Action::JogBackFine),
+            "jog-forward-fine" => Ok(Action::JogForwardFine),
+            "stop-motion" => Ok(Action::StopMotion),
             _ => Err(ActionParseError {
                 spelling: s.to_string(),
             }),
@@ -309,8 +346,43 @@ impl fmt::Display for Action {
             Action::BrushModeDetail => "brush-mode-detail",
             Action::ToggleBrushPreview => "toggle-brush-preview",
             Action::OpenFunctionSearch => "open-function-search",
+            Action::JogBack => "jog-back",
+            Action::JogForward => "jog-forward",
+            Action::JogBackFine => "jog-back-fine",
+            Action::JogForwardFine => "jog-forward-fine",
+            Action::StopMotion => "stop-motion",
         };
         write!(f, "{s}")
+    }
+}
+
+impl Action {
+    /// The name the settings table shows; [`Display`](fmt::Display) gives
+    /// the id the settings file stores.
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::ZoomAtCursor => "Zoom",
+            Action::StepSourceFrame => "Step through frames",
+            Action::PanHorizontal => "Pan sideways",
+            Action::Pan => "Pan",
+            Action::BrushSize => "Brush size",
+            Action::BrushSoftness => "Brush softness",
+            Action::Undo => "Undo",
+            Action::Redo => "Redo",
+            Action::PickSourceUnderPointer => "Show source frame",
+            Action::Paint => "Paint",
+            Action::BrushModeNormal => "Brush: Normal",
+            Action::BrushModeLighten => "Brush: Lighten",
+            Action::BrushModeDarken => "Brush: Darken",
+            Action::BrushModeDetail => "Brush: Detail",
+            Action::ToggleBrushPreview => "Brush preview",
+            Action::OpenFunctionSearch => "Search tools",
+            Action::JogBack => "Jog back",
+            Action::JogForward => "Jog forward",
+            Action::JogBackFine => "Jog back (fine)",
+            Action::JogForwardFine => "Jog forward (fine)",
+            Action::StopMotion => "Stop motion",
+        }
     }
 }
 
@@ -324,11 +396,11 @@ pub struct Binding {
 
 const M: Modifiers = Modifiers::NONE;
 
-/// Fifteen trigger-keyed entries, presented as twelve display rows -- the ninth
-/// (`Paint`'s drag) is a hidden row, absent from `DISPLAY_ROWS`, and the last
-/// is listed only while the function search is available.
+/// Twenty trigger-keyed entries, presented as fifteen display rows -- the ninth
+/// (`Paint`'s drag) is a hidden row, absent from `DISPLAY_ROWS`, and the
+/// fifteenth (`ctrl+k`) is listed only while the function search is available.
 /// `defaults_match_the_settled_table` asserts the mapping row for row.
-pub const DEFAULT_BINDINGS: [Binding; 15] = [
+pub const DEFAULT_BINDINGS: [Binding; 20] = [
     Binding {
         trigger: Trigger::Wheel(M),
         stacking: Some(Action::ZoomAtCursor),
@@ -429,6 +501,46 @@ pub const DEFAULT_BINDINGS: [Binding; 15] = [
         stacking: None,
         editor: Some(Action::OpenFunctionSearch),
     },
+    Binding {
+        trigger: Trigger::Key {
+            key: '\u{F702}',
+            mods: M,
+        },
+        stacking: Some(Action::JogBack),
+        editor: None,
+    },
+    Binding {
+        trigger: Trigger::Key {
+            key: '\u{F703}',
+            mods: M,
+        },
+        stacking: Some(Action::JogForward),
+        editor: None,
+    },
+    Binding {
+        trigger: Trigger::Key {
+            key: '\u{F702}',
+            mods: Modifiers { shift: true, ..M },
+        },
+        stacking: Some(Action::JogBackFine),
+        editor: None,
+    },
+    Binding {
+        trigger: Trigger::Key {
+            key: '\u{F703}',
+            mods: Modifiers { shift: true, ..M },
+        },
+        stacking: Some(Action::JogForwardFine),
+        editor: None,
+    },
+    Binding {
+        trigger: Trigger::Key {
+            key: '\u{F70B}',
+            mods: M,
+        },
+        stacking: Some(Action::StopMotion),
+        editor: None,
+    },
 ];
 
 /// The display rows the settings table shows, `—` where the column is `None`.
@@ -455,6 +567,7 @@ enum Group {
     Painting,
     History,
     Search,
+    Motion,
     Window,
     Other,
 }
@@ -474,6 +587,11 @@ impl Group {
             | Action::ToggleBrushPreview => Group::Painting,
             Action::Undo | Action::Redo => Group::History,
             Action::OpenFunctionSearch => Group::Search,
+            Action::JogBack
+            | Action::JogForward
+            | Action::JogBackFine
+            | Action::JogForwardFine
+            | Action::StopMotion => Group::Motion,
         }
     }
 
@@ -485,6 +603,7 @@ impl Group {
             Group::Painting => "BRUSH",
             Group::History => "HISTORY",
             Group::Search => "SEARCH",
+            Group::Motion => "MOTION",
             Group::Window => "WINDOW",
             Group::Other => "OTHER",
         }
@@ -494,17 +613,17 @@ impl Group {
 /// Shortcuts handled outside `InputTable` that no `[input]` table can rebind:
 /// listed read-only, the same action in both columns.
 const FIXED_ROWS: [(Group, &str, &str); 5] = [
-    (Group::Project, "ctrl+n", "new-project"),
-    (Group::Project, "ctrl+o", "open-project"),
-    (Group::Project, "ctrl+s", "save-project"),
-    (Group::Project, "ctrl+w", "close-project"),
-    (Group::Window, "esc", "close-panel"),
+    (Group::Project, "Ctrl + N", "New project"),
+    (Group::Project, "Ctrl + O", "Open project"),
+    (Group::Project, "Ctrl + S", "Save project"),
+    (Group::Project, "Ctrl + W", "Close project"),
+    (Group::Window, "Esc", "Close panel"),
 ];
 
-/// The `DEFAULT_BINDINGS` indices each of the twelve display rows merges --
+/// The `DEFAULT_BINDINGS` indices each of the fifteen display rows merges --
 /// `[5, 6]` (Ctrl+Z / Ctrl+Shift+Z) is the one row whose two triggers name
 /// *different* actions per mode column.
-const DISPLAY_ROWS: [&[usize]; 12] = [
+const DISPLAY_ROWS: [&[usize]; 15] = [
     &[0],
     &[1],
     &[2],
@@ -517,7 +636,16 @@ const DISPLAY_ROWS: [&[usize]; 12] = [
     &[12],
     &[13],
     &[14],
+    &[15, 17],
+    &[16, 18],
+    &[19],
 ];
+
+/// A trigger as the settings table prints it: its [`key_caps`] joined by
+/// ` + `.
+fn table_input(trigger: &Trigger) -> String {
+    key_caps(trigger).join(" + ")
+}
 
 fn column(
     bindings: &[Binding],
@@ -537,7 +665,7 @@ fn column(
     } else {
         values
             .iter()
-            .map(Action::to_string)
+            .map(|action| action.label())
             .collect::<Vec<_>>()
             .join(" / ")
     }
@@ -576,7 +704,7 @@ impl InputTable {
             .map(|b| b.trigger)
     }
 
-    /// The settings table, grouped: eleven rebindable rows (a twelfth for the
+    /// The settings table, grouped: fourteen rebindable rows (a fifteenth for the
     /// function search while `search_available`) plus the fixed shortcuts.
     /// A row joins the group of its first stacking action, else of its first
     /// editor action, else OTHER; empty groups are left out.
@@ -599,7 +727,7 @@ impl InputTable {
                 let view = InputRowView {
                     input: row
                         .iter()
-                        .map(|&i| self.bindings[i].trigger.to_string())
+                        .map(|&i| table_input(&self.bindings[i].trigger))
                         .collect::<Vec<_>>()
                         .join(" / "),
                     stacking: column(&self.bindings, row, |b| b.stacking),

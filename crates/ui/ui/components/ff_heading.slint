@@ -6,14 +6,15 @@
 import { Theme } from "../theme.slint";
 
 export component FFHeading inherits Text {
-    // "primary" | "failure".
+    // "primary" | "failure" | "disabled".
     in property <string> tone: "primary";
     // "title" (15px) | "body" (12px) -- either size still carries a
     // title's own weight, so a "body"-sized heading reads as bolded body
     // text, not a smaller title.
     in property <string> size: "title";
 
-    color: root.tone == "failure" ? Theme.status-failure : Theme.text-primary;
+    color: root.tone == "failure" ? Theme.status-failure
+        : root.tone == "disabled" ? Theme.text-disabled : Theme.text-primary;
     font-size: root.size == "body" ? Theme.text-body.size : Theme.text-title.size;
     font-weight: Theme.text-title.weight;
     vertical-alignment: center;

@@ -34,8 +34,8 @@ export component FFAppearanceTab inherits Rectangle {
         }
     }
 
-    property <string> presentation-label: root.presentation == "list" ? "List"
-        : root.presentation == "large" ? "Large previews" : "Image list";
+    property <string> presentation-label: root.presentation == "list" ? "Compact"
+        : root.presentation == "large" ? "Large previews" : "With thumbnails";
 
     scroller := Flickable {
         width: 100%;
@@ -50,17 +50,19 @@ export component FFAppearanceTab inherits Rectangle {
             alignment: start;
 
             FFSettingsSection {
-                heading: "SOURCE IMAGES";
+                heading: "IMAGE LIST";
+                // An open list draws over the rows and notes below.
+                z: root.menu-open || presentation-menu.list-drawn ? 1 : 0;
 
                 FFSettingsRow {
-                    label: "Presentation";
+                    label: "Show images as";
                     align-end: true;
 
-                    FFMenu {
-                        name: "Presentation";
+                    presentation-menu := FFMenu {
+                        name: "Show images as";
                         width: ShellGeometry.settings-field-width;
                         label: root.presentation-label;
-                        choices: ["List", "Image list", "Large previews"];
+                        choices: ["Compact", "With thumbnails", "Large previews"];
                         choice-ids: ["list", "image-list", "large"];
                         show-choice-ids: false;
                         selected: root.presentation;
@@ -89,41 +91,24 @@ export component FFAppearanceTab inherits Rectangle {
                 }
             }
 
-            FFRowText {
-                text: "Previews show original source images.";
-                vertical-alignment: top;
-            }
-
             VerticalLayout {
                 padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
-                spacing: Theme.space-2;
 
-                FFSettingsSection {
-                    heading: "FUSE PREVIEW";
+                FFSettingsRow {
+                    label: "Show sharpness while fusing";
+                    align-end: true;
+                    divider: false;
 
-                    FFSettingsRow {
-                        label: "Sharpness heatmap";
-                        align-end: true;
-                        divider: false;
-
-                        FFToggle {
-                            name: "Sharpness heatmap";
-                            on: root.sharpness-heatmap;
-                            toggled => { root.sharpness-heatmap-toggled(!root.sharpness-heatmap); }
-                        }
+                    FFToggle {
+                        name: "Show sharpness while fusing";
+                        on: root.sharpness-heatmap;
+                        toggled => { root.sharpness-heatmap-toggled(!root.sharpness-heatmap); }
                     }
                 }
-
-                FFRowText {
-                    text: "Shows where each frame is sharp while fusing.";
-                    hint: true;
-                    vertical-alignment: top;
-                }
             }
 
             VerticalLayout {
                 padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
-                spacing: Theme.space-2;
 
                 FFSettingsSection {
                     heading: "MOTION";
@@ -140,12 +125,6 @@ export component FFAppearanceTab inherits Rectangle {
                         }
                     }
                 }
-
-                FFRowText {
-                    text: "Makes transitions instant.";
-                    hint: true;
-                    vertical-alignment: top;
-                }
             }
 
             if root.save-error != "": VerticalLayout {
@@ -158,7 +137,7 @@ export component FFAppearanceTab inherits Rectangle {
                     wrap-message: true;
                 }
                 FFRowText {
-                    text: "The selected view is active for this session.";
+                    text: "Applies until you quit.";
                     vertical-alignment: top;
                 }
             }

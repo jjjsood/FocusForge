@@ -271,6 +271,9 @@ fn describe_kind(kind: &ParamKind) -> String {
         }
         ParamKind::Int { min, max } => format!("int [{min}, {max}]"),
         ParamKind::Bool => "bool".to_string(),
+        ParamKind::Text { .. } => "text".to_string(),
+        ParamKind::Folder { .. } => "folder".to_string(),
+        ParamKind::Device { .. } => "device".to_string(),
         ParamKind::Enum { variants } => format!(
             "enum {{{}}}",
             variants

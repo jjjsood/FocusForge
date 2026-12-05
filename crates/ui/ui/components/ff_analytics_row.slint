@@ -35,6 +35,8 @@ export component FFAnalyticsRow inherits Rectangle {
     // The selected frame's row: the chip colour at 30 % alpha across the row,
     // and a chip bar at the left edge drawn over every fill.
     in property <bool> selected: false;
+    // Marked as part of a set: the subtle accent fill across the row.
+    in property <bool> tinted: false;
 
     callback clicked();
 
@@ -45,6 +47,7 @@ export component FFAnalyticsRow inherits Rectangle {
     background: root.pressed || area.pressed ? Theme.border-default
         : root.hovered || area.has-hover ? Theme.surface-hover
         : root.selected ? root.chip.with-alpha(0.3)
+        : root.tinted ? Theme.accent-subtle
         : transparent;
 
     area := TouchArea {

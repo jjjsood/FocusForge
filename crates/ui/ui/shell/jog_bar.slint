@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The jog bar floating at the bottom of the Live stack canvas, with its mode list above it.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFFloatingBar } from "../components/ff_floating_bar.slint";
+import { FFButton } from "../components/ff_button.slint";
+import { FFSegmented } from "../components/ff_segmented.slint";
+import { FFMenu } from "../components/ff_menu.slint";
+import { FFMenuList } from "../components/ff_menu_list.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
+
+export struct JogBarView {
+    idle: bool,
+    sweeping: bool,
+    moving: bool,
+    coarse-label: string,
+    fine-label: string,
+    fine: bool,
+    goto-mode: bool,
+    goto-available: bool,
+    start-enabled: bool,
+    end-enabled: bool,
+    start-current: bool,
+    end-current: bool,
+    menu-open: bool,
+    // A move waits on the no-travel warning.
+    warning-open: bool,
+}
+
+// Fills the canvas; only the bar and the open list take pointer input.
+export component FFJogBar inherits Rectangle {
+    in property <JogBarView> view;
+    callback back-pressed();
+    callback forward-pressed();
+    callback fine-chosen(bool);
+    callback mode-menu-toggled();
+    callback mode-chosen(string);
+    callback start-pressed();
+    callback end-pressed();
+    callback stop-pressed();
+
+    if root.view.menu-open: TouchArea {
+        clicked => { root.mode-menu-toggled(); }
+    }
+
+    bar := FFFloatingBar {
+        width: self.preferred-width;
+        x: (root.width - self.width) / 2;
+        y: root.height - ShellGeometry.pane-gutter - Theme.space-3 - self.height;
+
+        HorizontalLayout {
+            spacing: Theme.space-1;
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Back";
+                has-icon: true;
+                icon-source: @image-url("../../../../assets/icons/chevrons-left.svg");
+                enabled: root.view.idle;
+                clicked => { root.back-pressed(); }
+            }
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Forward";
+                has-icon: true;
+                icon-source: @image-url("../../../../assets/icons/chevrons-right.svg");
+                enabled: root.view.idle;
+                clicked => { root.forward-pressed(); }
+            }
+        }
+        FFSegmented {
+            pill: true;
+            disabled: !root.view.idle;
+            segments: [root.view.coarse-label, root.view.fine-label];
+            selected: root.view.fine ? root.view.fine-label : root.view.coarse-label;
+            segment-selected(label) => { root.fine-chosen(label == root.view.fine-label); }
+        }
+        mode-field := FFMenu {
+            width: 68px;
+            name: "Mode";
+            label: root.view.goto-mode ? "Go to" : "Set";
+            disabled: !root.view.idle;
+            ring-when-open: false;
+            open: root.view.menu-open;
+            external-list: true;
+            toggled => { root.mode-menu-toggled(); }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-1;
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Start";
+                enabled: root.view.start-enabled;
+                current: root.view.start-current;
+                clicked => { root.start-pressed(); }
+            }
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "End";
+                enabled: root.view.end-enabled;
+                current: root.view.end-current;
+                clicked => { root.end-pressed(); }
+            }
+        }
+        FFButton {
+            height: ShellGeometry.field-height;
+            text: "Stop";
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            enabled: root.view.moving || root.view.sweeping;
+            clicked => { root.stop-pressed(); }
+        }
+    }
+
+    FFUnfold {
+        x: bar.x + mode-field.x;
+        y: bar.y - Theme.space-1 - self.height;
+        width: 160px;
+        shown: root.view.menu-open;
+        upward: true;
+
+        FFMenuList {
+            check-leading: true;
+            show-choice-ids: false;
+            choices: ["Set", "Go to"];
+            choice-ids: ["set", "goto"];
+            selected: root.view.goto-mode ? "goto" : "set";
+            choice-notes: ["", root.view.goto-available ? "" : "set start or end first"];
+            disabled-choices: [false, !root.view.goto-available];
+            option-selected(id) => { root.mode-chosen(id); }
+        }
+    }
+}

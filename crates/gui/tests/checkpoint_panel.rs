@@ -755,14 +755,9 @@ fn restore_asks_only_when_live_is_modified() {
     );
     assert_eq!(
         copy.body,
-        "1 brush stroke has happened since the last checkpoint. It belongs to no saved \
-         state.\n\nSave it as a checkpoint first, then restore — or restore and discard your \
-         changes, which loses it."
+        "1 brush stroke since the last checkpoint is not saved."
     );
-    assert_eq!(
-        copy.info,
-        "A saved state lands at the top of the list, like any other."
-    );
+    assert_eq!(copy.info, "");
     assert_eq!(copy.secondary_label, "Save first, then restore");
     assert_eq!(copy.confirm_label, "Discard and restore");
     assert_eq!(
@@ -796,9 +791,7 @@ fn restore_asks_only_when_live_is_modified() {
     let copy = controller.pending_restore_copy().unwrap();
     assert_eq!(
         copy.body,
-        "3 brush strokes have happened since the last checkpoint. They belong to no saved \
-         state.\n\nSave them as a checkpoint first, then restore — or restore and discard \
-         your changes, which loses them."
+        "3 brush strokes since the last checkpoint are not saved."
     );
 
     // Discard and restore.
@@ -842,7 +835,7 @@ fn a_row_click_in_stacking_mode_asks_with_unsaved_ops() {
     let copy = controller
         .pending_restore_copy()
         .expect("asks in Stacking mode too");
-    assert!(copy.body.starts_with("2 brush strokes have happened"));
+    assert!(copy.body.starts_with("2 brush strokes since"));
     assert_eq!(
         current_row(&controller).as_deref(),
         Some(project.edited.as_str())
@@ -1569,8 +1562,8 @@ fn every_row_is_deletable_until_one_is_left() {
     assert!(!controller.modal_open());
 }
 
-/// The question's words: the row's own `algorithm · time`, the count of what
-/// stays in digits (singular for one), and no word about how anything is kept.
+/// The question's words: the row's own `algorithm · time`, no body for a
+/// checkpoint no stroke paints from, and no word about how anything is kept.
 #[test]
 fn deleting_asks_one_quiet_question() {
     let name = "checkpoint_panel_delete_copy";
@@ -1579,7 +1572,7 @@ fn deleting_asks_one_quiet_question() {
     paint(&mut controller, stroke(1, 1, 0));
     assert!(controller.save_checkpoint());
     let words = ["delta", "snapshot", "blob", "stored", "hidden"];
-    let check = |controller: &mut AppController, id: &str, others: &str| {
+    let check = |controller: &mut AppController, id: &str| {
         request(controller, id);
         let (context, body) = controller
             .pending_checkpoint_delete_copy()
@@ -1591,22 +1584,17 @@ fn deleting_asks_one_quiet_question() {
             .find(|entry| entry.id.as_deref() == Some(id))
             .unwrap();
         assert_eq!(context, format!("{} · {}", row.algorithm, row.time_text));
-        assert_eq!(body, others);
+        assert_eq!(body, "");
         for text in [&context, &body] {
             assert!(words.iter().all(|word| !text.to_lowercase().contains(word)));
         }
         controller.cancel_checkpoint_delete();
     };
-    let three = "The other 3 checkpoints are untouched, and the stack is not fused again.";
-    check(&mut controller, &project.root, three);
-    check(&mut controller, "held:0", three);
+    check(&mut controller, &project.root);
+    check(&mut controller, "held:0");
     confirm(&mut controller, &child);
     confirm(&mut controller, &project.edited);
-    check(
-        &mut controller,
-        &project.root,
-        "The other checkpoint is untouched, and the stack is not fused again.",
-    );
+    check(&mut controller, &project.root);
 
     // The dialog itself: plain, no divider, no info line, 560 x 316.
     let source = fs::read_to_string(common::ui_dir().join("shell/dialogs.slint")).unwrap();
@@ -1664,19 +1652,18 @@ fn body_of(controller: &mut AppController, id: &str) -> String {
     body
 }
 
-/// The question's body for a checkpoint `strokes` strokes use, `places` saying
-/// where they sit, with `others` other checkpoints in the panel.
-fn used_body(places: &str, strokes: usize, others: usize) -> String {
-    let those = if strokes == 1 {
-        "that stroke keeps its"
+/// The question's body for a checkpoint `strokes` strokes use.
+fn used_body(strokes: usize) -> String {
+    if strokes == 1 {
+        "1 brush stroke paints from this checkpoint. It is hidden, not deleted, so it keeps \
+         working."
+            .to_string()
     } else {
-        "those strokes keep their"
-    };
-    format!(
-        "This checkpoint is the source of {places}.\n\nIt is hidden and kept in the project, \
-         so {those} pixels. The other {others} checkpoints are untouched, and the stack is not \
-         fused again."
-    )
+        format!(
+            "{strokes} brush strokes paint from this checkpoint. It is hidden, not deleted, so \
+             they keep working."
+        )
+    }
 }
 
 /// The question for a checkpoint that strokes paint from: how many strokes
@@ -1710,86 +1697,40 @@ fn delete_dialog_counts_the_strokes_that_use_it() {
     common::open_and_settle(&mut controller, std::slice::from_ref(&project.project));
 
     // Stored users: the used-case body, singular and plural.
-    assert_eq!(
-        body_of(&mut controller, &edited),
-        "This checkpoint is the source of 3 brush strokes in 2 other checkpoints.\n\nIt is \
-         hidden and kept in the project, so those strokes keep their pixels. The other 5 \
-         checkpoints are untouched, and the stack is not fused again."
-    );
-    assert_eq!(
-        body_of(&mut controller, &child),
-        used_body("2 brush strokes in another checkpoint", 2, 5)
-    );
+    assert_eq!(body_of(&mut controller, &edited), used_body(3));
+    assert_eq!(body_of(&mut controller, &child), used_body(2));
     // A checkpoint no stroke uses keeps the plain body.
-    assert_eq!(
-        body_of(&mut controller, &root),
-        "The other 5 checkpoints are untouched, and the stack is not fused again."
-    );
+    assert_eq!(body_of(&mut controller, &root), "");
 
     // A stored checkpoint already queued for deletion is not a user.
     confirm(&mut controller, &two);
-    assert_eq!(
-        body_of(&mut controller, &edited),
-        "This checkpoint is the source of 1 brush stroke in another checkpoint.\n\nIt is hidden \
-         and kept in the project, so that stroke keeps its pixels. The other 4 checkpoints are \
-         untouched, and the stack is not fused again."
-    );
+    assert_eq!(body_of(&mut controller, &edited), used_body(1));
     confirm(&mut controller, &one);
-    assert_eq!(
-        body_of(&mut controller, &edited),
-        "The other 3 checkpoints are untouched, and the stack is not fused again."
-    );
+    assert_eq!(body_of(&mut controller, &edited), "");
 
     // The open edit's strokes sit in no checkpoint and are worded apart.
     enter_editor(&mut controller);
     paint(&mut controller, stroke_from(&root, 1, 1));
-    assert_eq!(
-        body_of(&mut controller, &root),
-        "This checkpoint is the source of 1 brush stroke in the current edit.\n\nIt is hidden \
-         and kept in the project, so that stroke keeps its pixels. The other 3 checkpoints are \
-         untouched, and the stack is not fused again."
-    );
+    assert_eq!(body_of(&mut controller, &root), used_body(1));
     paint(&mut controller, stroke_from(&root, 2, 1));
-    assert_eq!(
-        body_of(&mut controller, &root),
-        used_body("2 brush strokes in the current edit", 2, 3)
-    );
+    assert_eq!(body_of(&mut controller, &root), used_body(2));
     // Stored and live users together.
     paint(&mut controller, stroke_from(&child, 3, 0));
-    assert_eq!(
-        body_of(&mut controller, &child),
-        used_body(
-            "2 brush strokes in another checkpoint and 1 in the current edit",
-            3,
-            3
-        )
-    );
+    assert_eq!(body_of(&mut controller, &child), used_body(3));
 
     // The live strokes become a held entry that paints from the root; the
     // next ones paint from that entry.
     assert!(controller.save_checkpoint());
-    assert_eq!(
-        body_of(&mut controller, &root),
-        used_body("2 brush strokes in another checkpoint", 2, 4)
-    );
+    assert_eq!(body_of(&mut controller, &root), used_body(2));
     paint(&mut controller, stroke_from("held:0", 1, 2));
-    assert_eq!(
-        body_of(&mut controller, "held:0"),
-        used_body("1 brush stroke in the current edit", 1, 4)
-    );
+    assert_eq!(body_of(&mut controller, "held:0"), used_body(1));
     assert!(controller.save_checkpoint());
-    assert_eq!(
-        body_of(&mut controller, "held:0"),
-        used_body("1 brush stroke in another checkpoint", 1, 5)
-    );
+    assert_eq!(body_of(&mut controller, "held:0"), used_body(1));
 
     // A held entry the save will not write counts no stroke: `held:1`, the
     // current row, is deleted and nothing builds on it.
     confirm(&mut controller, "held:1");
-    assert_eq!(
-        body_of(&mut controller, "held:0"),
-        "The other 4 checkpoints are untouched, and the stack is not fused again."
-    );
+    assert_eq!(body_of(&mut controller, "held:0"), "");
 }
 
 /// Deleting a saved checkpoint that a stroke paints from takes its row off

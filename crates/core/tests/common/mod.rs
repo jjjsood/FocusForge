@@ -98,10 +98,13 @@ pub fn equalization_bits(report: &focusforge_core::equalize::EqualizationReport)
     words
 }
 
-/// A fresh temporary directory under `CARGO_TARGET_TMPDIR`, removed on drop.
+/// A fresh temporary directory under `CARGO_TARGET_TMPDIR`, removed on drop;
+/// its path is absolute on every system.
 #[allow(dead_code)]
 pub fn target_tmp() -> tempfile::TempDir {
-    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temporary directory")
+    let base =
+        std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("the tmp dir is absolutizable");
+    tempfile::tempdir_in(base).expect("temporary directory")
 }
 
 /// `root` holds no file or directory.

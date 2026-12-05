@@ -19,6 +19,9 @@ use focusforge_core::io::test_frames::{
     write_frame_with_capture_time, write_frame_with_only_tag_306,
 };
 use focusforge_core::io::{GROUP_GAP, GroupSignal, TiffError, propose};
+use focusforge_core::project::capture_log::{
+    CAPTURE_LOG, CAPTURE_LOG_VERSION, CaptureRecord, PositionProvenance, ShotRecord,
+};
 use raw_dng::{DngSpec, write_dng};
 
 fn tree(name: &str) -> PathBuf {
@@ -486,6 +489,116 @@ fn proposal_over_the_reference_stack() {
         assert_eq!(proposal.groups[1].signal, GroupSignal::Untimed);
         assert_eq!(names(&proposal.groups[1]), vec!["Mantis_Stacked.tif"]);
     }
+}
+
+/// Writes a capture log into `dir`: a run record holding `targets_nm`, then
+/// one pass-0 shot per `(frame, reported_nm)`.
+fn write_capture_log(dir: &Path, targets_nm: &[i64], shots: &[(&str, i64)]) {
+    let mut text = serde_json::to_string(&CaptureRecord::Run {
+        version: CAPTURE_LOG_VERSION,
+        targets_nm: targets_nm.to_vec(),
+    })
+    .unwrap()
+        + "\n";
+    for (index, (frame, reported_nm)) in shots.iter().enumerate() {
+        text += &serde_json::to_string(&CaptureRecord::Shot(ShotRecord {
+            index,
+            pass: 0,
+            target_nm: *reported_nm,
+            reported_nm: *reported_nm,
+            provenance: PositionProvenance::Counted,
+            unix_ms: 1_700_000_000_000 + index as u64,
+            frame: Some((*frame).to_string()),
+            second_axis: None,
+        }))
+        .unwrap();
+        text.push('\n');
+    }
+    std::fs::write(dir.join(CAPTURE_LOG), text).unwrap();
+}
+
+#[test]
+fn captured_folder_groups_once_in_rail_order() {
+    // Capture times sit minutes apart, far beyond GROUP_GAP.
+    let times = [
+        ("f-00.tif", "2026:08:29 10:00:00"),
+        ("f-01.tif", "2026:08:29 10:10:00"),
+        ("f-02.tif", "2026:08:29 10:20:00"),
+        ("f-03.tif", "2026:08:29 10:30:00"),
+        ("f-04.tif", "2026:08:29 10:40:00"),
+    ];
+    let dir = tree("grouping_captured_rail_order");
+    for (name, when) in times {
+        frame(&dir, name, Some(when));
+    }
+    // A descending run; `f-04.tif` is a re-shot frame with a mid position.
+    write_capture_log(
+        &dir,
+        &[3_000_000, 2_000_000, 1_000_000, 0],
+        &[
+            ("f-00.tif", 3_000_000),
+            ("f-01.tif", 2_000_000),
+            ("f-02.tif", 1_000_000),
+            ("f-03.tif", 0),
+            ("f-04.tif", 1_500_000),
+        ],
+    );
+    let proposal = propose(&dir).expect("a captured folder must propose");
+    assert_eq!(proposal.groups.len(), 1);
+    let group = &proposal.groups[0];
+    assert_eq!(group.signal, GroupSignal::CaptureLog);
+    assert_eq!(group.signal.label(), "capture-log");
+    assert_eq!(
+        names(group),
+        vec!["f-00.tif", "f-01.tif", "f-04.tif", "f-02.tif", "f-03.tif"]
+    );
+    assert_eq!(
+        group.first_time.as_ref().unwrap().text,
+        "2026:08:29 10:00:00"
+    );
+    assert_eq!(
+        group.last_time.as_ref().unwrap().text,
+        "2026:08:29 10:40:00"
+    );
+
+    // An ascending run keeps file-name order for the main pass.
+    write_capture_log(
+        &dir,
+        &[0, 1_000_000],
+        &[
+            ("f-00.tif", 0),
+            ("f-01.tif", 1_000_000),
+            ("f-02.tif", 2_000_000),
+            ("f-03.tif", 3_000_000),
+            ("f-04.tif", 1_500_000),
+        ],
+    );
+    let proposal = propose(&dir).unwrap();
+    assert_eq!(proposal.groups.len(), 1);
+    assert_eq!(
+        names(&proposal.groups[0]),
+        vec!["f-00.tif", "f-01.tif", "f-04.tif", "f-02.tif", "f-03.tif"]
+    );
+
+    // A log that misses a frame leaves the time-gap grouping alone.
+    write_capture_log(
+        &dir,
+        &[0, 1_000_000],
+        &[
+            ("f-00.tif", 0),
+            ("f-01.tif", 1_000_000),
+            ("f-02.tif", 2_000_000),
+            ("f-03.tif", 3_000_000),
+        ],
+    );
+    let proposal = propose(&dir).unwrap();
+    assert_eq!(proposal.groups.len(), 5);
+    assert!(
+        proposal
+            .groups
+            .iter()
+            .all(|g| g.signal == GroupSignal::CaptureTime)
+    );
 }
 
 #[test]

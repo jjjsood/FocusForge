@@ -51,7 +51,7 @@ fn step_plan_prints_text_and_json() {
         "magnification=1",
         "optics=lens",
         "aperture=8",
-        "overlap=0.25",
+        "overlap=25",
         "range_mm=5",
         "frame_seconds=3",
         "frame_mb=50",
@@ -84,14 +84,14 @@ fn step_plan_prints_text_and_json() {
             ("magnification", ParamValue::Float(1.0)),
             ("optics", ParamValue::Enum("lens".into())),
             ("aperture", ParamValue::Float(8.0)),
-            ("overlap", ParamValue::Float(0.25)),
+            ("overlap", ParamValue::Float(25.0)),
             ("range_mm", ParamValue::Float(5.0)),
             ("frame_seconds", ParamValue::Float(3.0)),
             ("frame_mb", ParamValue::Float(50.0)),
         ])
     );
 
-    let objective = ["optics=objective", "na=0.25", "overlap=0.25", "range_mm=1"];
+    let objective = ["optics=objective", "na=0.25", "overlap=25", "range_mm=1"];
     let output = run("step_plan_prints_objective_text", &set_args(&objective));
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
@@ -116,8 +116,8 @@ fn step_plan_prints_text_and_json() {
 fn step_plan_rejects_bad_settings() {
     let bad = [
         "nonsense=1",
-        "overlap=1",
-        "overlap=0.95",
+        "overlap=91",
+        "overlap=95",
         "overlap=NaN",
         "aperture=0",
         "range_mm=-1",
@@ -135,15 +135,15 @@ fn step_plan_rejects_bad_settings() {
         assert!(output.stdout.is_empty(), "{setting}");
     }
 
-    let output = run("step_plan_rejects_range", &set_args(&["overlap=0.95"]));
+    let output = run("step_plan_rejects_range", &set_args(&["overlap=95"]));
     assert_eq!(
         stderr(&output),
-        "error: overlap: value 0.95 is outside the allowed range [0, 0.9]\n"
+        "error: overlap: value 95 is outside the allowed range [0, 90]\n"
     );
 
     let output = run(
         "step_plan_rejects_three",
-        &set_args(&["nonsense=1", "overlap=1", "aperture=0"]),
+        &set_args(&["nonsense=1", "overlap=91", "aperture=0"]),
     );
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);

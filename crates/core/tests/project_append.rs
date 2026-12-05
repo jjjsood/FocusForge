@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 
 use focusforge_core::io::{RawPrecision, Rect, TiffSpec, TiffWriter};
 use focusforge_core::params::{ParamValue, ParamValues};
+use focusforge_core::project::capture_log::{
+    CAPTURE_LOG, CAPTURE_LOG_VERSION, CaptureRecord, PositionProvenance, ShotRecord,
+};
 use focusforge_core::project::container::{ContainerWriter, Index};
 use focusforge_core::project::{
     self, AppendRequest, BrushMode, Metrics, Op, ParentRef, Point, Project, SealRequest,
-    StrokeSource,
+    SourceCapture, StrokeSource,
 };
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 
@@ -1022,6 +1025,114 @@ fn sealing_keeps_the_pinned_row_and_skips_unneeded_entries() {
     assert!(is_hidden(&target, &ids[0]));
 }
 
+/// Writes a capture log into `dir`: one shot per `(frame, reported_nm,
+/// provenance)`, in the order given.
+fn write_capture_log(dir: &Path, shots: &[(&str, i64, PositionProvenance)]) {
+    let mut text = serde_json::to_string(&CaptureRecord::Run {
+        version: CAPTURE_LOG_VERSION,
+        targets_nm: shots.iter().map(|s| s.1).collect(),
+    })
+    .unwrap()
+        + "\n";
+    for (index, (frame, reported_nm, provenance)) in shots.iter().enumerate() {
+        text += &serde_json::to_string(&CaptureRecord::Shot(ShotRecord {
+            index,
+            pass: 0,
+            target_nm: *reported_nm,
+            reported_nm: *reported_nm,
+            provenance: *provenance,
+            unix_ms: 1_700_000_000_000 + index as u64,
+            frame: Some((*frame).to_string()),
+            second_axis: None,
+        }))
+        .unwrap();
+        text.push('\n');
+    }
+    std::fs::write(dir.join(CAPTURE_LOG), text).unwrap();
+}
+
+fn capture(position_nm: i64, provenance: PositionProvenance) -> Option<SourceCapture> {
+    Some(SourceCapture {
+        position_nm,
+        provenance,
+        second_axis: None,
+    })
+}
+
+fn source_captures(sources: &[project::SourceRef]) -> Vec<Option<SourceCapture>> {
+    sources.iter().map(|s| s.capture.clone()).collect()
+}
+
+/// Seals three frames written into `frame_dir` under a log whose shot order is
+/// the reverse of the file names; returns the project path and the sources.
+fn seal_logged(dir: &Path, frame_dir: &Path) -> (PathBuf, Vec<PathBuf>, project::SealedProject) {
+    use PositionProvenance::{Counted, Read};
+    let staging = dir.join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(frame_dir).unwrap();
+    let (composite, zmap) = stage_planes(&staging, 0, 0);
+    let sources = write_sources(frame_dir, 3);
+    write_capture_log(
+        frame_dir,
+        &[
+            ("frame-02.tif", 2_000_003, Counted),
+            ("frame-01.tif", 1_000_003, Read),
+            ("frame-00.tif", 3, Counted),
+        ],
+    );
+    let values = params();
+    let project_path = dir.join(format!("demo.{}", project::PROJECT_EXTENSION));
+    let sealed = project::seal(seal_request(
+        &project_path,
+        &composite,
+        &zmap,
+        &sources,
+        &values,
+    ))
+    .expect("seal must succeed");
+    (project_path, sources, sealed)
+}
+
+fn expected_logged() -> Vec<Option<SourceCapture>> {
+    use PositionProvenance::{Counted, Read};
+    vec![
+        capture(3, Counted),
+        capture(1_000_003, Read),
+        capture(2_000_003, Counted),
+    ]
+}
+
+#[test]
+fn rail_position_round_trips_through_project() {
+    for (case, subfolder) in [("root", false), ("frames_subfolder", true)] {
+        let dir = tmp_dir(&format!("rail_round_trip_{case}"));
+        let frame_dir = if subfolder {
+            dir.join("frames")
+        } else {
+            dir.clone()
+        };
+        let (project_path, _sources, sealed) = seal_logged(&dir, &frame_dir);
+        assert!(sealed.capture_warnings.is_empty(), "{case}");
+
+        let project = Project::open(&project_path).unwrap();
+        assert_eq!(
+            source_captures(&project.manifest().sources),
+            expected_logged(),
+            "{case}"
+        );
+        let fuse = project.fuse_state(&project.checkpoint().id).unwrap();
+        assert_eq!(source_captures(&fuse.sources), expected_logged(), "{case}");
+
+        let manifest = Index::read(&project_path)
+            .unwrap()
+            .read_entry(&project_path, "manifest.json")
+            .unwrap();
+        let manifest = String::from_utf8(manifest).unwrap();
+        assert!(manifest.contains("\"position_nm\":3,"), "{case}");
+        assert!(!manifest.contains("second_axis"), "{case}");
+    }
+}
+
 /// A default stroke painted from checkpoint `id`.
 fn checkpoint_stroke(id: &str) -> Op {
     Op::BrushStroke {
@@ -1549,6 +1660,70 @@ fn refusal(result: Result<CheckpointImage, project::ProjectError>) -> (String, S
         Err(other) => panic!("a different error: {other}"),
         Ok(_) => panic!("the render was not refused"),
     }
+}
+
+#[test]
+fn rail_positions_survive_append() {
+    use PositionProvenance::Counted;
+    let dir = tmp_dir("rail_positions_survive_append");
+    let (project_path, _sources, _) = seal_logged(&dir, &dir);
+    let first = Project::open(&project_path)
+        .unwrap()
+        .checkpoint()
+        .id
+        .clone();
+
+    let ids = project::append_op_chain(&project_path, None, vec![stroke(0, 4, 4)], None, 1)
+        .expect("op append must succeed");
+    let project = Project::open(&project_path).unwrap();
+    assert_eq!(project.checkpoint().id, ids[0]);
+    assert_eq!(
+        source_captures(&project.manifest().sources),
+        expected_logged()
+    );
+    let fuse = project.fuse_state(&ids[0]).unwrap();
+    assert_eq!(source_captures(&fuse.sources), expected_logged());
+
+    let second_dir = dir.join("second");
+    std::fs::create_dir_all(&second_dir).unwrap();
+    let second = write_sources(&second_dir, 3);
+    write_capture_log(
+        &second_dir,
+        &[
+            ("frame-00.tif", 10, Counted),
+            ("frame-01.tif", 20, Counted),
+            ("frame-02.tif", 30, Counted),
+        ],
+    );
+    let staging = dir.join("staging-second");
+    std::fs::create_dir_all(&staging).unwrap();
+    let (composite, zmap) = stage_planes(&staging, 5, 5);
+    let values = params();
+    let fused = project::append(append_request(
+        &project_path,
+        &composite,
+        &zmap,
+        &second,
+        &values,
+    ))
+    .expect("fused append must succeed");
+    assert!(fused.capture_warnings.is_empty());
+
+    let project = Project::open(&project_path).unwrap();
+    let own = vec![
+        capture(10, Counted),
+        capture(20, Counted),
+        capture(30, Counted),
+    ];
+    assert_eq!(source_captures(&project.manifest().sources), own);
+    assert_eq!(
+        source_captures(&project.fuse_state(&fused.checkpoint).unwrap().sources),
+        own
+    );
+    assert_eq!(
+        source_captures(&project.fuse_state(&first).unwrap().sources),
+        expected_logged()
+    );
 }
 
 #[test]

@@ -563,6 +563,7 @@ mod tests {
             bytes: 1,
             modified_ns: 0,
             file_id: None,
+            capture: None,
         }
     }
 

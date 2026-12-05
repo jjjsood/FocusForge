@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Opening a `.ffp` renders three severities -- refusal, blocking choice,
-//! warning -- at the shell, and `Locate frames…` verifies a folder
+//! warning -- at the shell, and `Find frames…` verifies a folder
 //! by content hash rather than by name.
 
 mod common;
@@ -164,14 +164,14 @@ fn fingerprint_mismatch_blocks_and_does_not_default_to_proceed() {
     let (title, body, _file_name) = controller
         .mismatch_copy()
         .expect("a mismatch must be pending");
-    assert_eq!(title, "The source frames are not the same");
+    assert_eq!(title, "These frames have changed");
     assert!(
         body.contains("3 frames"),
         "names the recorded frame count: {body}"
     );
     assert!(
-        body.contains("Z-Map"),
-        "names the consequence in Z-Map terms: {body}"
+        body.contains("wrong frames"),
+        "names the consequence: {body}"
     );
 
     // Dismiss opens nothing.
@@ -248,7 +248,7 @@ fn missing_sources_wording_is_shared() {
     // Built by one function, for two different counts.
     assert_eq!(
         focusforge_gui::overlay::sources_missing_sentence(1, 5),
-        "A project remembers its frames by path. 1 of 5 cannot be found in this location."
+        "1 of 5 frames are missing."
     );
     assert_ne!(
         focusforge_gui::overlay::sources_missing_sentence(1, 5),
@@ -627,7 +627,7 @@ fn refusal_titles_name_their_own_cause() {
     check(
         "deleted frame",
         &controller,
-        "A frame is no longer there",
+        "Frame missing",
         RefusalAction::LocateTab(id),
     );
 
@@ -654,7 +654,7 @@ fn refusal_titles_name_their_own_cause() {
     );
     assert_eq!(
         controller.last_refusal(),
-        Some("demo.ffp could not be reopened after its frames were located."),
+        Some("demo.ffp couldn't be opened."),
         "relocated project that cannot reopen: the body names the project file"
     );
 
@@ -664,7 +664,7 @@ fn refusal_titles_name_their_own_cause() {
     check(
         "unresolved algorithm",
         &controller,
-        "This run cannot start",
+        "Can't start fusing",
         Close,
     );
 
@@ -675,7 +675,7 @@ fn refusal_titles_name_their_own_cause() {
     check(
         "source-preview memory",
         &controller,
-        "This run cannot start",
+        "Can't start fusing",
         Close,
     );
 }
@@ -708,10 +708,7 @@ fn missing_frame_refusal_offers_locate() {
     assert!(!controller.start_fuse());
     assert_eq!(
         refusal(&controller),
-        (
-            "A frame is no longer there".to_string(),
-            RefusalAction::LocateTab(id)
-        )
+        ("Frame missing".to_string(), RefusalAction::LocateTab(id))
     );
     let body = controller.last_refusal().unwrap();
     assert!(body.contains("frame-01.tif"), "the file is named: {body}");
@@ -742,10 +739,7 @@ fn missing_frame_refusal_offers_locate() {
     assert!(!unsaved.start_fuse());
     assert_eq!(
         refusal(&unsaved),
-        (
-            "A frame is no longer there".to_string(),
-            RefusalAction::Close
-        )
+        ("Frame missing".to_string(), RefusalAction::Close)
     );
 }
 
@@ -772,7 +766,7 @@ fn queued_missing_frame_refusal_locates_the_queued_tab() {
     assert_eq!(
         refusal(&controller),
         (
-            "A frame is no longer there".to_string(),
+            "Frame missing".to_string(),
             RefusalAction::LocateTab(queued)
         ),
         "the locate targets the queued tab, not the active one"

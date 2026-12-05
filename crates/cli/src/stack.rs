@@ -1427,6 +1427,12 @@ fn run_group(
         }
         Ok(focusforge_core::pipeline::FuseOutcome::Completed(report)) => {
             let outputs = vec![sealed_path(&report)];
+            if let focusforge_core::pipeline::FuseProduct::Sealed(sealed) = &report.product {
+                for warning in &sealed.capture_warnings {
+                    eprintln!("warning: {warning}");
+                    tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "warning: {warning}");
+                }
+            }
             status.completed(&outputs);
             let stack_report = build_stack_report(
                 dir,

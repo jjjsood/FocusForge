@@ -12,6 +12,7 @@ import { FFFunctionChip } from "../components/ff_function_chip.slint";
 import { FFSearchField } from "../components/ff_search_field.slint";
 import { FFDivider } from "../components/ff_divider.slint";
 import { FFFunctionFlyout, FlyoutRow } from "../components/ff_function_flyout.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
 export { FlyoutRow }
 
 export struct FunctionChipView {
@@ -29,12 +30,13 @@ export struct FunctionChipView {
 
 export component FFEditorToolbar inherits FFAppear {
     in property <[FunctionChipView]> chips: [];
+    // Whether any chip's flyout is open.
+    in property <bool> flyout-open: false;
     // The open flyout's content; read by the one chip whose `open` is set.
     in property <string> flyout-title;
     in property <[string]> flyout-key-caps: [];
     in property <string> flyout-how-to: "";
     in property <string> flyout-notice-reason: "";
-    in property <string> flyout-notice-remedy: "";
     in property <bool> flyout-locked: false;
     in property <[FlyoutRow]> flyout-rows: [];
     in property <bool> can-undo: false;
@@ -93,24 +95,32 @@ export component FFEditorToolbar inherits FFAppear {
                     // The flyout hangs from the band's lower edge; the inert
                     // `TouchArea` keeps a press on its padding from reaching
                     // what lies below.
-                    if view.open: Rectangle {
+                    flyout-fold := FFUnfold {
                         x: 0px;
                         y: root.height - (root.height - ShellGeometry.toolbar-button-height) / 2;
-                        width: flyout.width;
-                        height: flyout.height;
-                        TouchArea { }
-                        flyout := FFFunctionFlyout {
-                            title: root.flyout-title;
-                            key-caps: root.flyout-key-caps;
-                            how-to: root.flyout-how-to;
-                            notice-reason: root.flyout-notice-reason;
-                            notice-remedy: root.flyout-notice-remedy;
-                            locked: root.flyout-locked;
-                            rows: root.flyout-rows;
-                            fraction-changed(setting, f) => { root.flyout-fraction-changed(setting, f); }
-                            committed(setting) => { root.flyout-committed(setting); }
-                            choice-selected(setting, label) => { root.flyout-choice-selected(setting, label); }
-                            toggled(setting) => { root.flyout-setting-toggled(setting); }
+                        width: ShellGeometry.function-flyout-width;
+                        shown: view.open;
+                        // The content is the open flyout's, so another chip's
+                        // flyout never folds back.
+                        cut: root.flyout-open && !view.open;
+
+                        // Gone once folded, so none of its controls keeps the
+                        // keyboard.
+                        if flyout-fold.drawn: Rectangle {
+                            height: flyout.height;
+                            TouchArea { }
+                            flyout := FFFunctionFlyout {
+                                title: root.flyout-title;
+                                key-caps: root.flyout-key-caps;
+                                how-to: root.flyout-how-to;
+                                notice-reason: root.flyout-notice-reason;
+                                locked: root.flyout-locked;
+                                rows: root.flyout-rows;
+                                fraction-changed(setting, f) => { root.flyout-fraction-changed(setting, f); }
+                                committed(setting) => { root.flyout-committed(setting); }
+                                choice-selected(setting, label) => { root.flyout-choice-selected(setting, label); }
+                                toggled(setting) => { root.flyout-setting-toggled(setting); }
+                            }
                         }
                     }
                 }

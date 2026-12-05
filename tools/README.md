@@ -166,6 +166,15 @@ tools/with-lock.sh gpu -- target/release/focusforge-cli stack <frames> -o <exist
 
 Add `--cpu` for the CPU twin. One more TIFF cell adds `--no-align --no-crop` (alignment off, no crop) to the same command. `--no-cache` makes every run compute the alignment. A GPU cell whose report shows `backend` `cpu` or a `gpu_fallback` text did not run on the GPU: record it as failed. In each report the non-null `stages` add up to `wall_seconds`, and `trace_accounting` is not null.
 
+The depth-map row is the same command with `--algorithm depth-map` and without `--cpu`:
+
+```
+tools/with-lock.sh gpu -- target/release/focusforge-cli stack <frames> -o <existing dir> \
+  --algorithm depth-map --json --no-cache --trace-accounting > reports/<cell>-run<K>.json
+```
+
+Depth-map has no device kernel: it fuses on the CPU and aligns on the GPU, so its default report names `backend` `cpu` and the GPU in `align_backend`. Keep the cell when `align_backend` names the GPU; the `backend` `cpu` rule above applies to the laplacian cells only.
+
 **Export.** On a project, warm: `focusforge-cli export <project.ffp> -o out.tif --json` (16-bit uncompressed), the same with `--tiff-compression deflate`, with `-o out.png`, and with `-o out.jpg`. For an edited checkpoint, work on a copy so the head stays unedited: `cp <project.ffp> edited.ffp`, then `python3 tools/perf-summary.py ops 16 --frames <frame_count> --width <output_width> --height <output_height> > ops16.json` (the counts are in the stack report), `focusforge-cli retouch edited.ffp --ops ops16.json --json > retouch16.json`, and `focusforge-cli export edited.ffp --checkpoint <last id of "checkpoints" in retouch16.json> -o edited.tif --json`.
 
 **Retouch.** `retouch` appends to the project it is given and reports that path, so each run starts from a fresh copy at the same path: `cp <project.ffp> work/p.ffp && focusforge-cli retouch work/p.ffp --ops ops<N>.json --json > reports/retouch-<N>-run<K>.json`, with `perf-summary.py ops <N> ...` for N of 100, 200 and 400 on a small project, and 400 on the project of the full measuring stack. Keep each op list beside its reports.

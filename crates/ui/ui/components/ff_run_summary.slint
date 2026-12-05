@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A raised card summarising a run: heading with a source note, then
+// label/value rows, a two-line message while there are none, or a status line
+// over wrapped paragraphs and scrolling lists of one-line rows.
+
+import { Theme } from "../theme.slint";
+import { FFSectionHeading } from "ff_section_heading.slint";
+import { FFScrollbar } from "ff_scrollbar.slint";
+import { FFGapCell, GapTag } from "ff_gap_cell.slint";
+
+export struct RunSummaryRow {
+    label: string,
+    value: string,
+    // Shown after `value` and kept whole: `value` elides first.
+    tail: string,
+}
+
+export struct RunSummaryLine {
+    text: string,
+    muted: bool,
+}
+
+export struct RunSummaryGap {
+    // A muted line of its own about the gap rows next to it, instead of a gap.
+    heading: string,
+    tag: GapTag,
+    range: string,
+}
+
+// `count` rows of `row-height`, of which `shown` are visible and the rest
+// scroll.
+component RowScroller inherits Rectangle {
+    in property <int> count;
+    in property <int> shown;
+    in property <length> row-height;
+    in-out property <length> viewport-y;
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback scrollbar-dragged(length, length, length);
+
+    height: min(root.count, root.shown) * root.row-height;
+
+    scroller := Flickable {
+        content-height: root.count * root.row-height;
+        content-y <=> root.viewport-y;
+
+        @children
+    }
+    FFScrollbar {
+        x: parent.width - self.width;
+        height: parent.height;
+        content-height: scroller.content-height;
+        viewport-height: scroller.height;
+        offset: -scroller.content-y;
+        visible: self.content-height > self.viewport-height;
+        pointer(kind, y) => {
+            root.scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height);
+        }
+        dragged(y) => {
+            root.scrollbar-dragged(y, scroller.content-height, scroller.height);
+        }
+    }
+}
+
+export component FFRunSummary inherits Rectangle {
+    in property <string> heading: "";
+    // Where the values come from, at the heading's trailing edge.
+    in property <string> note: "";
+    in property <[RunSummaryRow]> rows: [];
+    // Shown while `rows` is empty.
+    in property <string> empty-title: "";
+    in property <string> empty-body: "";
+    // The status line, paragraphs, one line per gap, heading or note and the
+    // paragraphs under those; any of them replaces the rows and the empty
+    // message. `status-icon` is "", "check" or "flag".
+    in property <string> status-icon: "";
+    in property <string> title: "";
+    // Draws the title in the paragraphs' colour, for a progress line.
+    in property <bool> quiet-title: false;
+    // One-line rows over `lines`; those past `positions-shown` scroll.
+    in property <[string]> positions: [];
+    in property <int> positions-shown: 6;
+    in property <[RunSummaryLine]> lines: [];
+    in property <[RunSummaryGap]> gaps: [];
+    // The gap lines past these scroll.
+    in property <int> gap-lines-shown: 4;
+    in property <[RunSummaryLine]> closing-lines: [];
+    in-out property <length> gaps-viewport-y;
+    in-out property <length> positions-viewport-y;
+    // Either list's scrollbar.
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback gaps-scrollbar-dragged(length, length, length);
+    callback positions-scrollbar-dragged(length, length, length);
+
+    property <bool> is-message: root.title != "" || root.positions.length > 0 || root.lines.length > 0
+        || root.gaps.length > 0 || root.closing-lines.length > 0;
+
+    property <length> label-column: 72px;
+    property <length> row-height: 20px;
+    // Two digits, so the ranges line up.
+    property <length> gap-number-width: 14px;
+
+    height: layout.preferred-height;
+    background: Theme.surface-overlay;
+    border-radius: Theme.radius-md;
+
+    // Heading, rows and the empty message each take one `row-height` band; a
+    // message card's heading is shorter and its text sets its own height.
+    layout := VerticalLayout {
+        padding: Theme.space-3;
+
+        FFSectionHeading {
+            height: root.is-message ? Theme.space-4 : root.row-height;
+            flat: true;
+            label: root.heading;
+            count: root.note;
+        }
+        for row in root.rows: HorizontalLayout {
+            height: root.row-height;
+
+            Text {
+                width: root.label-column;
+                text: row.label;
+                color: Theme.text-muted;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                horizontal-stretch: 1;
+
+                Text {
+                    min-width: 0px;
+                    max-width: self.preferred-width;
+                    // An elided head ends flush against the tail.
+                    horizontal-alignment: right;
+                    horizontal-stretch: 1;
+                    text: row.value;
+                    color: Theme.text-secondary;
+                    font-size: Theme.text-body.size;
+                    font-weight: Theme.text-body.weight;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    horizontal-stretch: 0;
+                    text: row.tail;
+                    color: Theme.text-secondary;
+                    font-size: Theme.text-body.size;
+                    font-weight: Theme.text-body.weight;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        if !root.is-message && root.rows.length == 0: Text {
+            height: root.row-height;
+            text: root.empty-title;
+            color: Theme.text-secondary;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            vertical-alignment: center;
+        }
+        if !root.is-message && root.rows.length == 0: Text {
+            min-height: root.row-height;
+            text: root.empty-body;
+            color: Theme.text-muted;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.is-message: VerticalLayout {
+            padding-top: Theme.space-2;
+            spacing: Theme.space-1;
+
+            if root.title != "": HorizontalLayout {
+                spacing: Theme.space-1;
+
+                if root.status-icon != "": VerticalLayout {
+                    alignment: start;
+
+                    status := Image {
+                        width: Theme.icon-md;
+                        height: Theme.icon-md;
+                        source: root.status-icon == "check"
+                            ? @image-url("../../../../assets/icons/check.svg")
+                            : @image-url("../../../../assets/icons/flag.svg");
+                        colorize: root.status-icon == "check" ? Theme.status-success : Theme.text-secondary;
+                    }
+                }
+                title-text := Text {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    color: root.quiet-title ? Theme.text-secondary : Theme.text-primary;
+                    font-size: Theme.text-body.size;
+                    font-weight: Theme.text-body.weight;
+                    wrap: word-wrap;
+                }
+            }
+            if root.positions.length > 0: RowScroller {
+                count: root.positions.length;
+                shown: root.positions-shown;
+                row-height: root.row-height;
+                viewport-y <=> root.positions-viewport-y;
+                scrollbar-pointer(kind, y, cy, ch, vh) => { root.scrollbar-pointer(kind, y, cy, ch, vh); }
+                scrollbar-dragged(y, ch, vh) => { root.positions-scrollbar-dragged(y, ch, vh); }
+
+                for position[i] in root.positions: Text {
+                    y: i * root.row-height;
+                    width: parent.width;
+                    height: root.row-height;
+                    text: position;
+                    color: Theme.text-muted;
+                    font-size: Theme.text-body.size;
+                    font-weight: Theme.text-body.weight;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            for line in root.lines: Text {
+                text: line.text;
+                color: line.muted ? Theme.text-muted : Theme.text-secondary;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
+                wrap: word-wrap;
+            }
+            if root.gaps.length > 0: RowScroller {
+                count: root.gaps.length;
+                shown: root.gap-lines-shown;
+                row-height: root.row-height;
+                viewport-y <=> root.gaps-viewport-y;
+                scrollbar-pointer(kind, y, cy, ch, vh) => { root.scrollbar-pointer(kind, y, cy, ch, vh); }
+                scrollbar-dragged(y, ch, vh) => { root.gaps-scrollbar-dragged(y, ch, vh); }
+
+                for gap[i] in root.gaps: Rectangle {
+                    y: i * root.row-height;
+                    width: parent.width;
+                    height: root.row-height;
+
+                    if gap.heading != "": Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: gap.heading;
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if gap.heading == "": Rectangle {
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: Theme.space-1;
+
+                            VerticalLayout {
+                                alignment: center;
+                                FFGapCell { dot: true; gap-color: gap.tag.color; }
+                            }
+                            Text {
+                                min-width: root.gap-number-width;
+                                text: gap.tag.number;
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-body.size;
+                                font-weight: Theme.text-body.weight;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: gap.range;
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-body.size;
+                                font-weight: Theme.text-body.weight;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            for line in root.closing-lines: Text {
+                text: line.text;
+                color: line.muted ? Theme.text-muted : Theme.text-secondary;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

@@ -1,0 +1,81 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-run 1  "run 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-run \- Run a rail capture: move, settle, shoot and log every position
+.SH SYNOPSIS
+\fBfocusforge\-cli capture run\fR [\fB\-\-backend\fR] [\fB\-\-simulator\-frames\fR] [\fB\-\-profile\fR] [\fB\-\-confirm\-driver\fR] [\fB\-\-profile\-dir\fR] [\fB\-\-start\fR] [\fB\-\-end\fR] [\fB\-\-step\fR] [\fB\-\-set\fR] [\fB\-\-resume\fR] [\fB\-\-json\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-out\fR> 
+.SH DESCRIPTION
+Run a rail capture: move, settle, shoot and log every position.
+.PP
+Every run gets its own `live\-stack\-<date\-time>` subfolder of the output folder, printed as `output: <path>`; its shots are logged to `capture\-log.ndjson` there, and nothing already in the output folder is touched. When the rig delivers frames, they are then checked for focus gaps in rail order, and up to `reshoot_passes` passes shoot the middle of every gap still open. Exits 0 when no focus gap remains and every position has a frame, else 3. With `second_axis_count` above 0 and a backend that reports a second axis, it shoots one such stack per second\-axis position, each in its own `position\-<index>\-<value>\-<unit>` folder of the run folder. `second_axis_start` and `second_axis_step` are in the second axis\*(Aqs own unit, as the backend reports it (e.g. degrees for a turntable). Ctrl\-C stops every axis at once, exits 130 and prints the resume command; a second Ctrl\-C ends the process. SIGUSR1 pauses at the next shot boundary (Unix). `\-\-resume [NAME]` continues a run that did not finish, found anywhere in the output folder, with the range and second\-axis plan its log holds (`\-\-start`, `\-\-end`, `\-\-step` are then ignored and may be left out); with several unfinished runs it lists them and `NAME` picks one. `capture status` lists them.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<NAME>\fR
+The capture backend; beats the profile\*(Aqs
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+wemacro
+.IP \(bu 2
+grbl
+.IP \(bu 2
+process
+.RE
+.TP
+\fB\-\-simulator\-frames\fR \fI<DIR>\fR
+Source frames of the simulator backend, sorted by name; beats the profile\*(Aqs `frames` setting
+.TP
+\fB\-\-profile\fR \fI<NAME>\fR
+A saved hardware profile
+.TP
+\fB\-\-confirm\-driver\fR
+Run the external driver a `process` profile names without asking, and remember it by path and content
+.TP
+\fB\-\-profile\-dir\fR \fI<DIR>\fR
+The folder of profiles; default: `capture\-profiles` in the per\-user configuration folder
+.TP
+\fB\-\-start\fR \fI<MM>\fR
+First rail position in millimetres; not needed with `\-\-resume`
+.TP
+\fB\-\-end\fR \fI<MM>\fR
+Last rail position in millimetres; not needed with `\-\-resume`
+.TP
+\fB\-\-step\fR \fI<MM>\fR
+Distance between two shots in millimetres; not needed with `\-\-resume`
+.TP
+\fB\-o\fR, \fB\-\-out\fR \fI<DIR>\fR
+The output folder: each run makes its own `live\-stack\-<date\-time>` subfolder here for the frames and `capture\-log.ndjson`
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-\-resume\fR [\fI<NAME>\fR]
+Continue the run that did not finish, found in the output folder or its subfolders, shooting only the positions missing from its log and then its re\-shoot passes. The run\*(Aqs own range and second\-axis plan apply. With several unfinished runs, `NAME` (a subfolder name) picks one
+.TP
+\fB\-\-json\fR
+Print the summary as one JSON object
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH EXTRA
+Parameters (\-\-set KEY=VALUE):
+  settle_s       Wait before shot (s) (default 1, 0 to 60)
+  prerun_mm      Backlash prerun (mm) (default 0.5, 0 to 20)
+  post_shot_s    Wait after shot (s) (default 1, 0 to 60)
+  frame_timeout_s Max wait for frame (s) (default 30, 0.1 to 3600)
+  reshoot_passes Re\-shoot passes (default 3, 0 to 10)
+  second_axis_start Start (default 0, \-1000000000000 to 1000000000000)
+  second_axis_step Step (default 0, \-1000000000000 to 1000000000000)
+  second_axis_count Stacks (default 0, 0 to 10000)
+.SH VERSION
+v0.3.0

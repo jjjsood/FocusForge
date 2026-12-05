@@ -28,6 +28,14 @@ crates/diagnostics/ the shared `tracing` subscriber (stderr sink, rotating
                recorder, the native-crash monitor process and the
                diagnostics bundle writer -- linked only by `crates/cli` and
                `crates/gui`, never by `crates/core` or `crates/gpu`
+crates/capture/ the hardware-neutral capture contracts (axis, trigger,
+               frame source), the capabilities each reports, one error
+               vocabulary and a simulated rail -- no hardware I/O crate
+crates/capture-backends/ one cargo feature per capture backend (`simulator`,
+               `wemacro`, `wemacro-bluetooth`, `grbl`, `process`,
+               `ccapi`) -- linked by `crates/cli` only through its
+               off-by-default `capture` feature and the backend features
+               that forward to it
 crates/ui/     focusforge-ui: the main window's `.slint` sources and their
                generated Rust bindings (and the test-theme probe), compiled
                once and depending on nothing but `slint`
@@ -98,6 +106,13 @@ docs/          the user manual, an mdBook (`book.toml` at the root); its
   native-crash sidecar), `thiserror`, `zip` (diagnostics bundle). `tracing-tracy` and
   `tracing-chrome` are pulled in only behind its own `trace` Cargo feature,
   which `focusforge-cli` and `focusforge-gui` forward.
+- `focusforge-capture`: `focusforge-core`, `serde`/`serde_json`, `thiserror`,
+  `toml`; `tempfile` in its tests. No serial, USB, Bluetooth or camera crate
+  may appear in its dependencies.
+- `focusforge-capture-backends`: `focusforge-capture`, `thiserror`, `toml`;
+  each backend's own dependencies (`serialport`, `btleplug`/`tokio`,
+  `serde`/`serde_json`/`blake3`, `ureq`/`rustls`) come in only behind that
+  backend's feature.
 - Every dependency's license is checked against an allowlist in
   `deny.toml` with `cargo deny check licenses` (install with `cargo install
   cargo-deny --locked`).
@@ -310,6 +325,14 @@ message naming the feature.
 ## Before you send a change
 
 Branch from `develop` and open the pull request against `develop`. `main` holds released versions only; a pull request from `develop` to `main` is a release.
+
+Every contribution needs your agreement to the
+[Contributor License Agreement](CLA.md), given once with your first pull
+request. You keep the copyright. You grant the maintainer a licence that
+includes the right to license your contribution under other terms as well,
+including proprietary ones. Everything accepted into this repository stays
+available here under GPLv3. A pull request without that agreement cannot be
+merged.
 
 `tools/check-all.sh` runs every gate (formatting, licenses, SPDX headers, NOTICE, fixtures, build,
 clippy, tests, rustdoc, advisories, and the synthetic-ground-truth alignment

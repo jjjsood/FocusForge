@@ -91,14 +91,35 @@ fn resolve(explicit: &ParamValues) -> ParamValues {
 
 /// A number with at most two decimals and no trailing zeros, as
 /// `focusforge-cli step-plan` prints it.
-fn trimmed(value: f64) -> String {
+pub(crate) fn trimmed(value: f64) -> String {
     ((value * 100.0).round() / 100.0).to_string()
+}
+
+/// A duration in seconds below a minute (`13.5 s`), in whole minutes and
+/// seconds from a minute up (`20 min 50 s`).
+pub(crate) fn duration(seconds: f64) -> String {
+    let whole = seconds.round();
+    if whole < 60.0 {
+        format!("{} s", trimmed(seconds))
+    } else {
+        format!("{} min {} s", (whole / 60.0).floor(), whole % 60.0)
+    }
+}
+
+/// `text` with a single comma read as the decimal point.
+pub(crate) fn decimal_point(text: &str) -> String {
+    if text.matches(',').count() == 1 {
+        text.replace(',', ".")
+    } else {
+        text.to_string()
+    }
 }
 
 /// The unit a summary value carries after its number.
 fn unit(id: &str) -> &'static str {
     match id {
         "magnification" => "\u{00D7}",
+        "overlap" => " %",
         "range_mm" => " mm",
         "frame_seconds" => " s",
         _ => "",
@@ -122,6 +143,20 @@ impl Calculator {
     /// The plan over the last valid entries.
     pub fn plan(&self) -> &StepPlan {
         &self.plan
+    }
+
+    /// Time per frame in seconds, from the last valid entries.
+    pub fn frame_seconds(&self) -> f64 {
+        self.values["frame_seconds"]
+            .as_f64()
+            .expect("frame_seconds is a float parameter")
+    }
+
+    /// Depth range in millimetres, from the last valid entries.
+    pub fn range_mm(&self) -> f64 {
+        self.values["range_mm"]
+            .as_f64()
+            .expect("range_mm is a float parameter")
     }
 
     fn objective(&self) -> bool {
@@ -162,12 +197,8 @@ impl Calculator {
         let Some(Some(id)) = self.slots().get(slot).copied() else {
             return;
         };
-        // A single comma is a decimal point; the echoed text carries the point.
-        let text = if text.matches(',').count() == 1 {
-            text.replace(',', ".")
-        } else {
-            text.to_string()
-        };
+        // The echoed text carries the point.
+        let text = decimal_point(text);
         self.typed.insert(id.to_string(), text.clone());
         match ParamValue::parse(desc(id), &text) {
             Ok(value) => {
@@ -247,7 +278,7 @@ impl Calculator {
         let step = format!("{} \u{00B5}m", trimmed(plan.step_nm as f64 / 1000.0));
         let depth_of_field = format!("{} \u{00B5}m", trimmed(plan.dof_um));
         let frames = plan.frames.to_string();
-        let duration = format!("{} s", trimmed(plan.duration_s));
+        let duration = duration(plan.duration_s);
         let mut calculated = Vec::new();
         if matches!(plan.optics, Optics::Lens { .. }) {
             calculated.push((caption(&desc("na").label), format!("{:.3}", plan.na)));
@@ -269,7 +300,7 @@ impl Calculator {
             frames,
             duration,
             planes: plan.frames.min(MAX_PLANES) as usize,
-            overlap: self.values["overlap"].as_f64().unwrap_or_default() as f32,
+            overlap: (self.values["overlap"].as_f64().unwrap_or_default() / 100.0) as f32,
         }
     }
 }

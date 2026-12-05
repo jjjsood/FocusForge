@@ -1,0 +1,39 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-profile 1  "profile 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-profile \- Save, list, show and remove hardware profiles
+.SH SYNOPSIS
+\fBfocusforge\-cli capture profile\fR [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Save, list, show and remove hardware profiles.
+.PP
+A profile names a backend, holds that backend\*(Aqs own settings and the mechanics values. It may also name a trigger and a frame\-source backend, each with its own settings, that replace the backend\*(Aqs own. `run`, `search` and `test` use them; `jog` moves the backend\*(Aqs rail alone. `run`, `search`, `test` and `jog` take `\-\-profile <NAME>`; a flag beats the profile, except that the parts come from the profile only.
+.SH OPTIONS
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH SUBCOMMANDS
+.TP
+focusforge\-cli\-capture\-profile\-save(1)
+Save a profile, replacing one of the same name
+.TP
+focusforge\-cli\-capture\-profile\-list(1)
+List the saved profiles
+.TP
+focusforge\-cli\-capture\-profile\-show(1)
+Print a profile\*(Aqs file
+.TP
+focusforge\-cli\-capture\-profile\-remove(1)
+Delete a profile
+.TP
+focusforge\-cli\-capture\-profile\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH VERSION
+v0.3.0

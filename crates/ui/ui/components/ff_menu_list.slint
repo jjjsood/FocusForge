@@ -8,6 +8,8 @@
 // tree.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFScrollbar } from "ff_scrollbar.slint";
 
 export component FFMenuList inherits Rectangle {
     in property <[string]> choices: [];
@@ -18,52 +20,137 @@ export component FFMenuList inherits Rectangle {
     // entries are just "Name"/"Capture time") hides the grey id column
     // rather than showing it as a second, meaningless label.
     in property <bool> show-choice-ids: true;
-    // The chosen row's label in the accent colour instead of a check glyph.
+    // The chosen row's label in the accent colour instead of a check glyph;
+    // with `check-leading` the chosen row also takes the subtle accent fill
+    // and its first line the accent colour.
     in property <bool> chosen-accent: false;
+    // A mode menu: the check glyph leads the chosen row in the primary text
+    // colour, rows are 28 px, and the list is rounded and inset.
+    in property <bool> check-leading: false;
+    // A muted second line under a choice, by index; empty draws none.
+    in property <[string]> choice-notes: [];
+    // Choices drawn greyed that take no click, by index.
+    in property <[bool]> disabled-choices: [];
+    // The tallest the list grows; taller rows scroll inside the frame under a
+    // scrollbar. The default is no limit.
+    in property <length> height-limit: 1000000px;
+    // The rows' scroll offset; a caller that takes the scrollbar's pointer
+    // forwards it to `AppController` and writes the result back here.
+    in-out property <length> viewport-y <=> scroller.content-y;
     callback option-selected(string);
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback scrollbar-dragged(length, length, length);
 
-    height: root.choices.length * 24px;
+    property <length> rows-height: root.check-leading ? rows.preferred-height : root.choices.length * 24px;
+    property <bool> scrolls: root.rows-height > root.height-limit;
+
+    height: min(root.rows-height, root.height-limit);
     background: Theme.surface-overlay;
-    border-width: 1px;
-    border-color: Theme.border-default;
+    border-radius: root.check-leading ? Theme.radius-md : 0px;
+    clip: root.scrolls;
 
-    VerticalLayout {
-        for choice-label[i] in root.choices: option-row := Rectangle {
-            height: 24px;
-            background: option-area.has-hover || i == root.focused-index ? Theme.surface-hover : transparent;
-            accessible-role: button;
-            accessible-label: choice-label;
-            accessible-checked: root.choice-ids[i] == root.selected;
+    scroller := Flickable {
+        content-height: root.rows-height;
 
-            HorizontalLayout {
-                padding-left: Theme.space-2;
-                padding-right: Theme.space-2;
-                spacing: Theme.space-2;
+        rows := VerticalLayout {
+            width: root.width;
+            height: root.rows-height;
+            padding-top: root.check-leading ? Theme.space-1 : 0px;
+            padding-bottom: root.check-leading ? Theme.space-1 : 0px;
 
-                Text {
-                    text: choice-label;
-                    color: root.chosen-accent && root.choice-ids[i] == root.selected ? Theme.accent-default : Theme.text-primary;
-                    font-size: Theme.text-value.size;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                    overflow: elide;
+            for choice-label[i] in root.choices: option-row := Rectangle {
+                height: !root.check-leading ? 24px : root.choice-notes[i] != "" ? 44px : 28px;
+                property <bool> accent-chosen: root.check-leading && root.chosen-accent && root.choice-ids[i] == root.selected;
+
+                background: self.accent-chosen ? Theme.accent-subtle
+                    : !root.disabled-choices[i] && (option-area.has-hover || i == root.focused-index) ? Theme.surface-hover : transparent;
+                accessible-role: button;
+                accessible-label: choice-label;
+                accessible-enabled: !root.disabled-choices[i];
+                accessible-checked: root.choice-ids[i] == root.selected;
+
+                if root.check-leading: HorizontalLayout {
+                    padding-left: Theme.space-3;
+                    padding-right: Theme.space-3;
+                    spacing: Theme.space-1;
+
+                    Text {
+                        width: root.chosen-accent ? 0px : 16px;
+                        text: root.chosen-accent || root.choice-ids[i] != root.selected ? "" : "\u{2713}";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-value.size;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+
+                        Text {
+                            text: choice-label;
+                            color: root.disabled-choices[i] ? Theme.text-disabled
+                                : option-row.accent-chosen ? Theme.accent-default : Theme.text-primary;
+                            font-size: Theme.text-value.size;
+                            overflow: elide;
+                        }
+                        if root.choice-notes[i] != "": Text {
+                            text: root.choice-notes[i];
+                            color: Theme.text-disabled;
+                            font-size: Theme.text-body.size;
+                            overflow: elide;
+                        }
+                    }
                 }
-                if root.show-choice-ids: Text {
-                    text: root.choice-ids[i];
-                    color: Theme.text-disabled;
-                    font-size: Theme.text-section.size;
-                    vertical-alignment: center;
+                if !root.check-leading: HorizontalLayout {
+                    padding-left: Theme.space-2;
+                    padding-right: root.scrolls ? Theme.space-2 + Theme.space-1 + ShellGeometry.scrollbar-width : Theme.space-2;
+                    spacing: Theme.space-2;
+
+                    Text {
+                        text: choice-label;
+                        color: root.chosen-accent && root.choice-ids[i] == root.selected ? Theme.accent-default : Theme.text-primary;
+                        font-size: Theme.text-value.size;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.show-choice-ids: Text {
+                        text: root.choice-ids[i];
+                        color: Theme.text-disabled;
+                        font-size: Theme.text-section.size;
+                        vertical-alignment: center;
+                    }
+                    if root.choice-ids[i] == root.selected && !root.chosen-accent: Text {
+                        text: "\u{2713}";
+                        color: Theme.accent-default;
+                        vertical-alignment: center;
+                    }
                 }
-                if root.choice-ids[i] == root.selected && !root.chosen-accent: Text {
-                    text: "\u{2713}";
-                    color: Theme.accent-default;
-                    vertical-alignment: center;
+
+                option-area := TouchArea {
+                    enabled: !root.disabled-choices[i];
+                    clicked => { root.option-selected(root.choice-ids[i]); }
                 }
             }
+        }
+    }
 
-            option-area := TouchArea {
-                clicked => { root.option-selected(root.choice-ids[i]); }
-            }
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border-default;
+        border-radius: root.border-radius;
+    }
+
+    FFScrollbar {
+        visible: root.scrolls;
+        x: root.width - self.width - Theme.space-1;
+        height: root.height;
+        content-height: scroller.content-height;
+        viewport-height: scroller.height;
+        offset: -scroller.content-y;
+        pointer(kind, y) => {
+            root.scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height);
+        }
+        dragged(y) => {
+            root.scrollbar-dragged(y, scroller.content-height, scroller.height);
         }
     }
 }

@@ -11,6 +11,9 @@ export { Theme, TypeRole, ThemeProbe }
 import { StageTile } from "components/ff_stage_view.slint";
 export { StageTile }
 
+import { GapCellMark, GapLabelMark, GapTag } from "components/ff_gap_cell.slint";
+export { GapCellMark, GapLabelMark, GapTag }
+
 import { ShellGeometry } from "geometry.slint";
 import { FFTabStrip, ProjectTabView } from "shell/tab_strip.slint";
 export { ProjectTabView }
@@ -20,23 +23,44 @@ export { FunctionChipView, FlyoutRow }
 import { FFFunctionSearch, SearchGroupView, SearchRowView } from "shell/function_search.slint";
 export { SearchGroupView, SearchRowView }
 import { FFCanvas } from "shell/canvas.slint";
-import { FFDock, SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView } from "shell/dock.slint";
-export { SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView }
+import { FFDock, SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView, LiveSettings, LiveFindRange, LiveRangeField, LiveTimingRow, LiveTurntable, LiveTurntableField, LiveInfo, RunSummaryRow, RunSummaryLine, RunSummaryGap, LiveRunCard, RigView, RigProfileRow } from "shell/dock.slint";
+export { SettingsRow, SectionHeadView, ImageRowView, CheckpointEntryView, CheckpointStickyView, LiveSettings, LiveFindRange, LiveRangeField, LiveTimingRow, LiveTurntable, LiveTurntableField, LiveInfo, RunSummaryRow, RunSummaryLine, RunSummaryGap, LiveRunCard, RigView, RigProfileRow }
 import { FFBottomBar } from "shell/bottom_bar.slint";
 import { FFIconBar } from "shell/icon_bar.slint";
 import { FFNotificationCenter, NotificationRowView } from "shell/notification_center.slint";
 import { AboutState, FFSettingsModal, UpdateControlsState, InputGroup, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState } from "shell/settings_modal.slint";
 export { AboutState, UpdateControlsState, InputGroup, InputRow, FFManifestRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
-import { FFCheckpointDelete, FFCloseGuard, FFDivergenceWarning, ExportRowView, FFExportDialog, FFFingerprintMismatch, FFFrameSetWarning, FFGroupingQuestion, FFRefusalDialog, FFSourcesMissing } from "shell/dialogs.slint";
+import { FFCheckpointDelete, FFResumeRuns, FFDeviceChoice, FFCloseGuard, FFDivergenceWarning, ExportRowView, FFExportDialog, FFFingerprintMismatch, FFFrameSetWarning, FFGroupingQuestion, FFRefusalDialog, FFSourcesMissing, FFDriverConfirm, FFConnectionTest, RigTestView, TestStepView } from "shell/dialogs.slint";
 import { FFToast } from "components/ff_toast.slint";
+import { FFDialog } from "components/ff_dialog.slint";
 import { FFProjectsOverlay, ProjectCardView, RecentRowView } from "shell/projects_overlay.slint";
 import { FFCalculatorOverlay, CalculatorFieldView, SummaryCell } from "shell/calculator_overlay.slint";
+import { FFRigOverlay, RigEditorView, RigColumnView, RigFieldView, RigSettingRowView } from "shell/rig_overlay.slint";
 import { FFAnalyticsOverlay, AnalyticsRowView } from "shell/analytics_overlay.slint";
+import { FFJogBar, JogBarView } from "shell/jog_bar.slint";
+export { JogBarView }
 import { OverlapSegmentView } from "components/ff_overlap_bar.slint";
 import { FFLoadingIndicator } from "shell/loading.slint";
-export { ProjectCardView, RecentRowView, ExportRowView, NotificationRowView, CalculatorFieldView, SummaryCell }
+export { ProjectCardView, RecentRowView, ExportRowView, NotificationRowView, CalculatorFieldView, SummaryCell, RigTestView, TestStepView, RigEditorView, RigColumnView, RigFieldView, RigSettingRowView }
 
-export component AppWindow inherits Window {
+// Sees every key press ahead of the element that holds keyboard focus.
+component FFKeyRoot inherits Window {
+    // Takes the press when it answers `accept`.
+    callback key-captured(KeyEvent) -> EventResult;
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => { return root.key-captured(event); }
+        @children
+    }
+}
+
+export component AppWindow inherits FFKeyRoot {
+    // The stop key of a moving rail; true takes the press.
+    callback stop-key-pressed(string, bool, bool, bool, bool) -> bool;
+    key-captured(event) => { return root.capture-key(event); }
+
     // Every callback forwards one-for-one into `AppController` via
     // `src/bridge.rs`.
     callback window-drag-pointer(PointerEventButton, bool);
@@ -93,13 +117,11 @@ export component AppWindow inherits Window {
     in property <[SearchGroupView]> function-search-groups: [];
     in property <string> function-search-empty-text: "";
     in property <string> function-search-footer-text: "";
-    in property <string> function-search-footer-note: "";
     in property <[string]> function-search-key-caps: ["Ctrl", "K"];
     in property <string> flyout-title;
     in property <[string]> flyout-key-caps: [];
     in property <string> flyout-how-to: "";
     in property <string> flyout-notice-reason: "";
-    in property <string> flyout-notice-remedy: "";
     in property <bool> flyout-locked: false;
     in property <[FlyoutRow]> flyout-rows: [];
     in property <bool> can-undo: false;
@@ -158,7 +180,105 @@ export component AppWindow inherits Window {
     in property <bool> show-empty-state: true;
     in property <bool> drop-unavailable: false;
     in property <bool> plus-selected: true;
+    // The Live stack tab is selected; "+" and every project tab are not.
+    in property <bool> live-stack-selected: false;
+    // The Live stack panes, as `FFCanvas` takes them.
+    in property <bool> live-frame-ready: false;
+    in property <bool> live-composite-ready: false;
+    in property <string> live-preview-reason: "";
+    in property <length> live-image-bottom;
+    in property <bool> live-preview-stopped: false;
+    in property <bool> live-preview-aligned: false;
+    in property <[GapCellMark]> live-gap-cells: [];
+    in property <[GapLabelMark]> live-gap-labels: [];
+    in property <string> start-capture-reason: "";
+    in property <string> capture-error: "";
+    in property <string> capture-resume-reason: "";
+    in property <LiveSettings> live-settings;
+    in property <LiveInfo> live-info;
+    callback live-range-edited(string, string);
+    callback live-timing-edited(string, string);
+    callback live-second-axis-edited(string, string);
+    callback live-reshoot-stepped(int);
+    callback live-align-frames-toggled();
+    callback live-output-folder-requested();
+    callback live-output-folder-edited(string);
+    callback live-find-range-opened();
+    callback live-find-range-closed();
+    callback live-find-range-edited(string, string);
+    callback live-search-pressed(bool);
+    callback live-use-range-pressed();
+    in-out property <length> live-settings-viewport-y;
+    in property <[ImageRowView]> live-frames: [];
+    in property <[[GapTag]]> live-frame-flags: [];
+    in property <length> live-frames-content-height: 0px;
+    in property <string> live-frames-header: "";
+    in property <string> live-frames-note: "";
+    in-out property <length> live-frames-viewport-y: 0px;
+    in-out property <bool> live-frames-at-end: true;
+    in property <bool> live-next-run-shown: true;
+    in property <LiveRunCard> live-run-card;
+    in-out property <length> live-run-gaps-viewport-y: 0px;
+    in-out property <length> live-run-positions-viewport-y: 0px;
+    callback live-run-scrollbar-pointer(int, length, length, length, length);
+    callback live-run-gaps-scrollbar-dragged(length, length, length);
+    callback live-run-positions-scrollbar-dragged(length, length, length);
+    callback live-frames-scrollbar-pointer(int, length, length, length, length);
+    callback live-frames-scrollbar-dragged(length, length, length);
+    callback live-settings-scrollbar-pointer(int, length, length, length, length);
+    callback live-settings-scrollbar-dragged(length, length, length);
+    // The Live stack tab's jog bar.
+    in property <JogBarView> jog-bar;
+    // The Live stack tab's rail message on the bottom bar, empty without one.
+    in property <string> rail-message: "";
+    in property <string> rail-tone: "info";
+    callback jog-back-pressed();
+    callback jog-forward-pressed();
+    callback jog-fine-chosen(bool);
+    callback jog-mode-menu-toggled();
+    callback jog-mode-chosen(string);
+    callback jog-start-pressed();
+    callback jog-end-pressed();
+    callback jog-stop-pressed();
+    callback start-capture-requested();
+    callback capture-pause-requested();
+    callback capture-resume-requested();
+    callback capture-stop-requested();
+    callback jog-move-cancelled();
+    callback jog-move-confirmed();
+    callback jog-move-confirmed-for-session();
+    // The Live stack tab's rig: header, popover and driver confirmation.
+    in property <RigView> rig;
+    callback rig-menu-toggled();
+    callback rig-action-pressed();
+    callback rig-profile-chosen(string);
+    callback rig-test-pressed();
+    in property <RigTestView> rig-test;
+    callback rig-test-closed();
+    callback rig-driver-confirmed();
+    callback rig-driver-declined();
+    // The Rig settings overlay.
+    in property <RigEditorView> rig-editor;
+    callback rig-settings-requested();
+    callback rig-settings-closed();
+    callback rig-settings-saved();
+    callback rig-profile-deleted();
+    callback rig-new-profile-requested();
+    callback rig-profile-delete-asked();
+    callback rig-profile-delete-cancelled();
+    callback rig-name-edited(string);
+    callback rig-kind-chosen(string, string);
+    callback rig-settings-menu-toggled(string);
+    callback rig-field-edited(string, string, string);
+    callback rig-field-removed(string, string);
+    callback rig-folder-requested(string, string);
+    callback rig-device-auto-toggled(string, string, bool);
+    callback rig-device-search-pressed(string, string);
+    callback rig-row-added(string);
+    callback rig-row-edited(string, int, string, string);
+    callback rig-row-removed(string, int);
     callback open-requested();
+    callback live-stack-requested();
     callback plus-clicked();
     callback tab-selected(int);
     callback tab-closed(int);
@@ -199,8 +319,7 @@ export component AppWindow inherits Window {
         projects-toggled => { root.projects-overlay-toggled(); }
     }
 
-    // The transport's current run state: "idle" | "running" | "paused" |
-    // "cancelling" | "failed".
+    // The selected tab's run state, as `FFToolbar::run-state` lists it.
     in property <string> toolbar-run-state: "idle";
     // `false` until Rust sets it: matches `fuse_enabled()`'s own default (no
     // tab means nothing to fuse), so the toolbar reads disabled from the
@@ -223,11 +342,20 @@ export component AppWindow inherits Window {
         run-state: root.toolbar-run-state;
         fuse-enabled: root.fuse-enabled;
         would-queue: root.toolbar-would-queue;
+        live-stack: root.live-stack-selected;
+        start-reason: root.start-capture-reason;
+        start-blocked: root.rig-editor.open;
+        capture-error: root.capture-error;
+        resume-reason: root.capture-resume-reason;
 
         fuse-requested => { root.fuse-requested(); }
         pause-or-resume-requested => { root.pause-or-resume-requested(); }
         cancel-requested => { root.cancel-requested(); }
         retry-requested => { root.retry-requested(); }
+        start-capture-requested => { root.start-capture-requested(); }
+        capture-pause-requested => { root.capture-pause-requested(); }
+        capture-resume-requested => { root.capture-resume-requested(); }
+        capture-stop-requested => { root.capture-stop-requested(); }
     }
 
     // The images are `in` properties set from Rust
@@ -383,6 +511,15 @@ export component AppWindow inherits Window {
             undock-enabled: root.canvas-undock-enabled;
             detached-pane: root.detached-pane;
             project-loaded: root.project-loaded;
+            live-stack: root.live-stack-selected;
+            live-frame-ready: root.live-frame-ready;
+            live-composite-ready: root.live-composite-ready;
+            live-preview-reason: root.live-preview-reason;
+            live-image-bottom: root.live-image-bottom;
+            live-preview-stopped: root.live-preview-stopped;
+            live-preview-aligned: root.live-preview-aligned;
+            live-gap-cells: root.live-gap-cells;
+            live-gap-labels: root.live-gap-labels;
             composite-ready: root.composite-ready;
             composite-label: root.composite-label;
             stage-visible: root.stage-visible;
@@ -452,6 +589,7 @@ export component AppWindow inherits Window {
             frame-undock-requested => { root.frame-undock-requested(); }
             composite-undock-requested => { root.composite-undock-requested(); }
             open-requested => { root.open-requested(); }
+            live-stack-requested => { root.live-stack-requested(); }
             canvas-scrolled(dx, dy, x, y, ctrl, shift, alt) => {
                 root.canvas-scrolled(dx, dy, x, y, ctrl, shift, alt);
             }
@@ -461,6 +599,20 @@ export component AppWindow inherits Window {
             canvas-dragged(x, y) => { root.canvas-dragged(x, y); }
             canvas-resized => { root.canvas-resized(); }
             pane-hover-changed => { root.canvas-hover-changed(); }
+        }
+
+        if root.live-stack-selected: FFJogBar {
+            width: 100%;
+            height: 100%;
+            view: root.jog-bar;
+            back-pressed => { root.jog-back-pressed(); }
+            forward-pressed => { root.jog-forward-pressed(); }
+            fine-chosen(fine) => { root.jog-fine-chosen(fine); }
+            mode-menu-toggled => { root.jog-mode-menu-toggled(); }
+            mode-chosen(id) => { root.jog-mode-chosen(id); }
+            start-pressed => { root.jog-start-pressed(); }
+            end-pressed => { root.jog-end-pressed(); }
+            stop-pressed => { root.jog-stop-pressed(); }
         }
     }
 
@@ -525,7 +677,22 @@ export component AppWindow inherits Window {
     callback images-scrollbar-dragged(length);
     callback images-viewport-height-changed(length);
 
+    // A click anywhere outside the open rig popover closes it. The open popover
+    // hangs out of the dock, so both draw above the overlays and below the
+    // modals.
+    private property <bool> rig-popover-shown: root.rig.menu-open && root.live-stack-selected;
+
+    if root.rig-popover-shown: TouchArea {
+        z: 1;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => { root.rig-menu-toggled(); }
+    }
+
     dock := FFDock {
+        z: root.rig-popover-shown ? 1 : 0;
         x: root.width - ShellGeometry.dock-width;
         y: ShellGeometry.strip-height;
         width: ShellGeometry.dock-width;
@@ -534,6 +701,47 @@ export component AppWindow inherits Window {
         mode: root.list-preview-active ? root.list-preview-mode : root.mode;
         dock-tab: root.list-preview-active ? "images" : root.dock-tab;
         project-loaded: root.project-loaded || root.list-preview-active;
+        live-stack: root.live-stack-selected && !root.list-preview-active;
+        live-settings: root.live-settings;
+        live-info: root.live-info;
+        live-frames: root.live-frames;
+        live-frame-flags: root.live-frame-flags;
+        live-frames-content-height: root.live-frames-content-height;
+        live-frames-header: root.live-frames-header;
+        live-frames-note: root.live-frames-note;
+        live-frames-viewport-y <=> root.live-frames-viewport-y;
+        live-frames-at-end <=> root.live-frames-at-end;
+        live-next-run-shown: root.live-next-run-shown;
+        live-run-card: root.live-run-card;
+        live-run-gaps-viewport-y <=> root.live-run-gaps-viewport-y;
+        live-run-positions-viewport-y <=> root.live-run-positions-viewport-y;
+        live-run-scrollbar-pointer(kind, y, cy, ch, vh) => { root.live-run-scrollbar-pointer(kind, y, cy, ch, vh); }
+        live-run-positions-scrollbar-dragged(y, ch, vh) => { root.live-run-positions-scrollbar-dragged(y, ch, vh); }
+        live-run-gaps-scrollbar-dragged(y, ch, vh) => { root.live-run-gaps-scrollbar-dragged(y, ch, vh); }
+        live-frames-scrollbar-pointer(kind, y, cy, ch, vh) => { root.live-frames-scrollbar-pointer(kind, y, cy, ch, vh); }
+        live-frames-scrollbar-dragged(y, ch, vh) => { root.live-frames-scrollbar-dragged(y, ch, vh); }
+        live-range-edited(field, text) => { root.live-range-edited(field, text); }
+        live-timing-edited(id, text) => { root.live-timing-edited(id, text); }
+        live-second-axis-edited(id, text) => { root.live-second-axis-edited(id, text); }
+        live-reshoot-stepped(delta) => { root.live-reshoot-stepped(delta); }
+        live-align-frames-toggled => { root.live-align-frames-toggled(); }
+        live-output-folder-requested => { root.live-output-folder-requested(); }
+        live-output-folder-edited(text) => { root.live-output-folder-edited(text); }
+        live-find-range-opened => { root.live-find-range-opened(); }
+        live-find-range-closed => { root.live-find-range-closed(); }
+        live-find-range-edited(field, text) => { root.live-find-range-edited(field, text); }
+        live-search-pressed(stop) => { root.live-search-pressed(stop); }
+        live-use-range-pressed => { root.live-use-range-pressed(); }
+        live-settings-viewport-y <=> root.live-settings-viewport-y;
+        live-settings-scrollbar-pointer(kind, y, cy, ch, vh) => { root.live-settings-scrollbar-pointer(kind, y, cy, ch, vh); }
+        live-settings-scrollbar-dragged(y, ch, vh) => { root.live-settings-scrollbar-dragged(y, ch, vh); }
+        rig: root.rig;
+        rig-menu-toggled => { root.rig-menu-toggled(); }
+        rig-action-pressed => { root.rig-action-pressed(); }
+        rig-profile-chosen(name) => { root.rig-profile-chosen(name); }
+        rig-test-pressed => { root.rig-test-pressed(); }
+        rig-settings-requested => { root.rig-settings-requested(); }
+        rig-new-profile-requested => { root.rig-new-profile-requested(); }
         checkpoint-line: root.checkpoint-line;
         checkpoint-export-enabled: root.checkpoint-export-enabled;
         checkpoint-rows: root.checkpoint-rows;
@@ -653,6 +861,7 @@ export component AppWindow inherits Window {
 
     in property <StorageState> storage;
     callback storage-clear-requested();
+    callback storage-open-requested(string);
 
     in property <AboutState> about;
     in property <UpdateControlsState> update-controls;
@@ -667,7 +876,7 @@ export component AppWindow inherits Window {
     in property <string> diagnostics-destination: "";
     in property <string> diagnostics-status: "idle";
     in property <string> diagnostics-message: "";
-    in property <string> diagnostics-primary-label: "Create bundle";
+    in property <string> diagnostics-primary-label: "Create support file";
     in property <bool> diagnostics-busy: false;
     in property <bool> diagnostics-loading: false;
     in property <length> diagnostics-manifest-scroll-offset: 0px;
@@ -741,11 +950,16 @@ export component AppWindow inherits Window {
         width: root.width - ShellGeometry.icon-bar-width;
         height: ShellGeometry.bottom-bar-height;
         zoom-readout: root.zoom-readout;
-        project-loaded: root.project-loaded;
+        // The zoom cluster works on the live preview too.
+        project-loaded: root.project-loaded
+            || (root.live-stack-selected && root.live-composite-ready);
+        live-stack: root.live-stack-selected;
         stage-word: root.stage-word;
         step-text: root.step-text;
         bar-fraction: root.bar-fraction;
         bar-tone: root.bar-tone;
+        rail-message: root.rail-message;
+        rail-tone: root.rail-tone;
         overlay-available: root.overlay-available;
         overlay-on: root.overlay-on;
         overlay-fraction: root.overlay-fraction;
@@ -796,11 +1010,11 @@ export component AppWindow inherits Window {
         width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
         height: ShellGeometry.toolbar-height;
         chips: root.function-chips;
+        flyout-open: root.function-flyout-open;
         flyout-title: root.flyout-title;
         flyout-key-caps: root.flyout-key-caps;
         flyout-how-to: root.flyout-how-to;
         flyout-notice-reason: root.flyout-notice-reason;
-        flyout-notice-remedy: root.flyout-notice-remedy;
         flyout-locked: root.flyout-locked;
         flyout-rows: root.flyout-rows;
         can-undo: root.can-undo;
@@ -835,7 +1049,6 @@ export component AppWindow inherits Window {
         groups: root.function-search-groups;
         empty-text: root.function-search-empty-text;
         footer-text: root.function-search-footer-text;
-        footer-note: root.function-search-footer-note;
         dismissed => { root.function-search-dismissed(); }
         edited(query) => { root.function-search-edited(query); }
         chosen(id) => { root.function-search-chosen(id); }
@@ -891,6 +1104,7 @@ export component AppWindow inherits Window {
     callback calculator-toggled();
     callback calculator-optics-chosen(string);
     callback calculator-field-edited(int, string);
+    callback calculator-apply-requested();
 
     calculator-overlay := FFCalculatorOverlay {
         x: ShellGeometry.icon-bar-width;
@@ -899,6 +1113,7 @@ export component AppWindow inherits Window {
         height: root.height - ShellGeometry.strip-height - ShellGeometry.toolbar-height
             - ShellGeometry.bottom-bar-height;
         open: root.calculator-open;
+        live-stack: root.live-stack-selected;
         objective: root.calculator-objective;
         optics-labels: root.calculator-optics-labels;
         optics-selected: root.calculator-optics-selected;
@@ -915,6 +1130,32 @@ export component AppWindow inherits Window {
         close-requested => { root.calculator-toggled(); }
         optics-chosen(label) => { root.calculator-optics-chosen(label); }
         field-edited(slot, text) => { root.calculator-field-edited(slot, text); }
+        apply-requested => { root.calculator-apply-requested(); }
+    }
+
+    rig-overlay := FFRigOverlay {
+        x: ShellGeometry.icon-bar-width;
+        y: ShellGeometry.strip-height + ShellGeometry.toolbar-height;
+        width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
+        height: root.height - ShellGeometry.strip-height - ShellGeometry.toolbar-height
+            - ShellGeometry.bottom-bar-height;
+        view: root.rig-editor;
+        active: root.live-stack-selected;
+        close-requested => { root.rig-settings-closed(); }
+        save-requested => { root.rig-settings-saved(); }
+        delete-requested => { root.rig-profile-delete-asked(); }
+        name-edited(name) => { root.rig-name-edited(name); }
+        kind-chosen(column, id) => { root.rig-kind-chosen(column, id); }
+        test-pressed => { root.rig-test-pressed(); }
+        menu-toggled(menu) => { root.rig-settings-menu-toggled(menu); }
+        field-edited(column, id, text) => { root.rig-field-edited(column, id, text); }
+        field-removed(column, id) => { root.rig-field-removed(column, id); }
+        folder-requested(column, id) => { root.rig-folder-requested(column, id); }
+        auto-toggled(column, id, on) => { root.rig-device-auto-toggled(column, id, on); }
+        search-pressed(column, id) => { root.rig-device-search-pressed(column, id); }
+        row-added(group) => { root.rig-row-added(group); }
+        row-edited(group, index, key, text) => { root.rig-row-edited(group, index, key, text); }
+        row-removed(group, index) => { root.rig-row-removed(group, index); }
     }
 
     in property <bool> analytics-open: false;
@@ -922,6 +1163,7 @@ export component AppWindow inherits Window {
     in property <[AnalyticsRowView]> analytics-rows: [];
     in property <[OverlapSegmentView]> analytics-segments: [];
     in property <string> analytics-error: "";
+    in property <string> analytics-proposal: "";
     in property <[string]> analytics-boundary-tooltips: [];
     in property <int> analytics-selected-frame: -1;
     callback analytics-toggled();
@@ -938,6 +1180,7 @@ export component AppWindow inherits Window {
         rows: root.analytics-rows;
         segments: root.analytics-segments;
         error: root.analytics-error;
+        proposal: root.analytics-proposal;
         boundary-tooltips: root.analytics-boundary-tooltips;
         selected-frame: root.analytics-selected-frame;
 
@@ -962,6 +1205,7 @@ export component AppWindow inherits Window {
     }
 
     settings-modal := FFSettingsModal {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1023,6 +1267,7 @@ export component AppWindow inherits Window {
         performance-vram-unit-selected(u) => { root.performance-vram-unit-selected(u); }
         performance-unit-dismissed => { root.performance-unit-dismissed(); }
         storage-clear-requested => { root.storage-clear-requested(); }
+        storage-open-requested(row) => { root.storage-open-requested(row); }
         diagnostics-minidumps-toggled(v) => { root.diagnostics-minidumps-toggled(v); }
         diagnostics-destination-edited(t) => { root.diagnostics-destination-edited(t); }
         diagnostics-destination-cursor-moved(x, w) => { root.diagnostics-destination-cursor-moved(x, w); }
@@ -1069,9 +1314,7 @@ export component AppWindow inherits Window {
     // The checkpoint panel's `Export image` modal.
     in property <bool> export-open: false;
     in property <string> export-context: "";
-    in property <string> export-what: "";
     in property <string> export-stage: "ready";
-    in property <string> export-writing-file-name: "";
     in property <[string]> export-refusal-lines: [];
     in property <[string]> export-format-segments: [];
     in property <string> export-format-selected: "";
@@ -1133,6 +1376,38 @@ export component AppWindow inherits Window {
     callback close-guard-cancelled();
     callback close-guard-secondary-pressed();
     callback close-guard-confirmed();
+    in property <bool> rail-close-open: false;
+    callback rail-close-cancelled();
+    callback rail-close-confirmed();
+    in property <bool> test-close-open: false;
+    callback test-close-cancelled();
+    callback test-close-confirmed();
+    in property <bool> live-close-open: false;
+    callback live-close-cancelled();
+    callback live-close-confirmed();
+    in property <bool> series-stop-open: false;
+    callback series-stop-cancelled();
+    callback series-stop-confirmed();
+    in property <bool> resume-list-open: false;
+    in property <[string]> resume-list-titles: [];
+    in property <[string]> resume-list-keys: [];
+    in property <[string]> resume-list-notes: [];
+    in property <string> resume-list-selected: "";
+    callback resume-list-picked(string);
+    callback resume-list-cancelled();
+    callback resume-list-confirmed();
+    in property <bool> device-choice-open: false;
+    in property <[string]> device-choice-titles: [];
+    in property <[string]> device-choice-keys: [];
+    in property <[string]> device-choice-notes: [];
+    in property <string> device-choice-selected: "";
+    callback device-choice-picked(string);
+    callback device-choice-cancelled();
+    callback device-choice-confirmed();
+    // The scroll offset and scrollbar of whichever pick-a-row dialog is open.
+    in-out property <length> choice-list-viewport-y: 0px;
+    callback choice-list-scrollbar-pointer(int, length, length, length, length);
+    callback choice-list-scrollbar-dragged(length, length, length);
     in property <bool> checkpoint-delete-open: false;
     in property <string> checkpoint-delete-context: "";
     in property <string> checkpoint-delete-body: "";
@@ -1141,16 +1416,25 @@ export component AppWindow inherits Window {
 
     property <bool> dialog-open: root.question-open || root.refusal-open || root.mismatch-open
         || root.sources-missing-open || root.export-open || root.frame-warning-open
-        || root.divergence-open || root.close-guard-open || root.checkpoint-delete-open;
+        || root.divergence-open || root.close-guard-open || root.checkpoint-delete-open
+        || root.rig-delete-open || root.move-warning-open || root.rail-close-open
+        || root.test-close-open || root.live-close-open || root.series-stop-open
+        || root.resume-list-open || root.device-choice-open;
+
+    property <bool> move-warning-open: root.jog-bar.warning-open && root.live-stack-selected;
+    property <bool> rig-delete-open: root.rig-editor.delete-asked && root.live-stack-selected;
+    property <bool> rig-settings-shown: root.rig-editor.open && root.live-stack-selected;
 
     // Keeps keyboard focus where Escape reaches `dismiss-front-dialog`
-    // while a dialog is up, and hands it back to the Settings content, if
-    // open, afterwards.
+    // while a dialog is up, and hands it back to the Settings content or Rig
+    // settings, if open, afterwards.
     changed dialog-open => {
         if root.dialog-open {
             canvas-ground.focus();
         } else if root.settings-open {
             settings-modal.focus();
+        } else if root.rig-settings-shown {
+            rig-overlay.focus();
         } else {
             canvas-ground.focus();
         }
@@ -1196,6 +1480,20 @@ export component AppWindow inherits Window {
         }
     }
 
+    // A focused field that leaves the screen leaves the window without keyboard
+    // focus, and then no key reaches anything, the rail's stop key included.
+    changed rig-settings-shown => { root.return-focus-to-canvas(); }
+
+    changed live-stack-selected => { root.return-focus-to-canvas(); }
+
+    changed dock-tab => { root.return-focus-to-canvas(); }
+
+    // `EventResult` has no Rust name, so the controller answers with a bool.
+    function capture-key(event: KeyEvent) -> EventResult {
+        return root.stop-key-pressed(event.text, event.modifiers.control, event.modifiers.shift,
+            event.modifiers.alt, event.repeat) ? accept : reject;
+    }
+
     // The window's key handling for the canvas and for every focus holder
     // that rejects a key. `reject` so the chrome accelerators still reach the
     // parent; `key-pressed` auto-repeats while a key is held, which
@@ -1219,12 +1517,48 @@ export component AppWindow inherits Window {
     // returns whether the key was taken. The divergence warning takes it and
     // does nothing; the refusal leaves it to the controller's key handler.
     function dismiss-front-dialog() -> bool {
-        if root.checkpoint-delete-open {
-            root.checkpoint-delete-cancelled();
+        if root.series-stop-open {
+            root.series-stop-cancelled();
+            return true;
+        }
+        if root.rail-close-open {
+            root.rail-close-cancelled();
+            return true;
+        }
+        if root.live-close-open {
+            root.live-close-cancelled();
             return true;
         }
         if root.close-guard-open {
             root.close-guard-cancelled();
+            return true;
+        }
+        if root.test-close-open {
+            root.test-close-cancelled();
+            return true;
+        }
+        if root.rig-test.open && root.live-stack-selected {
+            root.rig-test-closed();
+            return true;
+        }
+        if root.move-warning-open {
+            root.jog-move-cancelled();
+            return true;
+        }
+        if root.rig-delete-open {
+            root.rig-profile-delete-cancelled();
+            return true;
+        }
+        if root.device-choice-open {
+            root.device-choice-cancelled();
+            return true;
+        }
+        if root.resume-list-open {
+            root.resume-list-cancelled();
+            return true;
+        }
+        if root.checkpoint-delete-open {
+            root.checkpoint-delete-cancelled();
             return true;
         }
         if root.divergence-open {
@@ -1261,6 +1595,7 @@ export component AppWindow inherits Window {
     }
 
     grouping-question := FFGroupingQuestion {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1274,6 +1609,7 @@ export component AppWindow inherits Window {
     }
 
     mismatch-dialog := FFFingerprintMismatch {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1287,6 +1623,7 @@ export component AppWindow inherits Window {
     }
 
     sources-missing-dialog := FFSourcesMissing {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1299,15 +1636,14 @@ export component AppWindow inherits Window {
     }
 
     export-dialog := FFExportDialog {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
         export-open: root.export-open;
         context: root.export-context;
-        what: root.export-what;
         stage: root.export-stage;
-        writing-file-name: root.export-writing-file-name;
         refusal-lines: root.export-refusal-lines;
         format-segments: root.export-format-segments;
         format-selected: root.export-format-selected;
@@ -1330,10 +1666,11 @@ export component AppWindow inherits Window {
     }
 
     // Declared after the mismatch and sources-missing dialogs so a refusal
-    // raised by a failed `Locate frames…` (either one's own trigger) always
+    // raised by a failed `Find frames…` (either one's own trigger) always
     // paints on top of whichever dialog is still open underneath it, rather
     // than being fully occluded by it.
     refusal-dialog := FFRefusalDialog {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1348,6 +1685,7 @@ export component AppWindow inherits Window {
     }
 
     toast := FFToast {
+        z: 2;
         x: ShellGeometry.icon-bar-width + Theme.space-4;
         y: ShellGeometry.strip-height + ShellGeometry.toolbar-height + Theme.space-4;
         toast-open: root.toast-open;
@@ -1365,6 +1703,7 @@ export component AppWindow inherits Window {
     }
 
     frame-warning := FFFrameSetWarning {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1383,6 +1722,7 @@ export component AppWindow inherits Window {
     }
 
     divergence-warning := FFDivergenceWarning {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1393,7 +1733,139 @@ export component AppWindow inherits Window {
         confirmed => { root.divergence-kept(); }
     }
 
+    checkpoint-delete := FFCheckpointDelete {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.checkpoint-delete-open;
+        context: root.checkpoint-delete-context;
+        body: root.checkpoint-delete-body;
+        cancelled => { root.checkpoint-delete-cancelled(); }
+        confirmed => { root.checkpoint-delete-confirmed(); }
+    }
+
+    resume-runs := FFResumeRuns {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.resume-list-open;
+        titles: root.resume-list-titles;
+        keys: root.resume-list-keys;
+        notes: root.resume-list-notes;
+        selected: root.resume-list-selected;
+        viewport-y <=> root.choice-list-viewport-y;
+        run-picked(key) => { root.resume-list-picked(key); }
+        scrollbar-pointer(kind, y, cy, ch, vh) => { root.choice-list-scrollbar-pointer(kind, y, cy, ch, vh); }
+        scrollbar-dragged(y, ch, vh) => { root.choice-list-scrollbar-dragged(y, ch, vh); }
+        cancelled => { root.resume-list-cancelled(); }
+        confirmed => { root.resume-list-confirmed(); }
+    }
+
+    device-choice := FFDeviceChoice {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.device-choice-open;
+        titles: root.device-choice-titles;
+        keys: root.device-choice-keys;
+        notes: root.device-choice-notes;
+        selected: root.device-choice-selected;
+        viewport-y <=> root.choice-list-viewport-y;
+        device-picked(key) => { root.device-choice-picked(key); }
+        scrollbar-pointer(kind, y, cy, ch, vh) => { root.choice-list-scrollbar-pointer(kind, y, cy, ch, vh); }
+        scrollbar-dragged(y, ch, vh) => { root.choice-list-scrollbar-dragged(y, ch, vh); }
+        cancelled => { root.device-choice-cancelled(); }
+        confirmed => { root.device-choice-confirmed(); }
+    }
+
+    rig-delete-confirm := FFDialog {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        panel-height: 148px;
+        open: root.rig-delete-open;
+        title: "Delete profile " + root.rig-editor.name + "?";
+        body: "This cannot be undone.";
+        confirm-label: "Delete";
+        confirm-kind: "danger";
+        cancelled => { root.rig-profile-delete-cancelled(); }
+        confirmed => { root.rig-profile-deleted(); }
+    }
+
+    move-warning := FFDialog {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        panel-width: 560px;
+        panel-height: 160px;
+        open: root.move-warning-open;
+        tone: "warning";
+        title: "This rail does not know its ends";
+        body: "FocusForge cannot stop it before the end. A crash can damage the rig or the subject.";
+        secondary-label: "Move, don't ask again this session";
+        secondary-width: 240px;
+        confirm-label: "Move";
+        cancelled => { root.jog-move-cancelled(); }
+        secondary-pressed => { root.jog-move-confirmed-for-session(); }
+        confirmed => { root.jog-move-confirmed(); }
+    }
+
+    driver-confirm := FFDriverConfirm {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.rig.driver-open && root.live-stack-selected;
+        driver-path: root.rig.driver-path;
+        driver-hash: root.rig.driver-hash;
+        cancelled => { root.rig-driver-declined(); }
+        confirmed => { root.rig-driver-confirmed(); }
+    }
+
+    connection-test := FFConnectionTest {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        test: root.rig-test;
+        open: root.rig-test.open && root.live-stack-selected;
+        cancelled => { root.rig-test-closed(); }
+    }
+
+    test-close := FFDialog {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        panel-width: 560px;
+        panel-height: 148px;
+        open: root.test-close-open;
+        tone: "warning";
+        title: "The connection test is running";
+        body: "Closing stops the test and the rail where it is.";
+        confirm-label: "Stop test";
+        confirm-kind: "danger";
+        cancelled => { root.test-close-cancelled(); }
+        confirmed => { root.test-close-confirmed(); }
+    }
+
+    // The quit and tab-close questions paint above every other dialog, since
+    // the window's close control raises them over an open one.
     close-guard := FFCloseGuard {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -1410,19 +1882,65 @@ export component AppWindow inherits Window {
         confirmed => { root.close-guard-confirmed(); }
     }
 
-    checkpoint-delete := FFCheckpointDelete {
+    live-close := FFDialog {
+        z: 2;
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
-        open: root.checkpoint-delete-open;
-        context: root.checkpoint-delete-context;
-        body: root.checkpoint-delete-body;
-        cancelled => { root.checkpoint-delete-cancelled(); }
-        confirmed => { root.checkpoint-delete-confirmed(); }
+        panel-width: 560px;
+        panel-height: 148px;
+        open: root.live-close-open;
+        tone: "warning";
+        title: "A capture is running";
+        body: "Closing the tab stops it.";
+        confirm-label: "Stop and close";
+        confirm-kind: "danger";
+        cancelled => { root.live-close-cancelled(); }
+        confirmed => { root.live-close-confirmed(); }
+    }
+
+    rail-close := FFDialog {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        panel-width: 560px;
+        panel-height: 148px;
+        open: root.rail-close-open;
+        tone: "warning";
+        title: "The rail is moving";
+        body: "Quitting stops the rail where it is.";
+        confirm-label: "Stop rail and quit";
+        confirm-kind: "danger";
+        cancelled => { root.rail-close-cancelled(); }
+        confirmed => { root.rail-close-confirmed(); }
+    }
+
+    // Paints above every other dialog: the stop key raises it over an open
+    // one.
+    series-stop := FFDialog {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        panel-width: 560px;
+        panel-height: 148px;
+        open: root.series-stop-open;
+        tone: "warning";
+        title: "Stop the capture?";
+        body: "You can resume it later.";
+        cancel-label: "Continue";
+        confirm-label: "Stop";
+        confirm-kind: "danger";
+        cancelled => { root.series-stop-cancelled(); }
+        confirmed => { root.series-stop-confirmed(); }
     }
 
     loading-indicator := FFLoadingIndicator {
+        z: 2;
         x: canvas-ground.x;
         y: canvas-ground.y;
         width: canvas-ground.width;
@@ -1433,10 +1951,11 @@ export component AppWindow inherits Window {
 
     // `no-frame: true` above means the compositor draws no OS chrome, so
     // without this the window has no visible boundary against a dark
-    // desktop. Painted last (last child = topmost), non-interactive (no
-    // `TouchArea`) so it never steals a click meant for the chrome beneath
-    // it.
+    // desktop. `z: 3` paints it above the dock (`z: 1`) and the modals
+    // (`z: 2`); non-interactive (no `TouchArea`) so it never steals a click
+    // meant for the chrome beneath it.
     Rectangle {
+        z: 3;
         x: 0px;
         y: 0px;
         width: root.width;

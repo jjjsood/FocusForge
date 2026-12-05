@@ -14,6 +14,7 @@ export component FFDockTabs inherits FFAppear {
 
     HorizontalLayout {
         images-tab := Rectangle {
+            width: root.width / 2;
             background: root.active == "images" ? Theme.surface-hover : transparent;
             border-radius: Theme.radius-sm;
             Text {
@@ -26,6 +27,7 @@ export component FFDockTabs inherits FFAppear {
             }
         }
         settings-tab := Rectangle {
+            width: root.width / 2;
             background: root.active == "settings" ? Theme.surface-hover : transparent;
             border-radius: Theme.radius-sm;
             Text {

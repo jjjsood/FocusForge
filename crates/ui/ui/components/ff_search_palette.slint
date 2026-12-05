@@ -13,10 +13,8 @@ export component FFSearchPalette inherits Rectangle {
     in-out property <string> query <=> input.text;
     // One line in the body in place of the rows.
     in property <string> empty-text: "";
-    // The footer band under the rows, drawn while `footer-text` is set; the
-    // note sits at its right edge.
+    // The footer band under the rows, drawn while `footer-text` is set.
     in property <string> footer-text: "";
-    in property <string> footer-note: "";
     callback edited(string);
     // The selection moved by -1 (Up) or 1 (Down) rows.
     callback moved(int);
@@ -77,7 +75,7 @@ export component FFSearchPalette inherits Rectangle {
                     if input.text == "": Text {
                         x: ShellGeometry.search-palette-label-x;
                         height: parent.height;
-                        text: "Search functions";
+                        text: "Search tools";
                         color: Theme.text-muted;
                         font-size: Theme.text-emphasis.size;
                         font-weight: Theme.text-emphasis.weight;
@@ -92,7 +90,7 @@ export component FFSearchPalette inherits Rectangle {
                         font-weight: Theme.text-emphasis.weight;
                         vertical-alignment: center;
                         single-line: true;
-                        accessible-label: "Search functions";
+                        accessible-label: "Search tools";
 
                         edited => { root.edited(self.text); }
                         accepted => { root.accepted(); }
@@ -135,16 +133,6 @@ export component FFSearchPalette inherits Rectangle {
                         y: 0px;
                         height: parent.height;
                         text: root.footer-text;
-                        color: Theme.text-muted;
-                        font-size: Theme.text-body.size;
-                        font-weight: Theme.text-body.weight;
-                        vertical-alignment: center;
-                    }
-                    footer-hint := Text {
-                        x: parent.width - self.width - ShellGeometry.search-palette-inset;
-                        y: 0px;
-                        height: parent.height;
-                        text: root.footer-note;
                         color: Theme.text-muted;
                         font-size: Theme.text-body.size;
                         font-weight: Theme.text-body.weight;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// A full-canvas overlay: title and close x over a rule, the body, and a
-// footer band under a rule, drawn only while `footer-height` is above 0.
+// A full-canvas overlay: title, an optional muted subtitle and close x over
+// a rule, the body, and a footer band under a rule, drawn only while `footer-height` is above 0.
 // Children fill the body; `footer-y` and `footer-height` place the
 // caller's footer content.
 
@@ -10,6 +10,7 @@ import { FFIconButton } from "ff_icon_button.slint";
 
 export component FFOverlayFrame inherits Rectangle {
     in property <string> title: "";
+    in property <string> subtitle: "";
     in property <length> footer-height: Theme.space-12 + Theme.space-2;
     out property <length> header-height: Theme.space-8 + Theme.space-2;
     out property <length> footer-y: root.height - root.footer-height;
@@ -18,9 +19,10 @@ export component FFOverlayFrame inherits Rectangle {
     background: Theme.surface-canvas;
     clip: true;
 
-    Text {
+    title-text := Text {
         x: Theme.space-4;
         y: 0px;
+        width: self.preferred-width;
         height: root.header-height;
         text: root.title;
         color: Theme.text-primary;
@@ -28,7 +30,19 @@ export component FFOverlayFrame inherits Rectangle {
         font-weight: Theme.text-title.weight;
         vertical-alignment: center;
     }
-    FFIconButton {
+    if root.subtitle != "": Text {
+        x: title-text.x + title-text.width + Theme.space-3;
+        y: 0px;
+        width: max(0px, close.x - self.x - Theme.space-2);
+        height: root.header-height;
+        text: root.subtitle;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    close := FFIconButton {
         x: root.width - self.width - Theme.space-2;
         y: (root.header-height - self.height) / 2;
         icon: @image-url("../../../../assets/icons/x.svg");

@@ -2,9 +2,9 @@
 Start: --open fixtures/mantis-64/frames
 ## Before the first fuse
 1. Click **STACKING** (`FFModeSwitch::stacking-half`).
-   Expect: the right pane shows a card titled "Not fused yet" with the line "Fuse stack builds the composite here."
+   Expect: the right pane shows a card titled "Not fused yet" with the line "Press Fuse stack."
 2. Click **Images** (`FFDockTabs::images-tab`).
-   Expect: the bottom bar status reads "No job running", and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`) and no **Pause** or **Cancel** button.
+   Expect: the bottom bar shows no status text, and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`) and no **Pause** or **Cancel** button.
 3. Click **Export image** (`FFCheckpointPanel::checkpoint-export`).
    Expect: Must not: an "Export image" dialog opens; **Export image** is greyed out (read with `buttons FFDock::checkpoint-panel`: the line for `FFCheckpointPanel::checkpoint-export` starts with `x`) and the CHECKPOINTS list holds no row and shows the line "None yet — fuse a stack".
 4. Click the **Overlay** toggle (`FFBottomBar::overlay-toggle`).
@@ -15,7 +15,7 @@ Start: --open fixtures/mantis-64/frames
 6. Click **Fuse stack** (`FFToolbar::fuse-button`) while the dialog is open.
    Expect: Must not: a second dialog appears or the first one closes; exactly one "Keep this fused result?" dialog with "Discard" and "Keep" is still shown.
 7. Click **Discard** (`AppWindow::divergence-warning`).
-   Expect: the dialog is gone and the bottom bar status reads "No job running".
+   Expect: the dialog is gone and the bottom bar shows no status text.
 8. Click **STACKING** (`FFModeSwitch::stacking-half`).
    Expect: Must not: the CHECKPOINTS list holds a row; it shows the line "None yet — fuse a stack" and the right pane shows the card "Not fused yet".
 9. Click **Export image** (`FFCheckpointPanel::checkpoint-export`).
@@ -42,7 +42,7 @@ Start: --open fixtures/mantis-64/frames
 18. Click **Settings** (`FFDockTabs::settings-tab`).
     Expect: the Settings dock lists the headings "PREPARE", "FUSE" and "ALIGN" (FINISH sits below the fold), and the **Enabled** switch under ALIGN is on.
 19. Click the **Enabled** switch under ALIGN (`FFToggle::area` 0).
-    Expect: the switch is off and the ALIGN "Algorithm" label and field are drawn greyed out.
+    Expect: the switch is off and the ALIGN "Method" label and field are drawn greyed out.
 20. Click **Fuse stack** (`FFToolbar::fuse-button`).
     Expect: (within 60 s) the bottom bar status reads "fused" followed by a time, and no dialog titled "Keep this fused result?" is on screen.
 21. Click **STACKING** (`FFModeSwitch::stacking-half`).
