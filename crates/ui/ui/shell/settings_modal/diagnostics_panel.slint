@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The diagnostics section's content: the file list, the minidump choice
 // and its warning, the destination, and the write result -- every row
@@ -17,38 +17,18 @@ import { FFSettingsRow } from "../../components/ff_settings_row.slint";
 import { FFRowLabel } from "../../components/ff_row_label.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFDivider } from "../../components/ff_divider.slint";
+import { Shell } from "../../shell_state.slint";
 
 export { FFManifestRow }
 
 export component FFDiagnosticsPanel inherits Rectangle {
-    in property <[FFManifestRow]> rows: [];
-    in property <string> note: "";
-    in property <bool> include-minidumps: false;
-    in property <string> destination: "";
-    // "idle" | "existing-file" | "writing" | "written" | "failed"
-    in property <string> status: "idle";
-    in property <string> message: "";
-    in property <string> primary-label: "Create bundle";
-    in property <bool> busy: false;
-    in property <bool> loading: false;
-    in property <length> manifest-scroll-offset: 0px;
-    in property <length> manifest-content-height: 0px;
-    in property <length> destination-scroll-offset: 0px;
+    property <string> destination: Shell.diagnostics-destination;
 
-    callback minidumps-toggled(bool);
-    callback destination-edited(string);
-    callback destination-cursor-moved(length, length);
-    callback primary-clicked();
-    callback manifest-scrollbar-pointer(int, length);
-    callback manifest-scrollbar-dragged(length);
-    callback manifest-viewport-height-changed(length);
-    callback manifest-scrolled(length);
-
-    property <bool> is-writing: root.status == "writing";
-    property <string> message-tone: root.status == "written"
+    property <bool> is-writing: Shell.diagnostics-status == "writing";
+    property <string> message-tone: Shell.diagnostics-status == "written"
         ? "success"
-        : root.status == "failed" ? "failure" : "warning";
-    property <string> field-tone: (root.status == "existing-file" || root.status == "failed")
+        : Shell.diagnostics-status == "failed" ? "failure" : "warning";
+    property <string> field-tone: (Shell.diagnostics-status == "existing-file" || Shell.diagnostics-status == "failed")
         ? "warning"
         : "neutral";
 
@@ -70,34 +50,34 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 spacing: Theme.space-1;
 
                 FFManifestList {
-                    rows: root.rows;
-                    note: root.note;
-                    content-height: root.manifest-content-height;
-                    scroll-offset: root.manifest-scroll-offset;
-                    pointer(kind, y) => { root.manifest-scrollbar-pointer(kind, y); }
-                    dragged(y) => { root.manifest-scrollbar-dragged(y); }
-                    viewport-height-changed(h) => { root.manifest-viewport-height-changed(h); }
-                    scrolled(delta) => { root.manifest-scrolled(delta); }
+                    rows: Shell.diagnostics-rows;
+                    note: Shell.diagnostics-note;
+                    content-height: Shell.diagnostics-manifest-content-height;
+                    scroll-offset: Shell.diagnostics-manifest-scroll-offset;
+                    pointer(kind, y) => { Shell.diagnostics-manifest-scrollbar-pointer(kind, y); }
+                    dragged(y) => { Shell.diagnostics-manifest-scrollbar-dragged(y); }
+                    viewport-height-changed(h) => { Shell.diagnostics-manifest-viewport-height-changed(h); }
+                    scrolled(delta) => { Shell.diagnostics-manifest-scrolled(delta); }
                 }
 
                 FFSettingsRow {
-                    label: "Include minidumps";
+                    label: "Include crash memory dumps";
                     align-end: true;
                     divider: false;
 
                     FFToggle {
-                        name: "Include minidumps";
-                        on: root.include-minidumps;
-                        disabled: root.busy;
-                        toggled => { root.minidumps-toggled(!root.include-minidumps); }
+                        name: "Include crash memory dumps";
+                        on: Shell.diagnostics-include-minidumps;
+                        disabled: Shell.diagnostics-busy;
+                        toggled => { Shell.diagnostics-minidumps-toggled(!Shell.diagnostics-include-minidumps); }
                     }
                 }
 
                 FFStatusText {
-                    text: "Not redacted — binary memory contents. Marked in the list above.";
+                    text: "May contain private data.";
                     tone: "warning";
                     wrap: word-wrap;
-                    opacity: root.include-minidumps ? 1.0 : 0.0;
+                    opacity: Shell.diagnostics-include-minidumps ? 1.0 : 0.0;
                 }
             }
 
@@ -114,13 +94,11 @@ export component FFDiagnosticsPanel inherits Rectangle {
                     dest-field := FFTextField {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        text: root.destination;
-                        enabled: !root.busy;
+                        text: Shell.diagnostics-destination;
+                        enabled: !Shell.diagnostics-busy;
                         tone: root.field-tone;
                         field-width: parent.width;
-                        scroll-offset: root.destination-scroll-offset;
-                        edited(text) => { root.destination-edited(text); }
-                        cursor-moved(x, w) => { root.destination-cursor-moved(x, w); }
+                        edited(text) => { Shell.diagnostics-destination-edited(text); }
                     }
                 }
             }
@@ -131,7 +109,7 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 message := FFStatusText {
                     width: parent.width;
                     height: parent.height;
-                    text: root.message;
+                    text: Shell.diagnostics-message;
                     tone: root.message-tone;
                     overflow: elide;
                     opacity: root.is-writing ? 0.0 : 1.0;
@@ -158,9 +136,9 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 compact: true;
                 has-icon: true;
                 icon-source: @image-url("../../../../../assets/icons/download.svg");
-                text: root.primary-label;
-                enabled: !root.busy && !root.loading;
-                clicked => { root.primary-clicked(); }
+                text: Shell.diagnostics-primary-label;
+                enabled: !Shell.diagnostics-busy && !Shell.diagnostics-loading;
+                clicked => { Shell.diagnostics-primary-clicked(); }
             }
         }
     }

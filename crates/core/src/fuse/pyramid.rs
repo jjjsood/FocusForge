@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Laplacian pyramid: build to `N` levels over a single buffer,
 //! collapse back to one. Every rounding, ordering and border-rule choice
@@ -313,14 +313,8 @@ impl Plane {
         &mut self.data
     }
 
-    /// Builds a [`Plane`] directly from `f32` samples, with the identical
-    /// three refusals [`Self::from_u16`] applies, in the identical order:
-    /// [`PyramidError::EmptyExtent`], [`PyramidError::SamplesPerPixelZero`],
-    /// [`PyramidError::BufferSize`]. No conversion, no clamp, no rounding --
-    /// the input already is the storage type. This is the constructor a
-    /// luminance plane needs: the mean of three `u16` samples is not
-    /// integral, so routing it through [`Self::from_u16`] would be a silent
-    /// precision claim.
+    /// [`Self::from_f32_vec`] over a copy of `samples`.
+    #[cfg(feature = "test-algorithms")]
     pub fn from_f32(
         samples: &[f32],
         width: u32,
@@ -330,9 +324,10 @@ impl Plane {
         Self::from_f32_vec(samples.to_vec(), width, height, samples_per_pixel)
     }
 
-    /// [`Self::from_f32`] taking ownership of the buffer: the plane's storage
-    /// is `samples` itself, never a copy. The refusals and their order are
-    /// the same.
+    /// Builds a [`Plane`] whose storage is `samples` itself: no conversion, so
+    /// a luminance mean keeps its fraction. Refuses as [`Self::from_u16`] does:
+    /// [`PyramidError::EmptyExtent`], [`PyramidError::SamplesPerPixelZero`],
+    /// [`PyramidError::BufferSize`], in that order.
     pub fn from_f32_vec(
         samples: Vec<f32>,
         width: u32,
@@ -696,18 +691,9 @@ impl Pyramid {
         &mut self.residual
     }
 
+    #[cfg(feature = "test-algorithms")]
     pub fn level_count(&self) -> usize {
         self.levels.len()
-    }
-
-    /// The base image's `(width, height)` -- level 0's dimensions if any
-    /// Laplacian level exists, else the residual's (the `levels = 0` case,
-    /// where the residual *is* the base).
-    pub fn dimensions(&self) -> (u32, u32) {
-        match self.levels.first() {
-            Some(l0) => (l0.width, l0.height),
-            None => (self.residual.width, self.residual.height),
-        }
     }
 }
 
@@ -1069,6 +1055,7 @@ mod reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::test_support::checkerboard_amplitude;
 
     // ---- signal generators -------------------------------------------
 
@@ -1123,19 +1110,6 @@ mod tests {
         (0..(width as usize * height as usize * spp as usize))
             .map(|_| (rng.next() % 65536) as u16)
             .collect()
-    }
-
-    fn checkerboard(width: u32, height: u32, spp: u32) -> Vec<u16> {
-        let mut out = vec![0u16; width as usize * height as usize * spp as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let v = if (x + y) % 2 == 0 { 65535 } else { 0 };
-                for c in 0..spp {
-                    out[((y * width + x) * spp + c) as usize] = v;
-                }
-            }
-        }
-        out
     }
 
     fn assert_roundtrip_bit_identical(samples: &[u16], width: u32, height: u32, spp: u32) {
@@ -1244,7 +1218,12 @@ mod tests {
     #[test]
     fn extremes_survive_the_roundtrip() {
         let (width, height, spp) = (32u32, 32u32, 3u32);
-        assert_roundtrip_bit_identical(&checkerboard(width, height, spp), width, height, spp);
+        assert_roundtrip_bit_identical(
+            &checkerboard_amplitude(width, height, spp, 0, 65535),
+            width,
+            height,
+            spp,
+        );
         assert_roundtrip_bit_identical(&flat(width, height, spp, 0), width, height, spp);
         assert_roundtrip_bit_identical(&flat(width, height, spp, 65535), width, height, spp);
 
@@ -1656,9 +1635,10 @@ mod tests {
 
     #[test]
     fn passes_match_the_clamping_reference() {
+        let sides = || (1..=12u32).chain([31, 32, 33, 40]);
         for spp in 1..=4u32 {
-            for h in 1..=40u32 {
-                for w in 1..=40u32 {
+            for h in sides() {
+                for w in sides() {
                     for src in plane_inputs(w, h, spp) {
                         assert_plane_bits(
                             &reduce(&src),

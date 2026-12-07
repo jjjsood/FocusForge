@@ -1,0 +1,52 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture 1  "capture 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture \- Plan a focus\-stack capture, run the rail, or stack the frames arriving in a folder
+.SH SYNOPSIS
+\fBfocusforge\-cli capture\fR [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Plan a focus\-stack capture, run the rail, or stack the frames arriving in a folder
+.SH OPTIONS
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+focusforge\-cli\-capture\-plan(1)
+Compute the focus step, frame count, duration and disk need of a capture
+.TP
+focusforge\-cli\-capture\-watch(1)
+Stack the frames that arrive in a folder, one at a time
+.TP
+focusforge\-cli\-capture\-run(1)
+Run a rail capture: move, settle, shoot and log every position
+.TP
+focusforge\-cli\-capture\-search(1)
+Find the capture range from the sharpness of a coarse sweep
+.TP
+focusforge\-cli\-capture\-status(1)
+List the runs in an output folder that did not shoot every position
+.TP
+focusforge\-cli\-capture\-devices(1)
+List the devices a backend\*(Aqs port or device setting can name
+.TP
+focusforge\-cli\-capture\-test(1)
+Test the connection: move the rail 1 mm, fire the trigger, wait for a frame
+.TP
+focusforge\-cli\-capture\-jog(1)
+Move the rail by a step, or a fine step, and print the new position
+.TP
+focusforge\-cli\-capture\-profile(1)
+Save, list, show and remove hardware profiles
+.TP
+focusforge\-cli\-capture\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH VERSION
+v0.3.0

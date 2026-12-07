@@ -1,7 +1,8 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A modal dialog: a scrim, a card with an optional tone icon and title, an
-// optional context line, a body, an optional info line, and its own footer.
+// optional context line, an optional body, an optional info line, and its own
+// footer; `close-dimmed` recesses the close control and the footer together.
 
 import { Theme } from "../theme.slint";
 import { FFDialogFooter } from "ff_dialog_footer.slint";
@@ -24,6 +25,7 @@ export component FFDialog inherits FFModalPanel {
     in property <string> cancel-label: "Cancel";
     in property <string> secondary-label: "";
     in property <string> tertiary-label: "";
+    in property <length> secondary-width: 160px;
     in property <string> confirm-label: "Confirm";
     in property <string> confirm-kind: "primary";
     // False leaves the top-right close control out.
@@ -85,7 +87,10 @@ export component FFDialog inherits FFModalPanel {
                 }
             }
 
-            VerticalLayout {
+            // A dialog's own rows between its title and its body.
+            @children
+
+            if root.context != "" || root.body != "": VerticalLayout {
                 spacing: Theme.space-2;
 
                 if root.context != "": Text {
@@ -124,9 +129,11 @@ export component FFDialog inherits FFModalPanel {
         }
 
         FFDialogFooter {
+            dimmed: root.close-dimmed;
             cancel-label: root.cancel-label;
             secondary-label: root.secondary-label;
             tertiary-label: root.tertiary-label;
+            secondary-width: root.secondary-width;
             confirm-label: root.confirm-label;
             confirm-kind: root.confirm-kind;
             cancelled => { root.cancelled(); }

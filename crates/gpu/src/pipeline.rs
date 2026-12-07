@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The compute-pipeline plumbing every kernel family builds through: the
-//! `Pipeline` type, bind-group-layout-entry helpers, the pipeline builder,
-//! the dispatch-and-submit helpers and the uniform-buffer upload helper.
+//! `Pipeline` type, bind-group-layout-entry helpers, the bind-group entry
+//! helper, the pipeline builder, the dispatch recorder with its group-count
+//! helpers and `submit`, the uniform-buffer upload helper and the word packer.
 
 use focusforge_core::timing::{
     TimingCounter, bind_group_scope, gpu_tile_stage, measurement_scope, record_timing,
@@ -14,7 +15,7 @@ pub(crate) struct Pipeline {
     pub(crate) bind_group_layout: wgpu::BindGroupLayout,
 }
 
-fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -23,8 +24,21 @@ fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// The bind-group entry binding the whole of `buffer` at `binding`.
+pub(crate) fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+/// `words` as little-endian bytes.
+pub(crate) fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
 pub(crate) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    entry(
+    layout_entry(
         binding,
         wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only },
@@ -35,7 +49,7 @@ pub(crate) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLay
 }
 
 pub(crate) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    entry(
+    layout_entry(
         binding,
         wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
@@ -51,7 +65,7 @@ pub(crate) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 /// textures per stage (inherited from `defaults()`), so the device limits
 /// carry this unchanged.
 pub(crate) fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    entry(
+    layout_entry(
         binding,
         wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
@@ -63,8 +77,7 @@ pub(crate) fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry 
 
 /// Builds one [`Pipeline`]: shader module, bind group layout, pipeline
 /// layout, compute pipeline. `wgsl_src` is always an `include_str!` at the
-/// call site, never a string literal. Every pipeline in this crate --
-/// `crate::harness::GpuBackend`'s own harness kernel included -- is built
+/// call site, never a string literal. Every pipeline in this crate is built
 /// through this one function.
 pub(crate) fn build_pipeline(
     device: &wgpu::Device,
@@ -102,119 +115,20 @@ pub(crate) fn build_pipeline(
     }
 }
 
-/// Encodes one bind group over `entries`, dispatches `ceil(invocation_count
-/// / 64)` workgroups of `pipeline` on x alone and submits it; the shared tail
-/// of every 1-D kernel. A count past the device's
+/// The workgroup counts of a 1-D kernel over `invocations` invocations:
+/// `ceil(invocations / 64)` on x alone. A count past the device's
 /// `max_compute_workgroups_per_dimension` fails validation, so every tile
 /// entry point refuses one first (`crate::budget::dispatch_limit_shortfall`).
-/// Zero dispatches nothing.
-pub(crate) fn run_pass(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &Pipeline,
-    entries: &[wgpu::BindGroupEntry],
-    invocation_count: u32,
-    label: &str,
-) {
-    let _scope = measurement_scope("gpu_cpu_submit");
-    if invocation_count == 0 {
-        return;
-    }
-    dispatch(
-        device,
-        queue,
-        pipeline,
-        entries,
-        [invocation_count.div_ceil(64), 1, 1],
-        label,
-    );
+pub(crate) fn linear_groups(invocations: u32) -> [u32; 3] {
+    [invocations.div_ceil(64), 1, 1]
 }
 
-/// [`run_pass`] into a caller's `encoder`: the same workgroup count, no
-/// submit. Zero dispatches nothing.
-pub(crate) fn record_pass(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &Pipeline,
-    entries: &[wgpu::BindGroupEntry],
-    invocation_count: u32,
-    label: &str,
-) {
-    if invocation_count == 0 {
-        return;
-    }
-    record_dispatch(
-        device,
-        encoder,
-        pipeline,
-        entries,
-        [invocation_count.div_ceil(64), 1, 1],
-        label,
-    );
-}
-
-/// [`run_pass`] for a kernel with an 8 x 8 workgroup indexing
-/// `(global_id.x, global_id.y)`: dispatches `ceil(width / 8) x ceil(height / 8)`
-/// workgroups, so the ceiling is per axis rather than on the product. A zero
-/// side dispatches nothing.
-pub(crate) fn run_pass_2d(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &Pipeline,
-    entries: &[wgpu::BindGroupEntry],
-    width: u32,
-    height: u32,
-    label: &str,
-) {
-    let _scope = measurement_scope("gpu_cpu_submit_2d");
-    if width == 0 || height == 0 {
-        return;
-    }
-    dispatch(
-        device,
-        queue,
-        pipeline,
-        entries,
-        [width.div_ceil(8), height.div_ceil(8), 1],
-        label,
-    );
-}
-
-/// [`run_pass_2d`] into a caller's `encoder`: the same workgroup counts, no
-/// submit. A zero side dispatches nothing.
-pub(crate) fn record_pass_2d(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &Pipeline,
-    entries: &[wgpu::BindGroupEntry],
-    (width, height): (u32, u32),
-    label: &str,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    record_dispatch(
-        device,
-        encoder,
-        pipeline,
-        entries,
-        [width.div_ceil(8), height.div_ceil(8), 1],
-        label,
-    );
-}
-
-fn dispatch(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &Pipeline,
-    entries: &[wgpu::BindGroupEntry],
-    groups: [u32; 3],
-    label: &str,
-) {
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    record_dispatch(device, &mut encoder, pipeline, entries, groups, label);
-    submit(queue, encoder);
+/// The workgroup counts of a kernel with an 8 x 8 workgroup indexing
+/// `(global_id.x, global_id.y)` over a `width x height` grid:
+/// `ceil(width / 8) x ceil(height / 8)`, so the ceiling is per axis rather
+/// than on the product.
+pub(crate) fn grid_groups((width, height): (u32, u32)) -> [u32; 3] {
+    [width.div_ceil(8), height.div_ceil(8), 1]
 }
 
 /// Submits `encoder`'s commands as one submission and counts it.
@@ -225,15 +139,19 @@ pub(crate) fn submit(queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu
 }
 
 /// Records one compute pass of `pipeline` over `entries` into `encoder`
-/// without submitting it.
-fn record_dispatch(
+/// without submitting it, and reports whether it did: a zero group count
+/// records nothing and returns `false`.
+pub(crate) fn record_dispatch(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &Pipeline,
     entries: &[wgpu::BindGroupEntry],
     [x, y, z]: [u32; 3],
     label: &str,
-) {
+) -> bool {
+    if x == 0 || y == 0 || z == 0 {
+        return false;
+    }
     crate::errors::record_dispatch(label);
     let bind_group = {
         let _scope = bind_group_scope();
@@ -250,6 +168,7 @@ fn record_dispatch(
     pass.set_pipeline(&pipeline.compute);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.dispatch_workgroups(x, y, z);
+    true
 }
 
 /// An empty uniform buffer of `size` bytes, for a caller that rewrites it
@@ -266,8 +185,7 @@ pub(crate) fn create_uniform_buffer(device: &wgpu::Device, size: u64, label: &st
 
 /// A uniform buffer of exactly `bytes.len()` bytes: `create_buffer` +
 /// `queue.write_buffer`, never `mapped_at_creation` -- every uniform buffer
-/// in this crate, `GpuBackend::self_check`'s own params buffer included, is
-/// built this way.
+/// in this crate is built this way.
 pub(crate) fn upload_params(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

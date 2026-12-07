@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Flags and small values `stack`/`align` pass down into
 //! `focusforge_core::pipeline::run`, which owns the segment-drive loop.

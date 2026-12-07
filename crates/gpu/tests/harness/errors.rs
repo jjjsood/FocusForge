@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The shared device's error handlers, observed through a capturing
 //! `tracing` layer installed in this test binary: a validation error raised
@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use focusforge_core::align::Transform;
 use focusforge_core::io::TiffStack;
 use focusforge_core::tile::Rect;
 use tracing::field::{Field, Visit};
@@ -126,15 +127,18 @@ fn validation_error_names_the_kernel() {
     // dispatch label are both thread-local, so the label the record names
     // has to be recorded here and not on a pool thread.
     let stack = TiffStack::open(common::mantis_512_dir()).expect("mantis-512 must open");
-    let spp = stack.header(0).samples_per_pixel;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 64,
-        height: 64,
-    };
-    focusforge_core::gpu::TileBackend::self_check(backend, &stack, 0, rect, spp, 1.0)
-        .expect("the self-check kernel must run");
+    let header = stack.header(0);
+    let rect = Rect::new(0, 0, 64, 64);
+    focusforge_core::gpu::TileBackend::warp_tile(
+        backend,
+        &stack,
+        0,
+        (header.width, header.height),
+        header.samples_per_pixel,
+        rect,
+        &Transform::identity(),
+    )
+    .expect("the warp kernel must run");
 
     let device = shared.device();
     captured.clear();
@@ -143,7 +147,7 @@ fn validation_error_names_the_kernel() {
     });
     match outcome {
         Err(focusforge_gpu::device::GpuError::KernelValidation { kernel, detail }) => {
-            assert_eq!(kernel, "focusforge-gpu-harness-pass");
+            assert_eq!(kernel, "focusforge-gpu-warp-pass");
             assert!(detail.contains("maximum buffer size"), "detail: {detail}");
         }
         other => panic!("a validation error must fail the scope, got {other:?}"),
@@ -156,7 +160,7 @@ fn validation_error_names_the_kernel() {
         .unwrap_or_else(|| panic!("expected an ERROR naming a kernel, captured: {records:?}"));
     assert_eq!(
         named.fields.get("kernel").map(String::as_str),
-        Some("focusforge-gpu-harness-pass"),
+        Some("focusforge-gpu-warp-pass"),
         "the record must name the kernel dispatched on this thread: {named:?}"
     );
     assert!(

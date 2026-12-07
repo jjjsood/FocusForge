@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Initialising diagnostics re-spawns the running executable as its own
 //! crash monitor. `focusforge-cli` and `focusforge-gui` catch that re-spawn

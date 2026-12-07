@@ -1,13 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary: a counting `#[global_allocator]` is process-wide. The
 //! counters are per thread, so the test runner's own threads cannot disturb
-//! them. Counting allocations requires the `unsafe` `GlobalAlloc` trait below.
+//! them. Counting allocations requires the `unsafe` `GlobalAlloc` trait in
+//! `common/counting_alloc.rs`.
 #![allow(unsafe_code)]
 
 mod common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Write;
 
@@ -23,63 +23,12 @@ const THRESHOLD: usize = 96 * 1024;
 /// Heap a codec keeps besides the segment buffers.
 const CODEC_STATE: isize = 64 * 1024;
 
-thread_local! {
-    static LARGE_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn grow(bytes: usize) {
-    LIVE.with(|live| {
-        live.set(live.get() + bytes as isize);
-        PEAK.with(|peak| peak.set(peak.get().max(live.get())));
-    });
-}
-
-fn count_large(bytes: usize) {
-    if bytes >= THRESHOLD {
-        LARGE_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-    }
-}
-
-// SAFETY: every operation is forwarded to `System`; the only addition is
-// thread-local counter updates that allocate nothing.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_large(layout.size());
-        grow(layout.size());
-        // SAFETY: `layout` is what the caller of `GlobalAlloc::alloc` must
-        // already guarantee; forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_large(layout.size());
-        grow(layout.size());
-        // SAFETY: same contract as `alloc`, forwarded unchanged.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.with(|live| live.set(live.get() - layout.size() as isize));
-        // SAFETY: same contract as `alloc`, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LIVE.with(|live| {
-            live.set(live.get() + new_size as isize - layout.size() as isize);
-            PEAK.with(|peak| peak.set(peak.get().max(live.get())));
-        });
-        // SAFETY: same contract as `alloc`, forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::{LARGE_ALLOCATIONS, LARGE_THRESHOLD, LIVE_BYTES, PEAK_BYTES};
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: counting_alloc::PerThread = counting_alloc::PerThread;
 
 const SPP: u32 = 3;
 const TILE: (u32, u32) = (1024, 64);
@@ -209,12 +158,13 @@ fn decode_case(
     }
     let decoder = TiffSegmentDecoder::new(&header, &file).expect("generated header is valid");
 
-    let live_before = LIVE.with(Cell::get);
-    PEAK.with(|peak| peak.set(live_before));
+    LARGE_THRESHOLD.with(|threshold| threshold.set(THRESHOLD));
+    let live_before = LIVE_BYTES.with(Cell::get);
+    PEAK_BYTES.with(|peak| peak.set(live_before));
     LARGE_ALLOCATIONS.with(|n| n.set(0));
     let segment = decoder.decode(index).expect("generated segment decodes");
-    let live_after = LIVE.with(Cell::get);
-    let peak = PEAK.with(Cell::get);
+    let live_after = LIVE_BYTES.with(Cell::get);
+    let peak = PEAK_BYTES.with(Cell::get);
     let large_allocations = LARGE_ALLOCATIONS.with(Cell::get);
 
     assert_eq!(

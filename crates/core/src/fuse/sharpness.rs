@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The one thing `weighted_average` and `depth_map` genuinely share: the
 //! level-0 detail plane both take their per-pixel sharpness measure from

@@ -1,8 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of `Plane::from_u16`: `u16 as f32`, lossless. One
-// invocation per packed word (two `u16` samples), following the
-// packed-`u32` transport's unpack shape (`harness_gain.wgsl`'s `main`).
+// invocation per packed word (two `u16` samples).
 
 struct Params {
     word_count: u32,

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # The FocusForge user manual. Build with `mdbook build` from the repository root;
 # the output lands in book/, which is not committed.

@@ -1,24 +1,19 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/make-logo-assets.sh
 #
 # Rasterises the brand SVGs in assets/ into everything the three target
 # platforms and the repository page need. Output goes to assets/build/, which
 # is generated in full on every run and should never be edited by hand.
 #
-# Two families come out of this. assets/logo.svg is the bare mark, transparent,
-# for documents and pages that bring their own background. assets/app-icon.svg
-# is the same mark on a dark rounded ground, and that is what the desktop gets:
-# a transparent dark mark disappears on a dark taskbar, leaving the hammer
-# floating on its own.
+# The desktop icon family is the mark on a dark rounded ground
+# (assets/app-icon.svg): a transparent dark mark disappears on a dark taskbar,
+# leaving the hammer floating on its own.
 #
-# Two sources per family, not one. The masters are drawn on a 128 grid with
-# 6 unit plates and 6 unit gaps; below 48 px those land on fractions of a pixel
-# and the anvil's planes blur into one block. assets/logo-small.svg is the same
-# mark redrawn on a 32 grid for exactly that range. This script picks the
-# source per size -- small cut at 32 px and under, master from 48 px up -- so
-# the icon stays legible the whole way down instead of being one drawing
-# scaled past its limit.
+# The master is drawn on a 128 grid with 6 unit plates and 6 unit gaps; below
+# 48 px those land on fractions of a pixel and the anvil's planes blur into one
+# block. assets/app-icon-small.svg is the same icon redrawn on a 32 grid and
+# serves 32 px and under.
 #
 # The .icns container is written by tools/lib/write-icns.py because the
 # ImageMagick build here has no ICNS coder. The .ico is ImageMagick's own.
@@ -48,13 +43,9 @@ done
 
 OUT=assets/build
 rm -rf "$OUT"
-mkdir -p "$OUT/png" "$OUT/appicon" "$OUT/hicolor/scalable/apps"
+mkdir -p "$OUT/hicolor/scalable/apps"
 
 # Which drawing serves a given pixel size.
-source_for() {
-  if [ "$1" -le 32 ]; then echo assets/logo-small.svg; else echo assets/logo.svg; fi
-}
-
 icon_source_for() {
   if [ "$1" -le 32 ]; then echo assets/app-icon-small.svg; else echo assets/app-icon.svg; fi
 }
@@ -67,25 +58,6 @@ render() {
 
 echo "logo assets -> $OUT"
 
-# --- the plain PNG ladder -----------------------------------------------------
-LADDER="16 24 32 48 64 128 256 512 1024"
-for size in $LADDER; do
-  render "$(source_for "$size")" "$size" "$OUT/png/focusforge-$size.png"
-done
-
-# The inverse cut only serves dark UI chrome and dark documentation pages, so
-# it needs display sizes, not the icon ladder.
-for size in 128 256 512 1024; do
-  src=assets/logo-inverse.svg
-  [ "$size" -le 32 ] && src=assets/logo-small-inverse.svg
-  render "$src" "$size" "$OUT/png/focusforge-inverse-$size.png"
-done
-
-# --- the desktop icon, on its ground ------------------------------------------
-for size in $LADDER; do
-  render "$(icon_source_for "$size")" "$size" "$OUT/appicon/focusforge-$size.png"
-done
-
 # --- Linux: the hicolor theme tree -------------------------------------------
 for size in 16 22 24 32 48 64 128 256 512; do
   dir="$OUT/hicolor/${size}x${size}/apps"
@@ -94,29 +66,30 @@ for size in 16 22 24 32 48 64 128 256 512; do
 done
 cp assets/app-icon.svg "$OUT/hicolor/scalable/apps/focusforge.svg"
 
+icon() { echo "$OUT/hicolor/${1}x${1}/apps/focusforge.png"; }
+
 # --- Windows: one .ico holding every size Explorer asks for ------------------
 magick \
-  "$OUT/appicon/focusforge-16.png" "$OUT/appicon/focusforge-24.png" \
-  "$OUT/appicon/focusforge-32.png" "$OUT/appicon/focusforge-48.png" \
-  "$OUT/appicon/focusforge-64.png" "$OUT/appicon/focusforge-128.png" \
-  "$OUT/appicon/focusforge-256.png" \
+  "$(icon 16)" "$(icon 24)" "$(icon 32)" "$(icon 48)" \
+  "$(icon 64)" "$(icon 128)" "$(icon 256)" \
   -strip "$OUT/focusforge.ico"
 
 # --- macOS: the icon suite ----------------------------------------------------
 # Retina types repeat a pixel size on purpose: ic11 is 16 points at 2x, ic12 is
 # 32 points at 2x, and so on. The same file serves both readings.
+render "$(icon_source_for 1024)" 1024 "$OUT/_icon-1024.png"
 python3 tools/lib/write-icns.py "$OUT/focusforge.icns" \
-  "icp4=$OUT/appicon/focusforge-16.png" \
-  "icp5=$OUT/appicon/focusforge-32.png" \
-  "icp6=$OUT/appicon/focusforge-64.png" \
-  "ic07=$OUT/appicon/focusforge-128.png" \
-  "ic08=$OUT/appicon/focusforge-256.png" \
-  "ic09=$OUT/appicon/focusforge-512.png" \
-  "ic10=$OUT/appicon/focusforge-1024.png" \
-  "ic11=$OUT/appicon/focusforge-32.png" \
-  "ic12=$OUT/appicon/focusforge-64.png" \
-  "ic13=$OUT/appicon/focusforge-256.png" \
-  "ic14=$OUT/appicon/focusforge-512.png"
+  "icp4=$(icon 16)" \
+  "icp5=$(icon 32)" \
+  "icp6=$(icon 64)" \
+  "ic07=$(icon 128)" \
+  "ic08=$(icon 256)" \
+  "ic09=$(icon 512)" \
+  "ic10=$OUT/_icon-1024.png" \
+  "ic11=$(icon 32)" \
+  "ic12=$(icon 64)" \
+  "ic13=$(icon 256)" \
+  "ic14=$(icon 512)"
 
 # --- documentation and repository page ---------------------------------------
 inkscape assets/wordmark-horizontal.svg -o "$OUT/wordmark-horizontal.png" \
@@ -135,7 +108,7 @@ magick -size 1280x640 canvas:'#FFFFFF' "$OUT/_social.png" \
   -gravity center -composite -strip "$OUT/social-preview.png"
 magick -size 1280x640 canvas:'#23303B' "$OUT/_social-dark.png" \
   -gravity center -composite -strip "$OUT/social-preview-dark.png"
-rm -f "$OUT/_social.png" "$OUT/_social-dark.png"
+rm -f "$OUT/_social.png" "$OUT/_social-dark.png" "$OUT/_icon-1024.png"
 
 count=$(find "$OUT" -type f | wc -l)
 echo "PASS: $count files written under $OUT"

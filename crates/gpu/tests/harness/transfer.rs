@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The packed-`u32` upload/readback round trip, bit-identical for both an
 //! even and an odd sample count.
 
-use focusforge_core::algorithm::TileReader;
+use focusforge_core::algorithm::{ReadBuf, ReadReq, TileReader};
 use focusforge_core::io::TiffStack;
 use focusforge_core::tile::{Rect, Tile};
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
@@ -25,28 +25,17 @@ fn tile_roundtrip_is_bit_identical() {
     // reader.
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let spp = stack.header(0).samples_per_pixel;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 512,
-        height: 512,
-    };
+    let rect = Rect::new(0, 0, 512, 512);
     let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
-    let reader: &dyn TileReader = &stack;
-    reader
-        .read_tile_into(0, rect, &mut samples)
+    stack
+        .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut samples))
         .expect("read fixture tile");
     assert_roundtrip(device, queue, spp, rect, &samples);
 
     // Case 2: a 5-sample tile whose packed length is 12 bytes -- a multiple
     // of 4, not of 8, exercising the odd trailing `u16` `map_async` still
     // allows.
-    let odd_rect = Rect {
-        x: 0,
-        y: 0,
-        width: 5,
-        height: 1,
-    };
+    let odd_rect = Rect::new(0, 0, 5, 1);
     let odd_samples: Vec<u16> = vec![1, 2, 3, 4, 65535];
     assert_eq!(packed_len(odd_samples.len()), 12);
     assert_roundtrip(device, queue, 1, odd_rect, &odd_samples);
@@ -75,12 +64,7 @@ fn uploads_repack_nothing_on_little_endian() {
             .map(|i| (i as u16).wrapping_mul(2579) | 1)
             .collect();
         let tile = Tile {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
+            rect: Rect::new(0, 0, width, height),
             samples_per_pixel: spp,
             samples: samples.clone(),
         };

@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of `warp_from_tile_into`'s bicubic Catmull-Rom resampler.
 // The host (`warp_coords::map_coords`, via core's `Transform::map_point`
 // and its w/MIN_W guard) has already decided coverage and the mapped source
-// coordinate in f64; this kernel only interpolates. One invocation per
-// packed output word (two samples share a `u32`), as in `plane_to_u16.wgsl`.
+// coordinate in f64; this kernel only interpolates. `main` works on packed
+// `u16` samples, one invocation per output word (two samples share a `u32`);
+// `main_f32` on `f32` samples, unclamped and unrounded, one per sample.
+// `word_count` is the invocation count of whichever entry point runs.
 
 // `offset` is the floored source pixel as a linear index into the source rect
 // (`UNCOVERED` for an uncovered pixel); `tx`/`ty` its fractions. 12 bytes.
@@ -32,18 +34,6 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-// The four Catmull-Rom (a = -0.5) weights for fractional offset `t`, in tap
-// order [-1, 0, 1, 2] -- transcribed term for term from the CPU twin's
-// weight computation, not rearranged.
-fn catmull_rom_weights(t: f32) -> array<f32, 4> {
-    return array<f32, 4>(
-        t * (t * (-0.5 * t + 1.0) - 0.5),
-        t * t * (1.5 * t - 2.5) + 1.0,
-        t * (t * (-1.5 * t + 2.0) + 0.5),
-        t * t * (0.5 * t - 0.5),
-    );
-}
-
 fn clamp_tap(v: i32, dim: u32) -> i32 {
     return clamp(v, 0, i32(dim) - 1);
 }
@@ -53,11 +43,15 @@ fn clamp_tap(v: i32, dim: u32) -> i32 {
 // `0..frame_h` by `warp_sample` below; the `u32` subtraction here cannot
 // wrap because the host's precheck (`warp_coords::map_coords`) already
 // refused every covered pixel whose tap window reaches outside the source
-// tile before this kernel was ever dispatched.
-fn sample(col: i32, row: i32, c: u32) -> f32 {
+// tile before this kernel is dispatched. `packed` selects two `u16`
+// samples per word against one `f32` bit pattern per word.
+fn sample(col: i32, row: i32, c: u32, packed: bool) -> f32 {
     let x = u32(col) - params.src_x;
     let y = u32(row) - params.src_y;
     let idx = y * (params.src_w * params.spp) + x * params.spp + c;
+    if (!packed) {
+        return bitcast<f32>(src[idx]);
+    }
     let word = src[idx / 2u];
     let v = select(word >> 16u, word & 0xffffu, (idx & 1u) == 0u);
     return f32(v);
@@ -68,7 +62,7 @@ fn sample(col: i32, row: i32, c: u32) -> f32 {
 // with the same pinned order -- horizontal taps ascending, then vertical
 // rows ascending -- never `dot()`, never a loop accumulator, never a
 // hand-written `fma`.
-fn warp_sample(s: u32) -> f32 {
+fn warp_sample(s: u32, packed: bool) -> f32 {
     let pixel = s / params.spp;
     let c = s % params.spp;
     let coord = coords[pixel];
@@ -94,23 +88,16 @@ fn warp_sample(s: u32) -> f32 {
         clamp_tap(iy + 2, params.frame_h),
     );
 
-    let row0 = wx[0] * sample(cols[0], rows[0], c) + wx[1] * sample(cols[1], rows[0], c)
-        + wx[2] * sample(cols[2], rows[0], c) + wx[3] * sample(cols[3], rows[0], c);
-    let row1 = wx[0] * sample(cols[0], rows[1], c) + wx[1] * sample(cols[1], rows[1], c)
-        + wx[2] * sample(cols[2], rows[1], c) + wx[3] * sample(cols[3], rows[1], c);
-    let row2 = wx[0] * sample(cols[0], rows[2], c) + wx[1] * sample(cols[1], rows[2], c)
-        + wx[2] * sample(cols[2], rows[2], c) + wx[3] * sample(cols[3], rows[2], c);
-    let row3 = wx[0] * sample(cols[0], rows[3], c) + wx[1] * sample(cols[1], rows[3], c)
-        + wx[2] * sample(cols[2], rows[3], c) + wx[3] * sample(cols[3], rows[3], c);
+    let row0 = wx[0] * sample(cols[0], rows[0], c, packed) + wx[1] * sample(cols[1], rows[0], c, packed)
+        + wx[2] * sample(cols[2], rows[0], c, packed) + wx[3] * sample(cols[3], rows[0], c, packed);
+    let row1 = wx[0] * sample(cols[0], rows[1], c, packed) + wx[1] * sample(cols[1], rows[1], c, packed)
+        + wx[2] * sample(cols[2], rows[1], c, packed) + wx[3] * sample(cols[3], rows[1], c, packed);
+    let row2 = wx[0] * sample(cols[0], rows[2], c, packed) + wx[1] * sample(cols[1], rows[2], c, packed)
+        + wx[2] * sample(cols[2], rows[2], c, packed) + wx[3] * sample(cols[3], rows[2], c, packed);
+    let row3 = wx[0] * sample(cols[0], rows[3], c, packed) + wx[1] * sample(cols[1], rows[3], c, packed)
+        + wx[2] * sample(cols[2], rows[3], c, packed) + wx[3] * sample(cols[3], rows[3], c, packed);
 
     return wy[0] * row0 + wy[1] * row1 + wy[2] * row2 + wy[3] * row3;
-}
-
-// `(v.clamp(0, 65535) + 0.5).floor()`, never WGSL's ties-to-even `round()`:
-// Rust's `f32::round` (the CPU twin) is ties-away-from-zero, a 1-LSB parity
-// failure by construction if spelled "round".
-fn to_u16(v: f32) -> u32 {
-    return u32(floor(clamp(v, 0.0, 65535.0) + 0.5));
 }
 
 @compute @workgroup_size(64)
@@ -120,12 +107,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let lo = to_u16(warp_sample(2u * i));
+    let lo = to_u16(warp_sample(2u * i, true));
 
     var hi: u32 = 0u;
     if (2u * i + 1u < params.sample_count) {
-        hi = to_u16(warp_sample(2u * i + 1u));
+        hi = to_u16(warp_sample(2u * i + 1u, true));
     }
 
     dst[i] = lo | (hi << 16u);
+}
+
+@compute @workgroup_size(64)
+fn main_f32(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let i = global_id.x;
+    if (i >= params.word_count) {
+        return;
+    }
+    dst[i] = bitcast<u32>(warp_sample(i, false));
 }

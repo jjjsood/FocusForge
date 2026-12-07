@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The flight recorder: a bounded ring of the most recent formatted events,
 //! kept in memory so a crash report can carry what led up to it.

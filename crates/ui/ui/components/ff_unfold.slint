@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Unfolds its content from the edge it hangs from when `shown` turns true and
+// folds it back when false. While folding back, clicks and scrolls do nothing.
+
+import { Theme } from "../theme.slint";
+
+export component FFUnfold inherits Rectangle {
+    in property <bool> shown;
+    // Anchors the bottom edge, so the content unfolds upward.
+    in property <bool> upward: false;
+    // Closes at once instead of folding back, a fold under way included.
+    in property <bool> cut: false;
+    // True while any of the content shows, the fold back included.
+    out property <bool> drawn: root.shown || (root.progress > 0 && !root.cut);
+
+    property <float> progress: root.shown ? 1 : 0;
+    animate progress {
+        duration: root.cut ? 0ms : Theme.motion-menu;
+        easing: ease-out;
+    }
+
+    height: content.preferred-height;
+    visible: root.drawn;
+
+    fold := Rectangle {
+        y: root.upward ? root.height - self.height : 0px;
+        height: root.progress * root.height;
+        // Lifted once open, so a shadow outside the content's bounds shows.
+        clip: root.progress < 1;
+
+        // Holds still while the clip grows over it.
+        content := VerticalLayout {
+            y: root.upward ? fold.height - self.height : 0px;
+            height: self.preferred-height;
+
+            @children
+        }
+
+        TouchArea {
+            visible: !root.shown;
+            scroll-event(e) => { accept }
+        }
+    }
+}

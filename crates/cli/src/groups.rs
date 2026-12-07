@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `--groups` / `--write-groups`: the grouping file, the printed proposal
 //! and the run-level manifest.

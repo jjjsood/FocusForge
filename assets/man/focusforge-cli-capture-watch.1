@@ -1,0 +1,53 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-watch 1  "watch 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-watch \- Stack the frames that arrive in a folder, one at a time
+.SH SYNOPSIS
+\fBfocusforge\-cli capture watch\fR [\fB\-\-set\fR] [\fB\-\-align\fR] [\fB\-\-cpu\fR] [\fB\-\-frames\fR] [\fB\-\-idle\-timeout\fR] [\fB\-\-settle\-timeout\fR] [\fB\-\-zmap\fR] [\fB\-\-json\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-output\fR> <\fIDIR\fR> 
+.SH DESCRIPTION
+Stack the frames that arrive in a folder, one at a time.
+.PP
+A frame is accepted once its file is completely written. The live depth\-map composite is a preview: unaligned unless `\-\-align` is given, and not brightness equalised; the finished stack comes from `stack` over the folder. `\-\-set` takes the `depth\-map` parameters (see `algorithms depth\-map`).
+.SH OPTIONS
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-\-align\fR
+Align each frame to the first before folding it in
+.TP
+\fB\-\-cpu\fR
+Align on the CPU even when a usable GPU adapter is available. Only in builds with GPU support
+.TP
+\fB\-\-frames\fR \fI<N>\fR
+Stop after this many accepted frames
+.TP
+\fB\-\-idle\-timeout\fR \fI<SECS>\fR
+Stop after this many seconds without a new accepted frame
+.TP
+\fB\-\-settle\-timeout\fR \fI<SECS>\fR [default: 10]
+Report a file that stays unreadable this many seconds after its size stopped changing
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR
+Write the live composite here when the watch stops
+.TP
+\fB\-\-zmap\fR \fI<FILE>\fR
+Also write the live Z\-Map here
+.TP
+\fB\-\-json\fR
+Report one JSON object per line
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fIDIR\fR>
+The folder to watch; subfolders are not entered
+.SH VERSION
+v0.3.0

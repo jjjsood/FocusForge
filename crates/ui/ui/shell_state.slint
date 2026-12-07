@@ -1,0 +1,1221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The shell's state and callbacks: Rust sets and handles them, the regions
+// read and invoke them.
+
+import { StageTile } from "components/ff_stage_view.slint";
+import { GapCellMark, GapLabelMark, GapTag } from "components/ff_gap_cell.slint";
+import { RunSummaryLine, RunSummaryGap, RunSummaryRow } from "components/ff_run_summary.slint";
+import { FlyoutRow } from "components/ff_function_flyout.slint";
+import { FFManifestRow } from "components/ff_manifest_list.slint";
+import { OverlapSegmentView } from "components/ff_overlap_bar.slint";
+import { SummaryCell } from "components/ff_summary_band.slint";
+
+// One open project's tab -- the plain twin of `crate::controller::ProjectTabView`.
+export struct ProjectTabView {
+    title: string,
+    unsaved: bool,
+    selected: bool,
+    // "" idle, "play" running/paused/cancelling, "ellipsis" waiting.
+    run-mark-icon: string,
+    // "" none, "camera" the live stack tab.
+    leading-icon: string,
+    // "" none, else the capture's shot count.
+    badge: string,
+    // The capture behind `badge` is running or paused.
+    badge-live: bool,
+}
+
+// The running or ended capture's card; none while `heading` is empty.
+export struct LiveRunCard {
+    heading: string,
+    status-icon: string,
+    title: string,
+    quiet-title: bool,
+    lines: [RunSummaryLine],
+    positions: [string],
+    gaps: [RunSummaryGap],
+    gap-lines-shown: int,
+    closing-lines: [RunSummaryLine],
+}
+
+/// One row of the panel's flat list -- the `.slint` twin of
+/// `crate::images::ImageRow`. `kind` is "frame", "checkpoint", "hidden" or
+/// "heading"; a heading carries its count in `time-text`. `index` is the
+/// row's place in the whole list and `top` its offset from the list's top.
+export struct ImageRowView {
+    kind: string,
+    method: string,
+    strokes: string,
+    badges: [string],
+    collapsed: bool,
+    top: length,
+    height: length,
+    index: int,
+    chip: color,
+    name: string,
+    full-name: string,
+    time-text: string,
+    warning: string,
+    capture-stamp: string,
+    excluded: bool,
+    unresolved: bool,
+    selected: bool,
+    hovered: bool,
+    focused: bool,
+    job-disabled: bool,
+    preview: image,
+    preview-state: string,
+}
+
+export struct LiveRangeField {
+    text: string,
+    invalid: bool,
+}
+
+export struct LiveTimingRow {
+    id: string,
+    label: string,
+    text: string,
+    // The violation line under the field; empty while the entry is valid.
+    error: string,
+}
+
+export struct LiveFindRange {
+    // The connected rig can sweep: the row takes input.
+    available: bool,
+    // Why the row is greyed on a connected rig; empty otherwise.
+    refusal: string,
+    // The search card stands in the row's place.
+    open: bool,
+    // "idle" | "running" | "proposed" | "refused".
+    state: string,
+    from: LiveRangeField,
+    to: LiveRangeField,
+    step: LiveRangeField,
+    search-enabled: bool,
+    // `Searching <k> of <n>`; empty while there is no progress to show.
+    swept: string,
+    fraction: float,
+    subject: string,
+    proposal: string,
+    error: string,
+}
+
+export struct LiveTurntableField {
+    id: string,
+    label: string,
+    text: string,
+    invalid: bool,
+}
+
+export struct LiveTurntable {
+    // The connected rig reports a second axis.
+    shown: bool,
+    // `Unit <unit> · travel <lo> to <hi>`.
+    caption: string,
+    unit: string,
+    start: LiveTurntableField,
+    step: LiveTurntableField,
+    count: LiveTurntableField,
+    stacks-at: string,
+    // Why an entry or the plan is refused; empty otherwise.
+    error: string,
+}
+
+export struct LiveSettings {
+    start: LiveRangeField,
+    end: LiveRangeField,
+    step: LiveRangeField,
+    // The muted line under Step; empty while there is none.
+    step-caption: string,
+    find-range: LiveFindRange,
+    turntable: LiveTurntable,
+    timing: [LiveTimingRow],
+    reshoot-label: string,
+    reshoot-text: string,
+    reshoot-can-decrement: bool,
+    reshoot-can-increment: bool,
+    align-frames: bool,
+    output-folder: string,
+    output-folder-invalid: bool,
+    // The muted line under the output folder; empty while there is none.
+    output-folder-note: string,
+    // The NEXT RUN rows; empty while the range is not valid.
+    summary: [RunSummaryRow],
+}
+
+export struct LiveInfo {
+    position: string,
+    // `estimated` for a rail that counts its steps; empty otherwise.
+    chip: string,
+    connected: bool,
+    frames: string,
+    duration: string,
+    depth-range: string,
+    // Why the plan has no frames, in place of frames and duration; empty otherwise.
+    plan-error: string,
+}
+
+export struct RigProfileRow {
+    name: string,
+    // An `FFStatusGlyph` kind.
+    dot: string,
+    chosen: bool,
+}
+
+export struct RigView {
+    // An `FFStatusGlyph` kind.
+    dot: string,
+    name: string,
+    status: string,
+    failed: bool,
+    // "Connect" | "Disconnect".
+    action: string,
+    action-enabled: bool,
+    menu-open: bool,
+    chosen: bool,
+    connected: bool,
+    backend: string,
+    // Non-empty shows the failure block at the top of the popover.
+    error-title: string,
+    error-message: string,
+    profiles: [RigProfileRow],
+    test-enabled: bool,
+    // Whether New profile has a folder to save into.
+    can-create: bool,
+    // No profile but the chosen one can be picked.
+    locked: bool,
+    driver-open: bool,
+    driver-path: string,
+}
+
+/// One entry of the panel's flat list -- the `.slint` twin of
+/// `crate::checkpoints::CheckpointEntry`. `kind` is `"separator"` or
+/// `"row"`; `label` is the separator's own day text, meaningless off a
+/// `"separator"` entry.
+export struct CheckpointEntryView {
+    kind: string,
+    label: string,
+    algorithm: string,
+    time-text: string,
+    top: length,
+    selected: bool,
+    // Plays the row's one-shot flash.
+    flash: bool,
+    // Whether the row offers its delete control.
+    deletable: bool,
+}
+
+/// The day header pinned over the list's top, placed in Rust: the separator
+/// whose band holds the scroll offset, `y` at or above 0 as the next one
+/// pushes it out.
+export struct CheckpointStickyView {
+    label: string,
+    y: length,
+    shown: bool,
+}
+
+/// One row of the panel's flat list -- the `.slint` twin of
+/// `crate::settings_panel::SettingsRow`. `kind` is one of `"heading"`,
+/// `"picker"`, `"linear-float"`, `"log-float"`, `"int"`, `"bool"`,
+/// `"enum"`, `"error"`, `"reset-all"`, `"more"` or `"more-end"`; `heading-state` is one of
+/// `"default"`, `"explicit"` or `"pending"`, meaningless off a `"heading"`
+/// row. `"reset-all"` carries its own enabled state in `selected`
+/// (`"true"`/`"false"`), the same convention a `"bool"` row's value uses; a
+/// `"more"` row carries its open state the same way and, in `extent`, the
+/// height of its band including the rows it holds, which are `nested`.
+export struct SettingsRow {
+    kind: string,
+    section: string,
+    id: string,
+    label: string,
+    value-text: string,
+    fraction: float,
+    choices: [string],
+    choice-ids: [string],
+    selected: string,
+    menu-open: bool,
+    heading-state: string,
+    top: length,
+    disabled: bool,
+    nested: bool,
+    extent: length,
+}
+
+/// The section heading currently stuck to the panel's own top edge, drawn
+/// once more over the scrolling content below it. `visible` is false while
+/// no heading has scrolled past yet.
+export struct SectionHeadView {
+    visible: bool,
+    section: string,
+    label: string,
+    provenance: string,
+    // How far the next heading has already pushed this one up and off the
+    // viewport's own top edge, `0` until the next heading is closer than
+    // one heading-band away.
+    push: length,
+}
+
+export struct JogBarView {
+    idle: bool,
+    sweeping: bool,
+    moving: bool,
+    coarse-label: string,
+    fine-label: string,
+    fine: bool,
+    goto-mode: bool,
+    goto-available: bool,
+    start-enabled: bool,
+    end-enabled: bool,
+    start-current: bool,
+    end-current: bool,
+    menu-open: bool,
+    // A move waits on the no-travel warning.
+    warning-open: bool,
+}
+
+export struct RigSettingRowView {
+    key: string,
+    text: string,
+    // Added in this editor: its key is a field.
+    added: bool,
+    // The backend's refusal of the row; empty while valid.
+    error: string,
+}
+
+export struct RigFieldView {
+    id: string,
+    // The group heading drawn above the field; empty inside a group.
+    heading: string,
+    label: string,
+    unit: string,
+    text: string,
+    error: string,
+    required: bool,
+    // `field`, `toggle` or `enum`.
+    control: string,
+    // An enum's variant labels and the selected one's label.
+    segments: [string],
+    selected: string,
+    on: bool,
+    removable: bool,
+    // A folder path: a chooser button sits beside the field.
+    folder: bool,
+    // A device with an Auto switch on a line above the field; `auto` is the
+    // switch, and a field on Auto is disabled.
+    has-auto: bool,
+    auto: bool,
+    // The line under the field; empty when there is none.
+    note: string,
+    note-failed: bool,
+    // A device search button sits beside the field. It is a spinner while the
+    // search runs, and greyed while the search is refused.
+    search: bool,
+    search-enabled: bool,
+    searching: bool,
+}
+
+export struct RigColumnView {
+    // `backend`, `trigger` or `frames`.
+    name: string,
+    title: string,
+    number: string,
+    // `filled`, `missing` or `waiting`.
+    badge: string,
+    enabled: bool,
+    // The chosen kind's id; empty is the rail's own.
+    kind: string,
+    kind-label: string,
+    choices: [string],
+    choice-ids: [string],
+    // The refusal under the kind menu; empty while valid.
+    error: string,
+    // Frames naming the trigger's kind: its note, else empty.
+    linked-note: string,
+    takes-rows: bool,
+    fields: [RigFieldView],
+    rows: [RigSettingRowView],
+}
+
+export struct RigEditorView {
+    open: bool,
+    // A profile not saved yet: it has no connection.
+    new: bool,
+    title: string,
+    name: string,
+    // The refusal under the name field; empty while the name is valid.
+    name-error: string,
+    test-enabled: bool,
+    columns: [RigColumnView],
+    // `backend`, `trigger`, `frames` or empty.
+    open-menu: string,
+    can-save: bool,
+    delete-enabled: bool,
+    // What the footer says: the save error, the reason Save is refused, or the
+    // first value still to fill in.
+    footer: string,
+    footer-failed: bool,
+    // Delete waits for confirmation.
+    delete-asked: bool,
+}
+
+export struct SearchRowView {
+    id: string,
+    label: string,
+    icon: image,
+    show-dot: bool,
+    dot-diameter: length,
+    key-caps: [string],
+    reason: string,
+    muted: bool,
+    pinned: bool,
+    pin-enabled: bool,
+    highlighted: bool,
+}
+
+export struct SearchGroupView {
+    label: string,
+    rows: [SearchRowView],
+}
+
+export struct FunctionChipView {
+    id: string,
+    label: string,
+    icon: image,
+    show-dot: bool,
+    dot-diameter: length,
+    value-text: string,
+    active: bool,
+    muted: bool,
+    open: bool,
+    temporary: bool,
+}
+
+/// One record of the center's list.
+export struct NotificationRowView {
+    id: int,
+    // "info" | "warning" | "failure" | "crash".
+    kind: string,
+    title: string,
+    context: string,
+    message: string,
+    selected: bool,
+    expanded: bool,
+    // `FFNotificationRow.crash-state`.
+    crash-state: string,
+    crash-error: string,
+}
+
+export struct AnalyticsRowView {
+    chip: color,
+    name: string,
+    mm-text: string,
+    fraction: float,
+    count: int,
+    // "pending" | "partial" | "final"
+    value-state: string,
+    tinted: bool,
+}
+
+export struct CalculatorFieldView {
+    label: string,
+    text: string,
+    // The violation line shown under the field; empty while the entry is valid.
+    error: string,
+    shown: bool,
+}
+
+// The plain twin of `crate::controller::RecentRow`.
+export struct RecentRowView {
+    name: string,
+    folder: string,
+    date-text: string,
+}
+
+// The plain twin of `crate::overlay::CardView`: one gallery card, already
+// positioned on the grid.
+export struct ProjectCardView {
+    kind: string,
+    opened: bool,
+    current: bool,
+    unsaved: bool,
+    fusing: bool,
+    fusing-fraction: float,
+    project-name: string,
+    meta-text: string,
+    headline: string,
+    stage: string,
+    reason: string,
+    action-label: string,
+    has-picture: bool,
+    picture: image,
+    x: length,
+    y: length,
+}
+
+export struct AboutState {
+    version: string,
+    source: string,
+}
+
+export struct UpdateControlsState {
+    check-on-start: bool,
+    check-enabled: bool,
+    checking: bool,
+    status: string,
+    // "none" | "success" | "warning" | "failure".
+    status-tone: string,
+    // The newer version's line; empty without one.
+    result-text: string,
+    skip-enabled: bool,
+    // The failed check's line; empty without one.
+    failure: string,
+    // The write error of the last save; empty without one.
+    save-error: string,
+}
+
+export struct InputRow {
+    input: string,
+    stacking: string,
+    editor: string,
+}
+
+export struct InputGroup {
+    heading: string,
+    rows: [InputRow],
+}
+
+export struct PerformanceCap {
+    text: string,
+    placeholder: string,
+    unit: string,
+    invalid: bool,
+    enabled: bool,
+    limit: string,
+    unit-open: bool,
+}
+
+export struct PerformanceState {
+    gpu: bool,
+    gpu-enabled: bool,
+    backend: string,
+    host-cap: PerformanceCap,
+    vram-cap: PerformanceCap,
+    note: string,
+}
+
+export struct StoragePathState {
+    path: string,
+    missing: bool,
+    available: bool,
+}
+
+export struct StorageState {
+    settings-file: StoragePathState,
+    logs: StoragePathState,
+    crashes: StoragePathState,
+    scratch: StoragePathState,
+    clear-enabled: bool,
+    status: string,
+    // "none" | "success" | "warning" | "failure".
+    status-tone: string,
+}
+
+export struct TestStepView {
+    // An `FFTestStepRow` state.
+    state: string,
+    name: string,
+    detail: string,
+}
+
+export struct RigTestView {
+    open: bool,
+    running: bool,
+    steps: [TestStepView],
+    // Empty while the test runs.
+    outcome: string,
+    // An `FFOutcomeBand` tone.
+    outcome-tone: string,
+    // Non-empty when the rig refused to open: shown alone, without steps.
+    refusal: string,
+}
+
+/// One descriptor row of the export modal's settings group, from
+/// `crate::export_settings::ExportView`.
+export struct ExportRowView {
+    id: string,
+    label: string,
+    value-text: string,
+    fraction: float,
+    choices: [string],
+    choice-ids: [string],
+    selected: string,
+    open: bool,
+}
+
+export global Shell {
+    // The regions invoke the callbacks; `src/bridge.rs` handles each one by
+    // calling `AppController`.
+    callback window-drag-pointer(PointerEventButton, bool);
+    callback window-minimize-requested();
+    callback window-maximize-toggled();
+    callback window-close-requested();
+    callback mode-selected(string);
+    callback dock-tab-selected(string);
+    callback checkpoint-export-requested();
+    // The run's own transport.
+    callback fuse-requested();
+    callback pause-or-resume-requested();
+    callback cancel-requested();
+    callback retry-requested();
+    // Every property is set from Rust or two-way bound to a region, never
+    // computed here.
+    in property <bool> editor-enabled: false;
+    in property <string> mode: "stacking";
+    in property <string> dock-tab: "images";
+    in property <bool> function-flyout-open: false;
+    // The brush cursor's own `Path` geometry, pushed on every repaint: it depends
+    // on the viewport's current zoom.
+    in property <length> cursor-extent;
+    in property <string> cursor-ring-commands;
+    in property <string> cursor-core-commands;
+    in property <bool> cursor-picking: false;
+    in property <color> cursor-pick-color;
+    in property <string> cursor-mode-tag: "";
+    in property <length> cursor-tag-origin;
+    in property <bool> cursor-checkpoint-source: false;
+    in property <bool> cursor-visible: false;
+    in property <length> cursor-frame-x;
+    in property <length> cursor-frame-y;
+    in property <length> cursor-composite-x;
+    in property <length> cursor-composite-y;
+    // The stroke preview layer over the composite cursor, its rectangle in
+    // that cursor's own square.
+    in property <image> cursor-preview;
+    in property <length> cursor-preview-x;
+    in property <length> cursor-preview-y;
+    in property <length> cursor-preview-width;
+    in property <length> cursor-preview-height;
+    // The entry path: the tab strip's own project list and scroll state.
+    // `open-requested` is the empty state's button (the picker); the strip's "+"
+    // raises `plus-clicked`, which selects "+" itself.
+    in property <[ProjectTabView]> project-tabs: [];
+    in property <length> tab-scroll-x: 0px;
+    in property <bool> tabs-overflow: false;
+    in property <bool> can-scroll-left: false;
+    in property <bool> can-scroll-right: false;
+    in property <bool> show-empty-state: true;
+    in property <bool> drop-unavailable: false;
+    in property <bool> plus-selected: true;
+    // The Live stack tab is selected; "+" and every project tab are not.
+    in property <bool> live-stack-selected: false;
+    // Which Live stack pane has its picture; the other shows a card.
+    in property <bool> live-frame-ready: false;
+    in property <bool> live-composite-ready: false;
+    // Why no live preview runs; empty while one can.
+    in property <string> live-preview-reason: "";
+    // The bottom edge of the composite's picture, from the right pane's top.
+    in property <length> live-image-bottom;
+    // A failure ended the live preview.
+    in property <bool> live-preview-stopped: false;
+    // The live preview aligns its frames.
+    in property <bool> live-preview-aligned: false;
+    // The coverage check's gaps over the Composite.
+    in property <[GapCellMark]> live-gap-cells: [];
+    in property <[GapLabelMark]> live-gap-labels: [];
+    in property <string> start-capture-reason: "";
+    // Beside Start capture: why the last start was refused.
+    in property <string> capture-error: "";
+    in property <string> capture-resume-reason: "";
+    in property <LiveSettings> live-settings;
+    in property <LiveInfo> live-info;
+    // ("start" | "end" | "step", text) per keystroke.
+    callback live-range-edited(string, string);
+    // (parameter id, text) per keystroke.
+    callback live-timing-edited(string, string);
+    // (parameter id, text) per keystroke.
+    callback live-second-axis-edited(string, string);
+    callback live-reshoot-stepped(int);
+    callback live-align-frames-toggled();
+    callback live-output-folder-requested();
+    // The whole path per keystroke.
+    callback live-output-folder-edited(string);
+    callback live-find-range-opened();
+    callback live-find-range-closed();
+    // ("from" | "to" | "step", text) per keystroke.
+    callback live-find-range-edited(string, string);
+    // Carries whether the button read Stop.
+    callback live-search-pressed(bool);
+    callback live-use-range-pressed();
+    in-out property <length> live-settings-viewport-y;
+    // The Live stack tab's Images list: the capture's frames and their flags.
+    in property <[ImageRowView]> live-frames: [];
+    in property <[[GapTag]]> live-frame-flags: [];
+    in property <length> live-frames-content-height: 0px;
+    in property <string> live-frames-header: "";
+    in property <string> live-frames-note: "";
+    in-out property <length> live-frames-viewport-y: 0px;
+    in-out property <bool> live-frames-at-end: true;
+    in property <bool> live-next-run-shown: true;
+    in property <LiveRunCard> live-run-card;
+    in-out property <length> live-run-gaps-viewport-y: 0px;
+    in-out property <length> live-run-positions-viewport-y: 0px;
+    // The Live lists: pointer is (kind, y, content y, content height, viewport
+    // height), dragged is (y, content height, viewport height).
+    callback live-run-gaps-scrollbar-pointer(int, length, length, length, length);
+    callback live-run-positions-scrollbar-pointer(int, length, length, length, length);
+    callback live-run-gaps-scrollbar-dragged(length, length, length);
+    callback live-run-positions-scrollbar-dragged(length, length, length);
+    callback live-frames-scrollbar-pointer(int, length, length, length, length);
+    callback live-frames-scrollbar-dragged(length, length, length);
+    callback live-settings-scrollbar-pointer(int, length, length, length, length);
+    callback live-settings-scrollbar-dragged(length, length, length);
+    // The Live stack tab's jog bar.
+    in property <JogBarView> jog-bar;
+    callback jog-back-pressed();
+    callback jog-forward-pressed();
+    callback jog-fine-chosen(bool);
+    callback jog-mode-menu-toggled();
+    callback jog-mode-chosen(string);
+    callback jog-start-pressed();
+    callback jog-end-pressed();
+    callback jog-stop-pressed();
+    callback start-capture-requested();
+    callback capture-pause-requested();
+    callback capture-resume-requested();
+    callback capture-stop-requested();
+    // The Live stack tab's rig: header, popover and driver confirmation.
+    in property <RigView> rig;
+    callback rig-menu-toggled();
+    callback rig-action-pressed();
+    callback rig-profile-chosen(string);
+    callback rig-test-pressed();
+    // The Rig settings overlay.
+    in property <RigEditorView> rig-editor;
+    callback rig-settings-requested();
+    callback rig-settings-closed();
+    callback rig-settings-saved();
+    callback rig-new-profile-requested();
+    callback rig-profile-delete-asked();
+    callback rig-name-edited(string);
+    callback rig-kind-chosen(string, string);
+    callback rig-settings-menu-toggled(string);
+    callback rig-field-edited(string, string, string);
+    callback rig-field-removed(string, string);
+    callback rig-folder-requested(string, string);
+    callback rig-device-auto-toggled(string, string, bool);
+    callback rig-device-search-pressed(string, string);
+    callback rig-row-added(string);
+    callback rig-row-edited(string, int, string, string);
+    callback rig-row-removed(string, int);
+    callback open-requested();
+    callback live-stack-requested();
+    callback plus-clicked();
+    callback tab-selected(int);
+    callback tab-closed(int);
+    callback tab-scroll-left();
+    callback tab-scroll-right();
+    callback tab-region-width-changed(length);
+    // The projects overlay's own toggle: the tab strip's four-square button
+    // lights while it is open, and the same press or `Esc` closes it.
+    in property <bool> projects-overlay-open: false;
+    callback projects-overlay-toggled();
+    // The selected tab's run. A fuse: "idle" | "running" | "paused" |
+    // "cancelling" | "failed" | "queued". On the Live stack tab, the capture:
+    // "running" | "paused" | "stopping" | "resumable". Any other value renders
+    // as "idle".
+    in property <string> toolbar-run-state: "idle";
+    // `false` until Rust sets it: matches `fuse_enabled()`'s own default (no
+    // tab means nothing to fuse), so the toolbar reads disabled from the
+    // window's very first frame, before any project has ever opened.
+    in property <bool> fuse-enabled: false;
+    // Another tab's run is live and this one holds no place in it -- the
+    // next `Fuse stack` press here would enqueue rather than start.
+    in property <bool> toolbar-would-queue: false;
+    // The images are `in` properties set from Rust
+    // (`crates/gui/src/gpu_canvas.rs`) once a project is loaded -- the wgpu
+    // texture is never computed here.
+    in property <image> composite-source;
+    // The selected source frame (`src/gpu_canvas.rs::redraw_frame`) -- the
+    // left pane's own image, label and refusal text, independent of the
+    // composite above.
+    in property <image> frame-source;
+    in property <string> frame-label: "";
+    in property <bool> frame-label-icon: false;
+    in property <bool> frame-label-swatch: false;
+    in property <color> frame-label-icon-color;
+    // Each pane's refusal, one entry per line: the selected frame's on the
+    // left, the current checkpoint's on the right.
+    in property <[string]> frame-message-lines: [];
+    in property <[string]> composite-message-lines: [];
+    in property <bool> canvas-undock-enabled: true;
+    // "frame" or "composite" names the pane outside the main window; empty
+    // while both are docked.
+    in property <string> detached-pane: "";
+    // Whether a project is open -- governs the pane chrome (label, undock)
+    // and the bottom bar's zoom cluster together, so nothing offers an
+    // action there is nothing yet to act on. Set from Rust alongside
+    // `zoom-readout` in `src/bridge.rs::repaint`, `false` until then.
+    in property <bool> project-loaded: false;
+    // Whether the active tab has a composite to show -- governs the right
+    // pane's not-yet-fused placeholder. Set from Rust alongside
+    // `project-loaded` in `src/bridge.rs::push_projects`.
+    in property <bool> composite-ready: false;
+    // The Composite pane's label and live stage view, set from
+    // `src/bridge.rs::push_stage_view`.
+    in property <string> composite-label: "Composite";
+    in property <bool> stage-visible: false;
+    in property <image> stage-source;
+    in property <length> stage-image-x;
+    in property <length> stage-image-y;
+    in property <length> stage-image-w;
+    in property <length> stage-image-h;
+    in property <[StageTile]> stage-tiles: [];
+    in property <bool> stage-inset-visible: false;
+    in property <bool> stage-inset-only: false;
+    in property <bool> stage-mosaic-fading: false;
+    in property <bool> stage-inset-fading: false;
+    in property <image> stage-heat;
+    // The card shown while a run has no image yet; empty for none.
+    in property <string> stage-card-title: "";
+    in property <string> stage-card-body: "";
+    // The checkpoints panel's own line -- the active tab's checkpoint
+    // count, or the empty-state wording. Set from Rust alongside
+    // `composite-ready` in `src/bridge.rs::push_projects`.
+    in property <string> checkpoint-line: "None yet — fuse a stack";
+    in property <bool> checkpoint-export-enabled: false;
+    // The `Checkpoints` panel: pushed from `AppController::checkpoints_panel`
+    // (`src/bridge.rs`) on every `ShellEvent::CheckpointsChanged`.
+    in property <[CheckpointEntryView]> checkpoint-rows: [];
+    in property <CheckpointStickyView> checkpoint-sticky;
+    in property <length> checkpoint-scroll-y: 0px;
+    in property <length> checkpoint-content-height: 0px;
+    callback checkpoint-selected(int);
+    callback checkpoint-delete-requested(int);
+    callback checkpoint-scrolled(length);
+    callback checkpoint-scrollbar-pointer(int, length);
+    callback checkpoint-scrollbar-dragged(length);
+    callback checkpoint-viewport-height-changed(length);
+    callback frame-undock-requested();
+    callback composite-undock-requested();
+    // The two `length`s after the deltas are the wheel's own cursor position:
+    // `moved` fires only while the pointer is pressed.
+    callback canvas-scrolled(length, length, length, length, bool, bool, bool);
+    // `int`: `event.kind` folded to 0 = Down, 1 = Up or Cancel, 2 = Move -- see
+    // `ui/shell/canvas.slint`'s pointer handler.
+    callback canvas-pointer(PointerEventButton, int, length, length, bool, bool, bool);
+    callback canvas-dragged(length, length);
+    callback canvas-focus-changed();
+    callback canvas-hover-changed();
+    // The one shared viewport's placement, set from Rust on every gesture repaint
+    // and bound to both panes.
+    in property <length> image-x;
+    in property <length> image-y;
+    in property <length> image-w;
+    in property <length> image-h;
+    in property <length> crop-x;
+    in property <length> crop-y;
+    in property <length> crop-w;
+    in property <length> crop-h;
+    // The left pane's own placement, drawn against the selected frame's
+    // extent rather than the composite/Z-Map's -- the two panes share one
+    // viewport's scale but not one image size.
+    in property <length> frame-image-x;
+    in property <length> frame-image-y;
+    in property <length> frame-image-w;
+    in property <length> frame-image-h;
+    // Each pane's low-detail whole-image backdrop and its placement, set
+    // from Rust like the sources above.
+    in property <image> frame-backdrop;
+    in property <length> frame-backdrop-x;
+    in property <length> frame-backdrop-y;
+    in property <length> frame-backdrop-w;
+    in property <length> frame-backdrop-h;
+    in property <image> backdrop;
+    in property <length> backdrop-x;
+    in property <length> backdrop-y;
+    in property <length> backdrop-w;
+    in property <length> backdrop-h;
+    in property <length> frame-crop-x;
+    in property <length> frame-crop-y;
+    in property <length> frame-crop-w;
+    in property <length> frame-crop-h;
+    in property <bool> pixelated;
+    // The canvas changed size; `src/bridge.rs` reads the `canvas-pane-*`
+    // properties of `AppWindow` itself.
+    callback canvas-resized();
+    // The settings panel: pushed from `AppController::settings_panel`
+    // (`src/bridge.rs`) on every `ShellEvent::SettingsChanged`.
+    in property <[SettingsRow]> settings-rows: [];
+    in property <SectionHeadView> settings-sticky: { visible: false, section: "", label: "", provenance: "default", push: 0px };
+    in property <length> settings-scroll-y: 0px;
+    in property <length> settings-content-height: 0px;
+    in property <bool> settings-enabled: true;
+    callback settings-param-changed(string, string, float);
+    callback settings-param-stepped(string, string, int);
+    callback settings-param-text-edited(string, string, string);
+    callback settings-algorithm-selected(string, string);
+    callback settings-reset-all();
+    callback settings-menu-toggled(string, string);
+    callback settings-more-toggled(string);
+    callback settings-scrolled(length);
+    callback settings-scrollbar-pointer(int, length);
+    callback settings-scrollbar-dragged(length);
+    callback settings-viewport-height-changed(length);
+    // The `Images` panel: pushed from `AppController::images_panel`
+    // (`src/bridge.rs`) on every `ShellEvent::ImagesChanged`.
+    in property <[ImageRowView]> images-rows: [];
+    in property <length> images-content-height: 0px;
+    in property <string> images-header-text: "";
+    in property <string> images-presentation: "list";
+    in-out property <length> images-list-viewport-y: 0px;
+    in property <string> images-sort: "";
+    in property <bool> images-sort-menu-open: false;
+    in property <int> images-dragging-row: -1;
+    in property <length> images-drag-offset: 0px;
+    in property <bool> images-drag-capture-active: false;
+    in property <int> images-drag-target-row: -1;
+    // Whether the mutating controls (row actions, add, sort, drag) are
+    // reachable at all -- `false` while this tab's own job is running.
+    in property <bool> images-enabled: true;
+    callback images-add-frames-requested();
+    callback images-sort-menu-toggled();
+    callback images-sort-selected(string);
+    callback images-frame-selected(int);
+    callback images-frame-keyboard-moved(int);
+    callback images-frame-excluded-toggled(int);
+    callback images-frame-remove-requested(int);
+    callback images-frame-drag-pointer(int, int, length);
+    callback images-viewport-scrolled(length);
+    callback images-frame-wheel(int, length) -> bool;
+    callback images-scrollbar-pointer(int, length);
+    callback images-scrollbar-dragged(length);
+    callback images-viewport-height-changed(length);
+    // Whether a background stack load is in flight (`AppController::open_paths`),
+    // pushed on every `LoadStarted`/`LoadReady`. Hides the empty state.
+    in property <bool> load-active: false;
+    // The editor toolbar's callbacks.
+    callback function-selected(string);
+    callback function-flyout-toggled(string);
+    callback function-flyout-dismissed();
+    callback flyout-fraction-changed(string, float);
+    callback flyout-committed(string);
+    callback flyout-choice-selected(string, string);
+    callback flyout-setting-toggled(string);
+    callback function-search-requested();
+    callback function-search-edited(string);
+    callback function-search-chosen(string);
+    callback function-search-pin-toggled(string);
+    callback function-search-dismissed();
+    callback function-search-highlight-moved(int);
+    callback function-search-accepted();
+    callback undo-requested();
+    callback redo-requested();
+    callback save-checkpoint-requested();
+    // The editor toolbar's own state, pushed from `AppController` on every
+    // `ShellEvent::EditorChanged` (`src/bridge.rs`).
+    in property <[FunctionChipView]> function-chips: [];
+    // More functions than the bar holds: the search field, divider and
+    // palette exist only then.
+    in property <bool> function-search-available: false;
+    in property <bool> function-search-open: false;
+    in property <[SearchGroupView]> function-search-groups: [];
+    in property <string> function-search-empty-text: "";
+    in property <string> function-search-footer-text: "";
+    in property <[string]> function-search-key-caps: ["Ctrl", "K"];
+    in property <string> flyout-title;
+    in property <[string]> flyout-key-caps: [];
+    in property <string> flyout-how-to: "";
+    in property <string> flyout-notice-reason: "";
+    in property <bool> flyout-locked: false;
+    in property <[FlyoutRow]> flyout-rows: [];
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <bool> can-save-checkpoint: false;
+    // The Live stack tab's rail message on the bottom bar, empty without one.
+    in property <string> rail-message: "";
+    in property <string> rail-tone: "info";
+    // Settings modal state -- pushed from Rust once at startup
+    // (`src/main.rs`, `--settings-section`) and toggled through
+    // `AppController::open_settings`/`close_settings`.
+    in property <bool> settings-open: false;
+    in property <[InputGroup]> input-groups: [];
+    in property <string> input-source: "";
+    in property <[string]> input-problems: [];
+    in-out property <length> input-map-viewport-y: 0px;
+    callback input-map-scrollbar-pointer(int, length, length, length, length);
+    callback input-map-scrollbar-dragged(length, length, length);
+    in property <string> settings-section: "performance";
+    callback settings-open-requested();
+    // The unread count on the bell, and whether the notification center is
+    // open (the bell is filled while it is).
+    in property <int> notifications-unread: 0;
+    in property <bool> notification-center-open: false;
+    callback bell-activated();
+    in property <[NotificationRowView]> notification-rows: [];
+    in property <string> notification-count-text: "";
+    callback notification-row-clicked(int);
+    callback notification-acknowledge-requested(int);
+    callback notification-diagnostics-requested(int);
+    callback notification-selection-moved(int);
+    callback notification-expansion-toggled();
+    callback notification-center-close-requested();
+    callback settings-close-requested();
+    callback settings-section-selected(string);
+    in property <PerformanceState> performance;
+    callback performance-gpu-toggled(bool);
+    callback performance-host-cap-edited(string);
+    callback performance-vram-cap-edited(string);
+    callback performance-cap-committed();
+    callback performance-host-unit-toggled();
+    callback performance-vram-unit-toggled();
+    callback performance-host-unit-selected(string);
+    callback performance-vram-unit-selected(string);
+    callback performance-unit-dismissed();
+    in property <string> appearance-presentation: "image-list";
+    in property <bool> appearance-menu-open: false;
+    in property <bool> appearance-menu-focused: false;
+    in property <bool> appearance-menu-disabled: false;
+    in property <string> appearance-save-error: "";
+    in property <bool> appearance-sharpness-heatmap: true;
+    in property <bool> appearance-reduce-motion: false;
+    callback appearance-presentation-selected(string);
+    callback appearance-sharpness-heatmap-toggled(bool);
+    callback appearance-reduce-motion-toggled(bool);
+    callback appearance-menu-toggled();
+    in property <StorageState> storage;
+    callback storage-clear-requested();
+    callback storage-open-requested(string);
+    in property <AboutState> about;
+    in property <UpdateControlsState> update-controls;
+    callback update-check-on-start-toggled(bool);
+    callback update-check-now-requested();
+    callback update-skip-requested();
+    callback update-page-requested();
+    in property <[FFManifestRow]> diagnostics-rows: [];
+    in property <string> diagnostics-note: "";
+    in property <bool> diagnostics-include-minidumps: false;
+    in property <string> diagnostics-destination: "";
+    in property <string> diagnostics-status: "idle";
+    in property <string> diagnostics-message: "";
+    in property <string> diagnostics-primary-label: "Create support file";
+    in property <bool> diagnostics-busy: false;
+    in property <bool> diagnostics-loading: false;
+    in property <length> diagnostics-manifest-scroll-offset: 0px;
+    in property <length> diagnostics-manifest-content-height: 0px;
+    callback diagnostics-minidumps-toggled(bool);
+    callback diagnostics-destination-edited(string);
+    callback diagnostics-primary-clicked();
+    callback diagnostics-manifest-scrollbar-pointer(int, length);
+    callback diagnostics-manifest-scrollbar-dragged(length);
+    callback diagnostics-manifest-viewport-height-changed(length);
+    callback diagnostics-manifest-scrolled(length);
+    // The bottom bar's zoom cluster: it governs both panes.
+    in property <string> zoom-readout: "";
+    callback zoom-in-requested();
+    callback zoom-out-requested();
+    callback zoom-fit-requested();
+    // The run's own words for the bottom bar's progress track -- pushed from
+    // Rust alongside the toolbar's `toolbar-run-state`, never computed here.
+    in property <string> stage-word: "";
+    in property <string> step-text: "";
+    in property <float> bar-fraction: 0.0;
+    in property <string> bar-tone: "running";
+    // The bottom bar's overlay controls; disabled without a finished fuse.
+    in property <bool> overlay-available: false;
+    in property <bool> overlay-on: false;
+    in property <float> overlay-fraction: 0.0;
+    in property <string> overlay-text: "";
+    callback overlay-toggled(bool);
+    callback overlay-fraction-changed(float);
+    // The projects overlay's gallery: pushed from `AppController::project_cards`
+    // on every `ShellEvent::OverlayChanged`.
+    in property <string> gallery-heading: "Open projects";
+    in property <string> gallery-count-text: "";
+    in property <[ProjectCardView]> project-cards: [];
+    in property <length> gallery-content-height: 0px;
+    in property <length> gallery-scroll-y: 0px;
+    callback projects-card-clicked(int);
+    callback projects-card-action-clicked(int);
+    callback projects-card-close-clicked(int);
+    callback gallery-scrolled(length);
+    callback gallery-scrollbar-pointer(int, length);
+    callback gallery-scrollbar-dragged(length);
+    callback gallery-viewport-height-changed(length);
+    callback gallery-width-changed(length);
+    in property <[RecentRowView]> recent-rows: [];
+    callback projects-new-project-requested();
+    callback projects-open-project-requested();
+    callback projects-close-project-requested();
+    in property <bool> projects-save-enabled: false;
+    callback projects-save-project-requested();
+    callback projects-recent-clicked(int);
+    in property <bool> calculator-open: false;
+    in property <bool> calculator-objective: false;
+    in property <[string]> calculator-optics-labels: [];
+    in property <string> calculator-optics-selected: "";
+    in property <[CalculatorFieldView]> calculator-fields: [];
+    in property <[SummaryCell]> calculator-entered: [];
+    in property <[SummaryCell]> calculator-calculated: [];
+    in property <string> calculator-step: "";
+    in property <string> calculator-depth-of-field: "";
+    in property <string> calculator-frames: "";
+    in property <string> calculator-duration: "";
+    in property <int> calculator-planes: 13;
+    in property <float> calculator-overlap: 0.25;
+    callback calculator-toggled();
+    callback calculator-optics-chosen(string);
+    callback calculator-field-edited(int, string);
+    callback calculator-apply-requested();
+    in property <bool> analytics-open: false;
+    in property <string> analytics-state: "waiting";
+    in property <[AnalyticsRowView]> analytics-rows: [];
+    in property <[OverlapSegmentView]> analytics-segments: [];
+    in property <string> analytics-error: "";
+    in property <string> analytics-proposal: "";
+    in property <[string]> analytics-boundary-tooltips: [];
+    in property <int> analytics-selected-frame: -1;
+    callback analytics-toggled();
+    callback analytics-frame-chosen(int);
+    callback jog-move-cancelled();
+    callback jog-move-confirmed();
+    callback jog-move-confirmed-for-session();
+    in property <RigTestView> rig-test;
+    callback rig-test-closed();
+    callback rig-driver-confirmed();
+    callback rig-driver-declined();
+    callback rig-profile-deleted();
+    callback rig-profile-delete-cancelled();
+    // The loading indicator's wording: "Loading…" for a load, "Saving…" for a save.
+    in property <string> load-caption: "Loading…";
+    // The one grouping question and the two refusals the entry path can
+    // produce.
+    in property <bool> question-open: false;
+    in property <string> question-body;
+    in property <int> question-project-count: 0;
+    callback question-open-as-one();
+    callback question-open-as-many();
+    callback question-cancelled();
+    in property <bool> refusal-open: false;
+    in property <string> refusal-title: "";
+    in property <string> refusal-body: "";
+    in property <string> refusal-dismiss-label: "Close";
+    // Empty for a refusal that offers nothing beyond closing.
+    in property <string> refusal-confirm-label: "";
+    callback refusal-dismissed();
+    callback refusal-confirmed();
+    // A saved project's source content disagrees with its recorded
+    // fingerprint; the project stays unopened until a choice is made.
+    in property <bool> mismatch-open: false;
+    in property <string> mismatch-context: "";
+    in property <string> mismatch-body: "";
+    callback mismatch-open-anyway();
+    callback mismatch-locate-frames();
+    callback mismatch-cancelled();
+    // An opened project's sources cannot all be resolved from here.
+    in property <bool> sources-missing-open: false;
+    in property <string> sources-missing-context: "";
+    in property <string> sources-missing-body: "";
+    callback sources-missing-locate-frames();
+    callback sources-missing-closed();
+    // The checkpoint panel's `Export image` modal.
+    in property <bool> export-open: false;
+    in property <string> export-context: "";
+    in property <string> export-stage: "ready";
+    in property <[string]> export-refusal-lines: [];
+    in property <[string]> export-format-segments: [];
+    in property <string> export-format-selected: "";
+    in property <string> export-settings-heading: "";
+    in property <string> export-settings-note: "";
+    in property <[ExportRowView]> export-rows: [];
+    in property <bool> export-slider-group: false;
+    in property <bool> export-metadata-on: true;
+    in property <bool> export-can-locate: true;
+    callback export-confirmed();
+    callback export-cancelled();
+    callback export-format-chosen(string);
+    callback export-menu-toggled(string);
+    callback export-option-chosen(string, string);
+    callback export-quality-changed(float);
+    callback export-chroma-chosen(string, string);
+    callback export-metadata-toggled();
+    // The id of the export row whose option list is open, or "".
+    in property <string> export-open-menu: "";
+    // The visible toast; `toast-id` is its record's stable id.
+    in property <bool> toast-open: false;
+    in property <int> toast-id: 0;
+    // "info" | "warning" | "failure" | "crash".
+    in property <string> toast-kind: "info";
+    in property <string> toast-title: "";
+    in property <string> toast-link-label: "Open notification";
+    callback toast-dismissed();
+    callback toast-activated(int);
+    // The pointer or the keyboard is on the toast.
+    callback toast-hold-changed(bool);
+    // The one warning a frame-set change (add/reorder/remove) raises once
+    // its project already carries a checkpoint.
+    in property <bool> frame-warning-open: false;
+    in property <string> frame-warning-title: "";
+    in property <string> frame-warning-body: "";
+    in property <string> frame-warning-info: "";
+    in property <string> frame-warning-confirm-label: "Confirm";
+    in property <string> frame-warning-secondary-label: "";
+    in property <string> frame-warning-tertiary-label: "";
+    callback frame-warning-cancelled();
+    callback frame-warning-secondary-pressed();
+    callback frame-warning-tertiary-pressed();
+    callback frame-warning-confirmed();
+    // Keep or discard a run whose alignment left some frames unregistered.
+    in property <bool> divergence-open: false;
+    in property <string> divergence-body: "";
+    callback divergence-discarded();
+    callback divergence-kept();
+    in property <bool> close-guard-open: false;
+    in property <string> close-guard-title: "Save this state first?";
+    in property <string> close-guard-context: "";
+    in property <string> close-guard-body: "";
+    in property <string> close-guard-info: "";
+    in property <string> close-guard-secondary-label: "Save and close";
+    in property <string> close-guard-confirm-label: "Close without saving";
+    callback close-guard-cancelled();
+    callback close-guard-secondary-pressed();
+    callback close-guard-confirmed();
+    in property <bool> rail-close-open: false;
+    callback rail-close-cancelled();
+    callback rail-close-confirmed();
+    in property <bool> test-close-open: false;
+    callback test-close-cancelled();
+    callback test-close-confirmed();
+    in property <bool> live-close-open: false;
+    callback live-close-cancelled();
+    callback live-close-confirmed();
+    in property <bool> series-stop-open: false;
+    callback series-stop-cancelled();
+    callback series-stop-confirmed();
+    in property <bool> resume-list-open: false;
+    in property <[string]> resume-list-titles: [];
+    in property <[string]> resume-list-keys: [];
+    in property <[string]> resume-list-notes: [];
+    in property <string> resume-list-selected: "";
+    callback resume-list-picked(string);
+    callback resume-list-cancelled();
+    callback resume-list-confirmed();
+    in property <bool> device-choice-open: false;
+    in property <[string]> device-choice-titles: [];
+    in property <[string]> device-choice-keys: [];
+    in property <[string]> device-choice-notes: [];
+    in property <string> device-choice-selected: "";
+    callback device-choice-picked(string);
+    callback device-choice-cancelled();
+    callback device-choice-confirmed();
+    // The scroll offset and scrollbar of whichever pick-a-row dialog is open.
+    in-out property <length> choice-list-viewport-y: 0px;
+    callback choice-list-scrollbar-pointer(int, length, length, length, length);
+    callback choice-list-scrollbar-dragged(length, length, length);
+    in property <bool> checkpoint-delete-open: false;
+    in property <string> checkpoint-delete-context: "";
+    in property <string> checkpoint-delete-body: "";
+    callback checkpoint-delete-cancelled();
+    callback checkpoint-delete-confirmed();
+}

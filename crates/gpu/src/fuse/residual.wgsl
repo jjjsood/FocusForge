@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of the residual sum in `focusforge_core::fuse::laplacian`:
 // `(hi, lo) += value[i]` per frame in ascending order as an exact two-sum, so

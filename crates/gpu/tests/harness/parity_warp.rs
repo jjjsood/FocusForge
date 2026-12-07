@@ -1,21 +1,23 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Parity between `crates/gpu`'s WGSL bicubic warp kernel and its
 //! `crates/core` rayon twin, over `fixtures/mantis-512` and synthetic
-//! geometries, each taken from an existing CPU test (`crates/core/tests/warp.rs`,
+//! geometries, each taken from an existing CPU test (`crates/core/tests/it/warp.rs`,
 //! `crates/core/src/align/transform.rs`) so the CPU side of every comparison
 //! is already known-good, never invented here.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileReader};
+use focusforge_core::algorithm::{
+    AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileReader,
+};
 use focusforge_core::align::warp::warp_from_tile;
 use focusforge_core::align::{AlignError, Transform, WarpingReader};
 use focusforge_core::fuse::laplacian::Laplacian;
 use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::tile::{NoopPreprocess, Rect, Tile};
+use focusforge_core::tile::{Rect, Tile};
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::gpu_backend;
 use focusforge_gpu::warp::{WarpPipelines, warp_from_tile_gpu};
@@ -23,19 +25,14 @@ use focusforge_gpu::warp::{WarpPipelines, warp_from_tile_gpu};
 use crate::common::{assert_matches_cpu_outside_near_ties, open_stack, worst_delta};
 
 /// A [`TileReader`] that counts calls, for asserting "no read attempted" --
-/// the same shape `crates/core/tests/warp.rs`'s own `CountingReader` uses.
+/// the same shape `crates/core/tests/it/warp.rs`'s own `CountingReader` uses.
 struct CountingReader<'a> {
     inner: &'a TiffStack,
     calls: AtomicUsize,
 }
 
 impl<'a> TileReader for CountingReader<'a> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .read_tile_into(frame, rect, out)
@@ -56,18 +53,8 @@ fn identity_transform_is_exact() {
     let backend = gpu_backend().expect("gpu backend");
 
     for dst in [
-        Rect {
-            x: 200,
-            y: 200,
-            width: 96,
-            height: 96,
-        },
-        Rect {
-            x: width - 96,
-            y: height - 96,
-            width: 96,
-            height: 96,
-        },
+        Rect::new(200, 200, 96, 96),
+        Rect::new(width - 96, height - 96, 96, 96),
     ] {
         let warped = backend
             .warp_tile(&stack, 0, frame, spp, dst, &t)
@@ -96,12 +83,7 @@ fn warped_tile_matches_cpu_within_one_lsb() {
     let frame = (width, height);
     let spp = stack.header(0).samples_per_pixel;
     let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
-    let dst = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let dst = Rect::new(128, 128, 200, 200);
 
     let cpu =
         focusforge_core::align::warp::warp_tile(&stack, 0, frame, spp, dst, &t).expect("cpu warp");
@@ -132,12 +114,7 @@ fn source_rect_crossing_frame_edge_matches_cpu() {
     let frame = (width, height);
     let spp = stack.header(0).samples_per_pixel;
     let t = Transform::translation(50.0, 0.0);
-    let dst = Rect {
-        x: 400,
-        y: 200,
-        width: 96,
-        height: 32,
-    };
+    let dst = Rect::new(400, 200, 96, 32);
 
     let cpu =
         focusforge_core::align::warp::warp_tile(&stack, 0, frame, spp, dst, &t).expect("cpu warp");
@@ -170,12 +147,7 @@ fn out_of_footprint_matches_cpu() {
     // The edge-crossing tile again: the CPU twin's uncovered value (0) must
     // match exactly on every pixel the CPU twin itself reports uncovered.
     let t = Transform::translation(50.0, 0.0);
-    let dst = Rect {
-        x: 400,
-        y: 200,
-        width: 96,
-        height: 32,
-    };
+    let dst = Rect::new(400, 200, 96, 32);
     let cpu =
         focusforge_core::align::warp::warp_tile(&stack, 0, frame, spp, dst, &t).expect("cpu warp");
     let gpu = backend
@@ -205,12 +177,7 @@ fn out_of_footprint_matches_cpu() {
         inner: &stack,
         calls: AtomicUsize::new(0),
     };
-    let far_outside = Rect {
-        x: 0,
-        y: 0,
-        width: 32,
-        height: 32,
-    };
+    let far_outside = Rect::new(0, 0, 32, 32);
     let t_far = Transform::translation(600.0, 0.0);
     let warped_outside = backend
         .warp_tile(&counting, 0, frame, spp, far_outside, &t_far)
@@ -242,31 +209,13 @@ fn projective_transform_matches_cpu() {
         }
     }
     let src = Tile {
-        rect: Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        },
+        rect: Rect::new(0, 0, width, height),
         samples_per_pixel: 1,
         samples,
     };
     let pipelines = WarpPipelines::new();
 
-    for dst in [
-        Rect {
-            x: 20,
-            y: 20,
-            width: 4,
-            height: 4,
-        },
-        Rect {
-            x: 8,
-            y: 8,
-            width: 40,
-            height: 40,
-        },
-    ] {
+    for dst in [Rect::new(20, 20, 4, 4), Rect::new(8, 8, 40, 40)] {
         let cpu = warp_from_tile(&src, (width, height), dst, &t).expect("cpu projective warp");
         let gpu = warp_from_tile_gpu(shared, &pipelines, &src, (width, height), dst, &t)
             .expect("gpu projective warp");
@@ -305,22 +254,12 @@ fn vanishing_w_matches_cpu() {
         }
     }
     let src = Tile {
-        rect: Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        },
+        rect: Rect::new(0, 0, width, height),
         samples_per_pixel: 1,
         samples,
     };
     let frame = (100u32, 100u32);
-    let dst = Rect {
-        x: 0,
-        y: 0,
-        width: 4,
-        height: 4,
-    };
+    let dst = Rect::new(0, 0, 4, 4);
     let pipelines = WarpPipelines::new();
 
     let cpu = warp_from_tile(&src, frame, dst, &t).expect("cpu vanishing-w warp");
@@ -341,21 +280,11 @@ fn source_too_small_matches_cpu() {
     // frame, so the tap window always fits and this error is unreachable
     // by construction there.
     let src = Tile {
-        rect: Rect {
-            x: 5,
-            y: 5,
-            width: 1,
-            height: 1,
-        },
+        rect: Rect::new(5, 5, 1, 1),
         samples_per_pixel: 1,
         samples: vec![1000],
     };
-    let dst = Rect {
-        x: 5,
-        y: 5,
-        width: 1,
-        height: 1,
-    };
+    let dst = Rect::new(5, 5, 1, 1);
     let t = Transform::identity();
     let frame = (100u32, 100u32);
     let pipelines = WarpPipelines::new();
@@ -401,22 +330,12 @@ fn far_origin_coordinate_matches_cpu() {
         *s = (i as i64 * DELTA_PER_PIXEL).clamp(0, 65535) as u16;
     }
     let src = Tile {
-        rect: Rect {
-            x: tile_origin_x,
-            y: 0,
-            width,
-            height: 1,
-        },
+        rect: Rect::new(tile_origin_x, 0, width, 1),
         samples_per_pixel: 1,
         samples,
     };
     let frame = (tile_origin_x + width + 16, 1);
-    let dst = Rect {
-        x: 8192,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
+    let dst = Rect::new(8192, 0, 1, 1);
     let t = Transform::translation(0.00045, 0.0);
     let pipelines = WarpPipelines::new();
 
@@ -459,7 +378,7 @@ fn assert_warped_tile_matches_cpu(
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let warping = WarpingReader::new(stack, (width, height), spp, transforms.to_vec());
-    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping, &NoopPreprocess);
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
     let mut cfg = ParamValues::new();
     cfg.insert(
         "levels".to_string(),
@@ -475,7 +394,7 @@ fn assert_warped_tile_matches_cpu(
         .map(|frame| {
             let mut samples = vec![0u16; rect.width as usize * rect.height as usize * spp as usize];
             warping
-                .read_tile_into(frame, rect, &mut samples)
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut samples))
                 .expect("read the warped frame");
             samples
         })
@@ -493,12 +412,7 @@ fn outside_frame_after_a_covered_frame_matches_cpu() {
         return;
     };
     let stack = open_stack();
-    let rect = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let rect = Rect::new(128, 128, 200, 200);
     let transforms = integer_translations(4, Some(2));
     assert_warped_tile_matches_cpu("outside after covered", &stack, &transforms, rect);
 }
@@ -510,12 +424,7 @@ struct FailingAt<'a> {
 }
 
 impl TileReader for FailingAt<'_> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         if frame == self.frame {
             return Err(AlgorithmError::Failed {
                 algorithm: "test-reader".to_string(),
@@ -539,12 +448,7 @@ fn a_frame_failing_mid_tile_leaves_the_next_tile_correct() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let transforms = integer_translations(stack.len(), None);
-    let rect = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let rect = Rect::new(128, 128, 200, 200);
     let backend = gpu_backend().expect("gpu backend");
 
     let failing = FailingAt {

@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`ZMapReader`]: opens a Z-Map through the existing, mmap-backed
 //! [`crate::io::TiffStack`] and validates it against the frame count its own
 //! `ImageDescription` claims. `open` never scans the whole map -- validation
 //! is per-tile on [`ZMapReader::read_tile_into`], plus the explicit opt-in
-//! full scan [`ZMapReader::validate_all`].
+//! full scan `ZMapReader::validate_all`.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -85,6 +85,7 @@ impl ZMapReader {
     /// `rows_per_pass == 0` is [`ZMapError::RowsPerPassZero`]. Never called
     /// by [`Self::open`] -- eager whole-map validation would be exactly the
     /// whole-frame materialization this type exists to forbid.
+    #[cfg(feature = "test-algorithms")]
     pub fn validate_all(&self, rows_per_pass: u32) -> Result<(), ZMapError> {
         if rows_per_pass == 0 {
             return Err(ZMapError::RowsPerPassZero);
@@ -98,12 +99,7 @@ impl ZMapReader {
         let mut y = 0u32;
         while y < height {
             let band_height = rows_per_pass.min(height - y);
-            let rect = Rect {
-                x: 0,
-                y,
-                width,
-                height: band_height,
-            };
+            let rect = Rect::new(0, y, width, band_height);
             let len = width as usize * band_height as usize;
             self.stack.read_tile_into(0, rect, &mut buf[..len])?;
             validate_tile(&buf[..len], frame_count)?;

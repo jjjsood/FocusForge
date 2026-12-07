@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A band-accumulating box-filter reduction to a fixed target size, fed one
 //! source band at a time so nothing here ever holds a whole frame -- the
@@ -23,21 +23,11 @@ pub fn center_crop(
     if source_aspect > target_aspect {
         let width =
             ((f64::from(source_height) * target_aspect).round() as u32).clamp(1, source_width);
-        Rect {
-            x: (source_width - width) / 2,
-            y: 0,
-            width,
-            height: source_height,
-        }
+        Rect::new((source_width - width) / 2, 0, width, source_height)
     } else {
         let height =
             ((f64::from(source_width) / target_aspect).round() as u32).clamp(1, source_height);
-        Rect {
-            x: 0,
-            y: (source_height - height) / 2,
-            width: source_width,
-            height,
-        }
+        Rect::new(0, (source_height - height) / 2, source_width, height)
     }
 }
 
@@ -86,12 +76,7 @@ impl Downsampler {
         target_height: u32,
     ) -> Self {
         Self::with_source_rect(
-            Rect {
-                x: 0,
-                y: 0,
-                width: source_width,
-                height: source_height,
-            },
+            Rect::new(0, 0, source_width, source_height),
             samples_per_pixel,
             target_width,
             target_height,
@@ -188,15 +173,7 @@ mod tests {
 
     fn band(x: u32, y: u32, width: u32, height: u32) -> (Rect, Vec<u16>) {
         let samples = (0..width * height).map(|i| 100 + i as u16).collect();
-        (
-            Rect {
-                x,
-                y,
-                width,
-                height,
-            },
-            samples,
-        )
+        (Rect::new(x, y, width, height), samples)
     }
 
     #[test]

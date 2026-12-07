@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A pin toggle: a pin glyph turned 45 degrees, solid on an accent-tinted
 // square while pinned, an outline otherwise, dimmed and inert while disabled.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 export component FFPinButton inherits Rectangle {
     in property <bool> pinned: false;
@@ -48,6 +49,14 @@ export component FFPinButton inherits Rectangle {
         }
     }
 
+    ripple := FFPressRipple {
+        pressed: area.pressed;
+        pressed-x: area.pressed-x;
+        pressed-y: area.pressed-y;
+        enabled: root.enabled;
+        radius: Theme.radius-sm;
+    }
+
     // Lucide `pin`: the needle, then the head.
     Path {
         x: (parent.width - self.width) / 2;
@@ -78,6 +87,9 @@ export component FFPinButton inherits Rectangle {
     area := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.toggled(); }
+        clicked => {
+            ripple.click();
+            root.toggled();
+        }
     }
 }

@@ -8,7 +8,7 @@ Start: --open fixtures/mantis-512/frames --open fixtures/mantis-64/frames --fuse
 3. Click **Projects** (`FFTabStrip::projects-button`) while the dialog is open.
    Expect: Must not: the projects overview opens; the dialog is still on screen and the text "Open projects" is not shown.
 4. Click **Discard** (`AppWindow::divergence-warning`).
-   Expect: the dialog is gone, the bottom bar status reads "No job running" and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`).
+   Expect: the dialog is gone, the bottom bar shows no status text and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`).
 5. Click **STACKING** (`FFModeSwitch::stacking-half`).
    Expect: Must not: the CHECKPOINTS list holds a row; it shows the line "None yet — fuse a stack" and the right pane shows the card "Not fused yet".
 ## The second tab was never fused
@@ -38,7 +38,7 @@ Start: --open fixtures/mantis-512/frames --open fixtures/mantis-64/frames --fuse
     Expect: the overlay is gone and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`).
 ## Pause, queue and cancel a running fuse
 17. Click **Fuse stack** (`FFToolbar::fuse-button`) on the first tab; this is the fourth run of the launch, which `--slow-run 4` holds in its fuse stage for at least 150 s.
-    Expect: (within 60 s) the bottom bar status reads "Fusing" with the step text "0 of 1 tile" to its right (`get_element_properties` of `FFBottomBar::step-text`) and the toolbar shows **Pause** and **Cancel** and no **Fuse stack** button (the grey text at the right end of the toolbar is not a button).
+    Expect: (within 60 s) the bottom bar status reads "Fusing" with the step text "0%" to its right (`get_element_properties` of `FFBottomBar::step-text`) and the toolbar shows **Pause** and **Cancel** and no **Fuse stack** button (the grey text at the right end of the toolbar is not a button).
 18. Click **Pause** (`FFToolbar::pause-button`) on the running first tab.
     Expect: the toolbar shows **Resume** (`FFToolbar::resume-button`) instead of **Pause**, and the bottom bar status reads "Paused".
 19. Click the second tab (`FFTab::area` 1) while the first tab's run is paused.
@@ -48,7 +48,7 @@ Start: --open fixtures/mantis-512/frames --open fixtures/mantis-64/frames --fuse
 21. Click **Cancel** (`FFToolbar::cancel-button`) on the paused run.
     Expect: (within 30 s) the **Fuse stack** button is back in the toolbar, and **Pause**, **Resume** and **Cancel** are gone (a greyed "Cancelling…" button may show for a moment first).
 22. Click **Projects** (`FFTabStrip::projects-button`) after the run was cancelled.
-    Expect: the first card is headed "Cancelled", its stage line starts "STOPPED WHILE", its text reads "You stopped this one. Nothing was written.", its second line reads "8 frames · 1 checkpoint", and it shows a button "Run again".
+    Expect: the first card is headed "Cancelled", its stage line starts "STOPPED WHILE", its text reads "Nothing was saved.", its second line reads "8 frames · 1 checkpoint", and it shows a button "Run again".
 23. Click **Run again** (`AppWindow::projects-overlay`) on the cancelled card.
     Expect: (within 60 s) a dialog titled "Keep this fused result?" shows two buttons, "Discard" and "Keep"; behind it the first card still reads "Cancelled".
 24. Click **Keep** (`AppWindow::divergence-warning`).

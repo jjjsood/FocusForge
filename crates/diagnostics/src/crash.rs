@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The panic hook and the crash report it writes: one JSON object per
 //! panic, holding the panic's own facts and the flight recorder's dump.
@@ -197,43 +197,27 @@ pub(crate) fn report_stem(unix_seconds: i64, binary: &str, pid: u32) -> String {
 /// `<YYYYMMDD>T<HHMMSS>Z`: the timestamp half of [`report_stem`], and the
 /// one colon-free spelling of an instant this crate puts into a file name.
 pub(crate) fn utc_stamp(unix_seconds: i64) -> String {
-    let (year, month, day) = civil_from_unix(unix_seconds);
-    let (hour, minute, second) = time_of_day(unix_seconds);
-    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+    format_utc(unix_seconds, "%Y%m%dT%H%M%SZ")
 }
 
-/// The same instant as an RFC 3339 UTC timestamp.
+/// The same instant as an RFC 3339 UTC timestamp; outside years 1 to 9999,
+/// the bare number of seconds.
 pub fn rfc3339(unix_seconds: i64) -> String {
-    let (year, month, day) = civil_from_unix(unix_seconds);
-    let (hour, minute, second) = time_of_day(unix_seconds);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format_utc(unix_seconds, "%Y-%m-%dT%H:%M:%SZ")
 }
 
-fn time_of_day(unix_seconds: i64) -> (i64, i64, i64) {
-    let secs_of_day = unix_seconds.rem_euclid(86_400);
-    (
-        secs_of_day / 3600,
-        (secs_of_day / 60) % 60,
-        secs_of_day % 60,
-    )
-}
-
-/// The proleptic Gregorian date of a Unix timestamp, by era arithmetic:
-/// a 400-year era holds exactly 146_097 days, which makes the leap rule
-/// exact for every year without a calendar dependency.
-fn civil_from_unix(unix_seconds: i64) -> (i64, i64, i64) {
-    let days = unix_seconds.div_euclid(86_400) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    // March-based month index, so a leap day is the last day of the year.
-    let mp = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+/// Civil arithmetic, because `jiff::Timestamp` ends more than a day before
+/// year 9999 does.
+fn format_utc(unix_seconds: i64, format: &str) -> String {
+    jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_secs(unix_seconds))
+        .ok()
+        .filter(|utc| utc.year() >= 1)
+        .map_or_else(
+            || unix_seconds.to_string(),
+            |utc| utc.strftime(format).to_string(),
+        )
 }
 
 #[cfg(test)]
@@ -319,5 +303,28 @@ mod tests {
         assert_eq!(rfc3339(1789482330), "2026-09-15T14:25:30Z");
         assert_eq!(rfc3339(1709208000), "2024-02-29T12:00:00Z");
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn both_spellings_agree_from_year_1_to_year_9999() {
+        for (seconds, stamp, body) in [
+            (-62_135_596_800, "00010101T000000Z", "0001-01-01T00:00:00Z"),
+            (-1, "19691231T235959Z", "1969-12-31T23:59:59Z"),
+            (0, "19700101T000000Z", "1970-01-01T00:00:00Z"),
+            (1_709_208_000, "20240229T120000Z", "2024-02-29T12:00:00Z"),
+            (1_798_761_599, "20261231T235959Z", "2026-12-31T23:59:59Z"),
+            (253_402_300_799, "99991231T235959Z", "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(utc_stamp(seconds), stamp);
+            assert_eq!(rfc3339(seconds), body);
+        }
+    }
+
+    #[test]
+    fn a_second_outside_years_1_to_9999_prints_as_raw_seconds() {
+        for seconds in [i64::MIN, -62_135_596_801, 253_402_300_800, i64::MAX] {
+            assert_eq!(utc_stamp(seconds), seconds.to_string());
+            assert_eq!(rfc3339(seconds), seconds.to_string());
+        }
     }
 }

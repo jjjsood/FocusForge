@@ -1,16 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The overlay's left rail: the four file-level actions and the `Recent`
 // list -- the shell's only owner of file-level actions.
 
 import { Theme } from "../../theme.slint";
-
-// The plain twin of `crate::controller::RecentRow`.
-export struct RecentRowView {
-    name: string,
-    folder: string,
-    date-text: string,
-}
+import { FFPressRipple } from "../../components/ff_press_ripple.slint";
+import { RecentRowView, Shell } from "../../shell_state.slint";
 
 component FFRailAction inherits Rectangle {
     in property <image> glyph;
@@ -19,21 +14,33 @@ component FFRailAction inherits Rectangle {
     in property <bool> enabled: true;
     callback triggered();
 
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+
     height: 36px;
-    opacity: root.enabled ? 1.0 : 0.5;
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
 
-    TouchArea {
+    area := TouchArea {
         enabled: root.enabled;
         width: 100%;
         height: 100%;
-        clicked => { root.triggered(); }
+        clicked => {
+            ripple.click();
+            root.triggered();
+        }
+    }
+    ripple := FFPressRipple {
+        pressed: area.pressed;
+        pressed-x: area.pressed-x;
+        pressed-y: area.pressed-y;
+        enabled: root.enabled;
     }
     Image {
         source: root.glyph;
-        colorize: Theme.text-secondary;
+        colorize: Theme.text-disabled.mix(Theme.text-secondary, root.disabled-mix);
         x: 20px;
         y: (parent.height - self.height) / 2;
         width: Theme.icon-md;
@@ -41,7 +48,7 @@ component FFRailAction inherits Rectangle {
     }
     Text {
         text: root.label;
-        color: Theme.text-primary;
+        color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
         font-size: Theme.text-value.size;
         font-weight: Theme.text-value.weight;
         x: 52px;
@@ -112,14 +119,6 @@ component FFRecentRow inherits Rectangle {
 }
 
 export component FFProjectsRail inherits Rectangle {
-    in property <bool> save-enabled: false;
-    in property <[RecentRowView]> recent: [];
-    callback new-project-requested();
-    callback open-project-requested();
-    callback save-project-requested();
-    callback close-project-requested();
-    callback recent-clicked(int);
-
     background: transparent;
 
     new-project := FFRailAction {
@@ -129,7 +128,7 @@ export component FFProjectsRail inherits Rectangle {
         glyph: @image-url("../../../../../assets/icons/plus.svg");
         label: "New project";
         shortcut: "Ctrl+N";
-        triggered => { root.new-project-requested(); }
+        triggered => { Shell.projects-new-project-requested(); }
     }
     open-project := FFRailAction {
         x: 0px;
@@ -138,7 +137,7 @@ export component FFProjectsRail inherits Rectangle {
         glyph: @image-url("../../../../../assets/icons/folder-open.svg");
         label: "Open project…";
         shortcut: "Ctrl+O";
-        triggered => { root.open-project-requested(); }
+        triggered => { Shell.projects-open-project-requested(); }
     }
     save-project := FFRailAction {
         x: 0px;
@@ -147,8 +146,8 @@ export component FFProjectsRail inherits Rectangle {
         glyph: @image-url("../../../../../assets/icons/save.svg");
         label: "Save project";
         shortcut: "Ctrl+S";
-        enabled: root.save-enabled;
-        triggered => { root.save-project-requested(); }
+        enabled: Shell.projects-save-enabled;
+        triggered => { Shell.projects-save-project-requested(); }
     }
     close-project := FFRailAction {
         x: 0px;
@@ -157,7 +156,7 @@ export component FFProjectsRail inherits Rectangle {
         glyph: @image-url("../../../../../assets/icons/x.svg");
         label: "Close project";
         shortcut: "Ctrl+W";
-        triggered => { root.close-project-requested(); }
+        triggered => { Shell.projects-close-project-requested(); }
     }
 
     Rectangle {
@@ -178,11 +177,11 @@ export component FFProjectsRail inherits Rectangle {
         y: 192px;
     }
 
-    for row[i] in root.recent: recent-row := FFRecentRow {
+    for row[i] in Shell.recent-rows: recent-row := FFRecentRow {
         x: 0px;
         y: 222px + i * 46px;
         width: parent.width;
         view: row;
-        triggered => { root.recent-clicked(i); }
+        triggered => { Shell.projects-recent-clicked(i); }
     }
 }

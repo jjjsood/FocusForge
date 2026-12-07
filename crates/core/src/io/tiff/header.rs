@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Classic-TIFF header parser, mirroring `tools/lib/rawtiff.py` tag for tag.
 //! Reads through a private
-//! [`ByteSource`] trait so `TiffStack::open` can parse a header out of a
+//! [`ByteSource`] trait so `TiffStack::open_files` can parse a header out of a
 //! plain `File` — a few tens of KiB at most — while a unit test parses a
 //! `Vec<u8>` it built in memory, with the exact same code either way.
 //!
@@ -615,8 +615,8 @@ impl TiffHeader {
     /// `refusal` set. This is what lets the CLI's `info` report *why* the
     /// fast path does not apply — e.g. "Compression=5, only uncompressed
     /// (1) is supported" — for a file that
-    /// [`TiffStack::open`](crate::io::TiffStack::open) or
-    /// [`open_files`](crate::io::TiffStack::open_files) would refuse outright.
+    /// [`TiffStack::open_files`](crate::io::TiffStack::open_files) would refuse
+    /// outright.
     pub fn open(path: &Path) -> Result<TiffHeader, TiffError> {
         let file = File::open(path).map_err(|source| TiffError::Io {
             path: path.to_path_buf(),

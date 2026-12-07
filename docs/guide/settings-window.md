@@ -285,17 +285,19 @@ folder path and user name, and never any image data) are in
 
 **About** shows which FocusForge you are running and under which terms.
 
-![The About section: under FOCUSFORGE the rows Version 0.2.1 and License GPL-3.0; under UPDATES the switch Check for updates at start, turned on, and the Check now button; under NOTICE the copyright line, the GNU General Public License paragraph, the no-warranty sentence and the row Source with github.com/jjjsood/FocusForge](../assets/manual/settings-window/settings-about.png)
+![The About section: under FOCUSFORGE the rows Version 0.2.1 and License GPL-3.0-only; under UPDATES the switch Check for updates at start, turned on, and the Check now button; under NOTICE the copyright line, the line "Additional terms under GPLv3 section 7 apply; see the NOTICE file.", the GNU General Public License paragraph, the no-warranty sentence and the row Source with github.com/jjjsood/FocusForge](../assets/manual/settings-window/settings-about.png)
 
 *About. The version number depends on the build you installed.*
 
 - **Version**: the version of this build. Quote it in a bug report.
-- **License**: GPL-3.0, the GNU General Public License, version 3.
+- **License**: GPL-3.0-only, the GNU General Public License, version 3 only.
 - UPDATES: see [Updates](#updates).
-- NOTICE: "Copyright © 2026 Johannes Sood", the statement that FocusForge is
-  free software you may redistribute and modify under the GNU General Public
-  License version 3, and that it comes with ABSOLUTELY NO WARRANTY. The full
-  licence text is in the `LICENSE` file that comes with FocusForge.
+- NOTICE: "Copyright © 2026 Johannes Sood", then
+  "Additional terms under GPLv3 section 7 apply; see the NOTICE file.",
+  then the statement that FocusForge is free software you may redistribute and
+  modify under the GNU General Public License version 3, and that it comes with
+  ABSOLUTELY NO WARRANTY. The full licence text is in the `LICENSE` file that
+  comes with FocusForge.
 - **Source**: where the source code lives, `github.com/jjjsood/FocusForge`.
 
 ### Updates

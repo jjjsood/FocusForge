@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Test-only TIFF frames carrying a capture-time tag.
 //!
@@ -341,7 +341,7 @@ pub struct FrameMetadata {
     /// `DocumentName` (269).
     pub ifd0: Vec<RawEntry>,
     /// EXIF sub-IFD (34665) entries. Empty means no 34665 pointer at all,
-    /// matching [`ExifPlan::None`].
+    /// matching `ExifPlan::None`.
     pub exif: Vec<RawEntry>,
     /// GPS sub-IFD (34853) entries. Empty means no 34853 pointer at all.
     pub gps: Vec<RawEntry>,

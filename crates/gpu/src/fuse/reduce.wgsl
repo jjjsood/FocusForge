@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of `reduce`, split into its two pinned separable passes:
 // `horizontal` filters and decimates along x, `vertical` then along y. One
@@ -29,10 +29,6 @@ struct Params {
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
-
-fn clamp_index(v: i32, dim: u32) -> u32 {
-    return u32(clamp(v, 0, i32(dim) - 1));
-}
 
 // Filter-and-decimate along x: `width x height` -> `out_width x height`.
 @compute @workgroup_size(64)

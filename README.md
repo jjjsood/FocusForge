@@ -4,7 +4,7 @@
 
 <h1 align="center">FocusForge</h1>
 
-<p align="center">A cross-platform focus stacking application with a full retouching editor.</p>
+<p align="center">A cross-platform focus stacking application with a full retouching editor and focus rail capture.</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL v3" src="https://img.shields.io/badge/license-GPLv3-blue.svg"></a>
@@ -26,6 +26,12 @@
 </p>
 
 ## Features
+
+**Shooting the stack**
+- Drive a motorised focus rail from the Live stack tab or with `focusforge-cli capture run`: every position is moved to, shot and logged, and an unfinished run resumes
+- Use a WeMacro rail over USB or Bluetooth, a GRBL controller, a Canon camera over its network, a camera's upload folder or your own driver program
+- Subject depth unknown? A coarse sweep proposes start and end (Find range, or `focusforge-cli capture search`)
+- Watch the stack build as frames arrive, and have gaps between focus steps shot again; `focusforge-cli capture watch` also stacks a folder with no rail at all
 
 **From shoot to sharp image**
 - Drop in a focus bracket straight from the camera, camera RAW, TIFF or JPEG, and get one image sharp from front to back
@@ -81,24 +87,15 @@ The [installation chapter](docs/getting-started.md#what-your-computer-needs) lis
 
 ### Build
 
-Rust, toolchain pinned to `1.95.0` (`rust-toolchain.toml`, picked up
-automatically by `rustup`). The UI crates (`crates/ui`, `crates/ui-comparison`,
-`crates/ui-theme-sheet`) and `crates/gui` link Slint with
-`renderer-femtovg-wgpu`, which has a hard dependency on fontconfig; on
-Debian/Ubuntu-family hosts install the dev package before building:
+Rust `1.95.0`, pinned in `rust-toolchain.toml` and picked up by `rustup`.
 
 ```bash
-sudo apt install libfontconfig1-dev
-```
-
-```bash
+sudo apt install libfontconfig1-dev   # Debian/Ubuntu-family hosts
 cargo build --release
 ```
 
 Produces `target/release/focusforge-cli` and `target/release/focusforge-gui`,
-with the GPU-accelerated fusion path compiled in by default. Pass
-`--no-default-features` to exclude it; without it, `stack` always runs on the
-CPU and `--cpu` does not exist as a flag.
+with GPU acceleration built in.
 
 ### Stack a folder
 
@@ -107,16 +104,12 @@ target/release/focusforge-cli stack path/to/frames/ --algorithm laplacian
 target/release/focusforge-cli export path/to/frames/frames.ffp -o out.tif --zmap zmap.tif
 ```
 
-`stack` aligns the frames and fuses them into a project beside the frames
-(one `.ffp` file per detected stack); `export` then renders that project
-into `out.tif` and writes its per-pixel source map `zmap.tif`. Name the
-output `out.png` or `out.jpg` for those formats. Alignment and the
-auto-crop that precedes fusion are both on by default (`--no-align` /
-`--no-crop` turn them off); `focusforge-cli align` reports the same
-transforms on their own, before any fusion runs. See
-[`docs/guide/stacking.md`](docs/guide/stacking.md) for the other algorithms
-and their parameters, and [`docs/reference/batch-runs.md`](docs/reference/batch-runs.md)
-for stacking a folder that holds more than one stack.
+`stack` aligns and auto-crops the frames (`--no-align` / `--no-crop` turn that
+off) and fuses them into one `.ffp` project per detected stack, beside the
+frames; `export` renders it into `out.tif` (or `.png`, `.jpg`) and writes its
+per-pixel source map `zmap.tif`. See [stacking](docs/guide/stacking.md) for the
+other algorithms and [batch runs](docs/reference/batch-runs.md) for a folder
+that holds more than one stack.
 
 The Mantis photographs and derived comparison image are used only within this
 project; see [their image rights notice](docs/assets/README.md).
@@ -132,30 +125,21 @@ per detected stack. See [`docs/guide/gui.md`](docs/guide/gui.md).
 
 ## Host integration
 
-An optional plug-in for Lightroom Classic and a script for darktable are in
-[`integrations/`](integrations/). Install steps and settings are in
+An optional plug-in for Lightroom Classic and a script for darktable ship with the source in
+[`integrations/`](integrations/), not in the installers or `focusforge-cli` archives. See
 [Use FocusForge from Lightroom Classic and darktable](docs/reference/host-integration.md).
-
-The installers and the `focusforge-cli` archives contain neither plug-in; they ship with
-the source. To build and run the checks without the Lightroom Classic plug-in, set
-`FOCUSFORGE_WITHOUT_LIGHTROOM=1`:
-
-```sh
-FOCUSFORGE_WITHOUT_LIGHTROOM=1 tools/check-all.sh
-```
-
-Deleting `integrations/lightroom/` has the same effect; the darktable checks and the shared suite still run.
 
 ## Network use
 
-FocusForge makes one network request: at start, in the background, it asks
+FocusForge makes one request over the internet: at start, in the background, it asks
 the release server whether a newer final release exists. The request is a
 single HTTPS GET that waits at most 5 seconds and carries only the client
 name `FocusForge/<version>`: no identifier, setting or file data. Nothing is
 downloaded or installed, and a failed check stays silent. Turn it off with
 **Settings → About → Check for updates at start**; with it off no request is
 made. **Check now** and `focusforge-cli check-update` run the same check on
-demand.
+demand. A capture set up with a Canon camera also talks to that camera, at the
+address you give.
 
 ## Documentation
 
@@ -172,10 +156,24 @@ Open pull requests against `develop`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) f
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE). FocusForge is GPLv3 because Slint
-is used under its GPLv3 licensing option, which is what makes the whole
-application GPLv3 rather than a more permissive license; dependency licenses
-are held to a compatible allowlist and enforced by `cargo deny check
-licenses`.
+GPL version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE). FocusForge is
+GPLv3 because Slint is used under its GPLv3 licensing option, which is what
+makes the whole application GPLv3 rather than a more permissive license;
+dependency licenses are held to a compatible allowlist and enforced by `cargo
+deny check licenses`.
+
+Additional terms under GPLv3 section 7 apply, and [NOTICE](NOTICE) holds their
+binding wording. In short: under §7(b), every copy and every modified version
+keeps the attribution "Copyright © 2026 Johannes Sood" in the Appropriate Legal
+Notices it displays; under §7(c), a modified version is marked in reasonable
+ways as changed, with a visible statement that it is modified and by whom; under
+§7(e), the license grants no right to use the name "FocusForge" or its logos, wordmark or app icon
+as the name or identity of a modified version, which may not present itself as
+the official FocusForge but may state that it is based on FocusForge.
+[TRADEMARKS.md](TRADEMARKS.md) explains the name policy.
+
+`focusforge-cli --version` prints the legal notice; in the window it is under
+**Settings → About**.
+
 This software is based in part on the work of the Independent JPEG Group,
 carried by the `jpeg-encoder` crate's JPEG export path.

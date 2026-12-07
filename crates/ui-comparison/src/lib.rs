@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Generated Rust bindings for `ComparisonWindow`, the detached comparison
 //! window. It is compiled in its own crate so its generated code never shares

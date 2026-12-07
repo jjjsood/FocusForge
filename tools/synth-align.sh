@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/synth-align.sh
 #
 # Generates a synthetic focus stack with a KNOWN per-frame misregistration
 # (spikes/synthetic-ground-truth/synth_stack.py --warp) and drives
 # `focusforge-cli align --json` over it twice, writing
 # .scratch/synth-align/measurement.json -- the artefact
-# crates/cli/tests/synthetic_ground_truth.rs asserts against.
+# crates/cli/tests/it/synthetic_ground_truth.rs asserts against.
 #
 # The generator is Python so its resampler stays independent of the Rust
 # warp under test (crate::align::warp); tools/tiff-diff.py plays the same

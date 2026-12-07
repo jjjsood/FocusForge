@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The settings modal: opened from the left icon bar's Settings button. The
 // frame -- header, nav rail and content host -- over one tab per section.
@@ -13,95 +13,33 @@ import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFNavRail } from "../components/ff_nav_rail.slint";
 import { FFNavRailEntry } from "../components/ff_nav_rail_entry.slint";
 import { FFDiagnosticsPanel, FFManifestRow } from "settings_modal/diagnostics_panel.slint";
-import { FFInputMapTab, InputGroup, InputRow } from "settings_modal/input_map_tab.slint";
-import { FFPerformanceTab, PerformanceCap, PerformanceState } from "settings_modal/performance_tab.slint";
-import { FFStorageTab, StoragePathState, StorageState } from "settings_modal/storage_tab.slint";
-import { AboutState, FFAboutTab, UpdateControlsState } from "settings_modal/about_tab.slint";
+import { FFInputMapTab } from "settings_modal/input_map_tab.slint";
+import { FFPerformanceTab } from "settings_modal/performance_tab.slint";
+import { FFStorageTab } from "settings_modal/storage_tab.slint";
+import { FFAboutTab } from "settings_modal/about_tab.slint";
 import { FFAppearanceTab } from "settings_modal/appearance_tab.slint";
-export { AboutState, UpdateControlsState, FFManifestRow, InputGroup, InputRow, PerformanceCap, PerformanceState, StoragePathState, StorageState }
+import { Shell } from "../shell_state.slint";
+export { FFManifestRow }
 
 export component FFSettingsModal inherits FFModalPanel {
-    in property <bool> settings-open: false;
-    in property <[InputGroup]> input-groups: [];
-    in property <string> input-source: "";
-    in property <[string]> input-problems: [];
-    in-out property <length> input-map-viewport-y: 0px;
-    callback input-map-scrollbar-pointer(int, length, length, length, length);
-    callback input-map-scrollbar-dragged(length, length, length);
-    in property <string> settings-section: "performance";
+    property <bool> settings-open: Shell.settings-open;
+    property <string> settings-section: Shell.settings-section;
     callback settings-close-requested();
-    callback settings-section-selected(string);
-
-    in property <PerformanceState> performance;
-    callback performance-gpu-toggled(bool);
-    callback performance-host-cap-edited(string);
-    callback performance-vram-cap-edited(string);
-    callback performance-cap-committed();
-    callback performance-host-cap-cursor-moved(length, length);
-    callback performance-vram-cap-cursor-moved(length, length);
-    callback performance-host-unit-toggled();
-    callback performance-vram-unit-toggled();
-    callback performance-host-unit-selected(string);
-    callback performance-vram-unit-selected(string);
-    callback performance-unit-dismissed();
-
-    in property <string> appearance-presentation: "image-list";
-    in property <bool> appearance-menu-open: false;
-    in property <bool> appearance-menu-focused: false;
-    in property <bool> appearance-menu-disabled: false;
-    in property <string> appearance-save-error: "";
-    in property <bool> appearance-sharpness-heatmap: true;
-    in property <bool> appearance-reduce-motion: false;
-    callback appearance-presentation-selected(string);
-    callback appearance-sharpness-heatmap-toggled(bool);
-    callback appearance-reduce-motion-toggled(bool);
-    callback appearance-menu-toggled();
-
-    in property <StorageState> storage;
-    callback storage-clear-requested();
-
-    in property <AboutState> about;
-    in property <UpdateControlsState> update-controls;
-    callback update-check-on-start-toggled(bool);
-    callback update-check-now-requested();
-    callback update-skip-requested();
-    callback update-page-requested();
-
-    in property <[FFManifestRow]> diagnostics-rows: [];
-    in property <string> diagnostics-note: "";
-    in property <bool> diagnostics-include-minidumps: false;
-    in property <string> diagnostics-destination: "";
-    in property <string> diagnostics-status: "idle";
-    in property <string> diagnostics-message: "";
-    in property <string> diagnostics-primary-label: "Create bundle";
-    in property <bool> diagnostics-busy: false;
-    in property <bool> diagnostics-loading: false;
-    in property <length> diagnostics-manifest-scroll-offset: 0px;
-    in property <length> diagnostics-manifest-content-height: 0px;
-    in property <length> diagnostics-destination-scroll-offset: 0px;
-    callback diagnostics-minidumps-toggled(bool);
-    callback diagnostics-destination-edited(string);
-    callback diagnostics-destination-cursor-moved(length, length);
-    callback diagnostics-primary-clicked();
-    callback diagnostics-manifest-scrollbar-pointer(int, length);
-    callback diagnostics-manifest-scrollbar-dragged(length);
-    callback diagnostics-manifest-viewport-height-changed(length);
-    callback diagnostics-manifest-scrolled(length);
 
     forward-focus: content;
 
     changed settings-open => {
-        if root.settings-open {
+        if Shell.settings-open {
             content.focus();
         }
     }
     changed settings-section => {
-        if root.settings-open {
+        if Shell.settings-open {
             content.focus();
         }
     }
 
-    modal-open: root.settings-open;
+    modal-open: Shell.settings-open;
     panel-width: 680px;
     panel-height: 520px;
     clip-panel: true;
@@ -115,38 +53,38 @@ export component FFSettingsModal inherits FFModalPanel {
         FFNavRailEntry {
             label: "Performance";
             icon-source: @image-url("../../../../assets/icons/cpu.svg");
-            selected: root.settings-section == "performance";
-            clicked => { root.settings-section-selected("performance"); }
+            selected: Shell.settings-section == "performance";
+            clicked => { Shell.settings-section-selected("performance"); }
         }
         FFNavRailEntry {
             label: "Appearance";
             icon-source: @image-url("../../../../assets/icons/picture-in-picture-2.svg");
-            selected: root.settings-section == "appearance";
-            clicked => { root.settings-section-selected("appearance"); }
+            selected: Shell.settings-section == "appearance";
+            clicked => { Shell.settings-section-selected("appearance"); }
         }
         FFNavRailEntry {
             label: "Storage";
             icon-source: @image-url("../../../../assets/icons/hard-drive.svg");
-            selected: root.settings-section == "storage";
-            clicked => { root.settings-section-selected("storage"); }
+            selected: Shell.settings-section == "storage";
+            clicked => { Shell.settings-section-selected("storage"); }
         }
         FFNavRailEntry {
-            label: "Input map";
+            label: "Shortcuts";
             icon-source: @image-url("../../../../assets/icons/keyboard.svg");
-            selected: root.settings-section == "input-map";
-            clicked => { root.settings-section-selected("input-map"); }
+            selected: Shell.settings-section == "input-map";
+            clicked => { Shell.settings-section-selected("input-map"); }
         }
         FFNavRailEntry {
             label: "Diagnostics";
             icon-source: @image-url("../../../../assets/icons/triangle-alert.svg");
-            selected: root.settings-section == "diagnostics";
-            clicked => { root.settings-section-selected("diagnostics"); }
+            selected: Shell.settings-section == "diagnostics";
+            clicked => { Shell.settings-section-selected("diagnostics"); }
         }
         FFNavRailEntry {
             label: "About";
             icon-source: @image-url("../../../../assets/icons/info.svg");
-            selected: root.settings-section == "about";
-            clicked => { root.settings-section-selected("about"); }
+            selected: Shell.settings-section == "about";
+            clicked => { Shell.settings-section-selected("about"); }
         }
     }
 
@@ -182,8 +120,8 @@ export component FFSettingsModal inherits FFModalPanel {
 
         key-pressed(event) => {
             if event.text == Key.Escape {
-                if root.performance.host-cap.unit-open || root.performance.vram-cap.unit-open {
-                    root.performance-unit-dismissed();
+                if Shell.performance.host-cap.unit-open || Shell.performance.vram-cap.unit-open {
+                    Shell.performance-unit-dismissed();
                 } else {
                     root.settings-close-requested();
                 }
@@ -192,121 +130,60 @@ export component FFSettingsModal inherits FFModalPanel {
             return reject;
         }
 
-        if root.settings-section == "diagnostics": FFAppear {
+        if Shell.settings-section == "diagnostics": FFAppear {
             width: 100%;
             height: 100%;
 
             FFDiagnosticsPanel {
                 width: 100%;
                 height: 100%;
-                rows: root.diagnostics-rows;
-                note: root.diagnostics-note;
-                include-minidumps: root.diagnostics-include-minidumps;
-                destination: root.diagnostics-destination;
-                status: root.diagnostics-status;
-                message: root.diagnostics-message;
-                primary-label: root.diagnostics-primary-label;
-                busy: root.diagnostics-busy;
-                loading: root.diagnostics-loading;
-                manifest-scroll-offset: root.diagnostics-manifest-scroll-offset;
-                manifest-content-height: root.diagnostics-manifest-content-height;
-                destination-scroll-offset: root.diagnostics-destination-scroll-offset;
-
-                minidumps-toggled(v) => { root.diagnostics-minidumps-toggled(v); }
-                destination-edited(t) => { root.diagnostics-destination-edited(t); }
-                destination-cursor-moved(x, w) => { root.diagnostics-destination-cursor-moved(x, w); }
-                primary-clicked => { root.diagnostics-primary-clicked(); }
-                manifest-scrollbar-pointer(kind, y) => { root.diagnostics-manifest-scrollbar-pointer(kind, y); }
-                manifest-scrollbar-dragged(y) => { root.diagnostics-manifest-scrollbar-dragged(y); }
-                manifest-viewport-height-changed(h) => { root.diagnostics-manifest-viewport-height-changed(h); }
-                manifest-scrolled(delta) => { root.diagnostics-manifest-scrolled(delta); }
             }
         }
 
-        if root.settings-section == "performance": FFAppear {
+        if Shell.settings-section == "performance": FFAppear {
             width: 100%;
             height: 100%;
 
             FFPerformanceTab {
                 width: 100%;
                 height: 100%;
-                performance: root.performance;
-
-                gpu-toggled(on) => { root.performance-gpu-toggled(on); }
-                host-cap-edited(t) => { root.performance-host-cap-edited(t); }
-                vram-cap-edited(t) => { root.performance-vram-cap-edited(t); }
-                cap-committed => { root.performance-cap-committed(); }
-                host-cap-cursor-moved(x, w) => { root.performance-host-cap-cursor-moved(x, w); }
-                vram-cap-cursor-moved(x, w) => { root.performance-vram-cap-cursor-moved(x, w); }
-                host-unit-toggled => { root.performance-host-unit-toggled(); }
-                vram-unit-toggled => { root.performance-vram-unit-toggled(); }
-                host-unit-selected(u) => { root.performance-host-unit-selected(u); }
-                vram-unit-selected(u) => { root.performance-vram-unit-selected(u); }
-                unit-dismissed => { root.performance-unit-dismissed(); }
             }
         }
 
-        if root.settings-section == "appearance": FFAppear {
+        if Shell.settings-section == "appearance": FFAppear {
             width: 100%;
             height: 100%;
 
             FFAppearanceTab {
                 width: 100%;
                 height: 100%;
-                presentation: root.appearance-presentation;
-                menu-open: root.appearance-menu-open;
-                menu-focused: root.appearance-menu-focused;
-                menu-disabled: root.appearance-menu-disabled;
-                save-error: root.appearance-save-error;
-                sharpness-heatmap: root.appearance-sharpness-heatmap;
-                reduce-motion: root.appearance-reduce-motion;
-                presentation-selected(choice) => { root.appearance-presentation-selected(choice); }
-                sharpness-heatmap-toggled(on) => { root.appearance-sharpness-heatmap-toggled(on); }
-                reduce-motion-toggled(on) => { root.appearance-reduce-motion-toggled(on); }
-                menu-toggled => { root.appearance-menu-toggled(); }
             }
         }
 
-        if root.settings-section == "storage": FFAppear {
+        if Shell.settings-section == "storage": FFAppear {
             width: 100%;
             height: 100%;
 
             FFStorageTab {
                 width: 100%;
                 height: 100%;
-                storage: root.storage;
-
-                clear-requested => { root.storage-clear-requested(); }
             }
         }
 
-        if root.settings-section == "input-map": FFAppear {
+        if Shell.settings-section == "input-map": FFAppear {
             width: 100%;
             height: 100%;
 
-            FFInputMapTab {
-                input-groups: root.input-groups;
-                input-source: root.input-source;
-                input-problems: root.input-problems;
-                viewport-y <=> root.input-map-viewport-y;
-                scrollbar-pointer(kind, y, cy, ch, vh) => { root.input-map-scrollbar-pointer(kind, y, cy, ch, vh); }
-                scrollbar-dragged(y, ch, vh) => { root.input-map-scrollbar-dragged(y, ch, vh); }
-            }
+            FFInputMapTab {}
         }
 
-        if root.settings-section == "about": FFAppear {
+        if Shell.settings-section == "about": FFAppear {
             width: 100%;
             height: 100%;
 
             FFAboutTab {
                 width: 100%;
                 height: 100%;
-                about: root.about;
-                update-controls: root.update-controls;
-                check-on-start-toggled(on) => { root.update-check-on-start-toggled(on); }
-                check-now-requested => { root.update-check-now-requested(); }
-                skip-requested => { root.update-skip-requested(); }
-                page-requested => { root.update-page-requested(); }
             }
         }
     }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Staged composite and Z-Map planes of any size, for the seal and append tests that need a plane
 //! longer than one band. Every test binary that declares `mod common;` compiles this module, and
@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
+use focusforge_core::tile::SampleFormat;
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 
 /// A staged composite and Z-Map, with the little-endian bytes of the samples written into each.
@@ -29,12 +30,7 @@ pub fn stage_sized_planes(
     seed: u32,
 ) -> StagedPlanes {
     std::fs::create_dir_all(dir).unwrap();
-    let full = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let full = Rect::new(0, 0, width, height);
     let spec = || TiffSpec {
         width,
         height,
@@ -51,8 +47,8 @@ pub fn stage_sized_planes(
                 _ => 90_000.0 + (i % 13) as f32 * 1.5 + seed as f32,
             })
             .collect();
-        let mut writer = TiffWriter::create_f32(&composite, spec()).unwrap();
-        writer.write_tile_f32(full, &samples).unwrap();
+        let mut writer = TiffWriter::create_as(&composite, spec(), SampleFormat::F32).unwrap();
+        writer.write_tile(full, &samples).unwrap();
         writer.finish().unwrap();
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     } else {

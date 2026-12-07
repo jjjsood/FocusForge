@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Per-pixel peak of the focus score over a tile's frames (`atomicMax` on the
 // score's bits, which order like the finite non-negative values) and the

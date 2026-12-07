@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The jog bar floating at the bottom of the Live stack canvas, with its mode list above it.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFFloatingBar } from "../components/ff_floating_bar.slint";
+import { FFButton } from "../components/ff_button.slint";
+import { FFSegmented } from "../components/ff_segmented.slint";
+import { FFMenu } from "../components/ff_menu.slint";
+import { FFMenuList } from "../components/ff_menu_list.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
+import { Shell } from "../shell_state.slint";
+
+// Fills the canvas; only the bar and the open list take pointer input.
+export component FFJogBar inherits Rectangle {
+    if Shell.jog-bar.menu-open: TouchArea {
+        clicked => { Shell.jog-mode-menu-toggled(); }
+    }
+
+    bar := FFFloatingBar {
+        width: self.preferred-width;
+        x: (root.width - self.width) / 2;
+        y: root.height - ShellGeometry.pane-gutter - Theme.space-3 - self.height;
+
+        HorizontalLayout {
+            spacing: Theme.space-1;
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Back";
+                has-icon: true;
+                icon-source: @image-url("../../../../assets/icons/chevrons-left.svg");
+                enabled: Shell.jog-bar.idle;
+                clicked => { Shell.jog-back-pressed(); }
+            }
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Forward";
+                has-icon: true;
+                icon-source: @image-url("../../../../assets/icons/chevrons-right.svg");
+                enabled: Shell.jog-bar.idle;
+                clicked => { Shell.jog-forward-pressed(); }
+            }
+        }
+        FFSegmented {
+            pill: true;
+            disabled: !Shell.jog-bar.idle;
+            segments: [Shell.jog-bar.coarse-label, Shell.jog-bar.fine-label];
+            selected: Shell.jog-bar.fine ? Shell.jog-bar.fine-label : Shell.jog-bar.coarse-label;
+            segment-selected(label) => { Shell.jog-fine-chosen(label == Shell.jog-bar.fine-label); }
+        }
+        mode-field := FFMenu {
+            width: 68px;
+            name: "Mode";
+            label: Shell.jog-bar.goto-mode ? "Go to" : "Set";
+            disabled: !Shell.jog-bar.idle;
+            ring-when-open: false;
+            open: Shell.jog-bar.menu-open;
+            external-list: true;
+            toggled => { Shell.jog-mode-menu-toggled(); }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-1;
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "Start";
+                enabled: Shell.jog-bar.start-enabled;
+                current: Shell.jog-bar.start-current;
+                clicked => { Shell.jog-start-pressed(); }
+            }
+            FFButton {
+                height: ShellGeometry.field-height;
+                text: "End";
+                enabled: Shell.jog-bar.end-enabled;
+                current: Shell.jog-bar.end-current;
+                clicked => { Shell.jog-end-pressed(); }
+            }
+        }
+        FFButton {
+            height: ShellGeometry.field-height;
+            text: "Stop";
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            enabled: Shell.jog-bar.moving || Shell.jog-bar.sweeping;
+            clicked => { Shell.jog-stop-pressed(); }
+        }
+    }
+
+    FFUnfold {
+        x: bar.x + mode-field.x;
+        y: bar.y - Theme.space-1 - self.height;
+        width: 160px;
+        shown: Shell.jog-bar.menu-open;
+        upward: true;
+
+        FFMenuList {
+            check-leading: true;
+            show-choice-ids: false;
+            choices: ["Set", "Go to"];
+            choice-ids: ["set", "goto"];
+            selected: Shell.jog-bar.goto-mode ? "goto" : "set";
+            choice-notes: ["", Shell.jog-bar.goto-available ? "" : "set start or end first"];
+            disabled-choices: [false, !Shell.jog-bar.goto-available];
+            option-selected(id) => { Shell.jog-mode-chosen(id); }
+        }
+    }
+}

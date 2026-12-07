@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! GPU-gated coverage of the VRAM working-set budget (`focusforge_gpu::budget`). A deliberately
 //! tiny device budget must serialize `warp_fuse_tile` to one tile in flight
@@ -14,14 +14,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::align::Transform;
 use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::StackContext;
-use focusforge_core::tile::{
-    NoopPreprocess, Rect, SampleFormat, TileConsumer, TileJob, TileScheduler,
-};
+use focusforge_core::tile::{Rect, SampleFormat, TileConsumer, TileJob, TileScheduler};
 use focusforge_gpu::budget::device_bytes_per_tile;
 use focusforge_gpu::device::SharedDevice;
 use focusforge_gpu::harness::{GpuBackend, gpu_backend};
@@ -97,9 +95,7 @@ fn fuse_every_tile(backend: &dyn TileBackend, label: &str) -> BTreeMap<TileKey, 
         levels: LEVELS,
         out: Mutex::new(BTreeMap::new()),
     };
-    scheduler
-        .run(&NoopPreprocess, &consumer)
-        .expect("gpu run must succeed");
+    scheduler.run(&consumer).expect("gpu run must succeed");
     consumer.out.into_inner().unwrap()
 }
 
@@ -207,12 +203,7 @@ fn allocator_report_matches_the_prediction() {
     let spp = stack.header(0).samples_per_pixel;
     let frame_count = stack.len();
     let transforms = non_identity_transforms(frame_count);
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let rect = Rect::new(0, 0, width, height);
     let predicted = device_bytes_per_tile(width, height, spp, LEVELS, true, SampleFormat::U16);
 
     let (sample, output) = sample_allocator(shared, || {
@@ -268,24 +259,19 @@ fn assert_derived_tile_within_model(warped: bool) {
         return;
     };
     let backend = gpu_backend().expect("gpu backend");
-    let frames = common::InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
-    let (width, height) = frames.dimensions();
+    let frames = common::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = (frames.width, frames.height);
     let spp = frames.spp;
     let options = crate::parity_pipeline::laplacian_options(
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("derived_budget"),
     );
     let derived = common::derived_tile_size(&options, &frames, (width, height), spp, backend);
     assert!(derived > 704, "derived {derived} px does not exceed 704");
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: derived,
-        height: derived,
-    };
+    let rect = Rect::new(0, 0, derived, derived);
     let transforms = if warped {
-        non_identity_transforms(frames.len())
+        non_identity_transforms(frames.frames.len())
     } else {
-        vec![Transform::identity(); frames.len()]
+        vec![Transform::identity(); frames.frames.len()]
     };
     let predicted = device_bytes_per_tile(derived, derived, spp, LEVELS, warped, SampleFormat::U16);
 
@@ -328,19 +314,14 @@ fn allocator_report_over_frames_at_1152_px() {
         return;
     };
     let backend = gpu_backend().expect("gpu backend");
-    let frames = common::InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
-    let (width, height) = frames.dimensions();
+    let frames = common::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = (frames.width, frames.height);
     let spp = frames.spp;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 1152,
-        height: 1152,
-    };
+    let rect = Rect::new(0, 0, 1152, 1152);
     for warped in [true, false] {
         let model = device_bytes_per_tile(1152, 1152, spp, LEVELS, warped, SampleFormat::U16);
         for frame_count in [4, 16, 64] {
-            let reader = CyclingReader::new(&frames, frames.len());
+            let reader = CyclingReader::new(&frames, frames.frames.len());
             let transforms = if warped {
                 non_identity_transforms(frame_count)
             } else {
@@ -388,13 +369,10 @@ impl<'a> CyclingReader<'a> {
 }
 
 impl TileReader for CyclingReader<'_> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.inner.read_tile_into(frame % self.frames, rect, out)
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
+        self.inner
+            .read(ReadReq::plain(frame % self.frames, rect), ReadBuf::U16(out))
+            .map(drop)
     }
 }
 
@@ -475,12 +453,7 @@ fn device_peak_is_flat_in_frame_count() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let reader = CyclingReader::new(&stack, stack.len());
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let rect = Rect::new(0, 0, width, height);
 
     let predicted = device_bytes_per_tile(width, height, spp, LEVELS, true, SampleFormat::U16);
     let mut deltas = Vec::new();
@@ -529,12 +502,7 @@ fn device_peak_is_flat_in_frame_count() {
 struct UnreadableReader;
 
 impl TileReader for UnreadableReader {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        _out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, _out: &mut [u16]) -> Result<(), AlgorithmError> {
         panic!("a refused tile must not read frame {frame} rect {rect:?}");
     }
 }
@@ -547,30 +515,11 @@ fn a_rect_past_the_dispatch_limit_is_refused_by_every_entry_point() {
     let backend = gpu_backend().expect("gpu backend");
     let spp = 3;
     let side = backend.max_tile_size(spp) + 1;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: side,
-        height: side,
-    };
+    let rect = Rect::new(0, 0, side, side);
     let transforms = non_identity_transforms(2);
     let reads_before = focusforge_gpu::transfer::readback_count();
 
     let refusals = [
-        (
-            "self_check",
-            backend
-                .self_check(&UnreadableReader, 0, rect, spp, 1.0)
-                .err()
-                .map(|err| err.to_string()),
-        ),
-        (
-            "fuse_tile",
-            backend
-                .fuse_tile(&UnreadableReader, 2, rect, spp, LEVELS)
-                .err()
-                .map(|err| err.to_string()),
-        ),
         (
             "warp_tile",
             backend
@@ -621,12 +570,7 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let transforms = non_identity_transforms(stack.len());
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 256,
-        height: 256,
-    };
+    let rect = Rect::new(0, 0, 256, 256);
 
     let stage_ns = |snapshot: &focusforge_core::timing::TimingSnapshot| {
         [
@@ -691,12 +635,7 @@ fn a_warp_uploads_its_source_and_12_coordinate_bytes_per_pixel() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
-    let dst = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let dst = Rect::new(128, 128, 200, 200);
     let read = match t
         .source_footprint(dst, (width, height))
         .expect("the footprint of an in-frame warp")
@@ -737,12 +676,7 @@ fn submits_per_frame_do_not_grow_with_pyramid_depth() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let reader = CyclingReader::new(&stack, stack.len());
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 256,
-        height: 256,
-    };
+    let rect = Rect::new(0, 0, 256, 256);
 
     let mut increments = Vec::new();
     for levels in [3u32, 5] {
@@ -807,12 +741,7 @@ fn an_all_true_mask_costs_no_upload() {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let spp = stack.header(0).samples_per_pixel;
     let frame_count = stack.len();
-    let rect = Rect {
-        x: 64,
-        y: 32,
-        width: 256,
-        height: 192,
-    };
+    let rect = Rect::new(64, 32, 256, 192);
     let pipelines = focusforge_gpu::fuse::FusionPipelines::new();
     let full = vec![Some(vec![true; (rect.width * rect.height) as usize]); frame_count];
     let run = |coverage: &[Option<Vec<bool>>]| {
@@ -858,12 +787,7 @@ fn frame_wait_keeps_the_tile_samples() {
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let frame = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
-    let rect = Rect {
-        x: 64,
-        y: 32,
-        width: 384,
-        height: 384,
-    };
+    let rect = Rect::new(64, 32, 384, 384);
     let warp_pipelines = focusforge_gpu::warp::WarpPipelines::new();
     let fuse_pipelines = focusforge_gpu::fuse::FusionPipelines::new();
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // One continuous, fractional-fill track for a run's whole progress.
 
@@ -21,6 +21,8 @@ export component FFProgressBar inherits Rectangle {
     in property <length> sweep-span: root.width;
     in property <duration> sweep-lag: 0ms;
     in property <length> thickness: ShellGeometry.progress-bar-height;
+    // The unfilled ground; darker on a card as light as the default.
+    in property <color> track: Theme.surface-overlay;
     // Defaults to a pill.
     in property <length> corner-radius: root.thickness / 2;
     // The fractional fill's own timing.
@@ -34,7 +36,7 @@ export component FFProgressBar inherits Rectangle {
 
     height: root.thickness;
     border-radius: root.corner-radius;
-    background: Theme.surface-overlay;
+    background: root.track;
     clip: true;
 
     animate band-alpha { duration: Theme.sweep-fade; easing: ease-out; }

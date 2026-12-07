@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The host-memory twin of `crates/gpu/src/budget.rs`: how many frame-tile
 //! sets the tile scheduler keeps in flight at once, and the runtime back-off
 //! that shrinks that limit when this process's own memory footprint says the
-//! starting estimate was too optimistic. Same `Permit`-on-`Mutex`+`Condvar`
-//! shape as `VramBudget`/`Permit`, so the two budgets read as one pattern
+//! starting estimate was too optimistic. Same permit-on-`Mutex`+`Condvar`
+//! shape as `VramBudget`/`OwnedPermit`, so the two budgets read as one pattern
 //! one crate apart.
 //!
 //! Unlike the GPU side, the byte budget here is a pure **admission gate**,
@@ -37,7 +37,9 @@
 //! "pressure paused", and a limit that oscillates costs more in
 //! re-allocation churn than the recovered concurrency is worth.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "test-algorithms")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -102,8 +104,7 @@ pub const PRESSURE_CONFIRMATIONS: u32 = 2;
 
 /// A source of elapsed time, substitutable for tests. An integration test
 /// in `crates/core/tests/` cannot reach a `#[cfg(test)]` fake, so
-/// [`ManualClock`] is a shipped public test double, exactly as
-/// `crate::host::FixedFacts` is.
+/// `ManualClock` is a public test double behind `test-algorithms`.
 pub trait Clock: Send + Sync {
     fn elapsed_millis(&self) -> u64;
 }
@@ -133,11 +134,13 @@ impl Clock for MonotonicClock {
     }
 }
 
-/// A fake clock a test drives explicitly with [`ManualClock::advance`],
+/// A fake clock a test drives explicitly with `ManualClock::advance`,
 /// starting at zero.
+#[cfg(feature = "test-algorithms")]
 #[derive(Default)]
 pub struct ManualClock(AtomicU64);
 
+#[cfg(feature = "test-algorithms")]
 impl ManualClock {
     pub fn new() -> Self {
         ManualClock(AtomicU64::new(0))
@@ -148,6 +151,7 @@ impl ManualClock {
     }
 }
 
+#[cfg(feature = "test-algorithms")]
 impl Clock for ManualClock {
     fn elapsed_millis(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
@@ -404,6 +408,7 @@ pub struct HostBudgetGate {
     initial_bound: InFlightBound,
     band_columns: Option<usize>,
     bytes_per_tile: u64,
+    #[cfg(feature = "test-algorithms")]
     peak: AtomicUsize,
     sources: HostSources,
     arms_back_off: bool,
@@ -455,6 +460,7 @@ impl HostBudgetGate {
             initial_bound,
             band_columns,
             bytes_per_tile,
+            #[cfg(feature = "test-algorithms")]
             peak: AtomicUsize::new(0),
             sources,
             arms_back_off,
@@ -492,6 +498,7 @@ impl HostBudgetGate {
             };
         }
         state.in_flight += 1;
+        #[cfg(feature = "test-algorithms")]
         self.peak.fetch_max(state.in_flight, Ordering::SeqCst);
         HostPermit { gate: self }
     }
@@ -520,11 +527,13 @@ impl HostBudgetGate {
     }
 
     /// The high-water mark of tiles admitted at once since construction.
+    #[cfg(feature = "test-algorithms")]
     pub fn peak_in_flight(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
     /// Whether the limit has ever shrunk below its initial value.
+    #[cfg(feature = "test-algorithms")]
     pub fn backed_off(&self) -> bool {
         self.limit() < self.initial_limit
     }

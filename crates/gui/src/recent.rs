@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The `Recent` list's own table: `[recent]` in `<config_dir>/settings.toml`,
 //! capped at [`MAX_ENTRIES`](crate::recent::MAX_ENTRIES), most recent first.
@@ -99,37 +99,62 @@ fn civil_day(unix_secs: i64) -> i64 {
     unix_secs.div_euclid(86_400)
 }
 
-const MONTH_NAMES: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Days since the Unix epoch -> `(year, month, day)`, proleptic Gregorian --
-/// a compact public-domain day-to-calendar algorithm, since this workspace
-/// carries no date crate.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
 /// `"today"`, `"yesterday"`, or `"D Mon"` (e.g. `"21 Aug"`) -- both
 /// `opened_at` and `now` are Unix seconds, so a test controls "now" without
-/// touching the system clock.
+/// touching the system clock. An older `opened_at` outside years 1 to 9999
+/// reads as the bare number.
 pub fn format_date(opened_at: i64, now: i64) -> String {
     match civil_day(now) - civil_day(opened_at) {
         0 => "today".to_string(),
         1 => "yesterday".to_string(),
-        _ => {
-            let (_, month, day) = civil_from_days(civil_day(opened_at));
-            format!("{day} {}", MONTH_NAMES[(month - 1) as usize])
+        // Civil arithmetic, because `jiff::Timestamp` ends more than a day
+        // before year 9999 does.
+        _ => jiff::civil::date(1970, 1, 1)
+            .at(0, 0, 0, 0)
+            .checked_add(jiff::SignedDuration::from_secs(opened_at))
+            .ok()
+            .filter(|utc| utc.year() >= 1)
+            .map_or_else(
+                || opened_at.to_string(),
+                |utc| format!("{} {}", utc.day(), utc.strftime("%b")),
+            ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_date;
+
+    #[test]
+    fn today_yesterday_and_older_days_across_month_and_year_boundaries() {
+        for (opened_at, now, text) in [
+            // 2026-03-01 00:00, seen at noon the same day.
+            (1_772_323_200, 1_772_366_400, "today"),
+            // 28 Feb 23:59:59, seen 11 s later on 1 March.
+            (1_772_323_199, 1_772_323_210, "yesterday"),
+            // 31 Dec 23:59:59, seen at midnight.
+            (1_798_761_599, 1_798_761_600, "yesterday"),
+            (1_772_323_199, 1_772_452_800, "28 Feb"),
+            (1_798_761_599, 1_798_891_200, "31 Dec"),
+            (1_709_208_000, 1_709_640_000, "29 Feb"),
+        ] {
+            assert_eq!(format_date(opened_at, now), text);
+        }
+    }
+
+    #[test]
+    fn an_older_day_reads_from_year_1_to_year_9999() {
+        let now = 1_772_366_400;
+        assert_eq!(format_date(-62_135_596_800, now), "1 Jan");
+        assert_eq!(format_date(-1, now), "31 Dec");
+        assert_eq!(format_date(0, now), "1 Jan");
+        assert_eq!(format_date(253_402_300_799, now), "31 Dec");
+    }
+
+    #[test]
+    fn a_second_outside_years_1_to_9999_prints_as_raw_seconds() {
+        for opened_at in [i64::MIN, -62_135_596_801, 253_402_300_800, i64::MAX] {
+            assert_eq!(format_date(opened_at, 1_772_366_400), opened_at.to_string());
         }
     }
 }

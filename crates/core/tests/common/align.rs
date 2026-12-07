@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Fixtures, readers and metrics shared by the alignment integration tests.
 //!
@@ -6,16 +6,19 @@
 //! not every binary uses every helper.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use focusforge_core::algorithm::{
-    AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus, TileReader,
+    AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus, ReadBuf, ReadReq,
+    TileReader,
 };
 use focusforge_core::align::warp::warp_from_tile;
-use focusforge_core::align::{AlignPyramid, FrameAlignment, PyramidalEcc, Transform};
-use focusforge_core::io::{FrameError, TiffError, TiffStack};
+use focusforge_core::align::{
+    AlignPyramid, FrameAlignment, KERNEL_RADIUS, PyramidalEcc, Transform,
+};
+use focusforge_core::io::TiffStack;
 use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
+use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::{Rect, Tile};
 
 /// The sharpest `fixtures/mantis-512` frame, the one the ground-truth tests
@@ -46,26 +49,54 @@ pub fn stack_context(stack: &TiffStack) -> StackContext {
     )
 }
 
-pub fn full_rect(width: u32, height: u32) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }
-}
-
 /// Opens `fixtures/mantis-512` and reads frame 3's full tile, returning it
 /// with the frame's width, height and samples per pixel.
 pub fn frame_3_tile() -> (Tile, u32, u32, u32) {
     let stack = open_fixture();
     let (width, height) = stack.dimensions();
     let spp = stack.header(FRAME_3).samples_per_pixel;
-    let rect = full_rect(width, height);
+    let rect = Rect::new(0, 0, width, height);
     let tile = stack
         .read_tile(FRAME_3, rect)
         .expect("reading frame 3's tile");
     (tile, width, height, spp)
+}
+
+/// Every corner of `rect`, mapped forward through every one of
+/// `transforms`, lands inside that frame's kernel-inset interior -- the
+/// containment invariant `align::crop`'s own unit tests check, for a real
+/// (not synthetic) alignment run. Independent of `auto_crop`
+/// itself: it re-derives containment from `Transform::map_point` directly,
+/// never from the crop module's own polygon arithmetic.
+pub fn assert_contained(rect: Rect, transforms: &[Transform], frame: (u32, u32)) {
+    let r = KERNEL_RADIUS as f64;
+    let (w, h) = (frame.0 as f64, frame.1 as f64);
+    let corners = [
+        (rect.x as f64, rect.y as f64),
+        ((rect.x + rect.width - 1) as f64, rect.y as f64),
+        (rect.x as f64, (rect.y + rect.height - 1) as f64),
+        (
+            (rect.x + rect.width - 1) as f64,
+            (rect.y + rect.height - 1) as f64,
+        ),
+    ];
+    for t in transforms {
+        for &(x, y) in &corners {
+            let (fx, fy) = t
+                .map_point(x, y)
+                .expect("a crop corner stays inside every footprint's domain");
+            assert!(
+                fx >= r - 1e-6 && fx <= w - 1.0 - r + 1e-6,
+                "fx {fx} outside [{r}, {}] for {t:?}",
+                w - 1.0 - r
+            );
+            assert!(
+                fy >= r - 1e-6 && fy <= h - 1.0 - r + 1e-6,
+                "fy {fy} outside [{r}, {}] for {t:?}",
+                h - 1.0 - r
+            );
+        }
+    }
 }
 
 /// A rotation+scale [`Transform`] about `(cx, cy)`.
@@ -81,12 +112,7 @@ pub fn similarity_about(scale: f64, radians: f64, cx: f64, cy: f64) -> Transform
 /// 512px level and far enough from the edges that no clamp-to-edge rim
 /// pixel of a warp enters the accumulation.
 pub fn default_region() -> Rect {
-    Rect {
-        x: 64,
-        y: 64,
-        width: 384,
-        height: 384,
-    }
+    Rect::new(64, 64, 384, 384)
 }
 
 /// The maximum, over `region`'s four corners, of the Euclidean distance
@@ -202,66 +228,9 @@ impl XorShift32 {
     }
 }
 
-/// A synthetic in-memory [`TileReader`] over an arbitrary number of
-/// same-sized frames, honouring the same exact-length and in-bounds
-/// contracts as [`TiffStack::read_tile_into`].
-pub struct FramesReader {
-    pub width: u32,
-    pub height: u32,
-    pub spp: u32,
-    pub frames: Vec<Vec<u16>>,
-}
-
-impl TileReader for FramesReader {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        let Some(src) = self.frames.get(frame) else {
-            return Err(AlgorithmError::FrameOutOfRange {
-                frame,
-                frame_count: self.frames.len(),
-            });
-        };
-        let expected = rect.width as usize * rect.height as usize * self.spp as usize;
-        if out.len() != expected {
-            return Err(AlgorithmError::Frame(FrameError::Tiff(
-                TiffError::BufferSize {
-                    expected,
-                    got: out.len(),
-                },
-            )));
-        }
-        let in_bounds = rect
-            .x
-            .checked_add(rect.width)
-            .is_some_and(|xw| xw <= self.width)
-            && rect
-                .y
-                .checked_add(rect.height)
-                .is_some_and(|yh| yh <= self.height);
-        if !in_bounds {
-            return Err(AlgorithmError::Frame(FrameError::Tiff(
-                TiffError::OutOfBounds {
-                    path: PathBuf::from("<memory>"),
-                    requested: rect,
-                    frame: (self.width, self.height),
-                },
-            )));
-        }
-        let stride = self.width as usize * self.spp as usize;
-        let row_len = rect.width as usize * self.spp as usize;
-        let mut off = 0;
-        for r in rect.y..(rect.y + rect.height) {
-            let row_start = r as usize * stride + rect.x as usize * self.spp as usize;
-            out[off..off + row_len].copy_from_slice(&src[row_start..row_start + row_len]);
-            off += row_len;
-        }
-        Ok(())
-    }
-}
+/// A synthetic in-memory `u16` reader over an arbitrary number of same-sized
+/// frames.
+pub type FramesReader = MemStack<u16>;
 
 /// A two-frame reader: frame 0 is `reference`, frame 1 is `moving`.
 pub fn two_frame_reader(
@@ -394,7 +363,7 @@ pub fn shifted_frame_3(dx: f64) -> (Vec<u16>, Tile, u32, u32, u32) {
     let warped = warp_from_tile(
         &tile,
         (width, height),
-        full_rect(width, height),
+        Rect::new(0, 0, width, height),
         &Transform::translation(dx, 0.0),
     )
     .expect("the translation stays inside the frame");
@@ -479,7 +448,7 @@ pub fn samples_digest(reader: &FramesReader) -> String {
     format!("{hash:016x}")
 }
 
-/// Wraps another [`TileReader`], counting `read_tile_into` calls per frame
+/// Wraps another [`TileReader`], counting `read_plain` calls per frame
 /// index. One `AtomicUsize` per frame, so concurrent registrations count
 /// correctly with no lock.
 pub struct CountingReader<'a> {
@@ -501,18 +470,15 @@ impl<'a> CountingReader<'a> {
 }
 
 impl TileReader for CountingReader<'_> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.reads[frame].fetch_add(1, Ordering::SeqCst);
-        self.inner.read_tile_into(frame, rect, out)
+        self.inner
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+            .map(drop)
     }
 }
 
-/// Wraps another [`TileReader`], counting every `read_tile_into` call in one
+/// Wraps another [`TileReader`], counting every `read_plain` call in one
 /// counter, for asserting "no read attempted".
 pub struct CallCountingReader<'a> {
     pub inner: &'a dyn TileReader,
@@ -520,13 +486,10 @@ pub struct CallCountingReader<'a> {
 }
 
 impl TileReader for CallCountingReader<'_> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.read_tile_into(frame, rect, out)
+        self.inner
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+            .map(drop)
     }
 }

@@ -10,9 +10,9 @@ Each feature file says how a user reaches the feature, which controls matter, an
 | [checkpoints-export](checkpoints-export.md) | 04, 05 | CHECKPOINTS list, the export dialog and its states |
 | [close-and-quit](close-and-quit.md) | 06 | close-tab and quit questions, Quit without saving |
 | [navigation-and-settings](navigation-and-settings.md) | 07 | dock tabs, zoom, two tabs, Z-Map overlay, detached pane, the settings window blocking the main window |
-| [settings-window](settings-window.md) | 08 | Performance, Appearance, Storage, Input map, Diagnostics, About |
-| [stacking-parameters](stacking-parameters.md) | 09, 14 | the dock's Settings tab: sections, values, algorithm picker, Reset All, per-tab values, brightness target |
-| [images-panel](images-panel.md) | 10, 13 | frame list, exclude, remove, sort, reorder, add, List / Image list / Large previews |
+| [settings-window](settings-window.md) | 08 | Performance, Appearance, Storage, Shortcuts, Diagnostics, About |
+| [stacking-parameters](stacking-parameters.md) | 09, 14 | the dock's Settings tab: sections, values, method picker, Reset all, per-tab values, brightness target |
+| [images-panel](images-panel.md) | 10, 13 | frame list, exclude, remove, sort, reorder, add, Compact / With thumbnails / Large previews |
 | [projects](projects.md) | 11, 16, 18 | projects overview, cards, cancelled run, close from card, rail, overview opened at launch, held paused transport |
 | [open-and-refusals](open-and-refusals.md) | 12, 16 | RAW folder, compressed TIFF variants, empty start, not-a-project, mismatch and missing-frames projects, grouping question, skipped subfolder, failed fuse |
 | [notifications](notifications.md) | 15 | bell and unread count, notification center, toasts, crash record |
@@ -38,5 +38,5 @@ What has to exist before the rest can be tested, most valuable first.
 4. Fixture folders: a stack that aligns fully, one large enough to show the loading indicator.
 5. A driver drag that starts at a chosen point: `drag` starts at the element's centre (`hover` takes a window point).
 6. A driver wheel step (Ctrl+wheel through the source list, Shift+wheel for the brush size) and a hover with a held modifier (`--hold` exists on `click-id` only): the preview's source stepping and the Alt-held hide are `(human only)`.
-7. A launch option that holds a run in its alignment stage or after some fused tiles: `--slow-run` holds before the first fuse tile, so no step can read the aligned frame or the growing result, and the "Sharpness heatmap" off check (no inset while fusing) waits on it.
-8. A fourth registered function in the editor: it turns on the bar's search, and then the search field and palette, pinning and the "n of 3 pinned" footer, a temporary chip and the chips dropping their value text, Ctrl+K opening the search and the Input Map `ctrl+k` row, and a muted chip can be driven; until then each is covered by an automated test named in the `function-bar` feature.
+7. A launch option that holds a run in its alignment stage or after some fused tiles: `--slow-run` holds before the first fuse tile, so no step can read the aligned frame or the growing result, and the "Show sharpness while fusing" off check (no inset while fusing) waits on it.
+8. A fourth registered function in the editor: it turns on the bar's search, and then the search field and palette, pinning and the "n of 3 pinned" footer, a temporary chip and the chips dropping their value text, Ctrl+K opening the search and the Shortcuts `Ctrl + K` row, and a muted chip can be driven; until then each is covered by an automated test named in the `function-bar` feature.

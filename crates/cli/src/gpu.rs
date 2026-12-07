@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Resolves whether one `stack`/`align` run takes the GPU path or the CPU
 //! one, and prints that decision -- never a panic, never a non-zero exit: a
@@ -8,28 +8,14 @@
 //! module, and none of it is compiled.
 
 use focusforge_core::gpu::{AlignBackend, TileBackend};
-use focusforge_gpu::harness::{GpuBackend, align_backend_for, backend_for};
+use focusforge_gpu::harness::{align_backend_for, backend_for};
 
-use crate::stack::{AlignBackendChoice, BackendChoice, DeviceBudgetReport, DevicePeak};
-
-/// The device budget's own realized high-water tile count for this
-/// `GpuBackend`, scoped to one group: `reset_peak` restarts the interval,
-/// and `peak_in_flight` is read fresh on every call, never cached, since it
-/// is only meaningful after `scheduler.run` has returned.
-impl DevicePeak for GpuBackend {
-    fn reset_peak(&self) {
-        self.budget().reset_peak();
-    }
-
-    fn peak_in_flight(&self) -> usize {
-        self.budget().peak_in_flight()
-    }
-}
+use crate::stack::{AlignBackendChoice, BackendChoice, DeviceBudgetReport};
 
 /// `no_gpu` (`--cpu`'s value) forces the CPU path unconditionally;
 /// `max_vram` (`--max-vram`'s value) caps the probed device budget. Prints
 /// a required fallback reason to stderr.
-/// Returns the backend plus its settled budget report and device-peak
+/// Returns the backend plus its settled budget report and budget
 /// handle on the GPU path, `BackendChoice::cpu()` on the CPU path.
 pub fn resolve_backend(
     algorithm_id: &str,
@@ -50,7 +36,7 @@ pub fn resolve_backend(
                     max_device_bytes: device_budget.bytes(),
                     provenance: device_budget.provenance(),
                 }),
-                device_peak: Some(backend as &dyn DevicePeak),
+                device_peak: Some(backend.budget()),
             }
         }
         None => BackendChoice::cpu(),

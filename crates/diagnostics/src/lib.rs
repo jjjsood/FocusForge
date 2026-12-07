@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! One shared `tracing` subscriber for `focusforge-cli` and
 //! `focusforge-gui`: a human-readable stderr sink and a JSON Lines file
@@ -225,17 +225,7 @@ fn binary_name() -> String {
         .unwrap_or_else(|| "focusforge".to_string())
 }
 
-/// A panic payload as text: the `&str` and `String` forms a `panic!` can
-/// produce, and a fixed stand-in for anything else.
-pub fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
-}
+pub use focusforge_core::panic_payload;
 
 /// The path of the most recent crash report this process wrote, or `None`
 /// when no panic has been reported.
@@ -307,7 +297,7 @@ pub fn init(options: &Options) -> Diagnostics {
     #[cfg(feature = "trace")]
     let trace_accounting = chrome.layer.is_some();
     #[cfg(feature = "trace")]
-    let subscriber = subscriber.with(chrome.layer).with(trace::tracy());
+    let subscriber = subscriber.with(chrome.layer);
 
     subscriber.init();
 

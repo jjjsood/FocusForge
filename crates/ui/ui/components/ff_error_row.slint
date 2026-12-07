@@ -1,35 +1,53 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFSpinner } from "ff_spinner.slint";
 
 export component FFErrorRow inherits Rectangle {
     in property <string> message: "";
     in property <bool> show-icon: false;
     in property <bool> wrap-message: false;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
+    // "failure" (red, with the alert triangle) | "info" (muted circled i,
+    // secondary text) | "busy" (spinner, secondary text).
+    in property <string> tone: "failure";
+
+    property <length> text-start: root.show-icon ? Theme.icon-sm + Theme.space-2 : 0px;
 
     height: root.wrap-message
         ? max(ShellGeometry.param-error-height, message-text.preferred-height)
         : ShellGeometry.param-error-height;
+    preferred-width: 0px;
     opacity: 0;
     animate opacity { duration: Theme.motion-fast; easing: ease-out; }
     init => { self.opacity = 1; }
 
-    if root.show-icon: Image {
+    if root.show-icon && root.tone == "busy": FFSpinner {
         x: 0px;
         y: (parent.height - self.height) / 2;
         width: Theme.icon-sm;
         height: Theme.icon-sm;
-        source: @image-url("../../../../assets/icons/triangle-alert.svg");
-        colorize: Theme.status-failure;
+    }
+    if root.show-icon && root.tone != "busy": Image {
+        x: 0px;
+        // A wrapped message keeps the icon on its first line.
+        y: root.wrap-message
+            ? message-text.y + (ShellGeometry.param-error-height - self.height) / 2
+            : (parent.height - self.height) / 2;
+        width: Theme.icon-sm;
+        height: Theme.icon-sm;
+        source: root.tone == "info"
+            ? @image-url("../../../../assets/icons/info.svg")
+            : @image-url("../../../../assets/icons/triangle-alert.svg");
+        colorize: root.tone == "info" ? Theme.text-muted : Theme.status-failure;
     }
     message-text := Text {
-        x: root.show-icon ? Theme.icon-sm + Theme.space-2 : 0px;
+        x: root.text-start;
         y: (parent.height - self.height) / 2;
         width: parent.width - self.x;
         text: root.message;
-        color: Theme.status-failure;
+        color: root.tone == "failure" ? Theme.status-failure : Theme.text-secondary;
         font-size: Theme.text-body.size;
         horizontal-alignment: root.horizontal-alignment;
         vertical-alignment: center;

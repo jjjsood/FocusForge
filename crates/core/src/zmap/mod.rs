@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Z-Map: one `u16` per pixel naming the source frame that contributed
 //! the detail there. It is analysis, not the document: fusion emits the composite image *and*
@@ -12,8 +12,8 @@
 //!
 //! Two traps a reader will otherwise hit:
 //!
-//! - **Never write a Z-Map into a composite's directory.** `TiffStack::open`
-//!   takes every `*.tif` in a directory and its `check_uniform` step rejects
+//! - **Never write a Z-Map into a composite's directory.** A directory scan
+//!   takes every `*.tif` there, and opening the stack then rejects
 //!   a `samples_per_pixel = 1` map mixed in with `samples_per_pixel = 3`
 //!   frames with `FrameMismatch` -- a Z-Map's output path must be named
 //!   explicitly, never left to fall inside a frames directory that also
@@ -24,7 +24,7 @@
 //!   `tools/tiff-diff.py --zmap`, not an image viewer.
 //!
 //! Never materialize the whole map: validation is per-tile on read, plus an
-//! explicit opt-in tile-wise scan ([`ZMapReader::validate_all`]).
+//! explicit opt-in tile-wise scan (`ZMapReader::validate_all`).
 //! [`ZMapReader::open`] never scans.
 
 mod description;
@@ -38,7 +38,9 @@ use crate::tile::Rect;
 
 pub use description::{format_description, parse_description};
 pub use error::ZMapError;
-pub use metrics::{SpreadScan, ZMapSpread, all_eight_identical_fraction};
+#[cfg(feature = "test-algorithms")]
+pub use metrics::all_eight_identical_fraction;
+pub use metrics::{SpreadScan, ZMapSpread};
 pub use palette::{checkpoint_color, overlay_table, source_color};
 pub use reader::ZMapReader;
 pub use writer::ZMapWriter;
@@ -113,6 +115,7 @@ impl ZMapInfo {
     /// The number of `u16` indices a tile over `rect` holds -- one per
     /// *pixel*, never `* samples_per_pixel`, matching the invariant
     /// `TileOutput::zmap` already pins.
+    #[cfg(feature = "test-algorithms")]
     pub fn tile_len(&self, rect: Rect) -> usize {
         rect.width as usize * rect.height as usize
     }
@@ -178,35 +181,15 @@ mod tests {
     #[test]
     fn contains_rejects_a_rect_outside_the_extent() {
         let info = ZMapInfo::new(10, 10, 5).unwrap();
-        assert!(!info.contains(Rect {
-            x: 5,
-            y: 5,
-            width: 6,
-            height: 1
-        }));
-        assert!(!info.contains(Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 1
-        }));
-        assert!(info.contains(Rect {
-            x: 5,
-            y: 5,
-            width: 5,
-            height: 5
-        }));
+        assert!(!info.contains(Rect::new(5, 5, 6, 1)));
+        assert!(!info.contains(Rect::new(0, 0, 0, 1)));
+        assert!(info.contains(Rect::new(5, 5, 5, 5)));
     }
 
     #[test]
     fn tile_len_is_w_times_h_never_times_spp() {
         let info = ZMapInfo::new(10, 10, 5).unwrap();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 3,
-        };
+        let rect = Rect::new(0, 0, 4, 3);
         assert_eq!(info.tile_len(rect), 12);
     }
 

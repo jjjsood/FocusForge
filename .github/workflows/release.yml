@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # Builds the installers and the command-line archives, assembles exactly the files a
 # release publishes, and on a version tag creates the GitHub Release.
@@ -36,9 +36,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.10'
       - id: version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -53,7 +50,21 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/check-release-gate.py --sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+        run: |
+          refuse() { echo "release gate refused: $1" >&2; exit 1; }
+          latest=$(gh run list --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --workflow check.yml --event push --limit 1 --json databaseId,attempt,status,conclusion \
+            --jq '.[0] // empty | [.databaseId, .attempt, .status, .conclusion] | @tsv')
+          [ -n "$latest" ] || refuse "no check.yml push run for $GITHUB_SHA"
+          read -r id attempt run_status conclusion <<< "$latest"
+          [ "$run_status" = completed ] && [ "$conclusion" = success ] || refuse "check run $id is $run_status/$conclusion"
+          jobs=$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --attempt "$attempt" --json jobs \
+            --jq '.jobs[] | "\(.name) \(.conclusion)"')
+          for name in ubuntu-24.04 macos-15 windows-2022; do
+            [ "$(awk -v name="$name" '$1 == name { print $2 }' <<< "$jobs")" = success ] \
+              || refuse "check run $id attempt $attempt lacks exactly one successful $name job"
+          done
+          echo "release gate accepted: $GITHUB_SHA"
 
   package-linux:
     needs: meta
@@ -115,15 +126,28 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
 
-  package-macos:
+  # The macOS and Windows packages differ per step; each step runs on its own platform.
+  package-native:
     needs: meta
-    runs-on: macos-15
-    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, platform: macos, timeout: 150}
+          - {os: windows-2022, platform: windows, timeout: 90}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
     permissions:
       contents: read
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -132,18 +156,33 @@ jobs:
         with:
           python-version: '3.12.10'
       - name: Select Xcode 16.2
+        if: runner.os == 'macOS'
         run: |
           sudo xcode-select -s /Applications/Xcode_16.2.app
           xcodebuild -version | grep -Fx 'Xcode 16.2'
       - name: Install Rust 1.95.0
+        if: runner.os == 'macOS'
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           rustup target add --toolchain 1.95.0 aarch64-apple-darwin
           rustup default 1.95.0
+      - name: Install Rust 1.95.0
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.95.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build native package
+        if: runner.os == 'macOS'
         run: tools/package-macos.sh --output target/distrib/native/macos
+      - name: Build native package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tools/package-windows.ps1 -OutputDirectory target/distrib/native/windows
       - name: Upload package build diagnostics
-        if: always()
+        if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: package-build-diagnostics-macos
@@ -151,16 +190,25 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
       - name: Check native package
+        if: runner.os == 'macOS'
         run: tools/check-package-macos.sh "target/distrib/native/macos/FocusForge-$VERSION-aarch64.dmg"
+      - name: Check native package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tools/check-package-windows.ps1 -Msi "target/distrib/native/windows/FocusForge-$env:VERSION-x86_64.msi"
       - name: Archive the command-line tool
+        if: runner.os == 'macOS'
         run: |
           strip -S -o "$RUNNER_TEMP/focusforge-cli" target/aarch64-apple-darwin/release/focusforge-cli
           python3 tools/release-assets.py cli-archive --binary "$RUNNER_TEMP/focusforge-cli" --target aarch64-apple-darwin --out dist
+      - name: Archive the command-line tool
+        if: runner.os == 'Windows'
+        run: python tools/release-assets.py cli-archive --binary target/x86_64-pc-windows-msvc/release/focusforge-cli.exe --target x86_64-pc-windows-msvc --out dist
       - name: Upload package smoke receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: package-smoke-receipts-macos
+          name: package-smoke-receipts-${{ matrix.platform }}
           path: |
             .scratch/check-package-macos.*/smoke/commands.log
             .scratch/check-package-macos.*/smoke/exit-status
@@ -172,69 +220,6 @@ jobs:
             .scratch/check-package-macos.*/launch.png
             .scratch/check-package-macos.*/crashes/*/data/focusforge/crashes/*
             .scratch/check-package-macos.*/crashes/*/stderr
-          include-hidden-files: true
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: files-macos
-          path: dist/
-          retention-days: 7
-          if-no-files-found: error
-      # The disk image and its symbols reach the release through the receipt check in assemble.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: native-macos
-          path: target/distrib/native
-          retention-days: 7
-          if-no-files-found: error
-
-  package-windows:
-    needs: meta
-    runs-on: windows-2022
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.meta.outputs.version }}
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - run: git config --global core.longpaths true
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.10'
-      - name: Install Rust 1.95.0
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup default 1.95.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Parse PowerShell packaging scripts
-        run: |
-          $allErrors = @()
-          foreach ($script in 'tools/package-windows.ps1', 'tools/check-package-windows.ps1') {
-            $tokens = $null; $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-            $allErrors += $errors
-          }
-          if ($allErrors.Count -gt 0) { $allErrors | Format-List | Out-String | Write-Error; exit 1 }
-      - name: Build native package
-        run: tools/package-windows.ps1 -OutputDirectory target/distrib/native/windows
-      - name: Check native package
-        run: tools/check-package-windows.ps1 -Msi "target/distrib/native/windows/FocusForge-$env:VERSION-x86_64.msi"
-      - name: Archive the command-line tool
-        run: python tools/release-assets.py cli-archive --binary target/x86_64-pc-windows-msvc/release/focusforge-cli.exe --target x86_64-pc-windows-msvc --out dist
-      - name: Upload package smoke receipts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: package-smoke-receipts-windows
-          path: |
             .scratch/check-package-windows/*/smoke/commands.log
             .scratch/check-package-windows/*/smoke/exit-status
             .scratch/check-package-windows/*/smoke/installed-cli.sha256
@@ -247,20 +232,21 @@ jobs:
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: files-windows
+          name: files-${{ matrix.platform }}
           path: dist/
           retention-days: 7
           if-no-files-found: error
+      # The installer and its symbols reach the release through the receipt check in assemble.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: native-windows
+          name: native-${{ matrix.platform }}
           path: target/distrib/native
           retention-days: 7
           if-no-files-found: error
 
   # Decides the release contents. A pull request ends here.
   assemble:
-    needs: [meta, package-linux, package-macos, package-windows]
+    needs: [meta, package-linux, package-native]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

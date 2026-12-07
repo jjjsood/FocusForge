@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A 40 px framed bar that floats over the canvas, its controls in one row.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+export component FFFloatingBar inherits Rectangle {
+    height: 40px;
+    background: Theme.surface-raised;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    border-radius: Theme.radius-md;
+
+    HorizontalLayout {
+        padding-left: Theme.space-2;
+        padding-right: Theme.space-2;
+        padding-top: (root.height - ShellGeometry.field-height) / 2;
+        padding-bottom: (root.height - ShellGeometry.field-height) / 2;
+        spacing: Theme.space-2;
+
+        @children
+    }
+}

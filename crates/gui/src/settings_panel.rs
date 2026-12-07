@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The `Settings` dock panel, generated from `ParamDesc` alone. Plain Rust,
 //! no `use slint::` anywhere in this file -- `build_rows` turns a
@@ -32,7 +32,7 @@ pub(crate) struct ActiveTabParams<'a> {
     pub ctx: Option<&'a StackContext>,
     pub errors: &'a BTreeMap<String, ParamViolation>,
     pub menu_open: Option<&'a str>,
-    /// The sections whose `More...` fold-out the user opened.
+    /// The sections whose `More` fold-out the user opened.
     pub expanded: &'a BTreeSet<String>,
     pub fuse_id: &'a str,
     pub fuse_values: &'a ParamValues,
@@ -196,7 +196,7 @@ pub enum RowKind {
     /// enabled state, the same convention [`RowKind::Bool`] uses for its own
     /// value.
     ResetAll,
-    /// A section's `More...` header: the band that opens and closes the
+    /// A section's `More` header: the band that opens and closes the
     /// advanced rows below it. `SettingsRow::selected` carries
     /// `"true"`/`"false"` for open, and `SettingsRow::extent` the height of
     /// the band including the rows it holds.
@@ -259,7 +259,7 @@ pub struct SettingsRow {
     /// Whether the row's control is inert and drawn disabled: every row of
     /// the ALIGN section while its `Enabled` switch is off.
     pub disabled: bool,
-    /// Whether the row sits inside an open `More...` fold-out, on its tint.
+    /// Whether the row sits inside an open `More` fold-out, on its tint.
     pub nested: bool,
     /// A [`RowKind::More`] row's band height, its own header while closed and
     /// the header plus every nested row while open; `0` on any other kind.
@@ -343,7 +343,7 @@ pub const PARAM_ROW_FIELD: f32 = 45.0;
 /// on one line; [`PARAM_ROW_BOOL_GAP`] follows it.
 pub const PARAM_ROW_BOOL: f32 = 20.0;
 /// `ShellGeometry.param-row-bool-gap`: the space under a toggle row, so the
-/// next row or `More...` header starts one grid step below the toggle.
+/// next row or `More` header starts one grid step below the toggle.
 pub const PARAM_ROW_BOOL_GAP: f32 = 12.0;
 /// `ShellGeometry.param-row-enum`: `FFMenu`'s closed row plus its trailing
 /// gap.
@@ -361,12 +361,6 @@ pub const SECTION_HEADING_BOTTOM_GAP: f32 = 8.0;
 /// `EnumVariant.label` measures -- no control's geometry is derived from a
 /// label's width.
 pub const PANEL_CONTENT_WIDTH: f32 = 228.0;
-/// A slider row's readout field, flush right, plus the gap that separates
-/// it from the track (`crates/ui/ui/components/ff_slider.slint`'s `70px`).
-pub const SLIDER_READOUT_RESERVE: f32 = 70.0;
-/// A slider's own draggable track width: the row's full width minus its
-/// readout field.
-pub const SLIDER_TRACK_WIDTH: f32 = PANEL_CONTENT_WIDTH - SLIDER_READOUT_RESERVE;
 /// Read room past the last row's own bottom edge (`Theme.space-4`):
 /// without it, scrolling to the end leaves the last row's text flush
 /// against the viewport's own bottom edge.
@@ -379,9 +373,9 @@ pub const PANEL_BOTTOM_BUFFER: f32 = 16.0;
 pub const RESET_ALL_TOP_GAP: f32 = 32.0;
 /// `ShellGeometry.reset-all-height`: the reset-all control's own height.
 pub const RESET_ALL_HEIGHT: f32 = 32.0;
-/// `ShellGeometry.more-height`: a `More...` header band.
+/// `ShellGeometry.more-height`: a `More` header band.
 pub const MORE_HEIGHT: f32 = 32.0;
-/// `ShellGeometry.more-gap`: the space under a `More...` header, between it
+/// `ShellGeometry.more-gap`: the space under a `More` header, between it
 /// and its first row (open) or the next section (closed), and under an open
 /// fold-out's last row.
 pub const MORE_GAP: f32 = 12.0;
@@ -402,6 +396,9 @@ pub fn control_kind(kind: &ParamKind) -> RowKind {
         ParamKind::Int { .. } => RowKind::Int,
         ParamKind::Bool => RowKind::Bool,
         ParamKind::Enum { .. } => RowKind::Enum,
+        ParamKind::Text { .. } | ParamKind::Folder { .. } | ParamKind::Device { .. } => {
+            unreachable!("no algorithm parameter is text")
+        }
     }
 }
 
@@ -545,7 +542,7 @@ pub fn violation_text(violation: &ParamViolation) -> String {
     match violation {
         ParamViolation::UnknownKey { .. } => violation.to_string(),
         ParamViolation::Auto { source, .. } => {
-            format!("auto value rejected: {}", violation_text(source))
+            format!("Can't set automatically: {}", violation_text(source))
         }
         // The core message quotes the unparsable text and names the target
         // kind for a CLI reader; a field beside its own value needs neither.
@@ -613,7 +610,7 @@ struct PickerOption {
 /// Builds the whole panel's flat row list, Prepare, Align, Fuse, then Finish: each
 /// section's heading, its algorithm picker (Align/Fuse only), one row per
 /// plain [`ParamDesc`] in declaration order with a [`RowKind::Error`] row
-/// trailing any field in violation, then a `More...` header over the advanced
+/// trailing any field in violation, then a `More` header over the advanced
 /// ones. With no tab active the panel still renders, collapsed, seeded like a
 /// fresh unsaved tab but with no [`StackContext`].
 pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow> {
@@ -666,10 +663,17 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
         menu_open,
         expanded,
     };
+    // The window has no defect mask file picker, so the mask's grow radius
+    // stays a command-line setting.
+    let prepare: Vec<ParamDesc> =
+        project_schema(&focusforge_core::project::PREPARE_PARAMS, fuse_id)
+            .into_iter()
+            .filter(|desc| desc.id != "defect-grow-radius")
+            .collect();
     let mut rows = section_rows(
         "prepare",
         "PREPARE",
-        &project_schema(&focusforge_core::project::PREPARE_PARAMS, fuse_id),
+        &prepare,
         project_values,
         &section_ctx,
         None,
@@ -823,7 +827,7 @@ fn section_rows(
         let (choice_ids, choices): (Vec<String>, Vec<String>) =
             options.into_iter().map(|o| (o.id, o.label)).unzip();
         rows.push(SettingsRow {
-            label: "Algorithm".to_string(),
+            label: "Method".to_string(),
             value_text: selected_label.to_string(),
             choices,
             choice_ids,
@@ -1041,15 +1045,10 @@ fn row_total_height(row: &SettingsRow) -> f32 {
     }
 }
 
-/// `offset` clamped to `0 ..= max(content - viewport, 0)` -- the panel's own
-/// twin of `crate::controller::clamp_tab_scroll`.
-pub fn clamp_panel_scroll(offset: f32, content_height: f32, viewport_height: f32) -> f32 {
-    offset.clamp(0.0, (content_height - viewport_height).max(0.0))
-}
-
 /// The index into `rows` whose own `[top, top + height)` band contains
 /// `y`, a content-column offset -- `None` above the first row or at or past
 /// the last row's bottom edge.
+#[cfg(test)]
 pub fn row_at(rows: &[SettingsRow], y: f32) -> Option<usize> {
     if y < 0.0 {
         return None;
@@ -1139,6 +1138,12 @@ mod tests {
             control_kind(&float_desc(0.0, 10.0, false)),
             control_kind(&float_desc(0.0, 10.0, true))
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "no algorithm parameter is text")]
+    fn control_kind_has_no_control_for_a_text_parameter() {
+        control_kind(&ParamKind::Text { required: false });
     }
 
     #[test]
@@ -1313,7 +1318,7 @@ mod tests {
         };
         let text = violation_text(&auto);
         assert!(!text.contains("pyramid-depth"), "got: {text}");
-        assert!(text.contains("auto value rejected"));
+        assert!(text.contains("Can't set automatically"));
         assert!(text.contains("value 99 is outside"));
     }
 
@@ -1360,13 +1365,6 @@ mod tests {
             + row_height(RowKind::LinearFloat)
             + PANEL_BOTTOM_BUFFER;
         assert_eq!(content_height(&rows), expected);
-    }
-
-    #[test]
-    fn clamp_panel_scroll_matches_tab_scroll_shape() {
-        assert_eq!(clamp_panel_scroll(-10.0, 762.0, 602.0), 0.0);
-        assert_eq!(clamp_panel_scroll(1000.0, 762.0, 602.0), 160.0);
-        assert_eq!(clamp_panel_scroll(50.0, 400.0, 602.0), 0.0);
     }
 
     #[test]

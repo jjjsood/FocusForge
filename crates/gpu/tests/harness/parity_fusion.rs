@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Per-kernel and whole-tile parity between `crates/gpu`'s WGSL fusion
 //! kernels and their `crates/core` rayon twins, over `fixtures/mantis-512`,
@@ -8,7 +8,9 @@
 //! (`TilePlan::new(512,512,200,3)`, tile 5), both derived from
 //! `TilePlan::new` rather than guessed.
 
-use focusforge_core::algorithm::{StackAlgorithm, TileCtx, TileOutput, TileReader};
+use focusforge_core::algorithm::{
+    ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileOutput, TileReader,
+};
 use focusforge_core::align::{Transform, WarpingReader};
 use focusforge_core::display::{heat8, heat16};
 use focusforge_core::fuse::laplacian::{EligibleMasks, Laplacian, score_plane, score_radius};
@@ -16,6 +18,7 @@ use focusforge_core::fuse::pyramid::{self, Plane};
 use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::{ParamValue, ParamValues};
+use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::{Rect, Tile};
 use focusforge_core::zmap::NO_SOURCE;
 use focusforge_gpu::fuse::{
@@ -26,14 +29,13 @@ use focusforge_gpu::pack::{packed_len, unpack_samples};
 use focusforge_gpu::transfer::{create_storage_buffer, download_buffer, download_f32, upload_f32};
 
 use crate::common::{
-    InMemoryFrames, NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, worst_delta,
+    NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, repeating_mantis, worst_delta,
 };
 
 fn read_tile(stack: &TiffStack, frame: usize, rect: Rect, spp: u32) -> Tile {
     let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
-    let reader: &dyn TileReader = stack;
-    reader
-        .read_tile_into(frame, rect, &mut samples)
+    stack
+        .read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut samples))
         .expect("read fixture tile");
     Tile {
         rect,
@@ -75,12 +77,7 @@ fn plane_conversion_matches_cpu() {
     let spp = stack.header(0).samples_per_pixel;
     // 201x137 on frame 03: odd sample count, exercising the packed-`u32`
     // tail on the conversion path too.
-    let rect = Rect {
-        x: 50,
-        y: 50,
-        width: 201,
-        height: 137,
-    };
+    let rect = Rect::new(50, 50, 201, 137);
     let tile = read_tile(&stack, 3, rect, spp);
     let sample_count = tile.samples.len();
     let word_count = (packed_len(sample_count) / 4) as u32;
@@ -141,12 +138,7 @@ fn gaussian_reduce_matches_cpu() {
     // An even and an odd source extent, so both the `ceil`-halving and the
     // clamp-to-edge tail are exercised.
     for &(width, height) in &[(200u32, 136u32), (201u32, 137u32)] {
-        let rect = Rect {
-            x: 50,
-            y: 50,
-            width,
-            height,
-        };
+        let rect = Rect::new(50, 50, width, height);
         let tile = read_tile(&stack, 3, rect, spp);
         let cpu_plane = Plane::from_u16(&tile.samples, width, height, spp).expect("from_u16");
         let cpu_reduced = pyramid::reduce(&cpu_plane);
@@ -185,12 +177,7 @@ fn laplacian_expand_matches_cpu() {
     // `2 * src` (202x138), the ambiguity `pyramid::expand`'s doc names.
     let (src_width, src_height) = (101u32, 69u32);
     let (out_width, out_height) = (201u32, 137u32);
-    let rect = Rect {
-        x: 50,
-        y: 50,
-        width: src_width,
-        height: src_height,
-    };
+    let rect = Rect::new(50, 50, src_width, src_height);
     let tile = read_tile(&stack, 3, rect, spp);
     let cpu_plane = Plane::from_u16(&tile.samples, src_width, src_height, spp).expect("from_u16");
     let cpu_expanded = pyramid::expand(&cpu_plane, out_width, out_height);
@@ -230,12 +217,7 @@ fn score_plane_matches_cpu() {
     let stack = open_stack();
     let spp = stack.header(0).samples_per_pixel;
     let levels = 5u32;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 352,
-        height: 352,
-    };
+    let rect = Rect::new(0, 0, 352, 352);
     let tile = read_tile(&stack, 3, rect, spp);
     let pyr = pyramid::build(&tile.samples, rect.width, rect.height, spp, levels).expect("build");
     let level0 = &pyr.levels()[0];
@@ -274,7 +256,7 @@ fn score_plane_matches_cpu() {
 
 /// One whole-tile fusion comparison: the CPU result
 /// (`Laplacian::fuse(&TileCtx::new(rect, &tiles), cfg)`) against the GPU
-/// result (`GpuBackend::fuse_tile`), both at the same `(rect, levels)`.
+/// result (`fuse_tile_gpu`), both at the same `(rect, levels)`.
 struct Comparison {
     cpu: TileOutput<u16>,
     gpu: TileOutput<u16>,
@@ -295,10 +277,18 @@ fn run_comparison(rect: Rect, levels: u32) -> Comparison {
     cfg.insert("levels".to_string(), ParamValue::Int(levels as i64));
     let cpu = Laplacian.fuse(&ctx, &cfg).expect("cpu fuse");
 
-    let backend = gpu_backend().expect("gpu backend");
-    let gpu = backend
-        .fuse_tile(&stack, frame_count, rect, spp, levels)
-        .expect("gpu fuse_tile");
+    let shared = focusforge_gpu::device::shared_device().expect("gpu device");
+    let gpu = fuse_tile_gpu(
+        shared,
+        &stack,
+        &FusionPipelines::new(),
+        frame_count,
+        rect,
+        spp,
+        levels,
+        &[],
+    )
+    .expect("gpu fuse_tile_gpu");
 
     Comparison {
         cpu,
@@ -339,12 +329,7 @@ fn overlap_edge_tile_matches_cpu() {
     };
     // TilePlan::new(512,512,448,5) tile 0: read rect (0,0,352,352) --
     // every read rect at this geometry clamps to the frame border.
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 352,
-        height: 352,
-    };
+    let rect = Rect::new(0, 0, 352, 352);
     run_comparison(rect, 5).assert_within_one_lsb_and_zmap_near_ties("overlap-edge");
 }
 
@@ -360,7 +345,10 @@ fn read_in_memory_tiles(
         .map(|frame| {
             let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
             let covered = reader
-                .read_tile_coverage_into(frame, rect, &mut samples)
+                .read(
+                    ReadReq::plain(frame, rect).covered(),
+                    ReadBuf::U16(&mut samples),
+                )
                 .expect("read tile");
             let tile = Tile {
                 rect,
@@ -382,7 +370,7 @@ fn assert_constant_output(out: &TileOutput, triple: [u16; 3], context: &str) {
 const CONSTANT_TRIPLES: [[u16; 3]; 3] = [[40001; 3], [39835, 49858, 60138], [73, 3073, 5001]];
 
 /// 999 frames of one constant triple on a 128x128 canvas.
-fn constant_frames(triple: [u16; 3]) -> InMemoryFrames {
+fn constant_frames(triple: [u16; 3]) -> MemStack<u16> {
     let (width, height, count) = (128u32, 128u32, 999usize);
     let samples: Vec<u16> = triple
         .iter()
@@ -390,11 +378,7 @@ fn constant_frames(triple: [u16; 3]) -> InMemoryFrames {
         .cycle()
         .take((width * height * 3) as usize)
         .collect();
-    InMemoryFrames {
-        frames: vec![samples; count],
-        width,
-        spp: 3,
-    }
+    MemStack::new(width, height, 3, vec![samples; count])
 }
 
 #[test]
@@ -402,13 +386,7 @@ fn residual_large_n_constant_stacks_export_the_constant() {
     let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
-    let backend = gpu_backend().expect("gpu backend");
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 128,
-        height: 128,
-    };
+    let rect = Rect::new(0, 0, 128, 128);
     let (levels, spp) = (5u32, 3u32);
     let pipelines = FusionPipelines::new();
     // Frame 0 is unmasked and every odd frame excludes the left 16 columns, so
@@ -429,9 +407,8 @@ fn residual_large_n_constant_stacks_export_the_constant() {
         .collect();
     for triple in CONSTANT_TRIPLES {
         let reader = constant_frames(triple);
-        let unmasked = backend
-            .fuse_tile(&reader, 999, rect, spp, levels)
-            .expect("gpu fuse_tile");
+        let unmasked = fuse_tile_gpu(shared, &reader, &pipelines, 999, rect, spp, levels, &[])
+            .expect("gpu fuse_tile_gpu");
         assert_constant_output(&unmasked, triple, &format!("{triple:?} unmasked"));
         let masked = fuse_tile_gpu(
             shared, &reader, &pipelines, 999, rect, spp, levels, &coverage,
@@ -443,28 +420,30 @@ fn residual_large_n_constant_stacks_export_the_constant() {
 
 #[test]
 fn residual_large_n_matches_cpu() {
-    let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
-    let backend = gpu_backend().expect("gpu backend");
     let (spp, levels) = (3u32, 5u32);
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 128,
-        height: 128,
-    };
+    let rect = Rect::new(0, 0, 128, 128);
     let sources: Vec<usize> = (0..999).map(|i| i % 8).collect();
-    let reader = InMemoryFrames::repeating_mantis(&sources, 128, 128);
+    let reader = repeating_mantis(&sources, 128, 128);
     let (tiles, _) = read_in_memory_tiles(&reader, sources.len(), rect, spp);
     let mut cfg = ParamValues::new();
     cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
     let cpu = Laplacian
         .fuse(&TileCtx::new(rect, &tiles), &cfg)
         .expect("cpu fuse");
-    let gpu = backend
-        .fuse_tile(&reader, sources.len(), rect, spp, levels)
-        .expect("gpu fuse_tile");
+    let gpu = fuse_tile_gpu(
+        shared,
+        &reader,
+        &FusionPipelines::new(),
+        sources.len(),
+        rect,
+        spp,
+        levels,
+        &[],
+    )
+    .expect("gpu fuse_tile_gpu");
     assert_matches_cpu_outside_near_ties(
         "large-n",
         &cpu,
@@ -478,7 +457,7 @@ fn residual_large_n_matches_cpu() {
 
 #[test]
 fn tile_at_the_dispatch_limit_matches_cpu() {
-    let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
     let backend = gpu_backend().expect("gpu backend");
@@ -487,13 +466,8 @@ fn tile_at_the_dispatch_limit_matches_cpu() {
     // The widest square read rect the device accepts, one row short so the
     // height is odd at the full-resolution level.
     let side = backend.max_tile_size(spp);
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: side,
-        height: side - 1,
-    };
-    let reader = InMemoryFrames::repeating_mantis(&[0, 2], side, side);
+    let rect = Rect::new(0, 0, side, side - 1);
+    let reader = repeating_mantis(&[0, 2], side, side);
     let (tiles, _) = read_in_memory_tiles(&reader, 2, rect, spp);
 
     let mut cfg = ParamValues::new();
@@ -501,9 +475,17 @@ fn tile_at_the_dispatch_limit_matches_cpu() {
     let cpu = Laplacian
         .fuse(&TileCtx::new(rect, &tiles), &cfg)
         .expect("cpu fuse");
-    let gpu = backend
-        .fuse_tile(&reader, 2, rect, spp, levels)
-        .expect("gpu fuse_tile at the dispatch limit");
+    let gpu = fuse_tile_gpu(
+        shared,
+        &reader,
+        &FusionPipelines::new(),
+        2,
+        rect,
+        spp,
+        levels,
+        &[],
+    )
+    .expect("gpu fuse_tile_gpu at the dispatch limit");
 
     assert_matches_cpu_outside_near_ties(
         "at-limit",
@@ -523,12 +505,7 @@ fn interior_tile_matches_cpu() {
     };
     // TilePlan::new(512,512,200,3) tile 5: read rect (128,128,200,200) --
     // touches no frame border.
-    let rect = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let rect = Rect::new(128, 128, 200, 200);
     run_comparison(rect, 3).assert_within_one_lsb_and_zmap_near_ties("interior");
 }
 
@@ -537,15 +514,10 @@ fn interior_tile_matches_cpu() {
 /// honour: frame 0 uncovered in a 20-column left band (so it cannot seed the
 /// selection), frame 1 uncovered everywhere, frame 2 uncovered in a 20-column
 /// right band, and a bottom-right block no frame covers.
-fn masked_case() -> (InMemoryFrames, Rect, Vec<Option<Vec<bool>>>) {
+fn masked_case() -> (MemStack<u16>, Rect, Vec<Option<Vec<bool>>>) {
     let (width, height) = (352u32, 224u32);
-    let reader = InMemoryFrames::repeating_mantis(&[0, 2, 4, 5, 7], width, height);
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let reader = repeating_mantis(&[0, 2, 4, 5, 7], width, height);
+    let rect = Rect::new(0, 0, width, height);
     let mask = |uncovered: &dyn Fn(u32, u32) -> bool| -> Option<Vec<bool>> {
         Some(
             (0..height)
@@ -600,12 +572,7 @@ fn masked_fuse_matches_cpu_where_warp_leaves_bottom_rows_uncovered() {
         })
         .collect();
     let reader = WarpingReader::new(&stack, frame, spp, transforms);
-    let rect = Rect {
-        x: 32,
-        y: frame.1 - 416,
-        width: 448,
-        height: 416,
-    };
+    let rect = Rect::new(32, frame.1 - 416, 448, 416);
     let (_, coverage) = read_in_memory_tiles(&reader, frame_count, rect, spp);
     let frame0 = coverage[0]
         .as_ref()
@@ -792,26 +759,8 @@ fn sharpness_heatmap_parity() {
     };
     // A true-interior rect and the border-clamped tile-0 rect of the golden geometry.
     for (label, rect, levels) in [
-        (
-            "interior",
-            Rect {
-                x: 128,
-                y: 128,
-                width: 200,
-                height: 200,
-            },
-            3u32,
-        ),
-        (
-            "golden tile 0",
-            Rect {
-                x: 0,
-                y: 0,
-                width: 352,
-                height: 352,
-            },
-            5,
-        ),
+        ("interior", Rect::new(128, 128, 200, 200), 3u32),
+        ("golden tile 0", Rect::new(0, 0, 352, 352), 5),
     ] {
         let stack = open_stack();
         let spp = stack.header(0).samples_per_pixel;
@@ -821,10 +770,17 @@ fn sharpness_heatmap_parity() {
         let cpu = Laplacian
             .fuse(&TileCtx::new(rect, &tiles), &cfg)
             .expect("cpu fuse");
-        let gpu = gpu_backend()
-            .expect("gpu backend")
-            .fuse_tile(&stack, stack.len(), rect, spp, levels)
-            .expect("gpu fuse_tile");
+        let gpu = fuse_tile_gpu(
+            shared,
+            &stack,
+            &FusionPipelines::new(),
+            stack.len(),
+            rect,
+            spp,
+            levels,
+            &[],
+        )
+        .expect("gpu fuse_tile_gpu");
         assert_heat_matches(label, &cpu, &gpu, spp, levels);
     }
 

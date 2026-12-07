@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Two rules over every non-ignored `#[test]` body under crates/*/src and crates/*/tests.
 
 Usage: tools/check-test-bodies.py [--root DIR]

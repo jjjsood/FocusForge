@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Whether two fused states share one pixel grid: the same source frames, the
 //! same alignment, the same crop and the same dimensions.
@@ -28,10 +28,10 @@ pub enum GridMismatch {
 impl fmt::Display for GridMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::SourceFrames => "different source frames",
+            Self::SourceFrames => "different frames",
             Self::Alignment => "different alignment",
             Self::Crop => "different crop",
-            Self::Dimensions => "different dimensions",
+            Self::Dimensions => "different size",
         })
     }
 }
@@ -98,12 +98,9 @@ impl<'a> PixelGrid<'a> {
     }
 
     fn crop(&self) -> Rect {
-        self.registration.crop.unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        })
+        self.registration
+            .crop
+            .unwrap_or(Rect::new(0, 0, self.width, self.height))
     }
 }
 
@@ -133,12 +130,7 @@ mod tests {
     }
 
     fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
+        Rect::new(x, y, width, height)
     }
 
     fn both_ways(a: &PixelGrid<'_>, b: &PixelGrid<'_>, want: Option<GridMismatch>) {
@@ -365,12 +357,9 @@ mod tests {
 
     #[test]
     fn reasons_render_as_plain_language() {
-        assert_eq!(
-            GridMismatch::SourceFrames.to_string(),
-            "different source frames"
-        );
+        assert_eq!(GridMismatch::SourceFrames.to_string(), "different frames");
         assert_eq!(GridMismatch::Alignment.to_string(), "different alignment");
         assert_eq!(GridMismatch::Crop.to_string(), "different crop");
-        assert_eq!(GridMismatch::Dimensions.to_string(), "different dimensions");
+        assert_eq!(GridMismatch::Dimensions.to_string(), "different size");
     }
 }

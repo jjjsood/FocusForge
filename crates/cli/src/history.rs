@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli history`: every checkpoint operation reachable headless --
 //! list, delete a checkpoint, and compact a project to its live checkpoints.
@@ -13,6 +13,8 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use focusforge_core::project::{self, Checkpoint, History, Project, ProjectError};
 use serde::Serialize;
+
+use crate::{fail, fail_with_code};
 
 #[derive(Subcommand)]
 pub enum HistoryCommand {
@@ -29,12 +31,12 @@ pub enum HistoryCommand {
 }
 
 #[derive(Args)]
+#[command(mut_args(crate::json_help("Emit the JSON document instead of human-readable text")))]
 pub struct ListArgs {
     /// The project to list.
     project: PathBuf,
-    /// Emit the JSON document instead of human-readable text.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    json: crate::JsonFlag,
     /// Accept changed source frames, printing their warning instead of refusing.
     #[arg(long = "accept-changed-sources")]
     accept_changed_sources: bool,
@@ -47,9 +49,8 @@ pub struct DeleteArgs {
     /// The checkpoint to delete -- any unique prefix of its id.
     #[arg(long)]
     checkpoint: String,
-    /// Emit the JSON report instead of human-readable text.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    json: crate::JsonFlag,
     /// Accept changed source frames, printing their warning instead of refusing.
     #[arg(long = "accept-changed-sources")]
     accept_changed_sources: bool,
@@ -59,21 +60,22 @@ pub struct DeleteArgs {
 pub struct CompactArgs {
     /// The project to compact.
     project: PathBuf,
-    /// Emit the JSON report instead of human-readable text.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    json: crate::JsonFlag,
 }
 
 pub fn run(command: HistoryCommand) -> ExitCode {
     match command {
-        HistoryCommand::List(args) => list(&args.project, args.json, args.accept_changed_sources),
+        HistoryCommand::List(args) => {
+            list(&args.project, args.json.json, args.accept_changed_sources)
+        }
         HistoryCommand::Delete(args) => delete(
             &args.project,
             &args.checkpoint,
-            args.json,
+            args.json.json,
             args.accept_changed_sources,
         ),
-        HistoryCommand::Compact(args) => compact(&args.project, args.json),
+        HistoryCommand::Compact(args) => compact(&args.project, args.json.json),
     }
 }
 
@@ -232,9 +234,8 @@ fn list(project_path: &Path, json: bool, accept_changed_sources: bool) -> ExitCo
         .collect();
     let document = ListDocument { checkpoints };
     if json {
-        match serde_json::to_string_pretty(&document) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&document) {
+            return fail(message);
         }
     } else {
         for c in &document.checkpoints {
@@ -289,9 +290,8 @@ fn delete(
         strokes_using: deleted.strokes_using,
     };
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         println!(
@@ -338,9 +338,8 @@ fn compact(project_path: &Path, json: bool) -> ExitCode {
         reclaimed_bytes,
     };
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         println!(
@@ -349,12 +348,4 @@ fn compact(project_path: &Path, json: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
-}
-
-fn fail(message: impl std::fmt::Display) -> ExitCode {
-    crate::fail(message)
-}
-
-fn fail_with_code(message: impl std::fmt::Display, code: u8) -> ExitCode {
-    crate::fail_with_code(message, code)
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A labelled field that opens a list of choices, drawn in the panel's own
 // tree rather than a `PopupWindow` so its open state stays queryable.
@@ -7,6 +7,7 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFField } from "ff_field.slint";
 import { FFMenuList } from "ff_menu_list.slint";
+import { FFUnfold } from "ff_unfold.slint";
 
 export component FFMenu inherits Rectangle {
     in property <string> label: "";
@@ -18,6 +19,8 @@ export component FFMenu inherits Rectangle {
     in property <bool> focused: false;
     in property <int> focused-index: -1;
     in property <bool> disabled: false;
+    // Draws the closed row with the refused-value border.
+    in property <bool> invalid: false;
     // The field's accessible name: the setting it picks.
     in property <string> name: "";
     // Sits on a tint as light as its own field: draws the base surface.
@@ -27,11 +30,16 @@ export component FFMenu inherits Rectangle {
     // draws the list itself, over everything, and sets this so this
     // instance draws none of its own.
     in property <bool> external-list: false;
+    // While false, the open menu draws no focus ring.
+    in property <bool> ring-when-open: true;
     // The chevron's distance from the right edge; a narrow menu draws it
     // closer so the label keeps its room.
     in property <length> chevron-inset: Theme.space-4;
     // The closed row's height; the open list starts below it.
     in property <length> field-height: ShellGeometry.field-height;
+    // True while this menu's own list shows, the fold back included: a caller
+    // keeps the menu stacked over its later siblings for that long.
+    out property <bool> list-drawn: list-fold.drawn;
     callback toggled();
     callback option-selected(string);
     callback previous-requested();
@@ -55,8 +63,9 @@ export component FFMenu inherits Rectangle {
         width: 100%;
         height: root.field-height;
         text: root.label;
-        focused: root.focused || root.open || focus.has-focus;
+        focused: root.focused || (root.open && root.ring-when-open) || focus.has-focus;
         disabled: root.disabled;
+        invalid: root.invalid;
         recessed: root.recessed;
     }
 
@@ -64,7 +73,7 @@ export component FFMenu inherits Rectangle {
         x: parent.width - root.chevron-inset - self.width;
         y: (root.field-height - self.height) / 2;
         text: "\u{2304}";
-        color: Theme.text-secondary;
+        color: Theme.text-disabled.mix(Theme.text-secondary, closed.disabled-mix);
         font-size: Theme.text-value.size;
     }
 
@@ -97,15 +106,19 @@ export component FFMenu inherits Rectangle {
         }
     }
 
-    if root.open && !root.external-list: FFMenuList {
+    list-fold := FFUnfold {
         x: 0px;
         y: root.field-height;
         width: parent.width;
-        choices: root.choices;
-        choice-ids: root.choice-ids;
-        selected: root.selected;
-        show-choice-ids: root.show-choice-ids;
-        focused-index: root.open ? max(root.focused-index, 0) : -1;
-        option-selected(picked) => { root.option-selected(picked); }
+        shown: root.open && !root.external-list;
+
+        FFMenuList {
+            choices: root.choices;
+            choice-ids: root.choice-ids;
+            selected: root.selected;
+            show-choice-ids: root.show-choice-ids;
+            focused-index: root.open ? max(root.focused-index, 0) : -1;
+            option-selected(picked) => { root.option-selected(picked); }
+        }
     }
 }

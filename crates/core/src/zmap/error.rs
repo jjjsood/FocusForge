@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Failures constructing, writing, reading or validating a Z-Map.
 //!
@@ -16,7 +16,6 @@ use std::path::PathBuf;
 /// Z-Map with [`super::ZMapWriter`], or reading one back with
 /// [`super::ZMapReader`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ZMapError {
     /// An index does not name any frame the map claims to have -- the
     /// reserved [`super::NO_SOURCE`] value aside. No `path`: the caller
@@ -64,7 +63,7 @@ pub enum ZMapError {
         samples_per_pixel: u32,
     },
 
-    /// [`super::ZMapReader::validate_all`] was called with `rows_per_pass ==
+    /// `super::ZMapReader::validate_all` was called with `rows_per_pass ==
     /// 0`. Refused, never clamped -- same discipline as
     /// `TileError::TileSizeZero`.
     #[error("rows_per_pass must be non-zero")]

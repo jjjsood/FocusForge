@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The one grouping question and the two refusals the entry path can
 // produce. Modelled on `ui/shell/settings_modal.slint`.
@@ -23,78 +23,24 @@ import { FFStatusGlyph } from "../components/ff_status_glyph.slint";
 import { FFDivider } from "../components/ff_divider.slint";
 import { FFHeading } from "../components/ff_heading.slint";
 import { FFSegmented } from "../components/ff_segmented.slint";
+import { FFTestStepRow } from "../components/ff_test_step_row.slint";
+import { FFOutcomeBand } from "../components/ff_outcome_band.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
+import { Shell } from "../shell_state.slint";
 
-export component FFGroupingQuestion inherits FFModalPanel {
-    in property <bool> question-open: false;
-    in property <string> body;
-    in property <int> project-count: 0;
-    callback open-as-one();
-    callback open-as-many();
-    callback cancelled();
-
-    modal-open: root.question-open;
+export component FFGroupingQuestion inherits FFDialog {
+    open: Shell.question-open;
+    tone: "caution";
+    title: "This folder holds more than one stack";
     panel-width: 480px;
     panel-height: 200px;
-    show-close: true;
-    close-requested => { root.cancelled(); }
-
-    VerticalLayout {
-        padding: Theme.space-4;
-        spacing: Theme.space-3;
-
-        HorizontalLayout {
-            padding-right: root.close-reserve;
-            body := Text {
-                text: root.body;
-                color: Theme.text-primary;
-                font-size: Theme.text-body.size;
-                wrap: word-wrap;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: Theme.space-2;
-
-            one-button := Rectangle {
-                height: 36px;
-                background: Theme.accent-default;
-                border-radius: Theme.radius-sm;
-                TouchArea { clicked => { root.open-as-one(); } }
-                Text {
-                    text: "Open as one project";
-                    color: Theme.text-primary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                }
-            }
-            many-button := Rectangle {
-                height: 36px;
-                background: Theme.surface-hover;
-                border-radius: Theme.radius-sm;
-                TouchArea { clicked => { root.open-as-many(); } }
-                Text {
-                    text: "Open as " + root.project-count + " projects";
-                    color: Theme.text-primary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                }
-            }
-        }
-
-        cancel-area := TouchArea {
-            height: 24px;
-            clicked => { root.cancelled(); }
-            Text {
-                text: "Cancel";
-                color: Theme.text-muted;
-                horizontal-alignment: center;
-            }
-        }
-    }
+    closable: false;
+    secondary-label: "Open as one project";
+    confirm-label: "Open as " + Shell.question-project-count + " projects";
+    secondary-pressed => { Shell.question-open-as-one(); }
+    confirmed => { Shell.question-open-as-many(); }
+    body: Shell.question-body;
+    cancelled => { Shell.question-cancelled(); }
 }
 
 // An entry or run refusal; the controller supplies the title, the body and
@@ -106,6 +52,76 @@ export component FFRefusalDialog inherits FFDialog {
     panel-height: 220px;
     closable: false;
     confirm-kind: "primary";
+    open: Shell.refusal-open;
+    title: Shell.refusal-title;
+    body: Shell.refusal-body;
+    cancel-label: Shell.refusal-dismiss-label;
+    confirm-label: Shell.refusal-confirm-label;
+    cancelled => { Shell.refusal-dismissed(); }
+    confirmed => { Shell.refusal-confirmed(); }
+}
+
+// Asked before an external driver process first runs; Decline and the close
+// control both leave it unconfirmed.
+export component FFDriverConfirm inherits FFDialog {
+    open: Shell.rig.driver-open && Shell.live-stack-selected;
+    tone: "caution";
+    panel-width: 560px;
+    panel-height: 244px;
+    title: "Run this driver?";
+    body: "It runs with your rights. Run only drivers you trust.";
+    cancel-label: "Decline";
+    confirm-label: "Run and connect";
+    confirm-kind: "primary";
+    cancelled => { Shell.rig-driver-declined(); }
+    confirmed => { Shell.rig-driver-confirmed(); }
+
+    GridLayout {
+        spacing-horizontal: Theme.space-4;
+        spacing-vertical: Theme.space-1;
+
+        Row {
+            FFRowText { text: "Driver"; muted: true; }
+            FFRowText { text: Shell.rig.driver-path; horizontal-stretch: 1; overflow: elide; }
+        }
+    }
+}
+
+// The connection test: a row per step, then its outcome.
+export component FFConnectionTest inherits FFDialog {
+    open: Shell.rig-test.open && Shell.live-stack-selected;
+    panel-width: 480px;
+    panel-height: Shell.rig-test.refusal != "" ? 171px : 320px;
+    title: "Connection test";
+    cancel-label: "Close";
+    confirm-label: "";
+    cancelled => { Shell.rig-test-closed(); }
+
+    if Shell.rig-test.refusal != "": FFErrorRow {
+        message: Shell.rig-test.refusal;
+        show-icon: true;
+        wrap-message: true;
+    }
+
+    if Shell.rig-test.refusal == "": VerticalLayout {
+        padding-top: Theme.space-3;
+        spacing: Theme.space-1;
+
+        for step in Shell.rig-test.steps: FFTestStepRow {
+            state: step.state;
+            name: step.name;
+            detail: step.detail;
+        }
+    }
+
+    if Shell.rig-test.refusal == "" && Shell.rig-test.outcome != "": FFOutcomeBand {
+        tone: Shell.rig-test.outcome-tone;
+        label: "Result";
+        value: Shell.rig-test.outcome;
+    }
+
+    // Holds the divider down against the footer.
+    Rectangle { vertical-stretch: 1; }
 }
 
 // The one warning a frame-set change (add/reorder/remove) shows once its
@@ -115,6 +131,17 @@ export component FFFrameSetWarning inherits FFDialog {
     tone: "warning";
     panel-width: root.tertiary-label != "" ? 640px : 480px;
     confirm-kind: "primary";
+    open: Shell.frame-warning-open;
+    title: Shell.frame-warning-title;
+    body: Shell.frame-warning-body;
+    info: Shell.frame-warning-info;
+    confirm-label: Shell.frame-warning-confirm-label;
+    secondary-label: Shell.frame-warning-secondary-label;
+    tertiary-label: Shell.frame-warning-tertiary-label;
+    cancelled => { Shell.frame-warning-cancelled(); }
+    secondary-pressed => { Shell.frame-warning-secondary-pressed(); }
+    tertiary-pressed => { Shell.frame-warning-tertiary-pressed(); }
+    confirmed => { Shell.frame-warning-confirmed(); }
 }
 
 // Asked after a run whose alignment left some frames unregistered, before
@@ -126,6 +153,10 @@ export component FFDivergenceWarning inherits FFDialog {
     cancel-label: "Discard";
     confirm-label: "Keep";
     confirm-kind: "primary";
+    open: Shell.divergence-open;
+    body: Shell.divergence-body;
+    cancelled => { Shell.divergence-discarded(); }
+    confirmed => { Shell.divergence-kept(); }
 }
 
 // Asked before closing a tab, or the window, with checkpoints no project
@@ -135,6 +166,16 @@ export component FFDivergenceWarning inherits FFDialog {
 export component FFCloseGuard inherits FFDialog {
     tone: "save";
     confirm-kind: "danger";
+    open: Shell.close-guard-open;
+    title: Shell.close-guard-title;
+    context: Shell.close-guard-context;
+    body: Shell.close-guard-body;
+    info: Shell.close-guard-info;
+    secondary-label: Shell.close-guard-secondary-label;
+    confirm-label: Shell.close-guard-confirm-label;
+    cancelled => { Shell.close-guard-cancelled(); }
+    secondary-pressed => { Shell.close-guard-secondary-pressed(); }
+    confirmed => { Shell.close-guard-confirmed(); }
 }
 
 // Asked before a checkpoint is deleted; `AppController` supplies the
@@ -150,6 +191,82 @@ export component FFCheckpointDelete inherits FFDialog {
     confirm-kind: "danger";
 }
 
+// A dialog of one pick-a-row list: the panel is as tall as its rows, kept a
+// window margin short of the window; the list scrolls inside what is left.
+component FFChoiceRowsDialog inherits FFDialog {
+    in property <[string]> titles: [];
+    in property <[string]> keys: [];
+    in property <[string]> notes: [];
+    in property <string> selected: "";
+    in-out property <length> viewport-y <=> list.viewport-y;
+    callback row-picked(string);
+    callback scrollbar-pointer(int, length, length, length, length);
+    callback scrollbar-dragged(length, length, length);
+
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: min(114px + root.titles.length * 44px, max(root.height - 2 * Theme.space-8, 0px));
+
+    changed open => {
+        if root.open {
+            root.viewport-y = 0px;
+        }
+    }
+
+    // The panel's height less the title, footer and gaps.
+    list := FFMenuList {
+        height-limit: root.panel-height - 106px;
+        check-leading: true;
+        chosen-accent: true;
+        choices: root.titles;
+        choice-ids: root.keys;
+        choice-notes: root.notes;
+        selected: root.selected;
+        option-selected(id) => { root.row-picked(id); }
+        scrollbar-pointer(kind, y, cy, ch, vh) => { root.scrollbar-pointer(kind, y, cy, ch, vh); }
+        scrollbar-dragged(y, ch, vh) => { root.scrollbar-dragged(y, ch, vh); }
+    }
+}
+
+// Asked when Resume finds several unfinished runs in the output folder;
+// `AppController::resume_list` supplies the rows, newest first: start time,
+// a key, and progress with the folder's name.
+export component FFResumeRuns inherits FFChoiceRowsDialog {
+    title: "Resume which run?";
+    confirm-label: "Resume";
+    row-picked(id) => { Shell.resume-list-picked(id); }
+    open: Shell.resume-list-open;
+    titles: Shell.resume-list-titles;
+    keys: Shell.resume-list-keys;
+    notes: Shell.resume-list-notes;
+    selected: Shell.resume-list-selected;
+    viewport-y <=> Shell.choice-list-viewport-y;
+    scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.choice-list-scrollbar-pointer(kind, y, cy, ch, vh); }
+    scrollbar-dragged(y, ch, vh) => { Shell.choice-list-scrollbar-dragged(y, ch, vh); }
+    cancelled => { Shell.resume-list-cancelled(); }
+    confirmed => { Shell.resume-list-confirmed(); }
+}
+
+// Asked when a device search found devices to choose from;
+// `AppController` supplies the rows in the order found: the value, a key and
+// the device's detail.
+export component FFDeviceChoice inherits FFChoiceRowsDialog {
+    title: "Choose a device";
+    confirm-label: "Choose";
+    row-picked(id) => { Shell.device-choice-picked(id); }
+    open: Shell.device-choice-open;
+    titles: Shell.device-choice-titles;
+    keys: Shell.device-choice-keys;
+    notes: Shell.device-choice-notes;
+    selected: Shell.device-choice-selected;
+    viewport-y <=> Shell.choice-list-viewport-y;
+    scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.choice-list-scrollbar-pointer(kind, y, cy, ch, vh); }
+    scrollbar-dragged(y, ch, vh) => { Shell.choice-list-scrollbar-dragged(y, ch, vh); }
+    cancelled => { Shell.device-choice-cancelled(); }
+    confirmed => { Shell.device-choice-confirmed(); }
+}
+
 // A saved project's source content no longer matches the fingerprint it
 // was recorded with, blocking the open until a choice is made;
 // `AppController::mismatch_copy` supplies the context and body. `Open
@@ -159,11 +276,16 @@ export component FFFingerprintMismatch inherits FFDialog {
     tone: "warning";
     panel-width: 600px;
     panel-height: 362px;
-    title: "The source frames are not the same";
-    info: "Finding the original frames again opens the project unchanged.";
-    secondary-label: "Locate frames…";
+    title: "These frames have changed";
+    secondary-label: "Find frames…";
     confirm-label: "Open anyway";
     confirm-kind: "danger";
+    open: Shell.mismatch-open;
+    context: Shell.mismatch-context;
+    body: Shell.mismatch-body;
+    confirmed => { Shell.mismatch-open-anyway(); }
+    secondary-pressed => { Shell.mismatch-locate-frames(); }
+    cancelled => { Shell.mismatch-cancelled(); }
 }
 
 // An opened project's sources cannot all be resolved from here;
@@ -174,23 +296,14 @@ export component FFSourcesMissing inherits FFDialog {
     panel-width: 540px;
     panel-height: 330px;
     title: "The frames are no longer there";
-    info: "The Projects overlay shows the same condition as a \"Sources missing\" card.";
     cancel-label: "Close";
-    confirm-label: "Locate frames…";
+    confirm-label: "Find frames…";
     confirm-kind: "default";
-}
-
-/// One descriptor row of the export modal's settings group, from
-/// `crate::export_settings::ExportView`.
-export struct ExportRowView {
-    id: string,
-    label: string,
-    value-text: string,
-    fraction: float,
-    choices: [string],
-    choice-ids: [string],
-    selected: string,
-    open: bool,
+    open: Shell.sources-missing-open;
+    context: Shell.sources-missing-context;
+    body: Shell.sources-missing-body;
+    confirmed => { Shell.sources-missing-locate-frames(); }
+    cancelled => { Shell.sources-missing-closed(); }
 }
 
 // The checkpoint panel's `Export image` modal: the tab's current position
@@ -200,49 +313,22 @@ export struct ExportRowView {
 // rather than `FFDialog`. The three states share one fixed-height content
 // slot, so the panel never resizes across them.
 export component FFExportDialog inherits FFModalPanel {
-    in property <bool> export-open: false;
-    in property <string> context: "";
-    in property <string> what: "";
-    // "ready" | "writing" | "refused".
-    in property <string> stage: "ready";
-    // The chosen destination's own file name, named only while writing.
-    in property <string> writing-file-name: "";
-    in property <[string]> refusal-lines: [];
-    in property <[string]> format-segments: [];
-    in property <string> format-selected: "";
-    in property <string> settings-heading: "";
-    // One muted line in place of the rows; empty when rows show.
-    in property <string> settings-note: "";
-    in property <[ExportRowView]> rows: [];
-    // The group is a slider row then a segmented row, not menus.
-    in property <bool> slider-group: false;
-    in property <bool> metadata-on: true;
-    // Whether the refused state offers `Locate frames…`; without it `Close` stands alone.
-    in property <bool> can-locate: true;
-    callback cancelled();
-    callback confirmed();
-    callback format-chosen(string);
-    callback menu-toggled(string);
-    callback option-chosen(string, string);
-    callback quality-changed(float);
-    callback chroma-chosen(string, string);
-    callback metadata-toggled();
     callback other-key-pressed(KeyEvent) -> EventResult;
     callback other-key-released(KeyEvent) -> EventResult;
 
-    modal-open: root.export-open;
+    modal-open: Shell.export-open;
     panel-width: 560px;
-    panel-height: 365px;
+    panel-height: 325px;
     clip-panel: true;
-    tone-rule: root.stage == "refused" ? "warning" : "none";
+    tone-rule: Shell.export-stage == "refused" ? "warning" : "none";
     show-close: true;
-    close-dimmed: root.stage == "writing";
-    close-requested => { root.cancelled(); }
+    close-dimmed: Shell.export-stage == "writing";
+    close-requested => { Shell.export-cancelled(); }
 
     FFStatusGlyph {
         x: Theme.space-4;
         y: Theme.space-4;
-        kind: root.stage == "refused" ? "circle" : "swatch";
+        kind: Shell.export-stage == "refused" ? "circle" : "swatch";
     }
 
     title-text := FFHeading {
@@ -259,21 +345,12 @@ export component FFExportDialog inherits FFModalPanel {
         width: 528px;
         height: 16px;
         muted: true;
-        text: root.context;
+        text: Shell.export-context;
         overflow: elide;
     }
-    what-text := FFRowText {
-        x: Theme.space-4;
-        y: context-text.y + context-text.height + Theme.space-2;
-        width: 528px;
-        height: 32px;
-        text: root.what;
-        wrap: word-wrap;
-    }
-
     top-divider := FFDivider {
         x: Theme.space-4;
-        y: what-text.y + what-text.height + Theme.space-3;
+        y: context-text.y + context-text.height + Theme.space-3;
         width: 528px;
     }
 
@@ -288,7 +365,7 @@ export component FFExportDialog inherits FFModalPanel {
         height: 0px;
     }
 
-    if root.stage == "ready": Rectangle {
+    if Shell.export-stage == "ready": Rectangle {
         x: Theme.space-4;
         y: content-top.y;
         width: 528px;
@@ -305,9 +382,9 @@ export component FFExportDialog inherits FFModalPanel {
             x: 128px;
             y: 0px;
             width: 336px;
-            segments: root.format-segments;
-            selected: root.format-selected;
-            segment-selected(label) => { root.format-chosen(label); }
+            segments: Shell.export-format-segments;
+            selected: Shell.export-format-selected;
+            segment-selected(label) => { Shell.export-format-chosen(label); }
         }
 
         settings-heading := FFSectionHeading {
@@ -317,7 +394,7 @@ export component FFExportDialog inherits FFModalPanel {
             compact: true;
             opaque: false;
             provenance: "explicit";
-            label: root.settings-heading;
+            label: Shell.export-settings-heading;
         }
 
         // 2px: `FFSectionHeading`'s own compact height leaves no
@@ -329,17 +406,17 @@ export component FFExportDialog inherits FFModalPanel {
             height: 0px;
         }
 
-        if root.settings-note != "": FFRowText {
+        if Shell.export-settings-note != "": FFRowText {
             x: 0px;
             y: rows-top.y;
             width: 528px;
             height: 28px;
             muted: true;
-            text: root.settings-note;
+            text: Shell.export-settings-note;
         }
 
-        if !root.slider-group: Rectangle {
-            for row[i] in root.rows: Rectangle {
+        if !Shell.export-slider-group: Rectangle {
+            for row[i] in Shell.export-rows: Rectangle {
                 x: 0px;
                 y: rows-top.y + i * (28px + Theme.space-2);
                 width: 528px;
@@ -361,26 +438,26 @@ export component FFExportDialog inherits FFModalPanel {
                     selected: row.selected;
                     open: row.open;
                     external-list: true;
-                    toggled => { root.menu-toggled(row.id); }
+                    toggled => { Shell.export-menu-toggled(row.id); }
                 }
             }
         }
 
-        if root.slider-group: Rectangle {
+        if Shell.export-slider-group: Rectangle {
             FFRowText {
                 x: 0px;
                 y: rows-top.y;
                 width: 120px;
                 height: 28px;
-                text: root.rows[0].label;
+                text: Shell.export-rows[0].label;
             }
             FFSlider {
                 x: 128px;
                 y: rows-top.y + 1px;
                 width: 210px;
-                fraction: root.rows[0].fraction;
-                value-text: root.rows[0].value-text;
-                fraction-changed(fraction) => { root.quality-changed(fraction); }
+                fraction: Shell.export-rows[0].fraction;
+                value-text: Shell.export-rows[0].value-text;
+                fraction-changed(fraction) => { Shell.export-quality-changed(fraction); }
                 other-key-pressed(event) => { return root.other-key-pressed(event); }
                 other-key-released(event) => { return root.other-key-released(event); }
             }
@@ -389,65 +466,58 @@ export component FFExportDialog inherits FFModalPanel {
                 y: rows-top.y + 28px + Theme.space-2;
                 width: 120px;
                 height: 28px;
-                text: root.rows[1].label;
+                text: Shell.export-rows[1].label;
             }
             FFSegmented {
                 x: 128px;
                 y: rows-top.y + 28px + Theme.space-2;
                 width: 168px;
-                segments: root.rows[1].choices;
-                selected: root.rows[1].value-text;
-                segment-selected(label) => { root.chroma-chosen(root.rows[1].id, label); }
+                segments: Shell.export-rows[1].choices;
+                selected: Shell.export-rows[1].value-text;
+                segment-selected(label) => { Shell.export-chroma-chosen(Shell.export-rows[1].id, label); }
             }
         }
 
-        metadata-heading := FFSectionHeading {
-            x: 0px;
-            y: rows-top.y + 2 * (28px + Theme.space-2) - Theme.space-2 + Theme.space-3;
-            width: 528px;
-            compact: true;
-            opaque: false;
-            provenance: "explicit";
-            label: "METADATA";
-        }
-
-        // 2px, the same leftover as `settings-heading`'s own.
         metadata-label := FFRowText {
             x: 44px;
-            y: metadata-heading.y + metadata-heading.height + 2px;
+            y: rows-top.y + 2 * (28px + Theme.space-2) - Theme.space-2 + Theme.space-3;
             width: 484px;
             height: 24px;
-            text: "Metadata";
+            text: "Keep EXIF and colour profile";
         }
         FFToggle {
-            name: "Metadata";
+            name: "Keep EXIF and colour profile";
             x: 0px;
             // 2px above the label's own top: a toggle's knob sits taller
             // than a text row's cap-height, so this aligns their centers.
             y: metadata-label.y - 2px;
-            on: root.metadata-on;
-            toggled => { root.metadata-toggled(); }
+            on: Shell.export-metadata-on;
+            toggled => { Shell.export-metadata-toggled(); }
         }
 
         // Drawn last so an open list paints over the rows and heading
         // below its menu.
-        if !root.slider-group: Rectangle {
-            for row[i] in root.rows: Rectangle {
-                if row.open: FFMenuList {
+        if !Shell.export-slider-group: Rectangle {
+            for row[i] in Shell.export-rows: Rectangle {
+                FFUnfold {
                     x: 128px;
                     y: rows-top.y + i * (28px + Theme.space-2) + 28px;
                     width: 110px;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    show-choice-ids: false;
-                    selected: row.selected;
-                    option-selected(variant) => { root.option-chosen(row.id, variant); }
+                    shown: row.open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        show-choice-ids: false;
+                        selected: row.selected;
+                        option-selected(variant) => { Shell.export-option-chosen(row.id, variant); }
+                    }
                 }
             }
         }
     }
 
-    if root.stage == "writing": Rectangle {
+    if Shell.export-stage == "writing": Rectangle {
         x: Theme.space-4;
         y: content-top.y;
         width: 528px;
@@ -464,26 +534,17 @@ export component FFExportDialog inherits FFModalPanel {
             y: 0px;
             width: 500px;
             height: 22px;
-            text: "Writing image…";
+            text: "Exporting…";
         }
-        progress := FFProgressBar {
+        FFProgressBar {
             x: 0px;
             y: writing-heading.y + writing-heading.height + Theme.space-2;
             width: 528px;
             indeterminate: true;
         }
-        FFRowText {
-            x: 0px;
-            y: progress.y + progress.height + Theme.space-2;
-            width: 528px;
-            height: 32px;
-            muted: true;
-            text: "Writing " + root.writing-file-name + " — this can take a few minutes for a large stack.";
-            wrap: word-wrap;
-        }
     }
 
-    if root.stage == "refused": Rectangle {
+    if Shell.export-stage == "refused": Rectangle {
         x: Theme.space-4;
         y: content-top.y;
         width: 528px;
@@ -496,7 +557,7 @@ export component FFExportDialog inherits FFModalPanel {
             height: 18px;
             tone: "failure";
             size: "body";
-            text: "Can't export this position";
+            text: "Can't export this image";
         }
         VerticalLayout {
             x: 0px;
@@ -504,7 +565,7 @@ export component FFExportDialog inherits FFModalPanel {
             width: 528px;
             alignment: start;
             spacing: 0px;
-            for line in root.refusal-lines: FFErrorRow {
+            for line in Shell.export-refusal-lines: FFErrorRow {
                 message: "• " + line;
                 wrap-message: true;
             }
@@ -515,11 +576,11 @@ export component FFExportDialog inherits FFModalPanel {
         x: Theme.space-4;
         y: content-top.y + 184px;
         width: 528px;
-        dimmed: root.stage == "writing";
-        cancel-label: root.stage == "refused" ? "Close" : "Cancel";
-        confirm-label: root.stage == "refused" ? (root.can-locate ? "Locate frames…" : "") : "Export";
-        confirm-kind: root.stage == "refused" ? "default" : "primary";
-        cancelled => { root.cancelled(); }
-        confirmed => { root.confirmed(); }
+        dimmed: Shell.export-stage == "writing";
+        cancel-label: Shell.export-stage == "refused" ? "Close" : "Cancel";
+        confirm-label: Shell.export-stage == "refused" ? (Shell.export-can-locate ? "Find frames…" : "") : "Export";
+        confirm-kind: Shell.export-stage == "refused" ? "default" : "primary";
+        cancelled => { Shell.export-cancelled(); }
+        confirmed => { Shell.export-confirmed(); }
     }
 }

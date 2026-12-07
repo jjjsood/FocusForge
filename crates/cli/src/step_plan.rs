@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `step-plan`: the focus step, frame count, duration and disk need of a
 //! focus stack, computed by [`focusforge_core::step_plan`].
@@ -16,9 +16,8 @@ pub(crate) fn run(set: &SetArgs, json: bool) -> ExitCode {
     };
     let plan = plan(&values);
     if json {
-        match serde_json::to_string_pretty(&plan) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&plan) {
+            return crate::fail(message);
         }
     } else {
         print!("{}", render_plan(&plan));

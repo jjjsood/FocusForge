@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The preset file: a reusable bundle of parameter values, written once and
 //! referenced by `--preset <path>` instead of retyped as `--set` flags.

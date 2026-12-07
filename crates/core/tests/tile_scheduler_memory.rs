@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary, holding only the memory tests: a counting
 //! `#[global_allocator]` and a peak-in-flight figure are both process-wide,
@@ -19,13 +19,12 @@
 
 mod common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::fuse::FusionConsumer;
 use focusforge_core::host::HostFacts;
 use focusforge_core::tile::{HOST_BUDGET_SHARE_PERCENT, HOST_FIXED_BYTES};
@@ -40,63 +39,15 @@ use focusforge_core::params::{self, ParamValues, StackContext};
 use focusforge_core::registry;
 use focusforge_core::tile::plan::TileSupport;
 use focusforge_core::tile::{
-    NoopPreprocess, Rect, SampleFormat, TileConsumer, TileError, TileJob, TileScheduler,
-    TileSchedulerOptions,
+    Rect, SampleFormat, TileConsumer, TileError, TileJob, TileScheduler, TileSchedulerOptions,
 };
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAllocator;
-
-// SAFETY: delegates every operation straight to `System`, the platform
-// allocator that is already sound; the only addition is byte-counting
-// bookkeeping around each call, which touches no allocation itself.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: `layout` is exactly what the caller of `GlobalAlloc::alloc`
-        // must already guarantee is valid; forwarded unchanged to `System`.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let cur = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            PEAK.fetch_max(cur, Ordering::SeqCst);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            if new_size >= layout.size() {
-                let delta = new_size - layout.size();
-                let cur = LIVE.fetch_add(delta, Ordering::SeqCst) + delta;
-                PEAK.fetch_max(cur, Ordering::SeqCst);
-            } else {
-                let delta = layout.size() - new_size;
-                LIVE.fetch_sub(delta, Ordering::SeqCst);
-            }
-        }
-        new_ptr
-    }
-}
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::{LIVE, peak_since_reset, reset_peak};
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn reset_peak() {
-    PEAK.store(LIVE.load(Ordering::SeqCst), Ordering::SeqCst);
-}
-
-fn peak_since_reset() -> usize {
-    PEAK.load(Ordering::SeqCst)
-}
+static ALLOCATOR: counting_alloc::ProcessWide = counting_alloc::ProcessWide;
 
 /// Every test in this binary takes this first: without it, cargo's
 /// parallel-by-default test threads would let one test's allocations
@@ -115,7 +66,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 struct ZeroReader;
 
 impl TileReader for ZeroReader {
-    fn read_tile_into(
+    fn read_plain(
         &self,
         _frame: usize,
         _rect: Rect,
@@ -211,9 +162,7 @@ fn peak_live_heap_stays_under_ceiling() {
     .expect("consumer must create");
 
     reset_peak();
-    let report = scheduler
-        .run(&NoopPreprocess, &consumer)
-        .expect("run must succeed");
+    let report = scheduler.run(&consumer).expect("run must succeed");
     let peak = peak_since_reset();
     consumer.finish().expect("finish must succeed");
 
@@ -313,12 +262,10 @@ fn in_flight_tiles_respect_the_budget() {
 
         let report = if target >= 2 {
             scheduler
-                .run(&NoopPreprocess, &RendezvousConsumer::new(2))
+                .run(&RendezvousConsumer::new(2))
                 .expect("run must succeed")
         } else {
-            scheduler
-                .run(&NoopPreprocess, &NoAllocConsumer)
-                .expect("run must succeed")
+            scheduler.run(&NoAllocConsumer).expect("run must succeed")
         };
 
         assert!(
@@ -384,9 +331,7 @@ fn pool_decouples_from_the_in_flight_limit_at_scale() {
         scheduler.pool_threads()
     );
 
-    let report = scheduler
-        .run(&NoopPreprocess, &NoAllocConsumer)
-        .expect("run must succeed");
+    let report = scheduler.run(&NoAllocConsumer).expect("run must succeed");
     assert!(
         report.peak_in_flight <= scheduler.in_flight_limit(),
         "the admission gate must still cap live tiles at the limit: peak={}",
@@ -549,7 +494,7 @@ fn a_capped_budget_still_runs_at_the_derived_size() {
 struct ScratchReader(u64);
 
 impl TileReader for ScratchReader {
-    fn read_tile_into(
+    fn read_plain(
         &self,
         _frame: usize,
         _rect: Rect,
@@ -606,7 +551,7 @@ fn host_refusal_counts_reader_scratch() {
 struct PageCacheReader(u64);
 
 impl TileReader for PageCacheReader {
-    fn read_tile_into(
+    fn read_plain(
         &self,
         _frame: usize,
         _rect: Rect,
@@ -717,12 +662,7 @@ fn a_scale_warp_lowers_the_in_flight_limit() {
 struct PatternReader;
 
 impl TileReader for PatternReader {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         let mut at = 0;
         for y in rect.y..rect.y + rect.height {
             for x in rect.x..rect.x + rect.width {
@@ -788,9 +728,7 @@ fn tile_peak(method: &str, frame_count: usize, width: u32, height: u32, fuse: bo
         Some(fusion) => fusion,
         None => &NoAllocConsumer,
     };
-    scheduler
-        .run(&NoopPreprocess, consumer)
-        .expect("run must succeed");
+    scheduler.run(consumer).expect("run must succeed");
     let peak = peak_since_reset();
     if let Some(fusion) = fusion {
         fusion.finish().expect("finish must succeed");
@@ -799,11 +737,16 @@ fn tile_peak(method: &str, frame_count: usize, width: u32, height: u32, fuse: bo
 }
 
 /// [`tile_peak`] after one discarded warm-up run (first-use allocations of the
-/// worker pool and codecs), as the minimum over several repetitions: the
-/// live-heap peak of one run varies by about 120 kB from allocator and
-/// scheduling noise, the minimum drops most of it.
+/// worker pool and codecs), as [`min_peak`].
 fn settled_peak(method: &str, frame_count: usize, width: u32, height: u32, fuse: bool) -> usize {
     tile_peak(method, frame_count, width, height, fuse);
+    min_peak(method, frame_count, width, height, fuse)
+}
+
+/// [`tile_peak`] as the minimum over several repetitions: the live-heap peak
+/// of one run varies by about 120 kB from allocator and scheduling noise, the
+/// minimum drops most of it.
+fn min_peak(method: &str, frame_count: usize, width: u32, height: u32, fuse: bool) -> usize {
     (0..3)
         .map(|_| tile_peak(method, frame_count, width, height, fuse))
         .min()
@@ -854,8 +797,9 @@ fn peak_heap_is_independent_of_frame_count() {
     let _guard = serial();
     let frame_tile = 128 * 128 * 3 * 2;
     for method in ["laplacian", "weighted-average", "depth-map"] {
+        // The 4-frame run's warm-up serves the 16-frame run too.
         let small = settled_peak(method, 4, 300, 200, true);
-        let large = settled_peak(method, 16, 300, 200, true);
+        let large = min_peak(method, 16, 300, 200, true);
         eprintln!("{method}: peak at 4 frames {small} B, at 16 frames {large} B");
         assert!(
             large < small + 2 * frame_tile,
@@ -874,21 +818,21 @@ impl TileReader for PatternReaderF32 {
         SampleFormat::F32
     }
 
-    fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
         Err(AlgorithmError::Failed {
             algorithm: "pattern".to_string(),
             detail: "serves f32 only".to_string(),
         })
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
         let mut narrow = vec![0u16; out.len()];
-        PatternReader.read_tile_into(frame, rect, &mut narrow)?;
+        PatternReader.read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut narrow))?;
         for (wide, narrow) in out.iter_mut().zip(narrow) {
             *wide = f32::from(narrow);
         }
@@ -912,12 +856,12 @@ impl TileReader for ZeroReaderF32 {
         SampleFormat::F32
     }
 
-    fn read_tile_into(&self, _: usize, _: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, _: usize, _: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         out.fill(0);
         Ok(())
     }
 
-    fn read_tile_f32_into(&self, _: usize, _: Rect, out: &mut [f32]) -> Result<(), AlgorithmError> {
+    fn read_plain_f32(&self, _: usize, _: Rect, out: &mut [f32]) -> Result<(), AlgorithmError> {
         out.fill(0.0);
         Ok(())
     }
@@ -1014,7 +958,7 @@ fn f32_working_bytes_cover_the_measured_peak() {
             .map(|_| {
                 let live = LIVE.load(Ordering::SeqCst);
                 reset_peak();
-                scheduler.run(&NoopPreprocess, consumer).expect("run");
+                scheduler.run(consumer).expect("run");
                 peak_since_reset().saturating_sub(live)
             })
             .skip(1)

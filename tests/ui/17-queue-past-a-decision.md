@@ -15,7 +15,7 @@ Start: --open fixtures/mantis-512/frames --open fixtures/mantis-64/frames --fuse
    Expect: the CHECKPOINTS list holds one row and the right pane shows a filled composite without the card "Not fused yet".
 ## The second tab asks its own question
 7. Click the second tab (`FFTab::area` 1).
-   Expect: (within 90 s) a dialog titled "Keep this fused result?" shows the text "00.tif and 02.tif could not be aligned"; the dock header behind it reads "3 frames · 0 excluded". This tab's run is held for about 60 s, so the status "Fusing" with "0 of 1 tile" and no dialog is normal while waiting: take a new screenshot again and again until the dialog appears or the full 90 s have passed since the click, and do not go on to step 8 before then.
+   Expect: (within 90 s) a dialog titled "Keep this fused result?" shows the text "00.tif and 02.tif could not be aligned"; the dock header behind it reads "3 frames · 0 excluded". This tab's run is held for about 60 s, so the status "Fusing" with "0%" and no dialog is normal while waiting: take a new screenshot again and again until the dialog appears or the full 90 s have passed since the click, and do not go on to step 8 before then.
 8. Click the first tab (`FFTab::area` 0) while the dialog is open.
    Expect: Must not: the first tab opens; the dialog is still on screen and still shows "00.tif and 02.tif could not be aligned".
 9. Click **Projects** (`FFTabStrip::projects-button`) while the dialog is open.
@@ -37,13 +37,13 @@ Start: --open fixtures/mantis-512/frames --open fixtures/mantis-64/frames --fuse
 16. Click **Fuse stack** (`FFToolbar::fuse-button`) on the second tab.
     Expect: (within 60 s) a dialog titled "Keep this fused result?" shows the text "00.tif and 02.tif could not be aligned".
 17. Click **Discard** (`AppWindow::divergence-warning`).
-    Expect: the dialog is gone, the bottom bar status reads "No job running" and the CHECKPOINTS list still holds one row.
+    Expect: the dialog is gone, the bottom bar shows no status text and the CHECKPOINTS list still holds one row.
 18. Click the first tab (`FFTab::area` 0).
     Expect: the CHECKPOINTS list holds one row, the dock header reads "8 frames · 0 excluded" and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`).
 19. Click **Fuse stack** (`FFToolbar::fuse-button`) on the first tab.
     Expect: (within 60 s) a dialog titled "Keep this fused result?" shows the text "00.tif and 01.tif could not be aligned".
 20. Click **Discard** (`AppWindow::divergence-warning`).
-    Expect: the dialog is gone, the bottom bar status reads "No job running" and the CHECKPOINTS list still holds one row.
+    Expect: the dialog is gone, the bottom bar shows no status text and the CHECKPOINTS list still holds one row.
 21. Click the second tab (`FFTab::area` 1).
     Expect: no dialog is shown, the CHECKPOINTS list holds one row and the toolbar shows a **Fuse stack** button (read with `buttons AppWindow::toolbar`).
 22. Click **Projects** (`FFTabStrip::projects-button`).

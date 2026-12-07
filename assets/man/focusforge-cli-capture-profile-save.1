@@ -1,0 +1,58 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-profile-save 1  "save 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-profile\-save \- Save a profile, replacing one of the same name
+.SH SYNOPSIS
+\fBfocusforge\-cli capture profile save\fR [\fB\-\-backend\-set\fR] [\fB\-\-trigger\fR] [\fB\-\-trigger\-set\fR] [\fB\-\-frames\fR] [\fB\-\-frames\-set\fR] [\fB\-\-set\fR] [\fB\-\-profile\-dir\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-backend\fR> <\fINAME\fR> 
+.SH DESCRIPTION
+Save a profile, replacing one of the same name.
+.PP
+A `\-\-backend\-set`, `\-\-trigger\-set` or `\-\-frames\-set` value that reads as a TOML number, boolean or array is stored as one; anything else is stored as text.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<ID>\fR
+The backend id; whether this build has it is checked when the profile is used
+.TP
+\fB\-\-backend\-set\fR \fI<KEY=VALUE>\fR
+A setting of the backend: `\-\-backend\-set KEY=VALUE`, repeatable
+.TP
+\fB\-\-trigger\fR \fI<ID>\fR
+The backend that fires the camera instead of the backend\*(Aqs own trigger
+.TP
+\fB\-\-trigger\-set\fR \fI<KEY=VALUE>\fR
+A setting of the trigger backend: `\-\-trigger\-set KEY=VALUE`, repeatable
+.TP
+\fB\-\-frames\fR \fI<ID>\fR
+The backend that delivers the frames instead of the backend\*(Aqs own frame source
+.TP
+\fB\-\-frames\-set\fR \fI<KEY=VALUE>\fR
+A setting of the frame\-source backend: `\-\-frames\-set KEY=VALUE`, repeatable
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-\-profile\-dir\fR \fI<DIR>\fR
+The folder of profiles; default: `capture\-profiles` in the per\-user configuration folder
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fINAME\fR>
+The profile name: letters, digits, `\-` and `_`
+.SH EXTRA
+Parameters (\-\-set KEY=VALUE):
+  settle_s       Wait before shot (s) (default 1, 0 to 60)
+  prerun_mm      Backlash prerun (mm) (default 0.5, 0 to 20)
+  post_shot_s    Wait after shot (s) (default 1, 0 to 60)
+  frame_timeout_s Max wait for frame (s) (default 30, 0.1 to 3600)
+  jog_step_um    Coarse step (µm) (default 100, 1 to 10000)
+  fine_jog_step_um Fine step (µm) (default 2, 0.1 to 100)
+.SH VERSION
+v0.3.0

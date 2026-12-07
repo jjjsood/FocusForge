@@ -1,11 +1,11 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Suite for focusforge_handoff.lua. Usage: lua handoff_suite.lua <focusforge-cli> <scratch dir>
 -- Runs from the repository root under Lua 5.1 and 5.4; exits 1 when a group has a failing case.
 
 local cli, scratch = arg[1], arg[2]
 assert(cli and scratch, "usage: handoff_suite.lua <focusforge-cli> <scratch dir>")
 local here = arg[0]:match("^(.*)/[^/]*$") or "."
-local H = dofile(here .. "/../focusforge_handoff.lua")
+local H = dofile(here .. "/../../darktable/focusforge/focusforge_handoff.lua")
 
 local failures = 0
 
@@ -260,7 +260,7 @@ local function stack_case(name, exit, status_text, stderr_text)
   local dir = folder(name)
   if status_text then write(dir .. "/status.ndjson", status_text) end
   if stderr_text then write(dir .. "/stack.stderr", stderr_text) end
-  return H.stack_verdict(exit, dir), dir
+  return H.stack_verdict(exit, dir)
 end
 
 case("stack_verdict: exit 0 with a completed record is success naming its outputs", function()

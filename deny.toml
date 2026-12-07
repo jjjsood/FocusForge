@@ -68,9 +68,6 @@ ignore = [
     # paste v1.0.15, via paste -> pulp -> exr -> image ->
     # (i-slint-compiler, i-slint-core, slint) -> focusforge-gui
     { id = "RUSTSEC-2024-0436", reason = "no safe upgrade available -- tracked upstream, revisit on any Slint version bump" },
-    # rustybuzz v0.20.1, via rustybuzz -> usvg -> resvg ->
-    # (i-slint-common, i-slint-compiler, i-slint-core) -> focusforge-gui
-    { id = "RUSTSEC-2026-0206", reason = "no safe upgrade available -- tracked upstream, revisit on any Slint version bump" },
     # ttf-parser v0.25.1, via ttf-parser -> fontdb -> usvg -> resvg ->
     # (i-slint-common, i-slint-compiler, i-slint-core) -> focusforge-gui
     { id = "RUSTSEC-2026-0192", reason = "no safe upgrade available -- tracked upstream, revisit on any Slint version bump" },

@@ -379,6 +379,349 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(capture)
+_arguments "${_arguments_options[@]}" : \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_focusforge-cli__subcmd__capture_commands" \
+"*::: :->capture" \
+&& ret=0
+
+    case $state in
+    (capture)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-capture-command-$line[1]:"
+        case $line[1] in
+            (plan)
+_arguments "${_arguments_options[@]}" : \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--json[Print the plan as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(watch)
+_arguments "${_arguments_options[@]}" : \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--frames=[Stop after this many accepted frames]:N:_default' \
+'--idle-timeout=[Stop after this many seconds without a new accepted frame]:SECS:_default' \
+'--settle-timeout=[Report a file that stays unreadable this many seconds after its size stopped changing]:SECS:_default' \
+'-o+[Write the live composite here when the watch stops]:FILE:_files' \
+'--output=[Write the live composite here when the watch stops]:FILE:_files' \
+'--zmap=[Also write the live Z-Map here]:FILE:_files' \
+'--align[Align each frame to the first before folding it in]' \
+'--cpu[Align on the CPU even when a usable GPU adapter is available. Only in builds with GPU support]' \
+'--json[Report one JSON object per line]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':dir -- The folder to watch; subfolders are not entered:_files' \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+'--backend=[The capture backend; beats the profile'\''s]:NAME:(wemacro grbl process)' \
+'--simulator-frames=[Source frames of the simulator backend, sorted by name; beats the profile'\''s \`frames\` setting]:DIR:_files' \
+'--profile=[A saved hardware profile]:NAME:_default' \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'--start=[First rail position in millimetres; not needed with \`--resume\`]:MM:_default' \
+'--end=[Last rail position in millimetres; not needed with \`--resume\`]:MM:_default' \
+'--step=[Distance between two shots in millimetres; not needed with \`--resume\`]:MM:_default' \
+'-o+[The output folder\: each run makes its own \`live-stack-<date-time>\` subfolder here for the frames and \`capture-log.ndjson\`]:DIR:_files' \
+'--out=[The output folder\: each run makes its own \`live-stack-<date-time>\` subfolder here for the frames and \`capture-log.ndjson\`]:DIR:_files' \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--resume=[Continue the run that did not finish, found in the output folder or its subfolders, shooting only the positions missing from its log and then its re-shoot passes. The run'\''s own range and second-axis plan apply. With several unfinished runs, \`NAME\` (a subfolder name) picks one]::NAME:_default' \
+'--confirm-driver[Run the external driver a \`process\` profile names without asking, and remember it by path and content]' \
+'--json[Print the summary as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(search)
+_arguments "${_arguments_options[@]}" : \
+'--backend=[The capture backend; beats the profile'\''s]:NAME:(wemacro grbl process)' \
+'--simulator-frames=[Source frames of the simulator backend, sorted by name; beats the profile'\''s \`frames\` setting]:DIR:_files' \
+'--profile=[A saved hardware profile]:NAME:_default' \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'--from=[First rail position of the sweep in millimetres]:MM:_default' \
+'--to=[Last rail position of the sweep in millimetres]:MM:_default' \
+'--step=[Distance between two sweep positions in millimetres]:MM:_default' \
+'-o+[The output folder\: each sweep makes its own \`search-<date-time>\` subfolder here for the frames and \`capture-log.ndjson\`]:DIR:_files' \
+'--out=[The output folder\: each sweep makes its own \`search-<date-time>\` subfolder here for the frames and \`capture-log.ndjson\`]:DIR:_files' \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--confirm-driver[Run the external driver a \`process\` profile names without asking, and remember it by path and content]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'-o+[The output folder to look in]:DIR:_files' \
+'--out=[The output folder to look in]:DIR:_files' \
+'--json[Print the runs as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(devices)
+_arguments "${_arguments_options[@]}" : \
+'--transport=[How the rail is reached, for a backend that has a transport\: \`usb\` (the default) or \`bluetooth\`]:usb|bluetooth:_default' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':backend -- The capture backend to list devices for\: `wemacro` or `grbl`:_default' \
+&& ret=0
+;;
+(test)
+_arguments "${_arguments_options[@]}" : \
+'--backend=[The capture backend; beats the profile'\''s]:NAME:(wemacro grbl process)' \
+'--simulator-frames=[Source frames of the simulator backend, sorted by name; beats the profile'\''s \`frames\` setting]:DIR:_files' \
+'--profile=[A saved hardware profile]:NAME:_default' \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'-o+[Where the test'\''s frame lands; default\: a temporary folder, removed afterwards]:DIR:_files' \
+'--out=[Where the test'\''s frame lands; default\: a temporary folder, removed afterwards]:DIR:_files' \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--confirm-driver[Run the external driver a \`process\` profile names without asking, and remember it by path and content]' \
+'--json[Print the steps, the result sentence (\`summary\`) and the outcome as one JSON object]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(jog)
+_arguments "${_arguments_options[@]}" : \
+'--backend=[The capture backend; beats the profile'\''s]:NAME:(wemacro grbl process)' \
+'--simulator-frames=[Source frames of the simulator backend, sorted by name; beats the profile'\''s \`frames\` setting]:DIR:_files' \
+'--profile=[A saved hardware profile]:NAME:_default' \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'--by=[Number of steps; negative moves toward the low end]:N:_default' \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--confirm-driver[Run the external driver a \`process\` profile names without asking, and remember it by path and content]' \
+'--fine[Use the fine step]' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(profile)
+_arguments "${_arguments_options[@]}" : \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_focusforge-cli__subcmd__capture__subcmd__profile_commands" \
+"*::: :->profile" \
+&& ret=0
+
+    case $state in
+    (profile)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-capture-profile-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+'--backend=[The backend id; whether this build has it is checked when the profile is used]:ID:_default' \
+'*--backend-set=[A setting of the backend\: \`--backend-set KEY=VALUE\`, repeatable]:KEY=VALUE:_default' \
+'--trigger=[The backend that fires the camera instead of the backend'\''s own trigger]:ID:_default' \
+'*--trigger-set=[A setting of the trigger backend\: \`--trigger-set KEY=VALUE\`, repeatable]:KEY=VALUE:_default' \
+'--frames=[The backend that delivers the frames instead of the backend'\''s own frame source]:ID:_default' \
+'*--frames-set=[A setting of the frame-source backend\: \`--frames-set KEY=VALUE\`, repeatable]:KEY=VALUE:_default' \
+'*--set=[Set a parameter\: \`--set key=value\`, repeatable. A repeated key is last-wins]:KEY=VALUE:_default' \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':name -- The profile name\: letters, digits, `-` and `_`:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name -- The profile name\: letters, digits, `-` and `_`:_default' \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+'--profile-dir=[The folder of profiles; default\: \`capture-profiles\` in the per-user configuration folder]:DIR:_files' \
+'*-v[Increase log detail (repeatable)]' \
+'-q[Log errors only]' \
+'--quiet[Log errors only]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name -- The profile name\: letters, digits, `-` and `_`:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-capture-profile-help-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_focusforge-cli__subcmd__capture__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-capture-help-command-$line[1]:"
+        case $line[1] in
+            (plan)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(watch)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(devices)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(test)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(jog)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(profile)
+_arguments "${_arguments_options[@]}" : \
+":: :_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile_commands" \
+"*::: :->profile" \
+&& ret=0
+
+    case $state in
+    (profile)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-capture-help-profile-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (check-update)
 _arguments "${_arguments_options[@]}" : \
 '--json[Emit the JSON report instead of human-readable text]' \
@@ -497,6 +840,86 @@ esac
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(capture)
+_arguments "${_arguments_options[@]}" : \
+":: :_focusforge-cli__subcmd__help__subcmd__capture_commands" \
+"*::: :->capture" \
+&& ret=0
+
+    case $state in
+    (capture)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-help-capture-command-$line[1]:"
+        case $line[1] in
+            (plan)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(watch)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(devices)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(test)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(jog)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(profile)
+_arguments "${_arguments_options[@]}" : \
+":: :_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile_commands" \
+"*::: :->profile" \
+&& ret=0
+
+    case $state in
+    (profile)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:focusforge-cli-help-capture-profile-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (check-update)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -531,6 +954,7 @@ _focusforge-cli_commands() {
 'review:Report one record per result found under a directory of projects, or a batch run'\''s output directory\: identity, outcome, sharpness ratio and Z-Map spread, with a failed stack a visible record rather than a missing file. Reads a run manifest when one is present, otherwise a non-recursive listing of \`*.ffp\` files; never groups frames itself and writes nothing' \
 'cache:Remove every entry from the stage cache under \`.scratch/stage-cache/\`. Never touches \`.scratch/resume/\` or any project' \
 'diagnostics:Package this installation'\''s logs, crash reports, system summary, graphics adapter record, effective configuration and version into one ZIP, listing every file before writing it. The home directory and the user name are redacted out of every text entry, image data is never included, and nothing is sent anywhere' \
+'capture:Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder' \
 'check-update:Ask the release server whether a newer FocusForge release exists' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -577,6 +1001,220 @@ _focusforge-cli__subcmd__cache__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli cache help help commands' commands "$@"
 }
+(( $+functions[_focusforge-cli__subcmd__capture_commands] )) ||
+_focusforge-cli__subcmd__capture_commands() {
+    local commands; commands=(
+'plan:Compute the focus step, frame count, duration and disk need of a capture' \
+'watch:Stack the frames that arrive in a folder, one at a time' \
+'run:Run a rail capture\: move, settle, shoot and log every position' \
+'search:Find the capture range from the sharpness of a coarse sweep' \
+'status:List the runs in an output folder that did not shoot every position' \
+'devices:List the devices a backend'\''s port or device setting can name' \
+'test:Test the connection\: move the rail 1 mm, fire the trigger, wait for a frame' \
+'jog:Move the rail by a step, or a fine step, and print the new position' \
+'profile:Save, list, show and remove hardware profiles' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'focusforge-cli capture commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__devices_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__devices_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture devices commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help_commands() {
+    local commands; commands=(
+'plan:Compute the focus step, frame count, duration and disk need of a capture' \
+'watch:Stack the frames that arrive in a folder, one at a time' \
+'run:Run a rail capture\: move, settle, shoot and log every position' \
+'search:Find the capture range from the sharpness of a coarse sweep' \
+'status:List the runs in an output folder that did not shoot every position' \
+'devices:List the devices a backend'\''s port or device setting can name' \
+'test:Test the connection\: move the rail 1 mm, fire the trigger, wait for a frame' \
+'jog:Move the rail by a step, or a fine step, and print the new position' \
+'profile:Save, list, show and remove hardware profiles' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'focusforge-cli capture help commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__devices_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__devices_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help devices commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__help_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help help commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__jog_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__jog_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help jog commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__plan_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help plan commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile_commands() {
+    local commands; commands=(
+'save:Save a profile, replacing one of the same name' \
+'list:List the saved profiles' \
+'show:Print a profile'\''s file' \
+'remove:Delete a profile' \
+    )
+    _describe -t commands 'focusforge-cli capture help profile commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__list_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help profile list commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__remove_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help profile remove commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__save_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help profile save commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__show_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help profile show commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__run_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help run commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__search_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help search commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__status_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help status commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__test_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__test_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help test commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__help__subcmd__watch_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__help__subcmd__watch_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture help watch commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__jog_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__jog_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture jog commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__plan_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture plan commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile_commands() {
+    local commands; commands=(
+'save:Save a profile, replacing one of the same name' \
+'list:List the saved profiles' \
+'show:Print a profile'\''s file' \
+'remove:Delete a profile' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'focusforge-cli capture profile commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help_commands() {
+    local commands; commands=(
+'save:Save a profile, replacing one of the same name' \
+'list:List the saved profiles' \
+'show:Print a profile'\''s file' \
+'remove:Delete a profile' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'focusforge-cli capture profile help commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__help_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile help help commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__list_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile help list commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__remove_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile help remove commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__save_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile help save commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__show_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile help show commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__list_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile list commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__remove_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile remove commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__save_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile save commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__show_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__profile__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture profile show commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__run_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture run commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__search_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture search commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__status_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture status commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__test_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__test_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture test commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__capture__subcmd__watch_commands] )) ||
+_focusforge-cli__subcmd__capture__subcmd__watch_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli capture watch commands' commands "$@"
+}
 (( $+functions[_focusforge-cli__subcmd__check-update_commands] )) ||
 _focusforge-cli__subcmd__check-update_commands() {
     local commands; commands=()
@@ -609,6 +1247,7 @@ _focusforge-cli__subcmd__help_commands() {
 'review:Report one record per result found under a directory of projects, or a batch run'\''s output directory\: identity, outcome, sharpness ratio and Z-Map spread, with a failed stack a visible record rather than a missing file. Reads a run manifest when one is present, otherwise a non-recursive listing of \`*.ffp\` files; never groups frames itself and writes nothing' \
 'cache:Remove every entry from the stage cache under \`.scratch/stage-cache/\`. Never touches \`.scratch/resume/\` or any project' \
 'diagnostics:Package this installation'\''s logs, crash reports, system summary, graphics adapter record, effective configuration and version into one ZIP, listing every file before writing it. The home directory and the user name are redacted out of every text entry, image data is never included, and nothing is sent anywhere' \
+'capture:Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder' \
 'check-update:Ask the release server whether a newer FocusForge release exists' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -635,6 +1274,91 @@ _focusforge-cli__subcmd__help__subcmd__cache_commands() {
 _focusforge-cli__subcmd__help__subcmd__cache__subcmd__clear_commands() {
     local commands; commands=()
     _describe -t commands 'focusforge-cli help cache clear commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture_commands() {
+    local commands; commands=(
+'plan:Compute the focus step, frame count, duration and disk need of a capture' \
+'watch:Stack the frames that arrive in a folder, one at a time' \
+'run:Run a rail capture\: move, settle, shoot and log every position' \
+'search:Find the capture range from the sharpness of a coarse sweep' \
+'status:List the runs in an output folder that did not shoot every position' \
+'devices:List the devices a backend'\''s port or device setting can name' \
+'test:Test the connection\: move the rail 1 mm, fire the trigger, wait for a frame' \
+'jog:Move the rail by a step, or a fine step, and print the new position' \
+'profile:Save, list, show and remove hardware profiles' \
+    )
+    _describe -t commands 'focusforge-cli help capture commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__devices_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__devices_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture devices commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__jog_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__jog_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture jog commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__plan_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__plan_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture plan commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile_commands() {
+    local commands; commands=(
+'save:Save a profile, replacing one of the same name' \
+'list:List the saved profiles' \
+'show:Print a profile'\''s file' \
+'remove:Delete a profile' \
+    )
+    _describe -t commands 'focusforge-cli help capture profile commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__list_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture profile list commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__remove_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture profile remove commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__save_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture profile save commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__show_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture profile show commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__run_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture run commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__search_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture search commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__status_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture status commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__test_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__test_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture test commands' commands "$@"
+}
+(( $+functions[_focusforge-cli__subcmd__help__subcmd__capture__subcmd__watch_commands] )) ||
+_focusforge-cli__subcmd__help__subcmd__capture__subcmd__watch_commands() {
+    local commands; commands=()
+    _describe -t commands 'focusforge-cli help capture watch commands' commands "$@"
 }
 (( $+functions[_focusforge-cli__subcmd__help__subcmd__check-update_commands] )) ||
 _focusforge-cli__subcmd__help__subcmd__check-update_commands() {

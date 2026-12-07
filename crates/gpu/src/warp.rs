@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The tile warp in WGSL: the GPU twin of
 //! `focusforge_core::align::warp::{warp_from_tile, warp_tile}`. The host
@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use focusforge_core::algorithm::TileReader;
+use focusforge_core::algorithm::{ReadBuf, ReadReq, TileReader};
 use focusforge_core::align::warp::WarpedTile;
 use focusforge_core::align::{AlignError, SourceFootprint, Transform};
 use focusforge_core::tile::{Rect, SampleFormat, Tile};
@@ -18,7 +18,9 @@ use focusforge_core::timing::{TimingCounter, gpu_tile_stage, record_timing};
 use crate::device::SharedDevice;
 use crate::fuse::TileBatch;
 use crate::pack::{packed_len, unpack_samples};
-use crate::pipeline::{Pipeline, build_pipeline, storage_entry, uniform_entry};
+use crate::pipeline::{
+    Pipeline, build_pipeline, entry, storage_entry, uniform_entry, words_to_bytes,
+};
 use crate::transfer::{download_buffer, download_f32, upload_f32, upload_tile};
 use crate::warp_coords::{COORD_BYTES, map_coords};
 
@@ -39,24 +41,23 @@ impl WarpPipelines {
     }
 
     fn bicubic(&self, device: &wgpu::Device, format: SampleFormat) -> &Pipeline {
-        let (cell, source, label) = match format {
-            SampleFormat::U16 => (
-                &self.bicubic,
-                include_str!("warp_bicubic.wgsl"),
-                "focusforge-gpu-warp-bicubic",
-            ),
+        let (cell, label, entry) = match format {
+            SampleFormat::U16 => (&self.bicubic, "focusforge-gpu-warp-bicubic", "main"),
             SampleFormat::F32 => (
                 &self.bicubic_f32,
-                include_str!("warp_bicubic_f32.wgsl"),
                 "focusforge-gpu-warp-bicubic-f32",
+                "main_f32",
             ),
         };
         cell.get_or_init(|| {
             build_pipeline(
                 device,
-                source,
+                concat!(
+                    include_str!("prelude.wgsl"),
+                    include_str!("warp_bicubic.wgsl")
+                ),
                 label,
-                "main",
+                entry,
                 &[
                     storage_entry(0, true),
                     storage_entry(1, true),
@@ -87,17 +88,17 @@ fn params_bytes(
     src: &Rect,
     spp: u32,
     frame: (u32, u32),
-) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    bytes[0..4].copy_from_slice(&word_count.to_le_bytes());
-    bytes[4..8].copy_from_slice(&sample_count.to_le_bytes());
-    bytes[8..12].copy_from_slice(&src.x.to_le_bytes());
-    bytes[12..16].copy_from_slice(&src.y.to_le_bytes());
-    bytes[16..20].copy_from_slice(&src.width.to_le_bytes());
-    bytes[20..24].copy_from_slice(&spp.to_le_bytes());
-    bytes[24..28].copy_from_slice(&frame.0.to_le_bytes());
-    bytes[28..32].copy_from_slice(&frame.1.to_le_bytes());
-    bytes
+) -> Vec<u8> {
+    words_to_bytes(&[
+        word_count,
+        sample_count,
+        src.x,
+        src.y,
+        src.width,
+        spp,
+        frame.0,
+        frame.1,
+    ])
 }
 
 /// Warps `dst` out of `src` (whose own `rect` is in the same absolute
@@ -203,22 +204,10 @@ pub(crate) fn warp_dispatch(
 
     let pipeline = pipelines.bicubic(device, format);
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: src_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: coords_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: dst_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: params_buffer.as_entire_binding(),
-        },
+        entry(0, src_buffer),
+        entry(1, &coords_buffer),
+        entry(2, &dst_buffer),
+        entry(3, &params_buffer),
     ];
     batch.record(pipeline, &entries, invocations, "focusforge-gpu-warp-pass");
 
@@ -342,7 +331,10 @@ pub(crate) fn warp_tile_dispatch(
                     {
                         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
                         reader
-                            .read_tile_into(frame_index, read, &mut samples)
+                            .read(
+                                ReadReq::plain(frame_index, read),
+                                ReadBuf::U16(&mut samples),
+                            )
                             .map_err(read_error)?;
                     }
                     let tile = Tile {
@@ -357,7 +349,10 @@ pub(crate) fn warp_tile_dispatch(
                     {
                         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
                         reader
-                            .read_tile_f32_into(frame_index, read, &mut samples)
+                            .read(
+                                ReadReq::plain(frame_index, read),
+                                ReadBuf::F32(&mut samples),
+                            )
                             .map_err(read_error)?;
                     }
                     upload_f32(batch.device(), batch.queue(), &samples)

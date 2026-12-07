@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Visual reference sheet for every design token and shared component,
 // rendered via `--theme-sheet`. Kept separate from `theme.slint`: a test
@@ -22,7 +22,10 @@ import { FFMoreToggle } from "components/ff_more_toggle.slint";
 import { FFRowLabel } from "components/ff_row_label.slint";
 import { FFRowText } from "components/ff_row_text.slint";
 import { FFLinkText } from "components/ff_link_text.slint";
+import { FFInsetCard } from "components/ff_inset_card.slint";
+import { FFReadout } from "components/ff_readout.slint";
 import { FFButton } from "components/ff_button.slint";
+import { FFPressRipple } from "components/ff_press_ripple.slint";
 import { FFProgressBar } from "components/ff_progress_bar.slint";
 import { FFPanePlaceholder } from "components/ff_pane_placeholder.slint";
 import { FFStageView, StageTile } from "components/ff_stage_view.slint";
@@ -85,9 +88,60 @@ import { FFAnalyticsRow } from "components/ff_analytics_row.slint";
 import { FFStatusText } from "components/ff_status_text.slint";
 import { FFOverlapSegment } from "components/ff_overlap_segment.slint";
 import { FFOverlapBar, OverlapSegmentView } from "components/ff_overlap_bar.slint";
+import { FFFloatingBar } from "components/ff_floating_bar.slint";
 import { FFOverlapLegend } from "components/ff_overlap_legend.slint";
+import { FFStepper } from "components/ff_stepper.slint";
+import { FFRunSummary } from "components/ff_run_summary.slint";
+import { FFTabGlyph } from "components/ff_tab_glyph.slint";
+import { FFActionRow } from "components/ff_action_row.slint";
+import { FFPopover } from "components/ff_popover.slint";
+import { FFTestStepRow } from "components/ff_test_step_row.slint";
+import { FFUnfold } from "components/ff_unfold.slint";
+import { FFOutcomeBand } from "components/ff_outcome_band.slint";
+import { FFTabStrip } from "shell/tab_strip.slint";
+import { FFGapCell } from "components/ff_gap_cell.slint";
+import { FFImagesPanel } from "shell/dock/images_panel.slint";
 
 export { Theme }
+
+// The gap colours the gap samples draw: the app's own palette for 2, 5 and
+// 12 gaps, and the grey of a row with no source. Filled by the host.
+export global GapSamples {
+    in property <[color]> of-2;
+    in property <[color]> of-5;
+    in property <[color]> of-12;
+    in property <color> no-source;
+}
+
+// The dock's ground at the dock's content width.
+component DockGround inherits Rectangle {
+    width: 236px + 2 * Theme.space-3;
+    height: lay.preferred-height;
+    background: Theme.surface-raised;
+
+    lay := VerticalLayout {
+        padding: Theme.space-3;
+        spacing: Theme.space-2;
+        alignment: start;
+        @children
+    }
+}
+
+// A dock-wide ground for the run card and the frame list under it.
+component RunDockGround inherits Rectangle {
+    in property <length> inset-end: ShellGeometry.dock-content-inset;
+    width: ShellGeometry.dock-width;
+    height: lay.preferred-height;
+    background: Theme.surface-raised;
+
+    lay := VerticalLayout {
+        padding: ShellGeometry.dock-content-inset;
+        padding-right: root.inset-end;
+        spacing: Theme.space-3;
+        alignment: start;
+        @children
+    }
+}
 
 // The settings modal's own ground, content width plus its padding.
 component SettingsGround inherits Rectangle {
@@ -144,6 +198,23 @@ component ColourSwatch inherits Rectangle {
 component GroupHeading inherits Text {
     color: Theme.text-secondary;
     font-weight: 600;
+}
+
+// The toolbar's own ground and height.
+component ToolbarGround inherits Rectangle {
+    width: lay.preferred-width;
+    height: ShellGeometry.toolbar-height;
+    background: Theme.surface-raised;
+
+    lay := HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        padding-top: (ShellGeometry.toolbar-height - ShellGeometry.toolbar-button-height) / 2;
+        padding-bottom: self.padding-top;
+        spacing: Theme.space-2;
+        alignment: start;
+        @children
+    }
 }
 
 // A titled group of specimens inside a tab.
@@ -229,7 +300,6 @@ component SearchStage inherits Rectangle {
     in property <string> query: "";
     in property <string> empty-text: "";
     in property <string> footer-text: "";
-    in property <string> footer-note: "";
     // Rows beyond the two the stage has room for.
     in property <int> extra-rows: 0;
     width: ShellGeometry.search-palette-width + 2 * Theme.space-6;
@@ -241,7 +311,6 @@ component SearchStage inherits Rectangle {
         query: root.query;
         empty-text: root.empty-text;
         footer-text: root.footer-text;
-        footer-note: root.footer-note;
         @children
     }
 }
@@ -505,6 +574,7 @@ export component ThemeSheet inherits Window {
     in-out property <bool> demo-shown: true;
     in-out property <bool> demo-loop: true;
     in-out property <int> guard-clicks: 0;
+    in-out property <bool> demo-menus-open: false;
     // Checkpoint colours c0 to c3 for a 61-frame stack.
     in property <color> checkpoint-c0;
     in property <color> checkpoint-c1;
@@ -709,6 +779,294 @@ export component ThemeSheet inherits Window {
             alignment: start;
 
             SheetGroup {
+                title: "Capture run";
+
+                GroupHeading { text: "Toolbar while running / paused: Stop outlined with a failure icon"; }
+                ToolbarGround {
+                    FFButton { width: 112px; compact: true; has-icon: true; icon-source: @image-url("../../../assets/icons/pause.svg"); text: "Pause"; }
+                    FFButton { width: 96px; compact: true; kind: "outlined"; has-icon: true; failure-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); text: "Stop"; }
+                }
+                ToolbarGround {
+                    FFButton { width: 112px; compact: true; has-icon: true; icon-source: @image-url("../../../assets/icons/play.svg"); text: "Resume"; }
+                    FFButton { width: 96px; compact: true; kind: "outlined"; has-icon: true; failure-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); text: "Stop"; }
+                }
+
+                GroupHeading { text: "Stop disabled / stopping"; }
+                ToolbarGround {
+                    FFButton { width: 96px; compact: true; kind: "outlined"; has-icon: true; failure-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); text: "Stop"; enabled: false; }
+                    FFButton { width: 112px; compact: true; kind: "quiet"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); text: "Stopping\u{2026}"; enabled: false; }
+                }
+
+                GroupHeading { text: "Ended: stopped or failed, a refused start, Resume waiting on a running fuse"; }
+                ToolbarGround {
+                    FFButton { width: 112px; compact: true; kind: "primary"; has-icon: true; icon-source: @image-url("../../../assets/icons/play.svg"); text: "Resume"; }
+                }
+                ToolbarGround {
+                    FFButton { width: 148px; compact: true; kind: "primary"; has-icon: true; icon-source: @image-url("../../../assets/icons/play.svg"); text: "Start capture"; }
+                    VerticalLayout { alignment: center; FFNotificationGlyph { kind: "failure"; } }
+                    FFStatusText { text: "capture-log.ndjson: a capture log already exists"; tone: "failure"; }
+                }
+                ToolbarGround {
+                    FFButton { width: 112px; compact: true; has-icon: true; icon-source: @image-url("../../../assets/icons/play.svg"); text: "Resume"; enabled: false; }
+                    VerticalLayout { alignment: center; FFNotificationGlyph { kind: "notice"; } }
+                    FFStatusText { text: "Wait for Fuse stack to finish"; }
+                }
+
+                GroupHeading { text: "Tab badge: running or paused / stopped or failed"; }
+                ToolbarGround {
+                    FFStatusText { text: "7 / 13"; tone: "accent"; }
+                    FFStatusText { text: "7 / 13"; }
+                }
+
+                GroupHeading { text: "Status text, secondary tone"; }
+                ToolbarGround {
+                    FFStatusText { text: "Last run: 12 frames at 0.5 mm"; tone: "secondary"; }
+                }
+
+                GroupHeading { text: "Status text, muted tone"; }
+                ToolbarGround {
+                    FFStatusText { text: "Last run: 12 frames at 0.5 mm"; }
+                }
+
+                GroupHeading { text: "Rig popover while a capture holds the rail: the chosen row, another profile, Disconnect, Test connection"; }
+                DockGround {
+                    FFActionRow { dot: "connected"; label: "sim"; checked: true; }
+                    FFActionRow { dot: "not-connected"; label: "bench"; enabled: false; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/plug.svg"); label: "Disconnect"; enabled: false; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/activity.svg"); label: "Test connection\u{2026}"; enabled: false; }
+                }
+
+                GroupHeading { text: "Rig settings footer on a new profile name while a capture holds the rail: Delete and Save off"; }
+                ToolbarGround {
+                    FFIconButton { icon: @image-url("../../../assets/icons/trash.svg"); quiet: true; name: "Delete"; enabled: false; }
+                    FFButton { width: 96px; compact: true; dim-label-only: true; text: "Save"; enabled: false; }
+                }
+            }
+
+            SheetGroup {
+                title: "Find range, second axis, analytics capture";
+
+                GroupHeading { text: "Find range opener: enabled / disabled with the refusal under it; click it and the card grows out of it right and down, \u{00D7} shrinks it back"; }
+                DockGround {
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        FFInsetCard {
+                            open: false;
+                            opener-text: "Find range";
+                            opener-icon: @image-url("../../../assets/icons/search.svg");
+                            opener-enabled: false;
+                            opener-width: 114px;
+                        }
+                        FFStatusText {
+                            tone: "disabled";
+                            wrap: word-wrap;
+                            text: "Find range needs a rig that sends frames.";
+                        }
+                        FFInsetCard {
+                            property <bool> card-open: false;
+                            open: self.card-open;
+                            opener-text: "Find range";
+                            opener-icon: @image-url("../../../assets/icons/search.svg");
+                            opener-width: 114px;
+                            title: "FIND RANGE";
+                            opened => { self.card-open = true; }
+                            closed => { self.card-open = false; }
+                            FFRowLabel { label-text: "From (mm)"; }
+                            FFField { surface: "raised"; text: "0.600"; }
+                        }
+                        FFRowText { text: "TIMING"; muted: true; }
+                    }
+                }
+
+                GroupHeading { text: "Pill switch on the bar: equal segments from the widest label, the selection slides to the clicked segment; disabled with either chosen. Other segmented switches: accent pill, sliding"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+                    FFFloatingBar {
+                        property <string> step: "Coarse 100 \u{00B5}m";
+                        FFSegmented {
+                            pill: true;
+                            segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"];
+                            selected: parent.step;
+                            segment-selected(label) => { parent.step = label; }
+                        }
+                        FFSegmented { pill: true; disabled: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Fine 2 \u{00B5}m"; }
+                        FFSegmented { pill: true; disabled: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Coarse 100 \u{00B5}m"; }
+                    }
+                    FFSegmented {
+                        property <string> mode: "Normal";
+                        width: 256px;
+                        segments: ["Normal", "Lighten", "Darken", "Detail"];
+                        selected: self.mode;
+                        segment-selected(label) => { self.mode = label; }
+                    }
+                }
+
+                GroupHeading { text: "Readout: large position / disabled / value / warning reason"; }
+                DockGround {
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-3;
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+                            FFReadout { label: "Position"; value: "\u{2212}123.456 mm"; large: true; }
+                            FFReadout { label: "Position"; value: "\u{2014} mm"; large: true; tone: "disabled"; }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-2;
+                            FFReadout { width: 56px; label: "Frames"; value: "3 \u{00D7} 1284"; }
+                            FFReadout { width: 84px; label: "Duration"; value: "\u{2248} 102 min 42 s"; }
+                            FFReadout { label: "Depth range"; value: "118.250 mm"; }
+                        }
+                        FFReadout { label: "Planned run"; value: "Step is empty"; tone: "warning"; }
+                    }
+                }
+
+                GroupHeading { text: "Inset card: idle with Search off / ready, running with Stop, proposed with Use range, refused"; }
+                Rectangle {
+                    width: 892px;
+                    height: 640px;
+                    background: Theme.surface-raised;
+                        for state[i] in ["off", "idle", "running", "proposed", "refused"]: VerticalLayout {
+                            x: Theme.space-4 + mod(i, 3) * 252px;
+                            y: Theme.space-4 + floor(i / 3) * 312px;
+                            width: 236px;
+                            height: 296px;
+                            alignment: start;
+                            FFInsetCard {
+                                width: 236px;
+                                title: "FIND RANGE";
+                                HorizontalLayout {
+                                    spacing: Theme.space-2;
+                                    FFRowLabel {
+                                        width: (parent.width - parent.spacing) / 2;
+                                        spacing: Theme.space-1;
+                                        label-text: "From (mm)";
+                                        FFField { surface: "raised"; text: "0.600"; }
+                                    }
+                                    FFRowLabel {
+                                        width: (parent.width - parent.spacing) / 2;
+                                        spacing: Theme.space-1;
+                                        label-text: "To (mm)";
+                                        FFField { surface: "raised"; text: "5.150"; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-2;
+                                    FFRowLabel {
+                                        width: (parent.width - parent.spacing) / 2;
+                                        spacing: Theme.space-1;
+                                        label-text: "Step (µm)";
+                                        FFField { surface: "raised"; text: state == "off" ? "" : "0.650"; }
+                                    }
+                                    VerticalLayout {
+                                        width: (parent.width - parent.spacing) / 2;
+                                        alignment: end;
+                                        FFButton {
+                                            height: ShellGeometry.field-height;
+                                            bordered: true;
+                                            enabled: state != "off";
+                                            text: state == "running" ? "Stop" : "Search";
+                                            has-icon: true;
+                                            icon-source: state == "running" ? @image-url("../../../assets/icons/square.svg") : @image-url("../../../assets/icons/search.svg");
+                                        }
+                                    }
+                                }
+                                if state != "off" && state != "idle": VerticalLayout {
+                                    spacing: Theme.space-1;
+                                    HorizontalLayout {
+                                        FFRowLabel { label-text: state == "running" ? "Searching 3 of 8" : "Searching 8 of 8"; }
+                                        if state == "proposed": FFStatusText { text: "subject in 5 positions"; horizontal-alignment: right; }
+                                    }
+                                    FFProgressBar { thickness: 4px; track: Theme.surface-raised; fraction: state == "running" ? 3.0 / 8.0 : 1.0; }
+                                }
+                                if state == "proposed": HorizontalLayout {
+                                    spacing: Theme.space-2;
+                                    VerticalLayout {
+                                        spacing: Theme.space-1;
+                                        FFRowLabel { label-text: "Proposed range"; }
+                                        FFRowText { text: "1.250 \u{2192} 4.500 mm"; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        FFButton { height: ShellGeometry.field-height; bordered: true; text: "Use range"; }
+                                    }
+                                }
+                                if state == "refused": FFErrorRow {
+                                    show-icon: true;
+                                    wrap-message: true;
+                                    message: "No subject found between From and To.";
+                                }
+                            }
+                        }
+                }
+
+                GroupHeading { text: "Field with a unit: rest / invalid / a long entry; the longest unit name"; }
+                Rectangle {
+                    width: 892px;
+                    height: ShellGeometry.field-height + 2 * Theme.space-4;
+                    background: Theme.surface-raised;
+                    HorizontalLayout {
+                            x: Theme.space-4;
+                            y: Theme.space-4;
+                            height: ShellGeometry.field-height;
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        FFField { width: 114px; text: "0"; unit: "deg"; editable: true; }
+                        FFField { width: 114px; text: "60"; unit: "deg"; invalid: true; editable: true; }
+                        FFField { width: 114px; text: "\u{2212}1000000000000"; unit: "deg"; editable: true; }
+                        FFField { width: 114px; text: "90"; unit: "degrees"; editable: true; }
+                    }
+                }
+
+                GroupHeading { text: "Typed path wider than its field, scrolling with the cursor: rest / invalid"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+                    FFField { width: 220px; text: "/home/me/Pictures/FocusForge/live-stack-2026-11-29"; editable: true; }
+                    FFField { width: 220px; text: "Pictures/FocusForge"; editable: true; invalid: true; }
+                }
+
+                GroupHeading { text: "Jog bar while a sweep runs: every control off but Stop"; }
+                HorizontalLayout {
+                    alignment: start;
+                    FFFloatingBar {
+                        FFHeading { text: "1.900 mm"; }
+                        HorizontalLayout {
+                            spacing: Theme.space-1;
+                            FFButton { height: ShellGeometry.field-height; text: "Back"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-left.svg"); enabled: false; }
+                            FFButton { height: ShellGeometry.field-height; text: "Forward"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-right.svg"); enabled: false; }
+                        }
+                        FFMenu { width: 68px; label: "Set"; name: "Mode"; disabled: true; }
+                        HorizontalLayout {
+                            spacing: Theme.space-1;
+                            FFButton { height: ShellGeometry.field-height; text: "Start"; enabled: false; }
+                            FFButton { height: ShellGeometry.field-height; text: "End"; enabled: false; }
+                        }
+                        FFButton { height: ShellGeometry.field-height; text: "Stop"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); }
+                    }
+                }
+
+                GroupHeading { text: "Analytics capture: the proposed range beside the heading; rows plain, tinted, tinted + hovered, tinted + selected"; }
+                Rectangle {
+                    width: 892px;
+                    height: 4 * ShellGeometry.analytics-row-height + 2 * Theme.space-8;
+                    background: Theme.surface-raised;
+                    FFSectionHeading { x: Theme.space-4; y: Theme.space-3; width: 400px; flat: true; strong: true; label: "SHARP AREAS PER IMAGE"; }
+                    FFRowText { x: parent.width - self.width - Theme.space-4; y: Theme.space-3; text: "Proposed range 1.250 mm to 4.500 mm"; accent: true; }
+                    VerticalLayout {
+                        y: Theme.space-8 + Theme.space-3;
+                        height: 4 * ShellGeometry.analytics-row-height;
+                        FFAnalyticsRow { chip: Theme.status-failure; name: "frame-0001.tif"; mm-text: "0.600 mm"; count: 0; }
+                        FFAnalyticsRow { chip: Theme.status-warning; name: "frame-0002.tif"; mm-text: "1.250 mm"; fraction: 14.0 / 72.0; count: 14; tinted: true; }
+                        FFAnalyticsRow { chip: Theme.status-success; name: "frame-0003.tif"; mm-text: "1.900 mm"; fraction: 38.0 / 72.0; count: 38; tinted: true; hovered: true; }
+                        FFAnalyticsRow { chip: Theme.accent-default; name: "frame-0004.tif"; mm-text: "2.550 mm"; fraction: 61.0 / 72.0; count: 61; tinted: true; selected: true; }
+                    }
+                }
+            }
+
+            SheetGroup {
                 title: "Colours";
 
                 GroupHeading { text: "Surfaces / Borders"; }
@@ -838,6 +1196,582 @@ export component ThemeSheet inherits Window {
             alignment: start;
 
             SheetGroup {
+                title: "Two-line list, chosen row";
+
+                GroupHeading { text: "The chosen row on the subtle accent fill, its first line in the accent colour, no check glyph"; }
+                HorizontalLayout {
+                    alignment: start;
+
+                    FFMenuList {
+                        width: 420px;
+                        check-leading: true;
+                        chosen-accent: true;
+                        show-choice-ids: false;
+                        choices: ["2026-12-02 16:47", "2026-12-02 16:47", "2026-12-01 09:12"];
+                        choice-ids: ["a", "b", "c"];
+                        choice-notes: ["3 of 7 shots \u{00B7} live-stack-2026-12-02-164748", "5 of 11 shots \u{00B7} live-stack-2026-12-02-164736", "12 of 40 shots \u{00B7} live-stack-2026-12-01-091200"];
+                        selected: "a";
+                    }
+                }
+
+                GroupHeading { text: "Default list with grey ids, chosen row checked, rows 24 px"; }
+                HorizontalLayout {
+                    alignment: start;
+
+                    FFMenuList {
+                        width: 240px;
+                        choices: ["Millimetres", "Micrometres", "Nanometres"];
+                        choice-ids: ["mm", "um", "nm"];
+                        selected: "um";
+                    }
+                }
+
+                GroupHeading { text: "A height limit below its rows: the frame stays put, the rows scroll inside it under the scrollbar; the last list has room, so it is not capped"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    FFMenuList {
+                        width: 420px;
+                        height-limit: 180px;
+                        check-leading: true;
+                        chosen-accent: true;
+                        show-choice-ids: false;
+                        choices: ["2026-12-02 16:47", "2026-12-02 16:46", "2026-12-01 09:12", "2026-11-30 18:03", "2026-11-30 11:20", "2026-11-29 08:55"];
+                        choice-ids: ["a", "b", "c", "d", "e", "f"];
+                        choice-notes: ["3 of 7 shots \u{00B7} live-stack-2026-12-02-164748", "5 of 11 shots \u{00B7} live-stack-2026-12-02-164736", "12 of 40 shots \u{00B7} live-stack-2026-12-01-091200", "1 of 9 shots \u{00B7} live-stack-2026-11-30-180300", "8 of 8 shots \u{00B7} live-stack-2026-11-30-112000", "2 of 30 shots \u{00B7} live-stack-2026-11-29-085500"];
+                        selected: "a";
+                    }
+                    FFMenuList {
+                        width: 240px;
+                        height-limit: 72px;
+                        choices: ["Millimetres", "Micrometres", "Nanometres", "Picometres", "Angstroms"];
+                        choice-ids: ["mm", "um", "nm", "pm", "A"];
+                        selected: "um";
+                    }
+                    FFMenuList {
+                        width: 160px;
+                        height-limit: 120px;
+                        check-leading: true;
+                        show-choice-ids: false;
+                        choices: ["Set", "Go to"];
+                        choice-ids: ["set", "goto"];
+                        selected: "set";
+                    }
+                }
+            }
+
+            SheetGroup {
+                title: "Menu motion";
+
+                GroupHeading { text: "FFUnfold: a menu list unfolding down from the line above it; a popover unfolding up from the line below it"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFButton {
+                        width: 120px;
+                        compact: true;
+                        text: root.demo-menus-open ? "Close menus" : "Open menus";
+                        clicked => { root.demo-menus-open = !root.demo-menus-open; }
+                    }
+                    FFToggle {
+                        on: Theme.reduce-motion;
+                        name: "Reduce motion";
+                        toggled => { Theme.reduce-motion = !Theme.reduce-motion; }
+                    }
+                    Text { text: "Reduce motion"; color: Theme.text-primary; vertical-alignment: center; }
+                    Text { text: "motion-menu " + Theme.motion-menu / 1ms + " ms"; color: Theme.text-secondary; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-8;
+
+                    VerticalLayout {
+                        alignment: start;
+
+                        FFDivider { }
+                        FFUnfold {
+                            width: 160px;
+                            shown: root.demo-menus-open;
+                            FFMenuList { check-leading: true; show-choice-ids: false; choices: ["Set", "Go to", "Name", "Capture time"]; choice-ids: ["set", "goto", "name", "time"]; selected: "set"; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+
+                        FFUnfold {
+                            width: 288px;
+                            shown: root.demo-menus-open;
+                            upward: true;
+                            FFPopover {
+                                FFActionRow { dot: "connected"; label: "sim"; checked: true; }
+                                FFActionRow { dot: "error"; label: "simproc"; }
+                                FFActionRow { dot: "not-connected"; label: "sim-turntable"; }
+                            }
+                        }
+                        FFDivider { }
+                    }
+                }
+            }
+
+            SheetGroup {
+                title: "Click motion";
+
+                GroupHeading { text: "Press any button: the ripple starts at the press point; the disabled ones show none"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFToggle {
+                        on: Theme.reduce-motion;
+                        name: "Reduce motion";
+                        toggled => { Theme.reduce-motion = !Theme.reduce-motion; }
+                    }
+                    Text { text: "Reduce motion"; color: Theme.text-primary; vertical-alignment: center; }
+                    Text { text: "motion-press " + Theme.motion-press / 1ms + " ms"; color: Theme.text-secondary; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFButton { width: 120px; kind: "primary"; text: "Primary"; }
+                    FFButton { width: 120px; text: "Default"; }
+                    FFButton { width: 120px; kind: "secondary"; text: "Secondary"; }
+                    FFButton { width: 120px; kind: "outlined"; text: "Outlined"; }
+                    FFButton { width: 120px; kind: "quiet"; text: "Quiet"; }
+                    FFButton { width: 120px; kind: "danger"; text: "Danger"; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFButton { width: 360px; kind: "primary"; text: "Wide primary"; }
+                    FFButton { width: 88px; compact: true; text: "Compact"; }
+                    FFButton { width: 120px; kind: "primary"; text: "Disabled"; enabled: false; }
+                    FFButton { width: 120px; text: "Disabled"; enabled: false; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFIconButton { icon: @image-url("../../../assets/icons/search.svg"); name: "Search"; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); name: "Pick"; filled: true; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/square.svg"); name: "Armed"; selected: true; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/chevrons-right.svg"); name: "Large"; filled: true; glyph-size: Theme.icon-lg; pad: Theme.space-3; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/search.svg"); name: "Disabled search"; filled: true; enabled: false; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/search.svg"); name: "Stop search"; filled: true; busy: true; }
+                }
+
+                GroupHeading { text: "FFPressRipple on its own: a bare pad with square corners"; }
+                HorizontalLayout {
+                    alignment: start;
+
+                    Rectangle {
+                        width: 360px;
+                        height: 96px;
+                        border-width: 1px;
+                        border-color: Theme.border-default;
+
+                        pad-area := TouchArea {
+                            clicked => { pad-ripple.click(); }
+                        }
+                        pad-ripple := FFPressRipple {
+                            pressed: pad-area.pressed;
+                            pressed-x: pad-area.pressed-x;
+                            pressed-y: pad-area.pressed-y;
+                        }
+                    }
+                }
+            }
+
+            SheetGroup {
+                title: "Live stack";
+
+                GroupHeading { text: "Floating bar: idle / moving, Stop live / not connected / Go to with the rail on Start, End unset"; }
+                HorizontalLayout {
+                    alignment: start;
+                FFFloatingBar {
+                    FFHeading { text: "0.000 mm"; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Back"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-left.svg"); }
+                        FFButton { height: ShellGeometry.field-height; text: "Forward"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-right.svg"); }
+                    }
+                    FFMenu { width: 68px; label: "Set"; name: "Mode"; disabled: false; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Start"; }
+                        FFButton { height: ShellGeometry.field-height; text: "End"; }
+                    }
+                    FFButton { height: ShellGeometry.field-height; text: "Stop"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); enabled: false; }
+                }
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                FFFloatingBar {
+                    FFHeading { text: "0.100 mm"; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Back"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-left.svg"); enabled: false; }
+                        FFButton { height: ShellGeometry.field-height; text: "Forward"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-right.svg"); enabled: false; }
+                    }
+                    FFMenu { width: 68px; label: "Set"; name: "Mode"; disabled: true; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Start"; enabled: false; }
+                        FFButton { height: ShellGeometry.field-height; text: "End"; enabled: false; }
+                    }
+                    FFButton { height: ShellGeometry.field-height; text: "Stop"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); enabled: true; }
+                }
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                FFFloatingBar {
+                    FFHeading { text: "\u{2014} mm"; tone: "disabled"; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Back"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-left.svg"); enabled: false; }
+                        FFButton { height: ShellGeometry.field-height; text: "Forward"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-right.svg"); enabled: false; }
+                    }
+                    FFMenu { width: 68px; label: "Set"; name: "Mode"; disabled: true; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Start"; enabled: false; }
+                        FFButton { height: ShellGeometry.field-height; text: "End"; enabled: false; }
+                    }
+                    FFButton { height: ShellGeometry.field-height; text: "Stop"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); enabled: false; }
+                }
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                FFFloatingBar {
+                    FFHeading { text: "\u{2212}10.000 mm"; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Back"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-left.svg"); }
+                        FFButton { height: ShellGeometry.field-height; text: "Forward"; has-icon: true; icon-source: @image-url("../../../assets/icons/chevrons-right.svg"); }
+                    }
+                    FFMenu { width: 68px; label: "Go to"; name: "Mode"; disabled: false; }
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        FFButton { height: ShellGeometry.field-height; text: "Start"; current: true; }
+                        FFButton { height: ShellGeometry.field-height; text: "End"; enabled: false; }
+                    }
+                    FFButton { height: ShellGeometry.field-height; text: "Stop"; has-icon: true; icon-source: @image-url("../../../assets/icons/square.svg"); enabled: false; }
+                }
+                }
+
+                GroupHeading { text: "Rail messages on the bottom bar: busy / busy / info / failure / failure"; }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: Theme.space-2;
+
+                    HorizontalLayout { alignment: start; FFErrorRow { width: 520px; show-icon: true; tone: "busy"; message: "Moving forward 100 \u{00B5}m"; } }
+                    HorizontalLayout { alignment: start; FFErrorRow { width: 520px; show-icon: true; tone: "busy"; message: "Stopping\u{2026}"; } }
+                    HorizontalLayout { alignment: start; FFErrorRow { width: 520px; show-icon: true; tone: "info"; message: "Step raised to the rail's minimum, 1 \u{00B5}m"; } }
+                    HorizontalLayout { alignment: start; FFErrorRow { width: 520px; show-icon: true; message: "That move would leave the travel (\u{2212}10 to 100 mm)"; } }
+                    HorizontalLayout { alignment: start; FFErrorRow { width: 520px; show-icon: true; message: "Go to end: target 120 mm is outside the travel \u{2212}10 to 100 mm"; } }
+                }
+
+                GroupHeading { text: "Mode menu list: Set chosen / Go to greyed with its reason"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    FFMenuList { width: 160px; check-leading: true; show-choice-ids: false; choices: ["Set", "Go to"]; choice-ids: ["set", "goto"]; selected: "set"; }
+                    FFMenuList { width: 160px; check-leading: true; show-choice-ids: false; choices: ["Set", "Go to"]; choice-ids: ["set", "goto"]; selected: "set"; choice-notes: ["", "set start or end first"]; disabled-choices: [false, true]; }
+                }
+
+                GroupHeading { text: "Chip: estimated; step switch: Fine chosen / Coarse chosen, on the bar's fill"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    VerticalLayout { alignment: center; FFBadge { chip: true; text: "estimated"; } }
+                    FFFloatingBar {
+                        FFSegmented { pill: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Fine 2 \u{00B5}m"; }
+                        FFSegmented { pill: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Coarse 100 \u{00B5}m"; }
+                    }
+                }
+
+                GroupHeading { text: "Disabled on the bar: mode field enabled / disabled / open without a ring; step switch enabled / disabled, Fine and Coarse chosen"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    FFFloatingBar {
+                        FFMenu { width: 68px; label: "Set"; name: "Mode"; }
+                        FFMenu { width: 68px; label: "Set"; name: "Mode"; disabled: true; }
+                        FFMenu { width: 68px; label: "Set"; name: "Mode"; open: true; external-list: true; ring-when-open: false; }
+                        FFSegmented { pill: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Fine 2 \u{00B5}m"; }
+                        FFSegmented { pill: true; disabled: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Fine 2 \u{00B5}m"; }
+                        FFSegmented { pill: true; disabled: true; segments: ["Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m"]; selected: "Coarse 100 \u{00B5}m"; }
+                    }
+                }
+
+                GroupHeading { text: "Tab strip: live stack tab with its glyph, selected / beside a selected project tab"; }
+                FFTabStrip {
+                    width: 720px;
+                    plus-selected: false;
+                    tabs: [
+                        { title: "mantis-01", selected: false },
+                        { title: "Live stack", selected: true, leading-icon: "camera" },
+                    ];
+                }
+                FFTabStrip {
+                    width: 720px;
+                    plus-selected: false;
+                    tabs: [
+                        { title: "mantis-01", selected: true },
+                        { title: "Live stack", selected: false, leading-icon: "camera" },
+                    ];
+                }
+
+                GroupHeading { text: "Tab glyph: selected / unselected"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+                    height: Theme.icon-md;
+
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/camera.svg"); selected: true; }
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/camera.svg"); }
+                }
+
+                GroupHeading { text: "Section heading: flat / flat with its trailing count"; }
+                DockGround {
+                    FFSectionHeading { flat: true; label: "TIMING"; }
+                    FFSectionHeading { flat: true; label: "RANGE"; count: "13 frames · ≈ 13 s"; }
+                }
+
+                GroupHeading { text: "Run summary: no rows (range not set) / rows / a long Saves to, elided"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+
+                    DockGround {
+                        FFRunSummary {
+                            heading: "NEXT RUN";
+                            note: "from Settings";
+                            empty-title: "Range not set yet";
+                            empty-body: "Set it in Settings or with the jog bar.";
+                        }
+                    }
+                    DockGround {
+                        FFRunSummary {
+                            heading: "NEXT RUN";
+                            note: "from Settings";
+                            rows: [
+                                { label: "Range", value: "−10.000 → −5.000 mm" },
+                                { label: "Step", value: "422.4 µm · 13 frames" },
+                                { label: "Saves to", value: "mantis-stack" },
+                                { label: "Re-shoot", value: "3 passes" },
+                            ];
+                        }
+                    }
+                    DockGround {
+                        FFRunSummary {
+                            heading: "NEXT RUN";
+                            note: "from Settings";
+                            rows: [
+                                { label: "Range", value: "−10.000 → −5.000 mm" },
+                                { label: "Step", value: "422.4 µm · 13 frames" },
+                                { label: "Saves to", value: "live-stack-", tail: "2026-11-29-005119" },
+                                { label: "Re-shoot", value: "3 passes" },
+                            ];
+                        }
+                    }
+                }
+
+                GroupHeading { text: "Stepper: rest / at the lower bound / at the upper bound"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+
+                    FFStepper { text: "3"; name: "Re-shoot passes"; }
+                    FFStepper { text: "0"; name: "Re-shoot passes"; can-decrement: false; }
+                    FFStepper { text: "10"; name: "Re-shoot passes"; can-increment: false; }
+                }
+            }
+
+            SheetGroup {
+                title: "Rig";
+
+                GroupHeading { text: "Status dot: connected / not connected / error"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+
+                    FFStatusGlyph { kind: "connected"; }
+                    FFStatusGlyph { kind: "not-connected"; }
+                    FFStatusGlyph { kind: "error"; }
+                }
+
+                GroupHeading { text: "Header button with its glyph: Connect / Disconnect"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+
+                    FFButton { text: "Connect"; kind: "primary"; has-icon: true; icon-source: @image-url("../../../assets/icons/plug.svg"); }
+                    FFButton { text: "Disconnect"; kind: "primary"; has-icon: true; icon-source: @image-url("../../../assets/icons/plug.svg"); }
+                }
+
+                GroupHeading { text: "Action row: enabled / disabled"; }
+                DockGround {
+                    FFActionRow { icon: @image-url("../../../assets/icons/activity.svg"); label: "Test connection…"; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/activity.svg"); label: "Test connection…"; enabled: false; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/pencil.svg"); label: "Edit profile…"; enabled: false; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/plus.svg"); label: "New profile…"; enabled: false; }
+                }
+
+                GroupHeading { text: "Overlay frame with a subtitle"; }
+                FFOverlayFrame {
+                    width: 520px;
+                    height: 160px;
+                    title: "Rig";
+                    subtitle: "Profile sim · values are saved to the profile";
+                }
+
+                GroupHeading { text: "Menu: rest / invalid with its error / disabled, beside a field: rest / invalid with its error"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        width: 180px;
+
+                        FFMenu { label: "From the rail"; name: "Trigger"; }
+                        FFMenu { label: "simulator"; name: "Trigger"; invalid: true; }
+                        FFErrorRow { show-icon: true; wrap-message: true; message: "backend setting `trigger`: simulator is a rail backend, not a trigger or frame source; compiled parts: none"; }
+                        FFMenu { label: "sim"; name: "Profile"; disabled: true; }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        width: 220px;
+
+                        FFField { width: 64px; text: "100"; editable: true; }
+                        FFField { width: 64px; text: "0.5"; editable: true; invalid: true; }
+                        FFErrorRow { show-icon: true; wrap-message: true; message: "value 0.5 is outside the allowed range [1, 10000]"; }
+                    }
+                }
+
+                GroupHeading { text: "Profile editor: column badge (filled / missing a value / waiting), name field (typed / empty), required row label, linked note"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-6;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        width: 220px;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: Theme.space-2;
+                            FFBadge { step-state: "filled"; text: "1"; }
+                            FFBadge { step-state: "missing"; text: "2"; }
+                            FFBadge { step-state: "waiting"; text: "3"; }
+                        }
+                        FFRowLabel {
+                            label-text: "Camera address";
+                            required: true;
+                            FFField { text: "192.168.1.42"; editable: true; }
+                        }
+                        FFRowLabel {
+                            label-text: "Camera address";
+                            required: true;
+                            FFField { text: ""; editable: true; invalid: true; }
+                        }
+                        FFRowLabel {
+                            label-text: "Port";
+                            FFField { text: "443"; editable: true; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-2;
+                        width: 300px;
+
+                        FFTextField { large: true; field-width: 300px; text: "r5-ccapi"; }
+                        FFTextField { large: true; field-width: 300px; placeholder: "Name the profile"; }
+                        FFInsetCard {
+                            linked: true;
+                            note: "Same camera as the Trigger: host 192.168.1.42, port 443, HTTPS. One camera session serves both, so its settings are edited once, under Trigger.";
+                        }
+                    }
+                }
+
+                GroupHeading { text: "Settings row actions: remove / Delete, Add setting: enabled / disabled"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+
+                    FFIconButton { icon: @image-url("../../../assets/icons/x.svg"); quiet: true; name: "Remove setting"; }
+                    FFIconButton { icon: @image-url("../../../assets/icons/trash.svg"); quiet: true; name: "Delete"; }
+                }
+                DockGround {
+                    FFActionRow { icon: @image-url("../../../assets/icons/plus.svg"); label: "Add setting"; }
+                    FFActionRow { icon: @image-url("../../../assets/icons/plus.svg"); label: "Add setting"; enabled: false; }
+                }
+
+                GroupHeading { text: "Choice row: chosen and connected / chosen and failed / not chosen, in a popover card"; }
+                FFPopover {
+                    width: 288px;
+
+                    FFActionRow { dot: "connected"; label: "sim"; checked: true; }
+                    FFActionRow { dot: "error"; label: "simproc"; checked: true; }
+                    FFActionRow { dot: "not-connected"; label: "sim-turntable"; }
+                }
+
+                GroupHeading { text: "Test step row: passed / running / failed / pending / not checked"; }
+                Rectangle {
+                    width: 448px + 2 * Theme.space-4;
+                    height: steps.preferred-height;
+                    background: Theme.surface-raised;
+
+                    steps := VerticalLayout {
+                        padding: Theme.space-4;
+                        spacing: Theme.space-1;
+
+                        FFTestStepRow { state: "passed"; name: "Rail info"; }
+                        FFTestStepRow { state: "passed"; name: "Move"; }
+                        FFTestStepRow { state: "running"; name: "Position check"; }
+                        FFTestStepRow { state: "failed"; name: "Position check"; detail: "Rail at \u{2212}10 mm, expected \u{2212}9 mm"; }
+                        FFTestStepRow { state: "pending"; name: "Trigger"; }
+                        FFTestStepRow { state: "not-checked"; name: "Frame"; detail: "Skipped: this rig does not send frames"; }
+                    }
+                }
+
+                GroupHeading { text: "Result band: success / warning / failure"; }
+                VerticalLayout {
+                    width: 448px;
+                    spacing: Theme.space-2;
+                    FFOutcomeBand { tone: "success"; label: "Result"; value: "Passed"; }
+                    FFOutcomeBand { tone: "warning"; label: "Result"; value: "Trigger cannot fire"; }
+                    FFOutcomeBand { tone: "failure"; label: "Result"; value: "Failed at Position check"; }
+                }
+
+                GroupHeading { text: "Glyphs: plug / activity / pencil / circle-x"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-4;
+                    height: Theme.icon-md;
+
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/plug.svg"); }
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/activity.svg"); }
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/pencil.svg"); }
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/circle-x.svg"); }
+                    FFTabGlyph { icon: @image-url("../../../assets/icons/circle-x.svg"); failure: true; }
+                }
+            }
+
+            SheetGroup {
                 title: "Buttons and toggles";
 
                 GroupHeading { text: "Icon button"; }
@@ -861,6 +1795,27 @@ export component ThemeSheet inherits Window {
                     }
                 }
 
+                GroupHeading { text: "Icon button, each enabled then disabled: selected / filled / filled and selected"; }
+                HorizontalLayout {
+                    spacing: Theme.space-6;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); selected: true; }
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); selected: true; enabled: false; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); filled: true; }
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); filled: true; enabled: false; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); filled: true; selected: true; }
+                        FFIconButton { icon: @image-url("../../../assets/icons/pipette.svg"); filled: true; selected: true; enabled: false; }
+                    }
+                }
+
                 GroupHeading { text: "Icon button: badge 0, 3, 12, 128; focus"; }
                 HorizontalLayout {
                     spacing: Theme.space-4;
@@ -873,13 +1828,14 @@ export component ThemeSheet inherits Window {
                     FFIconButton { icon: @image-url("../../../assets/icons/settings.svg"); focusable: true; focused: true; }
                 }
 
-                GroupHeading { text: "Settings: toggle, on / off / on and disabled"; }
+                GroupHeading { text: "Settings: toggle, on / off / on and disabled / off and disabled"; }
                 HorizontalLayout {
                     spacing: Theme.space-6;
                     alignment: start;
                     FFToggle { on: true; }
                     FFToggle { }
                     FFToggle { on: true; disabled: true; }
+                    FFToggle { disabled: true; }
                 }
 
                 GroupHeading { text: "Toggle, outlined and recessed: off, on, off disabled"; }
@@ -900,11 +1856,43 @@ export component ThemeSheet inherits Window {
                     FFButton { width: 116px; compact: true; kind: "primary"; has-icon: true; icon-source: @image-url("../../../assets/icons/rotate-cw.svg"); text: "Retry"; }
                     FFButton { width: 116px; compact: true; kind: "default"; text: "Fuse stack"; enabled: false; }
                     FFButton {
-                        width: 140px;
+                        width: 180px;
                         kind: "primary";
                         has-icon: true;
                         icon-source: @image-url("../../../assets/icons/download.svg");
-                        text: "Create bundle";
+                        text: "Create support file";
+                    }
+                }
+
+                GroupHeading { text: "Button, each enabled then disabled: primary / default / quiet / danger"; }
+                HorizontalLayout {
+                    spacing: Theme.space-6;
+                    alignment: start;
+                    for kind in ["primary", "default", "quiet", "danger"]: HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFButton { width: 104px; kind: kind; text: "Fuse stack"; }
+                        FFButton { width: 104px; kind: kind; text: "Fuse stack"; enabled: false; }
+                    }
+                }
+
+                GroupHeading { text: "Button, each enabled then disabled: outlined / secondary / current / disabled with its full fill"; }
+                HorizontalLayout {
+                    spacing: Theme.space-6;
+                    alignment: start;
+                    for kind in ["outlined", "secondary"]: HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFButton { width: 104px; kind: kind; text: "Fuse stack"; }
+                        FFButton { width: 104px; kind: kind; text: "Fuse stack"; enabled: false; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFButton { width: 104px; current: true; text: "Start"; }
+                        FFButton { width: 104px; current: true; text: "Start"; enabled: false; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        FFButton { width: 104px; dim-label-only: true; text: "Fuse stack"; }
+                        FFButton { width: 104px; dim-label-only: true; text: "Fuse stack"; enabled: false; }
                     }
                 }
             }
@@ -918,6 +1906,15 @@ export component ThemeSheet inherits Window {
                     alignment: start;
                     FFSegmented { width: 240px; section: true; segments: ["Lens (f-stop)", "Objective (NA)"]; selected: "Lens (f-stop)"; }
                     FFSegmented { width: 240px; section: true; segments: ["Lens (f-stop)", "Objective (NA)"]; selected: "Objective (NA)"; }
+                    FFSegmented { width: 240px; section: true; disabled: true; segments: ["Lens (f-stop)", "Objective (NA)"]; selected: "Objective (NA)"; }
+                }
+
+                GroupHeading { text: "Segmented: default, default and disabled"; }
+                HorizontalLayout {
+                    spacing: Theme.space-4;
+                    alignment: start;
+                    FFSegmented { width: 256px; segments: ["Normal", "Lighten", "Darken", "Detail"]; selected: "Normal"; }
+                    FFSegmented { width: 256px; disabled: true; segments: ["Normal", "Lighten", "Darken", "Detail"]; selected: "Normal"; }
                 }
 
                 GroupHeading { text: "Segmented: recessed, recessed and disabled"; }
@@ -939,7 +1936,7 @@ export component ThemeSheet inherits Window {
                     }
                 }
 
-                GroupHeading { text: "Text field: neutral, warning, failure, disabled, empty with placeholder"; }
+                GroupHeading { text: "Text field: neutral, warning, failure, disabled, empty with placeholder, placeholder and disabled"; }
                 VerticalLayout {
                     spacing: Theme.space-2;
                     FFTextField { field-width: 300px; text: "~/Pictures/focusforge-diagnostics.zip"; }
@@ -947,6 +1944,7 @@ export component ThemeSheet inherits Window {
                     FFTextField { field-width: 300px; text: "/nonexistent/focusforge-diagnostics.zip"; tone: "failure"; }
                     FFTextField { field-width: 300px; text: "~/Pictures/focusforge-diagnostics.zip"; enabled: false; }
                     FFTextField { field-width: 300px; placeholder: "No destination chosen"; }
+                    FFTextField { field-width: 300px; placeholder: "No destination chosen"; enabled: false; }
                 }
             }
 
@@ -1017,29 +2015,43 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Settings panel: slider"; }
                 FFRowLabel {
                     width: 320px;
-                    label-text: "Score Radius";
+                    label-text: "Sharpness radius (px)";
                     FFSlider { scale: "linear"; fraction: 0.4; value-text: "4"; }
                 }
                 FFRowLabel {
                     width: 320px;
-                    label-text: "Score Radius (disabled)";
+                    label-text: "Sharpness radius (disabled)";
                     disabled: true;
                     FFSlider { scale: "linear"; fraction: 0.4; value-text: "4"; disabled: true; }
                 }
                 FFRowLabel {
                     width: 320px;
-                    label-text: "Score Radius (invalid)";
+                    label-text: "Sharpness radius (invalid)";
                     FFSlider { scale: "linear"; fraction: 0.4; value-text: "4"; invalid: true; }
                 }
                 FFRowLabel {
                     width: 320px;
-                    label-text: "Sharp-source preference";
+                    label-text: "Prefer sharpest frame";
                     FFSlider { scale: "linear"; fraction: 0.4286; value-text: "4.0"; }
                 }
                 FFRowLabel {
                     width: 320px;
                     label-text: "Epsilon (px)";
                     FFSlider { scale: "logarithmic"; fraction: 0.5556; value-text: "0.0001"; }
+                }
+                FFRowLabel {
+                    width: 320px;
+                    label-text: "Epsilon (px, disabled)";
+                    disabled: true;
+                    FFSlider { scale: "logarithmic"; fraction: 0.5556; value-text: "0.0001"; disabled: true; }
+                }
+
+                GroupHeading { text: "Settings panel: compact slider, enabled / disabled"; }
+                HorizontalLayout {
+                    spacing: Theme.space-6;
+                    alignment: start;
+                    FFSlider { width: 120px; compact: true; fraction: 0.3; value-text: "30%"; }
+                    FFSlider { width: 120px; compact: true; fraction: 0.3; value-text: "30%"; disabled: true; }
                 }
 
                 GroupHeading { text: "Settings panel: slider, signed readout"; }
@@ -1073,6 +2085,8 @@ export component ThemeSheet inherits Window {
                     FFField { width: 90px; text: "4"; focused: true; }
                     FFField { width: 90px; text: "4"; disabled: true; }
                     FFField { width: 90px; text: "4"; invalid: true; }
+                    FFField { width: 90px; text: "4"; unit: "deg"; }
+                    FFField { width: 90px; text: "4"; unit: "deg"; disabled: true; }
                 }
 
                 GroupHeading { text: "Settings panel: toggle"; }
@@ -1083,13 +2097,25 @@ export component ThemeSheet inherits Window {
                     FFToggle { on: true; disabled: true; }
                 }
 
-                GroupHeading { text: "Settings panel: picker (closed)"; }
-                FFMenu {
-                    width: 220px;
-                    label: "Option A";
-                    choices: ["Option A", "Option B"];
-                    choice-ids: ["option-a", "option-b"];
-                    selected: "option-a";
+                GroupHeading { text: "Settings panel: picker (closed), enabled / disabled"; }
+                HorizontalLayout {
+                    spacing: Theme.space-4;
+                    alignment: start;
+                    FFMenu {
+                        width: 220px;
+                        label: "Option A";
+                        choices: ["Option A", "Option B"];
+                        choice-ids: ["option-a", "option-b"];
+                        selected: "option-a";
+                    }
+                    FFMenu {
+                        width: 220px;
+                        label: "Option A";
+                        choices: ["Option A", "Option B"];
+                        choice-ids: ["option-a", "option-b"];
+                        selected: "option-a";
+                        disabled: true;
+                    }
                 }
 
                 GroupHeading { text: "Settings panel: picker (open)"; }
@@ -1137,7 +2163,7 @@ export component ThemeSheet inherits Window {
                                 x: ShellGeometry.dock-content-inset;
                                 y: ShellGeometry.more-height + ShellGeometry.more-gap;
                                 width: ShellGeometry.panel-content-width;
-                                label-text: "Levels";
+                                label-text: "Detail levels";
                                 FFSlider {
                                     scale: "linear";
                                     fraction: 0.4;
@@ -1249,7 +2275,7 @@ export component ThemeSheet inherits Window {
                             y: Theme.space-6;
                             title: "Pipette";
                             key-caps: ["Alt", "Click"];
-                            how-to: "Use the gesture above on the result image to select the frame that pixel came from.";
+                            how-to: "Use the shortcut above on the result to pick the frame that spot came from.";
                         }
                     }
                     FlyoutStage {
@@ -1257,8 +2283,7 @@ export component ThemeSheet inherits Window {
                             x: Theme.space-6;
                             y: Theme.space-6;
                             title: "Brush";
-                            notice-reason: "Needs a finished stack";
-                            notice-remedy: "Fuse the stack to get a result image, then retouch it here.";
+                            notice-reason: "Fuse the stack first";
                             locked: true;
                             rows: root.brush-flyout-rows;
                         }
@@ -1335,14 +2360,14 @@ export component ThemeSheet inherits Window {
                         show-dot: true;
                         dot-diameter: 10px;
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                     }
                     FFFunctionSearchRow {
                         label: "Pipette";
                         icon: @image-url("../../../assets/icons/pipette.svg");
                         key-caps: ["Alt", "Click"];
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                     }
                 }
 
@@ -1386,7 +2411,7 @@ export component ThemeSheet inherits Window {
                         show-dot: true;
                         dot-diameter: 10px;
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                     }
                     FFFunctionSearchRow {
                         label: "Pipette";
@@ -1394,7 +2419,7 @@ export component ThemeSheet inherits Window {
                         key-caps: ["Alt", "Click"];
                         selected: true;
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                     }
                 }
 
@@ -1469,7 +2494,7 @@ export component ThemeSheet inherits Window {
                         show-dot: true;
                         dot-diameter: 10px;
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                         show-pin: true;
                         pinned: true;
                     }
@@ -1478,7 +2503,7 @@ export component ThemeSheet inherits Window {
                         icon: @image-url("../../../assets/icons/pipette.svg");
                         key-caps: ["Alt", "Click"];
                         muted: true;
-                        reason: "Needs a finished stack";
+                        reason: "Fuse the stack first";
                         show-pin: true;
                         pinned: true;
                     }
@@ -1528,7 +2553,6 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Palette full: three pinned, the fourth row's pin disabled"; }
                 SearchStage {
                     footer-text: "3 of 3 pinned";
-                    footer-note: "unpin one to pin another";
                     extra-rows: 2;
                     SearchGroupRow { label: "RETOUCH"; }
                     FFFunctionSearchRow {
@@ -1562,7 +2586,7 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Palette, no match"; }
                 SearchStage {
                     query: "xyz";
-                    empty-text: "No functions match “xyz”";
+                    empty-text: "No tools match “xyz”";
                 }
             }
         }
@@ -1603,6 +2627,8 @@ export component ThemeSheet inherits Window {
                     spacing: Theme.space-3;
                     alignment: start;
                     FFPaneLabel { label: "Composite"; }
+                    FFPaneLabel { label: "Preview, not aligned"; muted: true; }
+                    FFPaneLabel { label: "Preview stopped"; muted: true; }
                     FFPaneLabel {
                         label: "Checkpoint · Focus map 14:51:07";
                         show-icon: true;
@@ -1858,6 +2884,7 @@ export component ThemeSheet inherits Window {
 
                 GroupHeading { text: "Canvas: pane placeholder"; }
                 FFPanePlaceholder { }
+                FFPanePlaceholder { compact: true; title: "No frames yet"; body: ""; }
 
                 GroupHeading { text: "Stage view: fusing with heat, fusing heat off, aligning, writing"; }
                 VerticalLayout {
@@ -2085,6 +3112,250 @@ export component ThemeSheet inherits Window {
             alignment: start;
 
             SheetGroup {
+                title: "Capture results";
+
+                GroupHeading { text: "Gap cells, 2 gaps"; }
+                Rectangle {
+                    width: 520px;
+                    height: 56px;
+                    background: Theme.surface-canvas;
+                    clip: true;
+
+                    for color[i] in GapSamples.of-2: FFGapCell { x: Theme.space-4 + i * 40px; y: Theme.space-2; width: 40px; height: 40px; gap-color: color; }
+                }
+                GroupHeading { text: "Gap cells, 5 gaps"; }
+                Rectangle {
+                    width: 520px;
+                    height: 56px;
+                    background: Theme.surface-canvas;
+                    clip: true;
+
+                    for color[i] in GapSamples.of-5: FFGapCell { x: Theme.space-4 + i * 40px; y: Theme.space-2; width: 40px; height: 40px; gap-color: color; }
+                }
+                GroupHeading { text: "Gap cells, 12 gaps"; }
+                Rectangle {
+                    width: 520px;
+                    height: 56px;
+                    background: Theme.surface-canvas;
+                    clip: true;
+
+                    for color[i] in GapSamples.of-12: FFGapCell { x: Theme.space-4 + i * 40px; y: Theme.space-2; width: 40px; height: 40px; gap-color: color; }
+                }
+                GroupHeading { text: "Gap cells, 12 gaps, over a picture"; }
+                Rectangle {
+                    width: 520px;
+                    height: 56px;
+                    background: Theme.surface-canvas;
+                    clip: true;
+
+                    Image { width: 100%; height: 100%; image-fit: cover; source: @image-url("../../../assets/build/social-preview-dark.png"); }
+                    for color[i] in GapSamples.of-12: FFGapCell { x: Theme.space-4 + i * 40px; y: Theme.space-2; width: 40px; height: 40px; gap-color: color; }
+                }
+
+                GroupHeading { text: "Gap label chip: number, colour mark, millimetres"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-3;
+
+                    FFPaneLabel { bordered: true; number: "1"; icon-color: GapSamples.of-12[0]; label: "\u{2212}8.574 to \u{2212}8.522 mm"; }
+                    FFPaneLabel { bordered: true; number: "2"; icon-color: GapSamples.of-12[1]; label: "\u{2212}6.251 to \u{2212}6.198 mm"; }
+                    FFPaneLabel { bordered: true; number: "5"; icon-color: GapSamples.of-12[4]; label: "1.100 to 2.100 mm"; }
+                    FFPaneLabel { bordered: true; number: "12"; icon-color: GapSamples.of-12[11]; label: "10.400 to 10.900 mm"; }
+                }
+
+                GroupHeading { text: "Run card: progress, finished, gap lines (2, 5 and 12 gaps), stopped, failed; frame rows with no, one and two flags, and with the not-aligned warning alone, with one flag and with two flags; list header with and without its note"; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.space-2;
+
+                    VerticalLayout {
+                        alignment: start;
+                        RunDockGround {
+                            FFRunSummary {
+                                heading: "RE-SHOOT";
+                                status-icon: "flag";
+                                title: "re-shoot pass 1: 2 gaps flagged, re-shot at -8.5216, -6.4096 mm";
+                                quiet-title: true;
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                positions: [
+                                    "Stack 1 of 8: no focus gaps",
+                                    "Stack 2 of 8: gaps closed",
+                                    "Stack 3 of 8: gaps remain",
+                                    "Stack 4 of 8: gaps remain",
+                                    "Stack 5 of 8: no focus gaps",
+                                    "Stack 6 of 8: no focus gaps",
+                                    "Stack 7 of 8: gaps closed",
+                                    "Stack 8 of 8: no focus gaps",
+                                ];
+                                gaps: [
+                                    { heading: "Stack 3" },
+                                    { tag: { number: "1", color: GapSamples.of-2[0] }, range: "1.100 \u{2013} 2.100 mm" },
+                                    { heading: "Stack 4" },
+                                    { tag: { number: "1", color: GapSamples.of-2[0] }, range: "4.100 \u{2013} 5.100 mm" },
+                                    { heading: "Gap 1 is too narrow to re-shoot" },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "TURNTABLE";
+                                title: "Stack 2 of 4: 90 degrees";
+                                lines: [
+                                    { text: "Saves to mantis-stack/position-1-90-degrees", muted: true },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                title: "7 of 13 frames kept";
+                                lines: [
+                                    { text: "Resume shoots only what is missing.", muted: true },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                title: "7 of 13 frames kept";
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                lines: [
+                                    { text: "13 shots done", muted: true },
+                                ];
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        RunDockGround {
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                status-icon: "check";
+                                title: "no focus gaps";
+                                lines: [
+                                    { text: "13 shots done", muted: true },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                status-icon: "check";
+                                title: "focus gaps closed";
+                                lines: [
+                                    { text: "13 shots done", muted: true },
+                                    { text: "re-shoot pass 1: 2 gaps flagged, re-shot at -8.5216, -6.4096 mm", muted: true },
+                                ];
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        RunDockGround {
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                status-icon: "flag";
+                                title: "focus gaps remain after 3 re-shoot passes";
+                                gaps: [
+                                    { tag: { number: "1", color: GapSamples.of-2[0] }, range: "\u{2212}8.574 \u{2013} \u{2212}8.522 mm" },
+                                    { tag: { number: "2", color: GapSamples.of-2[1] }, range: "\u{2212}6.251 \u{2013} \u{2212}6.198 mm" },
+                                ];
+                                closing-lines: [
+                                    { text: "13 shots done", muted: true },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                status-icon: "flag";
+                                title: "Focus gaps found";
+                                lines: [
+                                    { text: "Re-shoot was off.", muted: true },
+                                ];
+                                gaps: [
+                                    { tag: { number: "1", color: GapSamples.of-5[0] }, range: "1.100 \u{2013} 2.100 mm" },
+                                    { tag: { number: "2", color: GapSamples.of-5[1] }, range: "2.100 \u{2013} 3.100 mm" },
+                                    { tag: { number: "3", color: GapSamples.of-5[2] }, range: "3.100 \u{2013} 4.100 mm" },
+                                    { tag: { number: "4", color: GapSamples.of-5[3] }, range: "4.100 \u{2013} 5.100 mm" },
+                                    { tag: { number: "5", color: GapSamples.of-5[4] }, range: "5.100 \u{2013} 6.100 mm" },
+                                ];
+                            }
+                            FFRunSummary {
+                                heading: "LAST RUN";
+                                status-icon: "flag";
+                                title: "focus gaps remain after 1 re-shoot pass";
+                                gaps: [
+                                    { tag: { number: "1", color: GapSamples.of-12[0] }, range: "1.100 \u{2013} 2.100 mm" },
+                                    { tag: { number: "2", color: GapSamples.of-12[1] }, range: "2.100 \u{2013} 3.100 mm" },
+                                    { tag: { number: "3", color: GapSamples.of-12[2] }, range: "3.100 \u{2013} 4.100 mm" },
+                                    { tag: { number: "4", color: GapSamples.of-12[3] }, range: "4.100 \u{2013} 5.100 mm" },
+                                    { tag: { number: "5", color: GapSamples.of-12[4] }, range: "5.100 \u{2013} 6.100 mm" },
+                                    { tag: { number: "6", color: GapSamples.of-12[5] }, range: "6.100 \u{2013} 7.100 mm" },
+                                    { tag: { number: "7", color: GapSamples.of-12[6] }, range: "7.100 \u{2013} 8.100 mm" },
+                                    { tag: { number: "8", color: GapSamples.of-12[7] }, range: "8.100 \u{2013} 9.100 mm" },
+                                    { tag: { number: "9", color: GapSamples.of-12[8] }, range: "9.100 \u{2013} 10.100 mm" },
+                                    { tag: { number: "10", color: GapSamples.of-12[9] }, range: "10.100 \u{2013} 11.100 mm" },
+                                    { tag: { number: "11", color: GapSamples.of-12[10] }, range: "11.100 \u{2013} 12.100 mm" },
+                                    { tag: { number: "12", color: GapSamples.of-12[11] }, range: "12.100 \u{2013} 13.100 mm" },
+                                ];
+                                closing-lines: [
+                                    { text: "13 shots done", muted: true },
+                                ];
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: Theme.space-4;
+
+                        RunDockGround {
+                            inset-end: ShellGeometry.dock-scrollbar-inset;
+
+                            VerticalLayout {
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0001.tif"; time-text: "\u{2212}10.000 mm"; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0002.tif"; time-text: "\u{2212}9.578 mm"; flags: [{ number: "1", color: GapSamples.of-12[0] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0003.tif"; time-text: "\u{2212}9.155 mm"; flags: [{ number: "1", color: GapSamples.of-12[0] }, { number: "2", color: GapSamples.of-12[1] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0004.tif"; time-text: "\u{2212}8.733 mm"; flags: [{ number: "2", color: GapSamples.of-12[1] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0005.tif"; time-text: "\u{2212}8.310 mm"; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0010.tif"; time-text: "\u{2212}6.198 mm"; flags: [{ number: "9", color: GapSamples.of-12[8] }, { number: "10", color: GapSamples.of-12[9] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0012.tif"; time-text: "\u{2212}10.000 mm"; flags: [{ number: "11", color: GapSamples.of-12[10] }, { number: "12", color: GapSamples.of-12[11] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "live-stack-frame-with-a-long-name-0007.tif"; time-text: "\u{2212}10.000 mm"; flags: [{ number: "4", color: GapSamples.of-12[3] }, { number: "5", color: GapSamples.of-12[4] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0006.tif"; time-text: "\u{2212}7.888 mm"; warning: "Not aligned in the preview"; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "frame-0007.tif"; time-text: "\u{2212}7.465 mm"; warning: "Not aligned in the preview"; flags: [{ number: "3", color: GapSamples.of-12[2] }]; }
+                                FFImageRow { mutable: false; chip: GapSamples.no-source; name: "live-stack-frame-with-a-long-name-0008.tif"; time-text: "\u{2212}7.043 mm"; warning: "Not aligned in the preview"; flags: [{ number: "4", color: GapSamples.of-12[3] }, { number: "5", color: GapSamples.of-12[4] }]; }
+                            }
+                        }
+                        RunDockGround {
+                            inset-end: ShellGeometry.dock-scrollbar-inset;
+
+                            FFImagesPanel {
+                                height: ShellGeometry.image-header-height + Theme.space-1 + 3 * ShellGeometry.image-row-height;
+                                mutable: false;
+                                header-text: "7 of 13 frames";
+                                header-note: "pass 0";
+                                content-height: 3 * ShellGeometry.image-row-height;
+                                rows: [
+                                    { kind: "frame", index: 0, top: 0 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0001.tif", time-text: "\u{2212}10.000 mm" },
+                                    { kind: "frame", index: 1, top: 1 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0002.tif", time-text: "\u{2212}9.578 mm" },
+                                    { kind: "frame", index: 2, top: 2 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0003.tif", time-text: "\u{2212}9.155 mm" },
+                                ];
+                            }
+                        }
+                        RunDockGround {
+                            inset-end: ShellGeometry.dock-scrollbar-inset;
+
+                            FFImagesPanel {
+                                height: ShellGeometry.image-header-height + Theme.space-1 + 3 * ShellGeometry.image-row-height;
+                                mutable: false;
+                                header-text: "13 frames";
+                                content-height: 3 * ShellGeometry.image-row-height;
+                                rows: [
+                                    { kind: "frame", index: 0, top: 0 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0001.tif", time-text: "\u{2212}10.000 mm" },
+                                    { kind: "frame", index: 1, top: 1 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0002.tif", time-text: "\u{2212}9.578 mm" },
+                                    { kind: "frame", index: 2, top: 2 * ShellGeometry.image-row-height, height: ShellGeometry.image-row-height, chip: GapSamples.no-source, name: "frame-0003.tif", time-text: "\u{2212}9.155 mm" },
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+
+            SheetGroup {
                 title: "Source list";
 
                 GroupHeading { text: "Source presentations: List, Image list and Large previews"; }
@@ -2115,9 +3386,9 @@ export component ThemeSheet inherits Window {
                 Rectangle {
                     width: 860px;
                     height: 220px;
-                    FFPanePlaceholder { x: 0px; y: 0px; title: "No source images"; body: "Add images to begin."; action-label: "Add images"; }
-                    FFMenu { x: 240px; y: 0px; width: ShellGeometry.settings-field-width; label: "Image list"; choices: ["List", "Image list", "Large previews"]; choice-ids: ["list", "image-list", "large"]; show-choice-ids: false; selected: "image-list"; open: true; focused: true; }
-                    FFErrorRow { x: 400px; y: 0px; width: ShellGeometry.settings-content-width; message: "Could not save settings. Selected view remains active."; show-icon: true; }
+                    FFPanePlaceholder { x: 0px; y: 0px; title: "No images"; body: ""; action-label: "Add images"; }
+                    FFMenu { x: 240px; y: 0px; width: ShellGeometry.settings-field-width; label: "With thumbnails"; choices: ["Compact", "With thumbnails", "Large previews"]; choice-ids: ["list", "image-list", "large"]; show-choice-ids: false; selected: "image-list"; open: true; focused: true; }
+                    FFErrorRow { x: 400px; y: 0px; width: ShellGeometry.settings-content-width; message: "Couldn't save settings.toml: Permission denied (os error 13)"; show-icon: true; }
                     FFTooltip { x: 400px; y: 48px; tooltip-max-width: parent.width - self.x; text: "IMG_9819-long-filename.tif"; }
                     FFTooltip { x: 400px; y: 120px; tooltip-max-width: parent.width - self.x; text: "IMG_9819.tif"; }
                 }
@@ -2149,8 +3420,8 @@ export component ThemeSheet inherits Window {
                         column: column;
                     }
 
-                    FFTooltip { x: ShellGeometry.image-row-band-width + Theme.space-4 + 32px; y: 50px; tooltip-max-width: ShellGeometry.image-row-band-width - 32px; text: "Use as brush source"; }
-                    FFTooltip { x: ShellGeometry.image-row-band-width + Theme.space-4 + Theme.space-2; y: 130px; tooltip-max-width: ShellGeometry.image-row-band-width - Theme.space-2; text: "Use as brush source"; detail: "Halo fix · Detail 14:32:10 · 12 strokes"; }
+                    FFTooltip { x: ShellGeometry.image-row-band-width + Theme.space-4 + 32px; y: 50px; tooltip-max-width: ShellGeometry.image-row-band-width - 32px; text: "Paint from this image"; }
+                    FFTooltip { x: ShellGeometry.image-row-band-width + Theme.space-4 + Theme.space-2; y: 130px; tooltip-max-width: ShellGeometry.image-row-band-width - Theme.space-2; text: "Paint from this image"; detail: "Halo fix · Detail 14:32:10 · 12 strokes"; }
                     FFBadge { x: 2 * (ShellGeometry.image-row-band-width + Theme.space-4) + Theme.space-2; y: 160px; text: "BASE"; }
                     FFBadge { x: 2 * (ShellGeometry.image-row-band-width + Theme.space-4) + 64px; y: 160px; text: "FUSION"; }
                     FFBadge { x: 2 * (ShellGeometry.image-row-band-width + Theme.space-4) + 128px; y: 160px; text: "UNSAVED"; }
@@ -2286,18 +3557,18 @@ export component ThemeSheet inherits Window {
                             { name: "system-summary.txt", value: "2 KB", not-redacted: false },
                             {
                                 name: "crash-2026-09-18T09-03-12.dmp",
-                                value: "8.2 MB · not redacted",
+                                value: "8.2 MB · private data",
                                 not-redacted: true,
                             },
                             {
                                 name: "crashes/crash-2026-09-18T09-03-12-focusforge-gui-pid-48213-thread-main.dmp",
-                                value: "2.4 MB · not redacted",
+                                value: "2.4 MB · private data",
                                 not-redacted: true,
                             },
                         ];
                     }
                     FFManifestList {
-                        note: "No logs or crash evidence were found.";
+                        note: "Nothing to include.";
                     }
                 }
             }
@@ -2347,7 +3618,7 @@ export component ThemeSheet inherits Window {
                 FFNavRail {
                     height: ShellGeometry.settings-rail-top-inset + 2 * ShellGeometry.settings-rail-entry-height;
                     FFNavRailEntry {
-                        label: "Input map";
+                        label: "Shortcuts";
                         icon-source: @image-url("../../../assets/icons/keyboard.svg");
                         selected: true;
                     }
@@ -2361,7 +3632,7 @@ export component ThemeSheet inherits Window {
             SheetGroup {
                 title: "Sections and rows";
 
-                GroupHeading { text: "Settings: section, path rows (present, present, missing, present)"; }
+                GroupHeading { text: "Settings: section, path rows (present, present, folder missing, present)"; }
                 SettingsGround {
                     FFSettingsSection {
                         heading: "LOCATIONS";
@@ -2376,23 +3647,23 @@ export component ThemeSheet inherits Window {
                             missing: true;
                         }
                         FFSettingsPathRow {
-                            label: "Scratch";
+                            label: "Working files";
                             path: "~/.local/share/focusforge/scratch";
                             divider: false;
                         }
                     }
                 }
 
-                GroupHeading { text: "Settings: path rows, long path elided, long path and missing (suffix whole), unavailable"; }
+                GroupHeading { text: "Settings: path rows, long path elided, long path and folder missing, unavailable"; }
                 SettingsGround {
                     FFSettingsSection {
                         heading: "LOCATIONS";
                         FFSettingsPathRow {
-                            label: "Scratch";
+                            label: "Working files";
                             path: "/mnt/photography/2026/mantis-series/session-three/focusforge/scratch";
                         }
                         FFSettingsPathRow {
-                            label: "Scratch";
+                            label: "Working files";
                             path: "/mnt/photography/2026/mantis-series/session-three/focusforge/scratch";
                             missing: true;
                         }
@@ -2451,6 +3722,10 @@ export component ThemeSheet inherits Window {
 
                             FFRowText { text: "Copyright © 2026 Johannes Sood"; wrap: word-wrap; }
                             FFRowText {
+                                text: "Additional terms under GPLv3 section 7 apply; see the NOTICE file.";
+                                wrap: word-wrap;
+                            }
+                            FFRowText {
                                 text: "FocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.";
                                 wrap: word-wrap;
                             }
@@ -2472,13 +3747,13 @@ export component ThemeSheet inherits Window {
                     FFSettingsSection {
                         heading: "CACHE";
                         FFSettingsActionRow {
-                            label: "Stage cache";
-                            helper: "Deletes cached fuse stages.";
+                            label: "Cache";
+                            helper: "Speeds up fusing a stack again.";
                             button-text: "Clear cache";
                         }
                         FFSettingsActionRow {
-                            label: "Stage cache";
-                            helper: "Deletes cached fuse stages.";
+                            label: "Cache";
+                            helper: "Speeds up fusing a stack again.";
                             button-text: "Clearing…";
                             enabled: false;
                         }
@@ -2489,24 +3764,24 @@ export component ThemeSheet inherits Window {
                             status-text: "Checking for updates…";
                         }
                         FFSettingsActionRow {
-                            label: "Stage cache";
-                            helper: "Deletes cached fuse stages.";
+                            label: "Cache";
+                            helper: "Speeds up fusing a stack again.";
                             button-text: "Clear cache";
                             enabled: false;
-                            status-text: "A run is active.";
+                            status-text: "Not while fusing.";
                             status-tone: "warning";
                         }
                         FFSettingsActionRow {
-                            label: "Stage cache";
-                            helper: "Deletes cached fuse stages.";
+                            label: "Cache";
+                            helper: "Speeds up fusing a stack again.";
                             button-text: "Clear cache";
-                            status-text: "Cleared 12 stage entries.";
+                            status-text: "Cache cleared.";
                             status-tone: "success";
                         }
                         FFSettingsActionRow {
-                            label: "Stage cache";
+                            label: "Cache";
                             button-text: "Clear cache";
-                            status-text: "Could not clear the cache: Permission denied.";
+                            status-text: "Couldn't clear the cache: Permission denied.";
                             status-tone: "failure";
                         }
                     }
@@ -2518,12 +3793,12 @@ export component ThemeSheet inherits Window {
                         spacing: Theme.space-2;
 
                         FFStatusText { text: "Nothing to report."; }
-                        FFStatusText { text: "Bundle created successfully."; tone: "success"; }
+                        FFStatusText { text: "Saved."; tone: "success"; }
                         FFStatusText {
-                            text: "This file already exists. Creating the bundle will overwrite it.";
+                            text: "Replaces the existing file.";
                             tone: "warning";
                         }
-                        FFStatusText { text: "Could not write the bundle. Nothing was written."; tone: "failure"; }
+                        FFStatusText { text: "Couldn't save the support file."; tone: "failure"; }
                         FFStatusText {
                             text: "Could not write the bundle: the destination folder is read-only, the disk is full, or the path no longer exists, so nothing was written.";
                             tone: "failure";
@@ -2546,20 +3821,20 @@ export component ThemeSheet inherits Window {
                         editor-label: "EDITOR";
                     }
                     FFInputTableRow {
-                        input-label: "wheel";
-                        stacking-label: "zoom-at-cursor";
-                        editor-label: "zoom-at-cursor";
+                        input-label: "Wheel";
+                        stacking-label: "Zoom";
+                        editor-label: "Zoom";
                     }
                     FFInputTableRow {
-                        input-label: "alt+left-click";
-                        stacking-label: "pick-source-under-pointer";
-                        editor-label: "pick-source-under-pointer";
+                        input-label: "Alt + Click";
+                        stacking-label: "Show source frame";
+                        editor-label: "Show source frame";
                     }
                     FFInputTableRow {
                         divider: false;
-                        input-label: "ctrl+z / ctrl+shift+z";
+                        input-label: "Ctrl + Z / Ctrl + Shift + Z";
                         stacking-label: "—";
-                        editor-label: "undo / redo";
+                        editor-label: "Undo / Redo";
                     }
                 }
             }
@@ -2570,19 +3845,19 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Settings: size field rows, default / typed (focused) / failure"; }
                 SettingsGround {
                     FFSettingsSection {
-                        heading: "LIMITS";
+                        heading: "MEMORY LIMITS";
                         FFSettingsRow {
-                            label: "Host memory";
+                            label: "Memory (RAM)";
                             align-end: true;
                             FFSizeField { text: "48"; unit: "GiB"; }
                         }
                         FFSettingsRow {
-                            label: "Host memory";
+                            label: "Memory (RAM)";
                             align-end: true;
                             typed-size-field := FFSizeField { text: "512"; unit: "MiB"; }
                         }
                         FFSettingsRow {
-                            label: "Host memory";
+                            label: "Memory (RAM)";
                             align-end: true;
                             divider: false;
                             FFSizeField { text: "0"; unit: "GiB"; tone: "failure"; }
@@ -2593,7 +3868,7 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Settings: size field rows, unavailable (one disabled box) / not probed (placeholder, unit enabled)"; }
                 SettingsGround {
                     FFSettingsSection {
-                        heading: "LIMITS";
+                        heading: "MEMORY LIMITS";
                         FFSettingsRow {
                             label: "VRAM";
                             align-end: true;
@@ -2603,7 +3878,7 @@ export component ThemeSheet inherits Window {
                             label: "VRAM";
                             align-end: true;
                             divider: false;
-                            FFSizeField { placeholder: "Not probed yet"; unit: "GiB"; }
+                            FFSizeField { placeholder: "Not known yet"; unit: "GiB"; }
                         }
                     }
                 }
@@ -2611,9 +3886,9 @@ export component ThemeSheet inherits Window {
                 GroupHeading { text: "Settings: size field row with its limit line (12 px error row, right-aligned), then the unit list open"; }
                 SettingsGround {
                     FFSettingsSection {
-                        heading: "LIMITS";
+                        heading: "MEMORY LIMITS";
                         FFSettingsRow {
-                            label: "Host memory";
+                            label: "Memory (RAM)";
                             align-end: true;
                             divider: false;
                             FFSizeField { text: "48"; unit: "GiB"; }
@@ -2628,9 +3903,9 @@ export component ThemeSheet inherits Window {
 
                     SettingsGround {
                         FFSettingsSection {
-                            heading: "LIMITS";
+                            heading: "MEMORY LIMITS";
                             FFSettingsRow {
-                                label: "Host memory";
+                                label: "Memory (RAM)";
                                 align-end: true;
                                 open-size-field := FFSizeField { text: "48"; unit: "GiB"; external-list: true; unit-open: true; }
                             }
@@ -2659,19 +3934,19 @@ export component ThemeSheet inherits Window {
                         FFSettingsSection {
                             heading: "PROCESSING";
                             FFSettingsRow {
-                                label: "GPU processing";
+                                label: "Use graphics card";
                                 align-end: true;
                                 FFToggle { on: true; }
                             }
                             FFSettingsRow {
-                                label: "Backend";
-                                FFRowText { text: "gpu — NVIDIA GeForce RTX 5070 Ti"; overflow: elide; }
+                                label: "Last run used";
+                                FFRowText { text: "Graphics card (NVIDIA GeForce RTX 5070 Ti)"; overflow: elide; }
                             }
                         }
                         FFSettingsSection {
-                            heading: "LIMITS";
+                            heading: "MEMORY LIMITS";
                             FFSettingsRow {
-                                label: "Host memory";
+                                label: "Memory (RAM)";
                                 align-end: true;
                                 FFSizeField { text: "48"; unit: "GiB"; }
                             }
@@ -2692,7 +3967,7 @@ export component ThemeSheet inherits Window {
                         FFSettingsSection {
                             heading: "PROCESSING";
                             FFSettingsRow {
-                                label: "GPU processing";
+                                label: "Use graphics card";
                                 align-end: true;
                                 FFToggle { }
                             }
@@ -2703,9 +3978,9 @@ export component ThemeSheet inherits Window {
                                 FFToggle { on: true; }
                             }
                             FFSettingsRow {
-                                label: "Backend";
+                                label: "Last run used";
                                 FFRowText {
-                                    text: "cpu — no usable GPU adapter; continuing on the CPU path";
+                                    text: "Graphics card (NVIDIA GeForce RTX 5070 Ti Laptop GPU, discrete adapter)";
                                     overflow: elide;
                                 }
                             }
@@ -2714,9 +3989,9 @@ export component ThemeSheet inherits Window {
                             spacing: Theme.space-4;
 
                             FFSettingsSection {
-                                heading: "LIMITS";
+                                heading: "MEMORY LIMITS";
                                 FFSettingsRow {
-                                    label: "Host memory";
+                                    label: "Memory (RAM)";
                                     align-end: true;
                                     divider: false;
                                     FFSizeField { text: "48"; unit: "GiB"; }
@@ -2726,12 +4001,12 @@ export component ThemeSheet inherits Window {
                                 FFSettingsRow {
                                     label: "VRAM";
                                     align-end: true;
-                                    FFSizeField { placeholder: "Not probed yet"; unit: "GiB"; }
+                                    FFSizeField { placeholder: "Not known yet"; unit: "GiB"; }
                                 }
                             }
                             FFStatusText {
                                 height: ShellGeometry.settings-status-height;
-                                text: "Caps only lower the probed budgets. Changes apply from the next start.";
+                                text: "Applies after restart.";
                             }
                         }
                     }
@@ -2745,19 +4020,19 @@ export component ThemeSheet inherits Window {
                         FFSettingsSection {
                             heading: "PROCESSING";
                             FFSettingsRow {
-                                label: "GPU processing";
+                                label: "Use graphics card";
                                 align-end: true;
                                 FFToggle { on: true; disabled: true; }
                             }
                             FFSettingsRow {
-                                label: "Backend";
-                                FFRowText { text: "cpu — no GPU adapter found"; }
+                                label: "Last run used";
+                                FFRowText { text: "Processor (no graphics card found)"; }
                             }
                         }
                         FFSettingsSection {
-                            heading: "LIMITS";
+                            heading: "MEMORY LIMITS";
                             FFSettingsRow {
-                                label: "Host memory";
+                                label: "Memory (RAM)";
                                 align-end: true;
                                 FFSizeField { text: "48"; unit: "GiB"; }
                             }
@@ -2839,11 +4114,11 @@ export component ThemeSheet inherits Window {
                         height: 100%;
                         open: true;
                         tone: "warning";
-                        title: "Add 3 frames and fuse again?";
-                        body: "This project already holds 2 checkpoints, and confirming keeps every one of them.";
-                        info: "Or start a new project with the same settings instead.";
-                        secondary-label: "New project instead";
-                        confirm-label: "Add and re-fuse";
+                        title: "Replace 2 existing images?";
+                        body: "00.tif, 01.tif";
+                        info: "New images are added either way.";
+                        secondary-label: "Keep existing";
+                        confirm-label: "Replace";
                     }
                 }
 
@@ -2859,11 +4134,30 @@ export component ThemeSheet inherits Window {
                         tone: "warning";
                         panel-width: 640px;
                         title: "Remove and fuse again?";
-                        body: "This project already holds 2 checkpoints, and confirming keeps every one of them.";
-                        info: "You can also start a new project with the same settings instead.";
+                        body: "The stack is fused again from the start. Your 2 checkpoints stay.";
                         tertiary-label: "New project instead";
                         secondary-label: "Exclude instead";
-                        confirm-label: "Remove and re-fuse";
+                        confirm-label: "Remove and fuse again";
+                    }
+                }
+
+                GroupHeading { text: "Dialog: warning, a wide secondary button (560\u{00D7}160)"; }
+                Rectangle {
+                    width: 580px;
+                    height: 180px;
+                    clip: true;
+                    FFDialog {
+                        width: 100%;
+                        height: 100%;
+                        open: true;
+                        tone: "warning";
+                        panel-width: 560px;
+                        panel-height: 160px;
+                        title: "This rail does not know its ends";
+                        body: "FocusForge cannot stop it before the end. A crash can damage the rig or the subject.";
+                        secondary-label: "Move, don't ask again this session";
+                        secondary-width: 240px;
+                        confirm-label: "Move";
                     }
                 }
 
@@ -2881,10 +4175,9 @@ export component ThemeSheet inherits Window {
                         panel-height: 330px;
                         title: "The frames are no longer there";
                         context: "demo.ffp";
-                        body: "A project remembers its frames by path. 2 of 3 cannot be found in this location.\n\nHistory and Z-Map are complete. Fused results still show; edited checkpoints and re-fusing need the frames.";
-                        info: "The Projects overlay shows the same condition as a \"Sources missing\" card.";
+                        body: "2 of 3 frames are missing.\n\nResults still show. Retouching and fusing again need the frames.";
                         cancel-label: "Close";
-                        confirm-label: "Locate frames…";
+                        confirm-label: "Find frames…";
                         confirm-kind: "default";
                     }
                 }
@@ -2901,11 +4194,10 @@ export component ThemeSheet inherits Window {
                         tone: "warning";
                         panel-width: 600px;
                         panel-height: 362px;
-                        title: "The source frames are not the same";
+                        title: "These frames have changed";
                         context: "demo.ffp";
-                        body: "The project was made over 3 frames. The frames in this location give a different fingerprint.\n\nThe Z-Map records, for every pixel, which frame it came from — by that frame's place in the row. If the row is wrong, every retouch points at the wrong frame.";
-                        info: "Finding the original frames again opens the project unchanged.";
-                        secondary-label: "Locate frames…";
+                        body: "These are not the 3 frames this project was made from. Opening anyway can make the brush paint from the wrong frames.";
+                        secondary-label: "Find frames…";
                         confirm-label: "Open anyway";
                         confirm-kind: "danger";
                     }
@@ -2959,7 +4251,7 @@ export component ThemeSheet inherits Window {
                         height: 100%;
                         open: true;
                         context: "Laplacian Pyramid · 15:47:02";
-                        body: "The other 3 checkpoints are untouched, and the stack is not fused again.";
+                        body: "2 brush strokes paint from this checkpoint. It is hidden, not deleted, so they keep working.";
                     }
                 }
 
@@ -2976,7 +4268,6 @@ export component ThemeSheet inherits Window {
                         title: "Save this state first?";
                         context: "Closing IMG_9801-9861";
                         body: "2 checkpoints have been fused since the last save. They belong to no saved project.\n\nClosing without saving loses them.";
-                        info: "Saving adds them to IMG_9801-9861.ffp.";
                         secondary-label: "Save and close";
                         confirm-label: "Close without saving";
                         confirm-kind: "danger";
@@ -2994,7 +4285,7 @@ export component ThemeSheet inherits Window {
                 VerticalLayout {
                     spacing: Theme.space-2;
                     FFHeading { text: "Export image"; }
-                    FFHeading { text: "Can't export this position"; tone: "failure"; size: "body"; }
+                    FFHeading { text: "Can't export this image"; tone: "failure"; size: "body"; }
                 }
 
                 GroupHeading { text: "Dialog: divider"; }
@@ -3025,22 +4316,13 @@ export component ThemeSheet inherits Window {
                         open: true;
                     }
 
-                    FFSectionHeading {
-                        x: 0px;
-                        y: 108px;
-                        width: 528px;
-                        compact: true;
-                        opaque: false;
-                        provenance: "explicit";
-                        label: "METADATA";
-                    }
-                    FFRowText { x: 0px; y: 122px; width: 120px; height: 24px; text: "Metadata"; }
+                    FFRowText { x: 0px; y: 108px; width: 300px; height: 24px; text: "Keep EXIF and colour profile"; }
 
                     FFMenuList {
                         x: 128px;
                         y: 100px;
                         width: 110px;
-                        choices: ["None", "LZW", "Deflate"];
+                        choices: ["None", "LZW", "ZIP"];
                         choice-ids: ["none", "lzw", "deflate"];
                         show-choice-ids: false;
                         selected: "none";
@@ -3060,7 +4342,7 @@ export component ThemeSheet inherits Window {
                 FFDialogFooter {
                     width: 480px;
                     secondary-label: "New project instead";
-                    confirm-label: "Add and re-fuse";
+                    confirm-label: "Add and fuse again";
                 }
 
                 GroupHeading { text: "Dialog footer: both secondary buttons"; }
@@ -3068,7 +4350,7 @@ export component ThemeSheet inherits Window {
                     width: 640px;
                     tertiary-label: "New project instead";
                     secondary-label: "Exclude instead";
-                    confirm-label: "Remove and re-fuse";
+                    confirm-label: "Remove and fuse again";
                 }
 
                 GroupHeading { text: "Dialog footer: renamed cancel button"; }
@@ -3095,7 +4377,7 @@ export component ThemeSheet inherits Window {
                     HorizontalLayout {
                         spacing: Theme.space-6;
                         alignment: start;
-                        FFToast { toast-open: true; kind: "crash"; title: "Previous session stopped"; }
+                        FFToast { toast-open: true; kind: "crash"; title: "Last session crashed"; }
                         FFToast { toast-open: true; kind: "warning"; title: "Brightness target limited"; hovered: true; }
                         FFToast { toast-open: true; kind: "warning"; title: "Brightness target limited"; focused: true; }
                     }
@@ -3131,7 +4413,7 @@ export component ThemeSheet inherits Window {
                             focused: true;
                         }
                         FFNotificationRow { kind: "failure"; title: "Could not save project"; context: "Save · Mantis · mantis.ffp · 16:39"; }
-                        FFNotificationRow { kind: "crash"; title: "Previous session stopped"; context: "Startup · 1 crash report · 16:40"; }
+                        FFNotificationRow { kind: "crash"; title: "Last session crashed"; context: "Startup · 1 crash report · 16:40"; }
                     }
                     CenterGround {
                         height: 520px;
@@ -3156,9 +4438,9 @@ export component ThemeSheet inherits Window {
                             height: 420px;
                             FFNotificationRow {
                                 kind: "crash";
-                                title: "Previous session stopped";
+                                title: "Last session crashed";
                                 context: "Startup · 1 crash report · 16:40";
-                                message: "A previous session stopped unexpectedly. One crash report was detected at startup.\n\nReading or closing this notice does not acknowledge the report.";
+                                message: "FocusForge stopped unexpectedly last time.";
                                 selected: true;
                                 expanded: true;
                                 crash-state: "unacknowledged";
@@ -3168,9 +4450,9 @@ export component ThemeSheet inherits Window {
                             height: 420px;
                             FFNotificationRow {
                                 kind: "crash";
-                                title: "Previous session stopped";
+                                title: "Last session crashed";
                                 context: "Startup · 1 crash report · 16:40";
-                                message: "A previous session stopped unexpectedly. One crash report was detected at startup.\n\nReading or closing this notice does not acknowledge the report.";
+                                message: "FocusForge stopped unexpectedly last time.";
                                 selected: true;
                                 expanded: true;
                                 crash-state: "failed";
@@ -3185,9 +4467,9 @@ export component ThemeSheet inherits Window {
                             height: 420px;
                             FFNotificationRow {
                                 kind: "crash";
-                                title: "Previous session stopped";
+                                title: "Last session crashed";
                                 context: "Startup · 1 crash report · 16:40";
-                                message: "A previous session stopped unexpectedly. One crash report was detected at startup.\n\nReading or closing this notice does not acknowledge the report.";
+                                message: "FocusForge stopped unexpectedly last time.";
                                 selected: true;
                                 expanded: true;
                                 crash-state: "unavailable";
@@ -3197,9 +4479,9 @@ export component ThemeSheet inherits Window {
                             height: 420px;
                             FFNotificationRow {
                                 kind: "crash";
-                                title: "Previous session stopped";
+                                title: "Last session crashed";
                                 context: "Startup · 1 crash report · 16:40";
-                                message: "This crash report was acknowledged. Its original notification remains available for this session.";
+                                message: "FocusForge stopped unexpectedly last time.";
                                 selected: true;
                                 expanded: true;
                                 crash-state: "acknowledged";
@@ -3235,7 +4517,7 @@ export component ThemeSheet inherits Window {
                         clicked => { root.demo-shown = !root.demo-shown; }
                     }
                     Text {
-                        text: "motion-fast " + Theme.motion-fast / 1ms + " ms, motion-slow " + Theme.motion-slow / 1ms + " ms, flash-hold " + Theme.flash-hold / 1ms + " ms";
+                        text: "motion-menu " + Theme.motion-menu / 1ms + " ms, motion-press " + Theme.motion-press / 1ms + " ms, motion-fast " + Theme.motion-fast / 1ms + " ms, motion-slow " + Theme.motion-slow / 1ms + " ms, flash-hold " + Theme.flash-hold / 1ms + " ms";
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                     }
@@ -3382,7 +4664,7 @@ export component ThemeSheet inherits Window {
                 HorizontalLayout {
                     spacing: Theme.space-4;
                     FFButton { width: 130px; height: 30px; kind: "outlined"; text: "Run again"; }
-                    FFButton { width: 130px; height: 30px; kind: "outlined"; text: "Locate frames…"; }
+                    FFButton { width: 130px; height: 30px; kind: "outlined"; text: "Find frames…"; }
                 }
 
                 GroupHeading { text: "Projects overlay: card, every kind"; }
@@ -3409,7 +4691,7 @@ export component ThemeSheet inherits Window {
                         opened: true;
                         current: true;
                         glyph: @image-url("../../../assets/icons/triangle-alert.svg");
-                        headline: "Did not stack";
+                        headline: "Stacking failed";
                         stage: "FAILED WHILE ALIGNING";
                         reason: "Frames 12 and 13 share no overlap. Alignment stopped there.";
                         action-label: "Run again";
@@ -3424,10 +4706,10 @@ export component ThemeSheet inherits Window {
                         opened: true;
                         unsaved: true;
                         glyph: @image-url("../../../assets/icons/circle-alert.svg");
-                        headline: "Sources missing";
-                        stage: "NOTHING TO SHOW";
-                        reason: "The project points at frames that are not where it left them.";
-                        action-label: "Locate frames…";
+                        headline: "Frames missing";
+                        stage: "";
+                        reason: "3 of 17 frames are missing.";
+                        action-label: "Find frames…";
                         project-name: "IMG_9978-9994";
                         meta-text: "17 frames · 3 checkpoints";
                     }
@@ -3437,7 +4719,7 @@ export component ThemeSheet inherits Window {
                         glyph: @image-url("../../../assets/icons/x.svg");
                         headline: "Cancelled";
                         stage: "STOPPED WHILE FUSING";
-                        reason: "You stopped this one. Nothing was written.";
+                        reason: "Nothing was saved.";
                         action-label: "Run again";
                         project-name: "IMG_10062-10090";
                         meta-text: "29 frames · 2 checkpoints";
@@ -3446,11 +4728,11 @@ export component ThemeSheet inherits Window {
                         kind: "not-a-project";
                         glyph: @image-url("../../../assets/icons/folder.svg");
                         headline: "Not a project";
-                        stage: "LEFT ALONE";
-                        reason: "This folder holds something else. Nothing was read and nothing was changed.";
+                        stage: "";
+                        reason: "No stack images in this folder.";
                         action-label: "";
                         project-name: "contact-sheets";
-                        meta-text: "not read · not changed";
+                        meta-text: "";
                     }
                 }
             }
@@ -3516,7 +4798,7 @@ export component ThemeSheet inherits Window {
                     entered: [
                         { caption: "Optics", value: "f-stop" },
                         { caption: "Magnification", value: "1\u{00D7}" },
-                        { caption: "Overlap", value: "0.25" },
+                        { caption: "Overlap", value: "25 %" },
                         { caption: "Depth range", value: "5 mm" },
                     ];
                     calculated: [
@@ -3537,7 +4819,7 @@ export component ThemeSheet inherits Window {
                     height: 7 * ShellGeometry.analytics-row-height + 2 * ShellGeometry.analytics-row-height + 3 * Theme.space-6;
                     background: Theme.surface-canvas;
                     FFSectionHeading { x: Theme.space-4; y: Theme.space-3; width: 400px; flat: true; strong: true; label: "SHARP AREAS PER IMAGE"; }
-                    FFStatusText { x: Theme.space-4; y: Theme.space-6; width: 400px; height: 16px; text: "Image areas that are sharpest in this image"; }
+                    FFStatusText { x: Theme.space-4; y: Theme.space-6; width: 400px; height: 16px; text: "Areas sharpest in each image"; }
                     VerticalLayout {
                         y: Theme.space-8 + Theme.space-6;
                         alignment: start;
@@ -3674,7 +4956,7 @@ export component ThemeSheet inherits Window {
                     height: ShellGeometry.overlap-block-height;
                     background: Theme.surface-canvas;
                     FFSectionHeading { x: Theme.space-4; y: 18px; width: 400px; flat: true; strong: true; label: "SHARPNESS OVERLAP"; }
-                    FFStatusText { x: Theme.space-4; y: 34px; width: 500px; height: 16px; text: "Share of sharp areas that neighbouring images have in common"; }
+                    FFStatusText { x: Theme.space-4; y: 34px; width: 500px; height: 16px; text: "Sharp areas shared by neighbouring images"; }
                     FFOverlapLegend { x: parent.width - Theme.space-4 - self.width; y: 32px; }
                     FFOverlapBar { x: Theme.space-4; y: ShellGeometry.overlap-bar-y; width: 860px; segments: root.overlap-short; boundary-tooltips: root.overlap-short-boundaries; }
                 }

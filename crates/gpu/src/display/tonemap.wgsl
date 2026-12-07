@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The display kernel: a 16-to-8-bit reduction with ordered dither and no
 // tone curve, one invocation per output pixel. Reproduces

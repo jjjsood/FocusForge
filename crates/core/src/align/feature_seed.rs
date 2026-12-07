@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Feature-based similarity seeds: AKAZE keypoints on one coarse pyramid
 //! level, brute-force Hamming matching, a 2-point RANSAC similarity fit and

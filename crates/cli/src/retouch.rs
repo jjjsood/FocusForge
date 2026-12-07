@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli retouch`: an op list appended to a project as one state
 //! per op, each the previous one's child, on the head or on `--from`.
@@ -14,6 +14,7 @@ use std::time::Instant;
 use focusforge_core::project::{self, History, Op, Project, StrokeSource};
 use serde::Serialize;
 
+use crate::fail;
 use crate::history::{compact_after_save, resolve_checkpoint};
 
 /// The `retouch --json` report.
@@ -116,9 +117,8 @@ pub fn run(
         wall_seconds: start.elapsed().as_secs_f64(),
     };
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         println!("{}", render(&report));
@@ -172,10 +172,6 @@ fn render(report: &RetouchReport) -> String {
         format!("wall: {:.3}s", report.wall_seconds),
     ]
     .join("\n")
-}
-
-fn fail(message: impl std::fmt::Display) -> ExitCode {
-    crate::fail(message)
 }
 
 #[cfg(test)]

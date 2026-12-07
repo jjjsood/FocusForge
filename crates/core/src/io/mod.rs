@@ -1,13 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Zero-decode TIFF reading.
 //!
 //! `Compression = 1` means every row's bytes sit at a computable file
 //! offset, so a tile can be sliced straight out of an `mmap` with no
 //! decompression at all, and the OS page cache becomes the tile cache. This
-//! is why [`TiffStack::open`] and [`TiffStack::open_files`] parse headers
-//! only, and why [`TiffStack::read_tile`]/[`TiffStack::read_tile_into`] are
-//! the *only* way pixels come out of a frame.
+//! is why [`TiffStack::open_files`] parses headers only, and why
+//! [`TiffStack::read_tile_into`] and its variants are the *only* way pixels
+//! come out of a frame.
 //!
 //! Never add a convenience that assembles a whole frame from tiles. Tiling
 //! is not a fallback here — the reference stack (61 frames at ~33 GB as
@@ -32,10 +32,10 @@ pub use crate::tile::{Rect, Tile};
 pub(crate) use error::cache_refusal_message;
 pub use error::{Refusal, TiffError};
 pub use frame::{DevelopStore, FrameDesc, FrameError, FrameReader, RawIdentity};
-pub use frame_set::{FrameSet, ReaderKind, classify_header, open_frame_set, open_frame_set_at};
+pub use frame_set::{FrameSet, ReaderKind, classify_header, open_frame_set, open_frame_set_with};
 pub use grouping::{
-    CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group, propose,
-    propose_with_progress,
+    CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group,
+    parse_exif_datetime, propose, propose_with_progress,
 };
 pub use jpeg::{JpegError, JpegStack};
 pub(crate) use metadata::{
@@ -53,8 +53,12 @@ pub use raw::{
 };
 pub use tiff::decoded::{CacheStats, DecodedTiffStack};
 pub use tiff::header::{ByteOrder, TiffHeader};
-pub use tiff::segment::{DecodedSegment, SegmentOrigin, TiffSegmentDecoder, TiffSegmentReader};
-pub use tiff::stack::{COMPOSITE_FILENAME, TiffStack, ZMAP_FILENAME, frame_paths, is_frame_path};
+pub use tiff::segment::{DecodedSegment, SegmentOrigin};
+#[cfg(feature = "test-algorithms")]
+pub use tiff::segment::{TiffSegmentDecoder, TiffSegmentReader};
+#[cfg(feature = "test-algorithms")]
+pub use tiff::stack::frame_paths;
+pub use tiff::stack::{COMPOSITE_FILENAME, TiffStack, ZMAP_FILENAME, is_frame_path};
 pub use tiff::writer::{StripCompression, StripSpec, StripWriter, TiffSpec, TiffWriter};
 
 /// Map `path` read-only for the lifetime of the returned [`memmap2::Mmap`].

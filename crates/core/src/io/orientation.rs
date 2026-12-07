@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! EXIF Orientation: how a frame as stored maps onto the upright frame the
 //! pipeline sees. All eight maps send rectangles to rectangles, so an upright
@@ -91,12 +91,12 @@ impl Orientation {
             stored_w,
             stored_h,
         );
-        Rect {
-            x: ax.min(bx),
-            y: ay.min(by),
-            width: ax.abs_diff(bx) + 1,
-            height: ay.abs_diff(by) + 1,
-        }
+        Rect::new(
+            ax.min(bx),
+            ay.min(by),
+            ax.abs_diff(bx) + 1,
+            ay.abs_diff(by) + 1,
+        )
     }
 
     /// Writes into `out` the `upright` tile's pixels whose stored pixel lies
@@ -254,12 +254,7 @@ mod tests {
     fn stored_rect_is_the_bounding_box_of_stored_xy() {
         for (value, orientation) in (1..=8).zip(ALL) {
             let (uw, uh) = orientation.upright_dims(STORED.0, STORED.1);
-            let upright = Rect {
-                x: 1,
-                y: 2,
-                width: uw - 2,
-                height: uh - 3,
-            };
+            let upright = Rect::new(1, 2, uw - 2, uh - 3);
             let (mut min, mut max) = ((u32::MAX, u32::MAX), (0, 0));
             for y in upright.y..upright.y + upright.height {
                 for x in upright.x..upright.x + upright.width {
@@ -270,12 +265,7 @@ mod tests {
             }
             assert_eq!(
                 orientation.stored_rect(upright, STORED.0, STORED.1),
-                Rect {
-                    x: min.0,
-                    y: min.1,
-                    width: max.0 - min.0 + 1,
-                    height: max.1 - min.1 + 1,
-                },
+                Rect::new(min.0, min.1, max.0 - min.0 + 1, max.1 - min.1 + 1),
                 "value {value}"
             );
         }
@@ -288,12 +278,7 @@ mod tests {
         let sample = |x: u32, y: u32, c: usize| (y * w + x) as u16 * 4 + c as u16;
         for (value, orientation) in (1..=8).zip(ALL) {
             let (uw, uh) = orientation.upright_dims(w, h);
-            let upright = Rect {
-                x: 1,
-                y: 1,
-                width: uw - 2,
-                height: uh - 1,
-            };
+            let upright = Rect::new(1, 1, uw - 2, uh - 1);
             let rect = orientation.stored_rect(upright, w, h);
             let mut stored = Vec::new();
             for y in rect.y..rect.y + rect.height {
@@ -365,12 +350,7 @@ mod tests {
     /// Every sub-rectangle of a small frame; the whole frame, its edge rows
     /// and columns, corners and an interior rectangle of a larger one.
     fn rects(w: u32, h: u32) -> Vec<Rect> {
-        let rect = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
+        let rect = |x, y, width, height| Rect::new(x, y, width, height);
         if w * h <= 30 {
             let mut all = Vec::new();
             for y in 0..h {
@@ -408,12 +388,7 @@ mod tests {
             for spp in 1..=4 {
                 for &(w, h) in &dims {
                     let frame = frame_samples(w, h, spp);
-                    let whole = Rect {
-                        x: 0,
-                        y: 0,
-                        width: w,
-                        height: h,
-                    };
+                    let whole = Rect::new(0, 0, w, h);
                     let (uw, uh) = orientation.upright_dims(w, h);
                     for upright in rects(uw, uh) {
                         let source = orientation.stored_rect(upright, w, h);
@@ -456,12 +431,7 @@ mod tests {
         let mut all = Vec::new();
         for y in (0..h).step_by(piece_h as usize) {
             for x in (0..w).step_by(piece_w as usize) {
-                all.push(Rect {
-                    x,
-                    y,
-                    width: piece_w.min(w - x),
-                    height: piece_h.min(h - y),
-                });
+                all.push(Rect::new(x, y, piece_w.min(w - x), piece_h.min(h - y)));
             }
         }
         all
@@ -471,20 +441,10 @@ mod tests {
     fn fill_upright_assembles_a_tile_from_pieces_of_the_stored_frame() {
         let (w, h, spp) = (11, 8, 3);
         let frame = frame_samples(w, h, spp);
-        let whole = Rect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
+        let whole = Rect::new(0, 0, w, h);
         for orientation in ALL {
             let (uw, uh) = orientation.upright_dims(w, h);
-            let upright = Rect {
-                x: 1,
-                y: 1,
-                width: uw - 2,
-                height: uh - 2,
-            };
+            let upright = Rect::new(1, 1, uw - 2, uh - 2);
             let len = (upright.width * upright.height) as usize * spp;
             let mut want = vec![0; len];
             orientation.fill_upright(&frame, whole, upright, (w, h), spp, &mut want);
@@ -510,12 +470,7 @@ mod tests {
         let frame = frame_samples(w, h, spp);
         for orientation in ALL {
             let (uw, uh) = orientation.upright_dims(w, h);
-            let upright = Rect {
-                x: 1,
-                y: 1,
-                width: uw - 2,
-                height: uh - 2,
-            };
+            let upright = Rect::new(1, 1, uw - 2, uh - 2);
             let stored = orientation.stored_rect(upright, w, h);
             let mut out = vec![7; (upright.width * upright.height) as usize * spp];
             for piece in pieces(w, h, 11, 1)

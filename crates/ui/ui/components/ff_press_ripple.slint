@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The click animation of a button: a circle spreading from the press point and
+// fading out inside the host's rounded bounds.
+
+import { Theme } from "../theme.slint";
+
+export component FFPressRipple inherits Rectangle {
+    // Bound to the host's TouchArea, whose `clicked` also calls `click()`.
+    in property <bool> pressed;
+    in property <length> pressed-x;
+    in property <length> pressed-y;
+    in property <bool> enabled: true;
+    // The host's corner radius.
+    in property <length> radius;
+
+    property <bool> running;
+    property <duration> started-at;
+    property <length> origin-x;
+    property <length> origin-y;
+    // 0 to 1 over `Theme.motion-press`; the clock is read only while running.
+    property <float> progress: root.running
+        ? clamp((animation-tick() - root.started-at) / Theme.motion-press, 0.0, 1.0)
+        : 0.0;
+
+    function begin() {
+        if root.enabled && !Theme.reduce-motion {
+            root.origin-x = root.pressed-x;
+            root.origin-y = root.pressed-y;
+            root.started-at = animation-tick();
+            root.running = true;
+            end.restart();
+        }
+    }
+    // Whether the press under way has started its ripple.
+    property <bool> begun;
+    changed pressed => {
+        if root.pressed {
+            root.begin();
+        }
+        root.begun = root.pressed;
+    }
+    // For the host's `clicked`. A press and release delivered in one pass, as
+    // for a quick click inside a Flickable, never changes `pressed`.
+    public function click() {
+        if !root.begun {
+            root.begin();
+        }
+        root.begun = false;
+    }
+
+    end := Timer {
+        interval: Theme.motion-press;
+        running: root.running;
+        triggered => { root.running = false; }
+    }
+
+    if root.running && root.enabled && !Theme.reduce-motion: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.radius;
+        clip: true;
+
+        circle := Rectangle {
+            // The distance from the press point to the farthest corner.
+            property <float> across: max(root.origin-x, root.width - root.origin-x) / 1px;
+            property <float> down: max(root.origin-y, root.height - root.origin-y) / 1px;
+            // Ease-out.
+            property <float> grown: 1.0 - (1.0 - root.progress) * (1.0 - root.progress);
+
+            width: 2px * sqrt(self.across * self.across + self.down * self.down) * self.grown;
+            height: self.width;
+            x: root.origin-x - self.width / 2;
+            y: root.origin-y - self.height / 2;
+            border-radius: self.width / 2;
+            background: Theme.text-primary.with-alpha(0.3 * (1.0 - root.progress));
+        }
+    }
+}

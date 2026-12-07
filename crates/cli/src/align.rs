@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli align`: computes and reports the per-frame transforms
 //! for a stack -- human text by default, a `--json` document on
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use focusforge_core::algorithm::{AlignAlgorithm, StackAlgorithm, TileReader};
+use focusforge_core::algorithm::{AlignAlgorithm, ReadBuf, ReadReq, StackAlgorithm, TileReader};
 use focusforge_core::align::{
     AlignDriverOptions, FailurePolicy, ReferencePolicy, StackAlignment, Transform, WarpingReader,
     align_stack_with, auto_crop,
@@ -353,9 +353,8 @@ pub fn run(
     };
 
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return sink.fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return sink.fail(message);
         }
     } else {
         println!("{}", render(&report));
@@ -459,15 +458,10 @@ fn write_warped_frames(
                 let mut y = 0u32;
                 while y < height {
                     let band_height = DEFAULT_TILE_SIZE.min(height - y);
-                    let rect = Rect {
-                        x: 0,
-                        y,
-                        width,
-                        height: band_height,
-                    };
+                    let rect = Rect::new(0, y, width, band_height);
                     let mut band = vec![0u16; width as usize * band_height as usize * spp as usize];
                     reader
-                        .read_tile_into(i, rect, &mut band)
+                        .read(ReadReq::plain(i, rect), ReadBuf::U16(&mut band))
                         .map_err(|e| e.to_string())?;
                     writer.write_tile(rect, &band).map_err(|e| e.to_string())?;
                     y += band_height;
@@ -496,12 +490,7 @@ fn write_warped_frames(
                     let mut x = 0u32;
                     while x < width {
                         let chunk_width = DEFAULT_TILE_SIZE.min(width - x);
-                        let rect = Rect {
-                            x,
-                            y,
-                            width: chunk_width,
-                            height: band_height,
-                        };
+                        let rect = Rect::new(x, y, chunk_width, band_height);
                         let samples = if *t == Transform::identity() {
                             let mut buf =
                                 vec![
@@ -509,7 +498,7 @@ fn write_warped_frames(
                                     chunk_width as usize * band_height as usize * spp as usize
                                 ];
                             stack
-                                .read_tile_into(i, rect, &mut buf)
+                                .read(ReadReq::plain(i, rect), ReadBuf::U16(&mut buf))
                                 .map_err(|e| e.to_string())?;
                             buf
                         } else {
@@ -533,7 +522,7 @@ fn write_warped_frames(
     Ok(())
 }
 
-fn status_text(status: &focusforge_core::algorithm::AlignStatus) -> String {
+pub(crate) fn status_text(status: &focusforge_core::algorithm::AlignStatus) -> String {
     match status {
         focusforge_core::algorithm::AlignStatus::Converged => "converged".to_string(),
         focusforge_core::algorithm::AlignStatus::HitCap => "hit-cap".to_string(),
@@ -541,9 +530,6 @@ fn status_text(status: &focusforge_core::algorithm::AlignStatus) -> String {
         focusforge_core::algorithm::AlignStatus::Diverged(reason) => {
             format!("diverged({reason:?})")
         }
-        // `AlignStatus` is `#[non_exhaustive]`: a future variant renders as
-        // its own `Debug` text rather than failing to compile here.
-        other => format!("{other:?}"),
     }
 }
 

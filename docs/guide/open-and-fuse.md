@@ -138,7 +138,7 @@ When you open a folder (with **New project**, by dropping it, or with
 If the folder holds exactly one stack, it opens straight away. If it holds
 more, the window asks first:
 
-![The question "This folder holds 2 stacks of 3 frames each." with the buttons Open as one project, Open as 2 projects and Cancel, and a close icon at the top right.](../assets/manual/first-stack/grouping-question.png)
+![The question "This folder holds more than one stack" over "This folder holds 2 stacks of 3 frames each.", with the buttons Cancel, Open as one project and Open as 2 projects.](../assets/manual/first-stack/grouping-question.png)
 
 *A folder with two subfolders of three frames each.*
 

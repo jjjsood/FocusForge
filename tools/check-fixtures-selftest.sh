@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Selftest for tools/check-fixtures.sh.
 #
 # Runs copies of tools/check-fixtures.sh against synthetic fixtures/ trees
@@ -12,11 +12,6 @@ set -uo pipefail
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GATE="$SELF/tools/check-fixtures.sh"
-if command -v python3 >/dev/null 2>&1; then
-  PYTHON=python3
-else
-  PYTHON=python
-fi
 
 PASS=0
 FAIL=0
@@ -29,17 +24,8 @@ fixture() {  # fixture <root> -- an intact two-frame fixture set plus the copied
   printf 'AAA' >"$root/fixtures/mantis-512/frames/00.tif"
   printf 'BBB' >"$root/fixtures/mantis-512/frames/01.tif"
   printf '%s\n' '# mantis-512 (selftest fixture)' >"$root/fixtures/mantis-512/README.md"
-  "$PYTHON" - "$root/fixtures" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-paths = sorted(path for path in root.rglob("*") if path.is_file())
-with (root / "MANIFEST.sha256").open("w", encoding="utf-8", newline="\n") as manifest:
-    for path in paths:
-        manifest.write(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root).as_posix()}\n")
-PY
+  (cd "$root/fixtures" && find . -type f ! -name MANIFEST.sha256 | sed 's|^\./||' | LC_ALL=C sort \
+    | xargs sha256sum >MANIFEST.sha256)
 }
 
 run_case() {  # run_case <name> <want-exit> <root> <needle>...
@@ -85,7 +71,7 @@ d="$TMP/c3"; fixture "$d"
 printf '\x00' | dd of="$d/fixtures/mantis-512/frames/00.tif" bs=1 seek=1 count=1 \
   conv=notrunc status=none
 run_case "tampered byte" 1 "$d" \
-  "mantis-512/frames/00.tif: FAILED" \
+  "mantis-512/frames/00.tif" \
   "FAIL: a fixture does not match MANIFEST.sha256."
 
 # --- 4. an extra file the manifest does not list ---------------------------
@@ -95,10 +81,12 @@ run_case "unlisted extra file" 1 "$d" \
   "FAIL: files under fixtures/ that MANIFEST.sha256 does not list:" \
   "mantis-512/frames/02.tif"
 
-# --- 5. a listed file deleted: sha256sum's own open-or-read failure --------
+# --- 5. a listed file deleted: named, and the gate's own failure line ------
 d="$TMP/c5"; fixture "$d"
 rm "$d/fixtures/mantis-512/frames/00.tif"
-run_case "missing listed file" 1 "$d" "FAILED open or read"
+run_case "missing listed file" 1 "$d" \
+  "mantis-512/frames/00.tif" \
+  "FAIL: a fixture does not match MANIFEST.sha256."
 
 # --- 6. a corrupt manifest must not silently become an empty one ----------
 d="$TMP/c6"; fixture "$d"

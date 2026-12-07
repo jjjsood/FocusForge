@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Error type for `crate::align`.
 //!
 //! Modelled on `crate::tile::error` and `crate::fuse::error`: every variant
-//! names its offending value. `#[non_exhaustive]` so new variants can be
-//! added without a breaking change.
+//! names its offending value.
 
 use thiserror::Error;
 
@@ -14,7 +13,6 @@ use crate::tile::Rect;
 /// Everything that can go wrong building, inverting or applying a
 /// [`super::Transform`], or running [`super::warp`].
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum AlignError {
     /// [`super::Transform::inverse`] was called on a matrix whose
     /// determinant is (numerically) zero.

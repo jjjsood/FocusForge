@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The viewport as pure arithmetic: no `use slint::`, no `use wgpu::`, and
 //! deliberately no dependency on the core algorithm crate --
@@ -322,14 +322,9 @@ impl Viewport {
         )
     }
 
-    /// The anchor-exact wheel zoom: `delta` ladder positions from the
-    /// current one (saturating at both ends), `anchor` (pane-local) held
-    /// fixed in source space across the change.
-    pub fn zoom_steps(&mut self, delta: i32, anchor: (f32, f32), image: ImageSize, pane: PaneRect) {
-        self.zoom_steps_in(delta, anchor, image, pane, pane);
-    }
-
-    /// A wheel zoom from `gesture_pane`, anchored in that pane while both
+    /// The anchor-exact wheel zoom from `gesture_pane`: `delta` ladder
+    /// positions from the current one (saturating at both ends), `anchor`
+    /// (pane-local) held fixed in source space across the change while both
     /// pane bounds constrain the resulting shared centre.
     pub fn zoom_steps_in(
         &mut self,
@@ -357,13 +352,8 @@ impl Viewport {
         self.clamp_two(image, gesture_pane, other_pane);
     }
 
-    /// A screen-pixel pan. Sign convention: the image follows the pointer,
-    /// so a drag right moves the view left.
-    pub fn pan_by(&mut self, dx: f32, dy: f32, image: ImageSize, pane: PaneRect) {
-        self.pan_by_two(dx, dy, image, pane, pane);
-    }
-
-    /// A screen-pixel pan constrained by both panes.
+    /// A screen-pixel pan constrained by both panes. Sign convention: the
+    /// image follows the pointer, so a drag right moves the view left.
     pub fn pan_by_two(
         &mut self,
         dx: f32,
@@ -402,22 +392,24 @@ impl Viewport {
     }
 
     /// Percent with one decimal only when the value is not whole --
-    /// `100 %`, `12.5 %`, `500 %`.
+    /// `100%`, `12.5%`, `500%`.
     pub fn readout(&self) -> String {
         let pct = self.scale * 100.0;
         if (pct - pct.round()).abs() < 1e-6 {
-            format!("{} %", pct.round() as i64)
+            format!("{}%", pct.round() as i64)
         } else {
-            format!("{pct:.1} %")
+            format!("{pct:.1}%")
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether `scale` is the ladder's first entry (the minimum: fit-to-window
     /// with one step below it).
     pub fn at_min(&self, image: ImageSize, pane: PaneRect) -> bool {
         self.at_min_two(image, pane, pane)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether the shared scale is at its shared ladder minimum.
     pub fn at_min_two(&self, image: ImageSize, left: PaneRect, right: PaneRect) -> bool {
         stops_two(image, left, right)
@@ -425,12 +417,14 @@ impl Viewport {
             .is_some_and(|&s| (s - self.scale).abs() < 1e-9)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether `scale` is the ladder's last entry (the maximum: 500 % when
     /// fit does not already exceed it).
     pub fn at_max(&self, image: ImageSize, pane: PaneRect) -> bool {
         self.at_max_two(image, pane, pane)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether the shared scale is at its shared ladder maximum.
     pub fn at_max_two(&self, image: ImageSize, left: PaneRect, right: PaneRect) -> bool {
         stops_two(image, left, right)
@@ -441,8 +435,8 @@ impl Viewport {
     /// The visible source rect, intersected with the image and expanded
     /// outward to whole pixels, plus its pane-local projection. `None` when
     /// the visible rect and the image do not overlap at all (never reached
-    /// through `zoom_steps`/`pan_by`/`clamp`, which keep them overlapping by
-    /// construction; guarded here rather than assumed).
+    /// through `zoom_steps_in`/`pan_by_two`/`clamp`, which keep them
+    /// overlapping by construction; guarded here rather than assumed).
     pub fn draw(&self, image: ImageSize, pane: PaneRect) -> Option<PaneDraw> {
         if image.width == 0 || image.height == 0 || pane.width <= 0.0 || pane.height <= 0.0 {
             return None;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Cross-process mutex for target/ and the GPU, shared by every checkout
 # whose `target` points into the same cargo-target pool:
 #
@@ -41,8 +41,15 @@
 # MemAvailable) is below FF_BUILD_RAM_CAP_GB (default 40, 0 disables). Slot
 # waiters queue in arrival order, except that builds of the priority target
 # go first. `slots=N` and `priority=<target>` in build.conf in the lock
-# directory set both; FF_BUILD_SLOTS and FF_BUILD_PRIORITY override it. The
-# native backend takes the per-target lock only.
+# directory set both; FF_BUILD_SLOTS and FF_BUILD_PRIORITY override it.
+#
+# FF_LOCK_TARGET names the target directory by path when the cwd has no `target`
+# symlink. Off by default: FF_BUILD_MEM_MAX_GB above 0 caps a build's memory in
+# a systemd scope (no swap), FF_LOCK_ON_CHANGE is a shell command run with the
+# lock directory as $1 when a slot waiter queues, takes, gives up or frees a slot.
+#
+# Without flock (or below Bash 4) the command runs unlocked, with a line on
+# stderr saying so.
 
 # The lock directory has to be the ONE physical location every checkout's
 # `target` symlink points into. Walk up from the resolved link to the
@@ -77,13 +84,19 @@ _lock_dir() {
 
 FF_LOCK_TIMEOUT="${FF_LOCK_TIMEOUT:-1800}"
 FF_BUILD_RAM_CAP_GB="${FF_BUILD_RAM_CAP_GB:-40}"
+FF_BUILD_MEM_MAX_GB="${FF_BUILD_MEM_MAX_GB:-0}"
 
 # The target directory below `cargo-target/`, with `/` as `-`; empty without
-# a `target` symlink, which keeps the plain `build.lock` name.
+# a `target` symlink, which keeps the plain `build.lock` name. A non-empty
+# FF_LOCK_TARGET names the target directory by path instead of the symlink.
 _lock_target_key() {
   local p
-  [ -L target ] || return 0
-  p="$(cd -P target && pwd)"
+  if [ -n "${FF_LOCK_TARGET:-}" ]; then
+    p="$(realpath -m "$FF_LOCK_TARGET")"
+  else
+    [ -L target ] || return 0
+    p="$(cd -P target && pwd)"
+  fi
   case "$p" in
     */cargo-target/*) p="${p##*/cargo-target/}" ;;
     *) p="$(basename "$p")" ;;
@@ -102,6 +115,22 @@ _lock_ram_used_gb() {
 _lock_conf() {
   [ -r "$1/build.conf" ] || return 0
   sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" "$1/build.conf" | tail -n 1 | tr -d '[:space:]'
+}
+
+# _lock_changed <dir>: when FF_LOCK_ON_CHANGE is set, run it as `bash -c` with
+# <dir> as $1, in the background with every lock fd closed so it cannot extend
+# a lock. Its failure never touches the lock.
+_lock_changed() {
+  [ -n "${FF_LOCK_ON_CHANGE:-}" ] || return 0
+  (
+    [ -z "${fd:-}" ] || exec {fd}>&-
+    [ -z "${sfd:-}" ] || exec {sfd}>&-
+    [ -z "${slot_fd:-}" ] || exec {slot_fd}>&-
+    [ -z "${_lock_slot_fd:-}" ] || exec {_lock_slot_fd}>&-
+    [ -z "${quiet_fd:-}" ] || exec {quiet_fd}>&-
+    bash -c "$FF_LOCK_ON_CHANGE" _ "$1" || true
+  ) </dev/null >/dev/null 2>&1 &
+  disown 2>/dev/null || true
 }
 
 # _lock_queue <dir> <priority>: live waiter tickets (<arrival-ns>.<pid>.<target key>)
@@ -130,11 +159,12 @@ _lock_queue() {
 # FF_BUILD_SLOTS / FF_BUILD_PRIORITY, else <dir>/build.conf (`slots=`,
 # `priority=`), re-read every poll. Sets _lock_slot_fd.
 _lock_take_slot() {
-  local dir="$1" limit="${FF_LOCK_TIMEOUT%%.*}" start="$SECONDS" i fd reason said="" slots prio ticket queue pos
+  local dir="$1" limit="${FF_LOCK_TIMEOUT%%.*}" start="$SECONDS" i sfd reason said="" slots prio ticket queue pos
   limit="${limit:-0}"
   mkdir -p "$dir/build-queue"
   ticket="$(date +%s%N).${BASHPID:-$$}.$2"
   : >"$dir/build-queue/$ticket"
+  _lock_changed "$dir"
   while :; do
     slots="${FF_BUILD_SLOTS:-$(_lock_conf "$dir" slots)}"
     [[ "$slots" =~ ^[1-9][0-9]*$ ]] || slots=1
@@ -147,21 +177,24 @@ _lock_take_slot() {
       reason="used RAM at or above ${FF_BUILD_RAM_CAP_GB} GB"
     else
       for ((i = 1; i <= slots; i++)); do
-        exec {fd}>"$dir/build-slot-$i.lock"
-        if flock -n "$fd"; then
-          _lock_slot_fd="$fd"
+        exec {sfd}>"$dir/build-slot-$i.lock"
+        if flock -n "$sfd"; then
+          _lock_slot_fd="$sfd"
           _lock_slot_owner="$dir/build-slot-$i.owner"
           printf '%s %s %s\n' "$2" "${BASHPID:-$$}" "$(date +%s)" >"$_lock_slot_owner"
           rm -f "$dir/build-queue/$ticket"
+          _lock_changed "$dir"
           [ -z "$said" ] || echo ">>> got build slot $i after $((SECONDS - start))s -- running now" >&2
           return 0
         fi
-        exec {fd}>&-
+        exec {sfd}>&-
+        sfd=""
       done
       reason="all $slots build slots busy ($(cat "$dir"/build-slot-*.owner 2>/dev/null | cut -d' ' -f1 | paste -sd, -))"
     fi
     if [ $((SECONDS - start)) -ge "$limit" ]; then
       rm -f "$dir/build-queue/$ticket"
+      _lock_changed "$dir"
       echo "with_lock: timed out after ${FF_LOCK_TIMEOUT}s waiting for a build slot ($reason)" >&2
       return 4
     fi
@@ -169,24 +202,6 @@ _lock_take_slot() {
     [ "$said" = "$reason" ] || { echo ">>> waiting for a build slot -- $reason (still waiting, do not restart)" >&2; said="$reason"; }
     sleep 1
   done
-}
-
-_lock_native_path() {  # _lock_native_path <path>
-  if command -v cygpath >/dev/null 2>&1; then
-    cygpath -w "$1"
-  else
-    printf '%s' "$1"
-  fi
-}
-
-_lock_python() {
-  if command -v python3 >/dev/null 2>&1; then
-    command -v python3
-  elif command -v python >/dev/null 2>&1; then
-    command -v python
-  else
-    return 1
-  fi
 }
 
 _lock_ppid() {  # _lock_ppid <pid>
@@ -203,7 +218,7 @@ _lock_ppid() {  # _lock_ppid <pid>
 }
 
 _lock_is_ancestor() {  # _lock_is_ancestor <candidate-pid>
-  local target="$1" pid="$$" hop
+  local target="$1" pid="${BASHPID:-$$}" hop
   for ((hop = 0; hop < 64; hop++)); do
     [ "$pid" = "$target" ] && return 0
     [ "$pid" -le 1 ] && return 1
@@ -216,8 +231,6 @@ _lock_is_ancestor() {  # _lock_is_ancestor <candidate-pid>
 _lock_is_held() {  # _lock_is_held <file>
   local held
   while IFS= read -r held; do
-    # A native Python between two MSYS shells hands the variable on as a Windows path.
-    if [ -n "$held" ] && command -v cygpath >/dev/null 2>&1; then held="$(cygpath -u "$held")"; fi
     [ -n "$held" ] && [ "$held" = "$1" ] && return 0
   done <<<"${FF_LOCK_HELD:-}"
   return 1
@@ -262,12 +275,25 @@ _lock_quiet_gate() {  # _lock_quiet_gate <lock dir>
   done
 }
 
+# _lock_scope_prefix <command>: set _lock_wrap to the systemd-run prefix that
+# caps the command's memory at FF_BUILD_MEM_MAX_GB with no swap, or leave it
+# empty (cap off, a shell function, or no usable user systemd).
+_lock_scope_prefix() {
+  _lock_wrap=()
+  [ "$FF_BUILD_MEM_MAX_GB" -gt 0 ] || return 0
+  [ -n "$(type -P "$1")" ] && command -v systemd-run >/dev/null || return 0
+  systemd-run --user --scope --quiet -- true 2>/dev/null || return 0
+  _lock_wrap=(systemd-run --user --scope --quiet
+    -p "MemoryMax=${FF_BUILD_MEM_MAX_GB}G" -p MemorySwapMax=0 --)
+}
+
 _with_flock() {  # _with_flock <resource> <file> <command...>
   local name="$1" f="$2" owner="$2.owner" fd status holder ignored held quiet_fd quiet_pass="${FF_QUIET_PASS:-}"
+  local pid="${BASHPID:-$$}"
   shift 2
   _lock_quiet_gate "$(dirname "$f")"
   quiet_fd="$_lock_quiet_fd"
-  [ -z "$quiet_fd" ] || quiet_pass="$$"
+  [ -z "$quiet_fd" ] || quiet_pass="$pid"
   exec {fd}>"$f"
   if ! flock -n "$fd"; then
     holder=""
@@ -288,9 +314,9 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     fi
     echo ">>> got the $name lock after $((SECONDS - waited))s -- running now" >&2
   fi
-  printf '%s\n' "$$" >"$owner"
+  printf '%s\n' "$pid" >"$owner"
   # A nested build under a held slot reuses it instead of queueing for another.
-  local slot_fd="" slot_owner="" slot_held="${FF_BUILD_SLOT_HELD:-}" _lock_slot_owner=""
+  local slot_fd="" slot_owner="" slot_held="${FF_BUILD_SLOT_HELD:-}" _lock_slot_owner="" _lock_wrap=()
   if [ "$name" = build ] && [ -z "$slot_held" ]; then
     if ! _lock_take_slot "$(dirname "$f")" "$(_lock_target_key)"; then
       rm -f "$owner"
@@ -301,14 +327,41 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
     slot_fd="$_lock_slot_fd"
     slot_owner="$_lock_slot_owner"
     slot_held=1
+    _lock_scope_prefix "$1"
   fi
   held="$(_lock_held_with "$f")"
-  FF_QUIET_PASS="$quiet_pass" FF_LOCK_HELD="$held" FF_BUILD_SLOT_HELD="$slot_held" "$@"
-  status=$?
-  rm -f "$owner" ${slot_owner:+"$slot_owner"}
-  [ -z "$slot_fd" ] || exec {slot_fd}>&-
-  exec {fd}>&-
-  [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
+  # A signal closes the lock fds but leaves the owner records; clear them too.
+  _lock_release() {
+    rm -f "$owner" ${slot_owner:+"$slot_owner"}
+    [ -z "$slot_fd" ] || exec {slot_fd}>&-
+    exec {fd}>&-
+    [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
+    [ -z "$slot_owner" ] || _lock_changed "$(dirname "$f")"
+  }
+  local saved_hup saved_int saved_term
+  saved_hup="$(trap -p HUP)"
+  saved_int="$(trap -p INT)"
+  saved_term="$(trap -p TERM)"
+  trap '_lock_release; trap - HUP INT TERM; return 129' HUP
+  trap '_lock_release; trap - HUP INT TERM; return 130' INT
+  trap '_lock_release; trap - HUP INT TERM; return 143' TERM
+  # The command runs in a subshell with the lock fds closed, so a detached
+  # descendant cannot hold the lock after this call returns.
+  if (
+    exec {fd}>&-
+    [ -z "$slot_fd" ] || exec {slot_fd}>&-
+    [ -z "$quiet_fd" ] || exec {quiet_fd}>&-
+    FF_QUIET_PASS="$quiet_pass" FF_LOCK_HELD="$held" FF_BUILD_SLOT_HELD="$slot_held" \
+      ${_lock_wrap[@]+"${_lock_wrap[@]}"} "$@"
+  ); then
+    status=0
+  else
+    status=$?
+  fi
+  eval "${saved_hup:-trap - HUP}"
+  eval "${saved_int:-trap - INT}"
+  eval "${saved_term:-trap - TERM}"
+  _lock_release
   return "$status"
 }
 
@@ -318,7 +371,8 @@ _with_flock() {  # _with_flock <resource> <file> <command...>
 # contention, not a hang), then runs
 # the command while holding it. Exit code is the command's own, except 2 on a
 # usage error, 3 refusing a self-deadlock, and 4 on an FF_LOCK_TIMEOUT wait
-# that never got the lock.
+# that never got the lock. The command runs with every lock fd closed; HUP, INT
+# and TERM remove the owner records and end the call with 129, 130 or 143.
 #
 with_lock() {
   local name="$1"
@@ -337,22 +391,11 @@ with_lock() {
   dir="$(_lock_dir)"
   mkdir -p "$dir"
   dir="$(cd -P "$dir" && pwd)"
-  local f="$dir/$name.lock" backend="${FF_LOCK_BACKEND:-auto}" key
+  local f="$dir/$name.lock" key
   if [ "$name" = build ]; then
     key="$(_lock_target_key)"
     [ -z "$key" ] || f="$dir/build-$key.lock"
   fi
-  case "$backend" in
-    auto)
-      if command -v flock >/dev/null 2>&1 && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
-        backend=flock
-      else
-        backend=native
-      fi
-      ;;
-    flock|native) ;;
-    *) echo "with_lock: unknown backend '$backend'" >&2; return 2 ;;
-  esac
   if _lock_owner_is_ancestor "$f"; then
     echo "with_lock: refusing to wait for the $name lock ($f) -- held by an ancestor of this process" >&2
     return 3
@@ -361,29 +404,10 @@ with_lock() {
     echo "with_lock: refusing to wait for the $name lock ($f) -- held by an ancestor of this process" >&2
     return 3
   fi
-  if [ "$backend" = flock ]; then
+  if command -v flock >/dev/null 2>&1 && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
     _with_flock "$name" "$f" "$@"
   else
-    local python owner status cleanup_status token
-    python="$(_lock_python)" || { echo "with_lock: needs Python 3 for native locks" >&2; return 2; }
-    owner="$f.owner"
-    token="$$:${RANDOM:-0}:${RANDOM:-0}"
-    if FF_LOCK_HELD="$(_lock_held_with "$f")" FF_LOCK_OWNER="$(_lock_native_path "$owner")" FF_LOCK_OWNER_TOKEN="$token" FF_LOCK_SHELL="$(_lock_native_path "${BASH:-bash}")" \
-      "$python" "$(dirname "${BASH_SOURCE[0]}")/native-lock.py" \
-      "$(_lock_native_path "$f")" "$FF_LOCK_TIMEOUT" -- "$@"; then
-      status=0
-    else
-      status=$?
-    fi
-    if "$python" "$(dirname "${BASH_SOURCE[0]}")/native-lock.py" --cleanup \
-      "$(_lock_native_path "$f")" 0 "$(_lock_native_path "$owner")" "$token" >/dev/null 2>&1; then
-      cleanup_status=0
-    else
-      cleanup_status=$?
-    fi
-    if [ "$cleanup_status" -ne 0 ] && [ "$cleanup_status" -ne 4 ] && [ "$status" -eq 0 ]; then
-      return "$cleanup_status"
-    fi
-    return "$status"
+    echo "with_lock: flock unavailable; running $name unlocked" >&2
+    FF_LOCK_HELD="$(_lock_held_with "$f")" "$@"
   fi
 }

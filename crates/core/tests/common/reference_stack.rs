@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Resolves the real 61-frame reference stack's directory from
 //! `FOCUSFORGE_REFERENCE_STACK` and the RAW sample stack's from

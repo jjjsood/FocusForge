@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A boxed text/value display, used standalone and nested inside
 // `FFMenu`'s closed row.
@@ -14,7 +14,11 @@ export component FFField inherits Rectangle {
     in property <bool> invalid: false;
     // Sits on a tint as light as its own fill: draws the base surface.
     in property <bool> recessed: false;
+    // "raised" draws that fill on a card, one step lighter than `recessed`.
+    in property <string> surface: "";
     in property <TextHorizontalAlignment> text-alignment: left;
+    // A muted unit name at the trailing edge; the text ends before it.
+    in property <string> unit: "";
     // Typed into rather than displayed; `edited` carries the whole text per keystroke.
     in property <bool> editable: false;
     callback edited(string);
@@ -23,35 +27,73 @@ export component FFField inherits Rectangle {
     border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: root.invalid ? Theme.status-failure : root.focused ? Theme.accent-default : Theme.border-default;
-    background: root.hovered ? Theme.surface-hover : root.recessed ? Theme.surface-base : Theme.surface-overlay;
-    opacity: root.disabled ? 0.5 : 1.0;
+    property <color> fill: root.hovered ? Theme.surface-hover : root.recessed ? Theme.surface-base
+        : root.surface == "raised" ? Theme.surface-raised : Theme.surface-overlay;
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    out property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    property <color> text-color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
+    property <length> text-width: root.width - 2 * Theme.space-2
+        - (root.unit != "" ? unit-text.preferred-width + Theme.space-2 : 0px);
+    background: Theme.surface-disabled.mix(root.fill, root.disabled-mix);
 
     if !root.editable: Text {
         x: Theme.space-2;
-        width: parent.width - 2 * Theme.space-2;
+        width: root.text-width;
         height: 100%;
         text: root.text;
-        color: Theme.text-primary;
+        color: root.text-color;
         font-size: Theme.text-value.size;
         font-weight: Theme.text-value.weight;
         horizontal-alignment: root.text-alignment;
         vertical-alignment: center;
         overflow: elide;
     }
-    input := TextInput {
+    // Scrolls so that the cursor, `at` into the text, stays inside the box.
+    function follow-cursor(at: length) {
+        if at + input.x < 0px {
+            input.scroll = -at;
+        } else if at + input.x > root.text-width {
+            input.scroll = root.text-width - at;
+        }
+    }
+    // Text wider than the box scrolls to keep the cursor inside it.
+    Rectangle {
         visible: root.editable;
-        enabled: root.editable;
         x: Theme.space-2;
-        width: parent.width - 2 * Theme.space-2;
+        // The cursor after the last character stands past the text.
+        width: root.text-width + input.text-cursor-width;
         height: 100%;
-        text: root.text;
-        color: Theme.text-primary;
-        font-size: Theme.text-value.size;
-        font-weight: Theme.text-value.weight;
-        horizontal-alignment: root.text-alignment;
+        clip: true;
+
+        input := TextInput {
+            // How far the text is scrolled, zero or negative.
+            property <length> scroll: 0px;
+            enabled: root.editable;
+            x: max(self.scroll, root.text-width - self.width);
+            width: max(root.text-width, self.preferred-width);
+            height: 100%;
+            text: root.text;
+            color: root.text-color;
+            font-size: Theme.text-value.size;
+            font-weight: Theme.text-value.weight;
+            horizontal-alignment: root.text-alignment;
+            vertical-alignment: center;
+            single-line: true;
+            edited => { root.edited(self.text); }
+            cursor-position-changed(at) => { root.follow-cursor(at.x); }
+        }
+    }
+    unit-text := Text {
+        visible: root.unit != "";
+        x: parent.width - self.width - Theme.space-2;
+        width: self.preferred-width;
+        height: 100%;
+        text: root.unit;
+        color: Theme.text-disabled.mix(Theme.text-muted, root.disabled-mix);
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
         vertical-alignment: center;
-        single-line: true;
-        edited => { root.edited(self.text); }
     }
     // A user edit replaces the text binding; a pushed text still lands.
     changed text => { input.text = root.text; }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The display kernel against its rayon twin, over
 //! `fixtures/mantis-512/golden`. Expected worst |delta| is exactly 0 --
@@ -34,12 +34,7 @@ fn tonemap_matches_cpu() {
     let composite =
         TiffStack::open_files(&[dir.join("laplacian.tif")]).expect("open golden composite");
     let (width, height) = composite.dimensions();
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let rect = Rect::new(0, 0, width, height);
     let spp = composite.header(0).samples_per_pixel;
     let mut composite_samples = vec![0u16; (width * height * spp) as usize];
     composite
@@ -73,12 +68,7 @@ fn tonemap_matches_cpu() {
     // 512x512x1, frames=8 -> index_scale=9362.
     let zmap = ZMapReader::open(&dir.join("laplacian-zmap.tif")).expect("open golden zmap");
     let (zwidth, zheight) = zmap.dimensions();
-    let zrect = Rect {
-        x: 0,
-        y: 0,
-        width: zwidth,
-        height: zheight,
-    };
+    let zrect = Rect::new(0, 0, zwidth, zheight);
     let mut indices = vec![0u16; (zwidth * zheight) as usize];
     zmap.read_tile_into(zrect, &mut indices)
         .expect("read golden zmap");
@@ -124,28 +114,12 @@ fn tonemap_matches_cpu_above_the_one_dimensional_dispatch_ceiling() {
     let composite =
         TiffStack::open_files(&[dir.join("laplacian.tif")]).expect("open golden composite");
     let tile = composite
-        .read_tile(
-            0,
-            Rect {
-                x: 0,
-                y: 0,
-                width: 512,
-                height: 512,
-            },
-        )
+        .read_tile(0, Rect::new(0, 0, 512, 512))
         .expect("read golden composite");
     let zmap = ZMapReader::open(&dir.join("laplacian-zmap.tif")).expect("open golden zmap");
     let mut zmap_tile = vec![0u16; 512 * 512];
-    zmap.read_tile_into(
-        Rect {
-            x: 0,
-            y: 0,
-            width: 512,
-            height: 512,
-        },
-        &mut zmap_tile,
-    )
-    .expect("read golden zmap");
+    zmap.read_tile_into(Rect::new(0, 0, 512, 512), &mut zmap_tile)
+        .expect("read golden zmap");
     let index_scale = zmap_index_scale(zmap.frame_count());
 
     let tiled_pixel = |x: u32, y: u32| ((y % 512) * 512 + (x % 512)) as usize;
@@ -308,12 +282,7 @@ fn overlay_parity_matches_cpu() {
     );
     let mut renderer = DisplayRenderer::new(shared.device());
     for (width, height) in [(37, 23), (9, 5)] {
-        let crop = Rect {
-            x: 3,
-            y: 5,
-            width,
-            height,
-        };
+        let crop = Rect::new(3, 5, width, height);
         assert!(!crop.width.is_multiple_of(8) && !crop.height.is_multiple_of(8));
 
         let mut composite_samples = vec![0u16; (crop.width * crop.height * 3) as usize];
@@ -437,12 +406,7 @@ fn display_subrect_matches_cpu() {
         .expect("open golden composite");
     let (width, height) = (37u32, 23u32);
     let read = |x, y| {
-        let at = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
+        let at = Rect::new(x, y, width, height);
         let mut samples = vec![0u16; (width * height * 3) as usize];
         composite
             .read_tile_into(0, at, &mut samples)
@@ -473,23 +437,10 @@ fn display_subrect_matches_cpu() {
         bytes
     };
     for (label, rect) in [
-        (
-            "odd origin",
-            Rect {
-                x: 5,
-                y: 3,
-                width: 11,
-                height: 9,
-            },
-        ),
+        ("odd origin", Rect::new(5, 3, 11, 9)),
         (
             "right and bottom edge",
-            Rect {
-                x: width - 9,
-                y: height - 6,
-                width: 9,
-                height: 6,
-            },
+            Rect::new(width - 9, height - 6, 9, 6),
         ),
     ] {
         let target = DisplayTexture::new(shared.device(), width, height);
@@ -578,16 +529,7 @@ fn display_shift_moves_texels_like_a_row_shift() {
     let (width, height) = (37u32, 23u32);
     let mut samples = vec![0u16; (width * height * 3) as usize];
     composite
-        .read_tile_into(
-            0,
-            Rect {
-                x: 3,
-                y: 5,
-                width,
-                height,
-            },
-            &mut samples,
-        )
+        .read_tile_into(0, Rect::new(3, 5, width, height), &mut samples)
         .expect("read golden composite crop");
     let mut rendered = vec![0u8; (width * height * 4) as usize];
     tonemap_cpu(&samples, width, height, 3, 0, &mut rendered);
@@ -635,12 +577,7 @@ fn display_publish_repacks_no_samples() {
     enable_trace_accounting();
     let (device, queue) = (shared.device(), shared.queue());
     let (target_width, target_height) = (20u32, 12u32);
-    let rect = Rect {
-        x: 3,
-        y: 2,
-        width: 7,
-        height: 5,
-    };
+    let rect = Rect::new(3, 2, 7, 5);
     let pixels = (rect.width * rect.height) as usize;
     let full_pixels = (target_width * target_height) as usize;
     let mut renderer = DisplayRenderer::new(device);
@@ -718,34 +655,18 @@ fn band_renders_reuse_the_whole_view_buffers() {
     enable_trace_accounting();
     let (device, queue) = (shared.device(), shared.queue());
     let (big, small) = ((47u32, 39u32), (17u32, 9u32));
-    let full = |(width, height): (u32, u32)| Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    let row_band = Rect {
-        x: 0,
-        y: 10,
-        width: big.0,
-        height: 8,
-    };
-    let column_band = Rect {
-        x: 20,
-        y: 0,
-        width: 1,
-        height: big.1,
-    };
-    let dirty = Rect {
-        x: 3,
-        y: 2,
-        width: 7,
-        height: 5,
-    };
+    let row_band = Rect::new(0, 10, big.0, 8);
+    let column_band = Rect::new(20, 0, 1, big.1);
+    let dirty = Rect::new(3, 2, 7, 5);
     // Each step: what it is, its target, its rect, and whether it creates the
     // buffers.
     let steps = [
-        ("the first whole view", big, full(big), true),
+        (
+            "the first whole view",
+            big,
+            Rect::new(0, 0, big.0, big.1),
+            true,
+        ),
         ("a row band", big, row_band, false),
         (
             "a column band under a quarter of it",
@@ -754,8 +675,18 @@ fn band_renders_reuse_the_whole_view_buffers() {
             false,
         ),
         ("a dirty rect", big, dirty, false),
-        ("the whole view again", big, full(big), false),
-        ("a whole view under a quarter", small, full(small), true),
+        (
+            "the whole view again",
+            big,
+            Rect::new(0, 0, big.0, big.1),
+            false,
+        ),
+        (
+            "a whole view under a quarter",
+            small,
+            Rect::new(0, 0, small.0, small.1),
+            true,
+        ),
         ("a band above the held bytes", big, row_band, true),
     ];
     let textures = [

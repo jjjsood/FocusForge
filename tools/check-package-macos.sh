@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
 [[ $# -eq 1 || $# -eq 2 ]] || { echo "usage: $0 DMG [SYMBOLS]" >&2; exit 2; }
@@ -41,6 +41,7 @@ plist="$app/Contents/Info.plist"
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist") == "$bundle_version" ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist") == "$bundle_version" ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist") == focusforge ]]
+[[ -n $(/usr/libexec/PlistBuddy -c 'Print :NSBluetoothAlwaysUsageDescription' "$plist") ]] || { echo "Info.plist lacks NSBluetoothAlwaysUsageDescription" >&2; exit 1; }
 identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
 echo "CFBundleIdentifier: $identifier"
 [[ $identifier == org.focusforge.FocusForge ]] || { echo "invalid bundle identifier: $identifier" >&2; exit 1; }
@@ -48,6 +49,7 @@ for file in LICENSE NOTICE; do cmp "$root/$file" "$app/Contents/Resources/$file"
 cmp "$root/assets/build/focusforge.icns" "$app/Contents/Resources/focusforge.icns"
 python3 "$root/tools/package-cli-assets.py" verify "$root" "$app/Contents/Resources"
 printed=$(env -i PATH="$PATH" "$app/Contents/MacOS/focusforge-cli" --version)
+printed=${printed%%$'\n'*} # legal notices follow the version line
 [[ $printed == "focusforge-cli $version" || $printed == "focusforge-cli $version (release)" ]]
 env -i PATH="$PATH" "$app/Contents/MacOS/focusforge-cli" --help >/dev/null
 cp "$root"/fixtures/mantis-64/frames/*.tif "$inspect/"

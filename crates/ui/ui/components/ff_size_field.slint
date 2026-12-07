@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A size entry: a digits-only number beside a MiB / GiB unit menu, in one
 // `settings-size-field-width` slot. `unavailable` replaces both with one
@@ -16,11 +16,9 @@ export component FFSizeField inherits Rectangle {
     in property <string> unit: "GiB"; // "MiB" | "GiB"
     in property <string> tone: "neutral"; // "neutral" | "failure"
     in property <bool> unavailable: false;
-    in property <length> scroll-offset: 0px;
     // The unit menu's accessible name.
     in property <string> unit-name: "";
     in property <bool> unit-open: false;
-    in property <bool> unit-focused: false;
     in property <int> unit-focused-index: -1;
     in property <bool> external-list: false;
     out property <length> unit-width: 60px;
@@ -28,7 +26,6 @@ export component FFSizeField inherits Rectangle {
     callback edited(string);
     // Enter, or the number losing focus.
     callback committed();
-    callback cursor-moved(length, length);
     callback unit-toggled();
     callback unit-selected(string);
     callback unit-previous-requested();
@@ -58,10 +55,8 @@ export component FFSizeField inherits Rectangle {
             input-type: InputType.number;
             takes-pushed-text-on-commit: true;
             field-width: parent.width;
-            scroll-offset: root.scroll-offset;
             edited(text) => { root.edited(text); }
             committed => { root.committed(); }
-            cursor-moved(x, w) => { root.cursor-moved(x, w); }
         }
     }
 
@@ -78,7 +73,6 @@ export component FFSizeField inherits Rectangle {
         show-choice-ids: false;
         selected: root.unit;
         open: root.unit-open;
-        focused: root.unit-focused;
         focused-index: root.unit-focused-index;
         external-list: root.external-list;
         toggled => { root.unit-toggled(); }

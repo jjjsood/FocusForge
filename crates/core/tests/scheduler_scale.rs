@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The scheduler-scale test binary: the mantis stack replayed with
 //! small synthetic offsets into 61-, 300- and 600-frame inputs, exercising
@@ -45,7 +45,6 @@
 
 mod common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,63 +62,16 @@ use focusforge_core::params::{self, ParamValues, StackContext};
 use focusforge_core::registry;
 use focusforge_core::tile::scheduler::DEFAULT_MAX_BYTES_IN_FLIGHT;
 use focusforge_core::tile::{
-    NoopPreprocess, TileConsumer, TileJob, TileScheduler, TileSchedulerOptions,
+    NoControl, TileConsumer, TileJob, TileScheduler, TileSchedulerOptions,
 };
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAllocator;
-
-// SAFETY: delegates every operation straight to `System`, the platform
-// allocator that is already sound; the only addition is byte-counting
-// bookkeeping around each call, which touches no allocation itself.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: `layout` is exactly what the caller of `GlobalAlloc::alloc`
-        // must already guarantee is valid; forwarded unchanged to `System`.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let cur = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            PEAK.fetch_max(cur, Ordering::SeqCst);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            if new_size >= layout.size() {
-                let delta = new_size - layout.size();
-                let cur = LIVE.fetch_add(delta, Ordering::SeqCst) + delta;
-                PEAK.fetch_max(cur, Ordering::SeqCst);
-            } else {
-                let delta = layout.size() - new_size;
-                LIVE.fetch_sub(delta, Ordering::SeqCst);
-            }
-        }
-        new_ptr
-    }
-}
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::{peak_since_reset, reset_peak};
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn reset_peak() {
-    PEAK.store(LIVE.load(Ordering::SeqCst), Ordering::SeqCst);
-}
-
-fn peak_since_reset() -> usize {
-    PEAK.load(Ordering::SeqCst)
-}
+static ALLOCATOR: counting_alloc::ProcessWide = counting_alloc::ProcessWide;
 
 /// Every test in this binary takes this first: without it, cargo's
 /// parallel-by-default test threads would let one test's allocations
@@ -261,7 +213,7 @@ fn job_record(
 
 /// Blocks each `consume` call until [`Gate::release`] is called, and
 /// records when a call has begun -- same rendezvous shape as
-/// `crates/core/tests/job_resume.rs`'s `Gate`, duplicated here since
+/// `crates/core/tests/it/job_resume.rs`'s `Gate`, duplicated here since
 /// integration test binaries share no code except `common`.
 struct Gate {
     started: Mutex<usize>,
@@ -334,7 +286,7 @@ impl TileConsumer for Gated<'_> {
 }
 
 /// Counts every `consume` call it forwards -- same shape as
-/// `crates/core/tests/job_resume.rs`'s `CountingWrap`.
+/// `crates/core/tests/it/job_resume.rs`'s `CountingWrap`.
 struct CountingWrap<'a> {
     inner: &'a dyn TileConsumer,
     calls: AtomicUsize,
@@ -529,12 +481,13 @@ fn run_scale_leg(frame_count: usize) -> Option<ScaleLeg> {
     reset_peak();
     let start = Instant::now();
     let report = scheduler
-        .run_tiles(
+        .run_tiles_controlled(
             &scheduler.plan().tiles()[..SCALE_TILES],
-            &NoopPreprocess,
             &consumer,
+            &NoControl,
         )
-        .expect("bounded run must succeed");
+        .expect("bounded run must succeed")
+        .report;
     let wall = start.elapsed();
     let peak_heap = peak_since_reset();
     let decoded_bytes = timing_snapshot()
@@ -668,7 +621,7 @@ fn scale_600_pause_latency() {
     // "further" is counted from right before that call, not from the segment
     // start: the unit that woke this poll is not itself a further one.
     let (outcome, pause_latency, units_at_pause_call) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| job.run(&NoopPreprocess, &consumer));
+        let handle = scope.spawn(|| job.run(&consumer));
         loop {
             if control.progress().units_done > start_units {
                 break;
@@ -771,12 +724,12 @@ fn scale_600_resume_continues() {
         // scheduler's own `in_flight_limit` can never be reached, since the
         // one worker blocks *inside* `Gated::consume` and cannot pick up a
         // second tile until this segment's `gate.release()` lets it finish
-        // the first (same reasoning as `crates/core/tests/job_resume.rs`'s
+        // the first (same reasoning as `crates/core/tests/it/job_resume.rs`'s
         // own `resume_on_the_reference_stack`, `gate.wait_for_started(1)` at
         // its own `max_bytes_in_flight: 1`).
         assert_eq!(scheduler.in_flight_limit(), 1);
         std::thread::scope(|scope| {
-            let handle = scope.spawn(|| job.run(&NoopPreprocess, &gated));
+            let handle = scope.spawn(|| job.run(&gated));
             gate.wait_for_started(1);
             control.pause();
             gate.release();
@@ -790,7 +743,7 @@ fn scale_600_resume_continues() {
         // *this* handle would always report the empty pre-crash state. The
         // real count is read back after the crash, from a freshly reopened
         // `ledger2` below -- the same two-ledger shape
-        // `crates/core/tests/job_resume.rs`'s own resume tests use.
+        // `crates/core/tests/it/job_resume.rs`'s own resume tests use.
         // Crash: `consumer`, `ledger`, `job` all dropped here, unfinished.
     }
 
@@ -851,9 +804,7 @@ fn scale_600_resume_continues() {
         calls: AtomicUsize::new(0),
     };
     let mut job2 = Job::resuming(&scheduler2, &resuming_skip);
-    let outcome2 = job2
-        .run(&NoopPreprocess, &counting)
-        .expect("resumed run must succeed");
+    let outcome2 = job2.run(&counting).expect("resumed run must succeed");
     assert_eq!(outcome2, JobOutcome::Completed);
 
     let recomputed = counting.calls.load(Ordering::SeqCst);
@@ -928,7 +879,7 @@ fn scale_progress_reaches_the_total() {
 
         let samples = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
-            let handle = scope.spawn(|| job.run(&NoopPreprocess, &consumer));
+            let handle = scope.spawn(|| job.run(&consumer));
             loop {
                 let p = control.progress();
                 samples.lock().unwrap().push(p.units_done);

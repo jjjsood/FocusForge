@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The notification center: a header, the count line and the session's
 // retained records, newest first.
@@ -12,45 +12,20 @@ import { FFNavRail } from "../components/ff_nav_rail.slint";
 import { FFNotificationRow } from "../components/ff_notification_row.slint";
 import { FFRowText } from "../components/ff_row_text.slint";
 import { FFScrollbar } from "../components/ff_scrollbar.slint";
-
-/// One record of the center's list.
-export struct NotificationRowView {
-    id: int,
-    // "info" | "warning" | "failure" | "crash".
-    kind: string,
-    title: string,
-    context: string,
-    message: string,
-    selected: bool,
-    expanded: bool,
-    // `FFNotificationRow.crash-state`.
-    crash-state: string,
-    crash-error: string,
-}
+import { Shell } from "../shell_state.slint";
 
 export component FFNotificationCenter inherits Rectangle {
-    in property <bool> center-open: false;
-    in property <string> count-text: "";
-    in property <[NotificationRowView]> rows: [];
-    callback row-clicked(int);
-    callback acknowledge-requested(int);
-    callback diagnostics-requested(int);
-    // Up (-1) and Down (+1) through the list.
-    callback selection-moved(int);
-    callback expansion-toggled();
-    callback close-requested();
-
     public function focus-center() {
         keys.focus();
     }
 
     width: ShellGeometry.notification-center-width;
     clip: true;
-    visible: root.center-open || panel.x > -root.width;
+    visible: Shell.notification-center-open || panel.x > -root.width;
 
     // Slides in from behind the icon bar and back out.
     panel := Rectangle {
-        x: root.center-open ? 0px : -root.width;
+        x: Shell.notification-center-open ? 0px : -root.width;
         width: parent.width;
         height: parent.height;
         animate x { duration: Theme.motion-fast; easing: ease-out; }
@@ -75,13 +50,13 @@ export component FFNotificationCenter inherits Rectangle {
             pad: Theme.space-1;
             focusable: true;
             accessible-label: "Close notifications";
-            triggered => { root.close-requested(); }
+            triggered => { Shell.notification-center-close-requested(); }
         }
         FFRowText {
             x: Theme.space-4;
             y: 46px;
             height: 20px;
-            text: root.count-text;
+            text: Shell.notification-count-text;
             muted: true;
         }
         FFDivider {
@@ -100,7 +75,7 @@ export component FFNotificationCenter inherits Rectangle {
                 alignment: start;
                 padding-bottom: ShellGeometry.settings-content-inset-bottom;
 
-                for row in root.rows: FFNotificationRow {
+                for row in Shell.notification-rows: FFNotificationRow {
                     kind: row.kind;
                     title: row.title;
                     context: row.context;
@@ -112,10 +87,10 @@ export component FFNotificationCenter inherits Rectangle {
                     crash-error: row.crash-error;
                     clicked => {
                         keys.focus();
-                        root.row-clicked(row.id);
+                        Shell.notification-row-clicked(row.id);
                     }
-                    acknowledge => { root.acknowledge-requested(row.id); }
-                    diagnostics => { root.diagnostics-requested(row.id); }
+                    acknowledge => { Shell.notification-acknowledge-requested(row.id); }
+                    diagnostics => { Shell.notification-diagnostics-requested(row.id); }
                     changed selected => {
                         if self.selected {
                             if self.y + self.height > scroller.height - scroller.content-y {
@@ -139,19 +114,12 @@ export component FFNotificationCenter inherits Rectangle {
             offset: -scroller.content-y;
         }
 
-        if root.rows.length == 0: FFHeading {
+        if Shell.notification-rows.length == 0: FFHeading {
             x: Theme.space-4;
             y: 110px;
             height: 20px;
             size: "body";
             text: "No notifications yet";
-        }
-        if root.rows.length == 0: FFRowText {
-            x: Theme.space-4;
-            y: 146px;
-            height: 20px;
-            text: "Messages will remain here for this session.";
-            muted: true;
         }
 
         // Spans the panel, so it stays inside the clipped frame while the panel
@@ -162,16 +130,16 @@ export component FFNotificationCenter inherits Rectangle {
             focus-on-click: false;
             key-pressed(event) => {
                 if event.text == Key.UpArrow {
-                    root.selection-moved(-1);
+                    Shell.notification-selection-moved(-1);
                     return accept;
                 } else if event.text == Key.DownArrow {
-                    root.selection-moved(1);
+                    Shell.notification-selection-moved(1);
                     return accept;
                 } else if event.text == Key.Return || event.text == Key.Space {
-                    root.expansion-toggled();
+                    Shell.notification-expansion-toggled();
                     return accept;
                 } else if event.text == Key.Escape {
-                    root.close-requested();
+                    Shell.notification-center-close-requested();
                     return accept;
                 }
                 return reject;

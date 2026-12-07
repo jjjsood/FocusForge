@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Whole-pipeline parity over `fixtures/mantis-512` (8 frames, 512x512, 2x2
 //! tiles at `tile_size = 512, levels = 5`, 160 px margin): CPU
@@ -10,7 +10,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileReader};
+use focusforge_core::algorithm::{
+    AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileReader,
+};
 use focusforge_core::align::{Transform, WarpingReader};
 use focusforge_core::equalize::GainReader;
 use focusforge_core::fuse::laplacian::{Laplacian, score_plane, score_radius};
@@ -20,9 +22,7 @@ use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::{StripCompression, StripSpec, StripWriter, TiffStack};
 use focusforge_core::params::{ParamValue, ParamValues, StackContext};
 use focusforge_core::project::Project;
-use focusforge_core::tile::{
-    NoopPreprocess, Rect, SampleFormat, Tile, TileScheduler, TileSchedulerOptions,
-};
+use focusforge_core::tile::{Rect, SampleFormat, Tile, TileScheduler, TileSchedulerOptions};
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 use focusforge_core::zmap::ZMapReader;
 use focusforge_gpu::fuse::{FusionPipelines, TileBatch, fuse_tile_gpu, select};
@@ -33,7 +33,7 @@ use focusforge_gpu::transfer::{download_f32, readback_count, upload_f32};
 use focusforge_gpu::warp::{WarpPipelines, warp_tile_gpu};
 
 use crate::common::{
-    InMemoryFrames, NEAR_TIE_REL, derived_tile_size, non_identity_transforms, open_stack,
+    NEAR_TIE_REL, derived_tile_size, non_identity_transforms, open_stack, repeating_mantis,
     worst_delta,
 };
 use crate::full_frame_render_identity::core_common;
@@ -126,7 +126,10 @@ impl WarpedPlanes {
                 let mut samples = vec![0u16; (rect.width * rect.height * spp) as usize];
                 coverage.push(
                     reader
-                        .read_tile_coverage_into(frame, rect, &mut samples)
+                        .read(
+                            ReadReq::plain(frame, rect).covered(),
+                            ReadBuf::U16(&mut samples),
+                        )
                         .expect("read warped frame for the near-tie proof"),
                 );
                 samples
@@ -152,12 +155,7 @@ impl WarpedPlanes {
         let CanvasGeom { width, height, .. } = self.geom;
         let (x, cone_width) = grid_span(pixel as u32 % width, 1, width, self.levels);
         let (y, cone_height) = grid_span(pixel as u32 / width, 1, height, self.levels);
-        Rect {
-            x,
-            y,
-            width: cone_width,
-            height: cone_height,
-        }
+        Rect::new(x, y, cone_width, cone_height)
     }
 
     /// Frame `frame`'s samples over `cone` with every `(pixel, delta)` of
@@ -214,15 +212,6 @@ fn tmp_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
-fn full_rect(width: u32, height: u32) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }
-}
-
 struct RunOutputs {
     composite_path: PathBuf,
     zmap_path: PathBuf,
@@ -268,9 +257,7 @@ fn run_cpu(
         },
     )
     .expect("create must succeed");
-    scheduler
-        .run(&NoopPreprocess, &consumer)
-        .expect("cpu run must succeed");
+    scheduler.run(&consumer).expect("cpu run must succeed");
     consumer.finish().expect("finish must succeed");
 
     RunOutputs {
@@ -333,9 +320,7 @@ fn run_gpu(
         LEVELS,
         &sink,
     );
-    scheduler
-        .run(&NoopPreprocess, &consumer)
-        .expect("gpu run must succeed");
+    scheduler.run(&consumer).expect("gpu run must succeed");
     let fallback_tiles = consumer.fallback_tiles();
     assert_eq!(
         fallback_tiles, 0,
@@ -356,7 +341,7 @@ fn read_composite(path: &Path) -> (Vec<u16>, u32, u32, u32) {
     let (w, h) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let samples = stack
-        .read_tile(0, full_rect(w, h))
+        .read_tile(0, Rect::new(0, 0, w, h))
         .expect("read composite")
         .samples;
     (samples, w, h, spp)
@@ -367,7 +352,7 @@ fn read_zmap(path: &Path) -> Vec<u16> {
     let (w, h) = reader.dimensions();
     let mut out = vec![0u16; (w * h) as usize];
     reader
-        .read_tile_into(full_rect(w, h), &mut out)
+        .read_tile_into(Rect::new(0, 0, w, h), &mut out)
         .expect("read zmap");
     out
 }
@@ -1228,7 +1213,7 @@ fn assert_gpu_matches_cpu_stack(label: &str, transforms: Vec<Transform>) -> Vec<
     let gpu_zmap = read_zmap(&gpu.zmap_path);
     assert_eq!(cpu_zmap.len(), gpu_zmap.len());
 
-    let canvas = full_rect(width, height);
+    let canvas = Rect::new(0, 0, width, height);
     let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
     let planes = WarpedPlanes::read(&reader, frame_count, canvas, cspp, LEVELS);
     let classes = classify_composite_divergence(
@@ -1279,17 +1264,15 @@ fn gpu_stack_matches_cpu_stack_with_uncovered_borders() {
     ] {
         let zmap = assert_gpu_matches_cpu_stack(label, transforms.clone());
         let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
-        let canvas = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let canvas = Rect::new(0, 0, width, height);
         let mut scratch = vec![0u16; (width * height * spp) as usize];
         let mut uncovered_pixels = 0usize;
         for frame in 0..frame_count {
             let Some(covered) = reader
-                .read_tile_coverage_into(frame, canvas, &mut scratch)
+                .read(
+                    ReadReq::plain(frame, canvas).covered(),
+                    ReadBuf::U16(&mut scratch),
+                )
                 .expect("read coverage")
             else {
                 continue;
@@ -1330,12 +1313,7 @@ fn warp_to_fusion_never_reads_back() {
     // extra reads on top of the 1-readback fusion tail -- 9 total.
     let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
     let transforms = vec![t; frame_count];
-    let rect = Rect {
-        x: 128,
-        y: 128,
-        width: 200,
-        height: 200,
-    };
+    let rect = Rect::new(128, 128, 200, 200);
 
     let before = readback_count();
     let _out = backend
@@ -1374,7 +1352,13 @@ fn warp_noise_propagation_reachable_bounds_a_boundary_pixel() {
     let cpu_zmap = read_zmap(&cpu.zmap_path);
 
     let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
-    let planes = WarpedPlanes::read(&reader, frame_count, full_rect(width, height), cspp, LEVELS);
+    let planes = WarpedPlanes::read(
+        &reader,
+        frame_count,
+        Rect::new(0, 0, width, height),
+        cspp,
+        LEVELS,
+    );
 
     let pixel = 68615usize;
     let winner = cpu_zmap[pixel] as usize;
@@ -1423,7 +1407,7 @@ fn pixel_rebuild_matches_the_whole_canvas_fuse() {
         spp,
         non_identity_transforms(frame_count),
     );
-    let rect = full_rect(width, height);
+    let rect = Rect::new(0, 0, width, height);
     let planes = WarpedPlanes::read(&reader, frame_count, rect, spp, LEVELS);
     let mut coverage = Vec::new();
     let tiles: Vec<Tile> = (0..frame_count)
@@ -1431,7 +1415,10 @@ fn pixel_rebuild_matches_the_whole_canvas_fuse() {
             let mut samples = vec![0u16; (width * height * spp) as usize];
             coverage.push(
                 reader
-                    .read_tile_coverage_into(frame, rect, &mut samples)
+                    .read(
+                        ReadReq::plain(frame, rect).covered(),
+                        ReadBuf::U16(&mut samples),
+                    )
                     .expect("read warped frame with coverage"),
             );
             Tile {
@@ -1491,16 +1478,16 @@ fn derived_tile_size_gpu_matches_704_and_the_cpu_twin() {
         return;
     }
     let backend = gpu_backend().expect("gpu backend");
-    let frames = InMemoryFrames::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
-    let (width, height) = frames.dimensions();
-    let stack_ctx = StackContext::new(frames.len(), width, height, frames.spp);
+    let frames = repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
+    let (width, height) = (frames.width, frames.height);
+    let stack_ctx = StackContext::new(frames.frames.len(), width, height, frames.spp);
     let options = laplacian_options(scratch_base("derived_size"));
     let derived = derived_tile_size(&options, &frames, (width, height), frames.spp, backend);
     assert!(derived > 704, "derived {derived} px does not exceed 704");
 
     for (name, transforms) in [
-        ("identity", vec![Transform::identity(); frames.len()]),
-        ("warped", non_identity_transforms(frames.len())),
+        ("identity", vec![Transform::identity(); frames.frames.len()]),
+        ("warped", non_identity_transforms(frames.frames.len())),
     ] {
         let gpu = |tile_size: u32| {
             run_gpu(
@@ -1605,12 +1592,7 @@ impl ProbeReader {
 }
 
 impl TileReader for ProbeReader {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.entered(out.iter().any(|&sample| sample != 0));
         for (index, sample) in out.iter_mut().enumerate() {
             *sample = self.sample(frame, rect, index) as u16;
@@ -1622,7 +1604,7 @@ impl TileReader for ProbeReader {
         self.format
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
@@ -1637,12 +1619,7 @@ impl TileReader for ProbeReader {
 }
 
 const PROBE_FRAME: (u32, u32) = (48, 40);
-const PROBE_RECT: Rect = Rect {
-    x: 5,
-    y: 3,
-    width: 21,
-    height: 17,
-};
+const PROBE_RECT: Rect = Rect::new(5, 3, 21, 17);
 
 fn accounting() -> focusforge_core::timing::TimingSnapshot {
     timing_snapshot().expect("accounting is enabled")
@@ -1902,12 +1879,7 @@ fn parse_crops(path: &Path) -> Vec<Rect> {
                 .map(|n| n.parse().expect("a crop is four integers: x y w h"))
                 .collect();
             assert_eq!(v.len(), 4, "a crop is four integers: x y w h, got {line:?}");
-            Rect {
-                x: v[0],
-                y: v[1],
-                width: v[2],
-                height: v[3],
-            }
+            Rect::new(v[0], v[1], v[2], v[3])
         })
         .collect()
 }
@@ -2002,12 +1974,7 @@ fn reference_stack_crop_divergence_is_classified() {
         let (x, y) = (crop.x + origin_x, crop.y + origin_y);
         let (read_x, read_width) = grid_span(x, crop.width, frame.0, levels);
         let (read_y, read_height) = grid_span(y, crop.height, frame.1, levels);
-        let read = Rect {
-            x: read_x,
-            y: read_y,
-            width: read_width,
-            height: read_height,
-        };
+        let read = Rect::new(read_x, read_y, read_width, read_height);
         let inner = Rect {
             x: x - read_x,
             y: y - read_y,

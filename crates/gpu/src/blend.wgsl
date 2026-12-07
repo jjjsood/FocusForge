@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // GPU twin of `focusforge_core::retouch::blend::apply`: one invocation per
 // pixel of the active rectangle. The host keeps coordinates below 2^14 and the

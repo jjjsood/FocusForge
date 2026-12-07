@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary: a counting `#[global_allocator]` is process-wide, so it
 //! must not share a binary with other tests. The count is per thread, so the

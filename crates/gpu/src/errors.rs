@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Error handlers for two devices -- the render device a caller hands in,
 //! and the headless compute device this crate owns -- and the state each

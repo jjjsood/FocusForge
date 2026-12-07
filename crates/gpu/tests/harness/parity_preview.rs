@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The brush-preview kernel against `focusforge_core::retouch::preview::
 //! brush_preview`, over `fixtures/mantis-512`: the golden composite as the
@@ -33,12 +33,7 @@ const MODES: [BrushMode; 4] = [
 const STRENGTHS: [u32; 2] = [BRUSH_PREVIEW_STRENGTH_Q16, 65536];
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
+    Rect::new(x, y, width, height)
 }
 
 /// A region of a full image on a lattice of `step`.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A run-scoped scratch directory, RAII-created and RAII-removed. A reader
 //! may map a closed file read-only and drops its mappings before the
@@ -76,9 +76,6 @@ pub fn remove_orphaned_dirs(base: &Path, alive: impl Fn(u32) -> bool) -> usize {
 #[derive(Debug)]
 pub struct ScratchDir {
     path: PathBuf,
-    /// Set by [`Self::close`] so `Drop` does not try to remove a directory
-    /// the caller already removed explicitly.
-    closed: bool,
 }
 
 impl ScratchDir {
@@ -90,34 +87,17 @@ impl ScratchDir {
     pub fn create_in(base: &Path) -> Result<Self, TileError> {
         let path =
             unique_child_dir(base).map_err(|(path, source)| TileError::Scratch { path, source })?;
-        Ok(ScratchDir {
-            path,
-            closed: false,
-        })
+        Ok(ScratchDir { path })
     }
 
-    /// The directory's path, valid until this value is dropped or
-    /// [`Self::close`]d.
+    /// The directory's path, valid until this value is dropped.
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Remove the directory now, reporting any I/O error, instead of
-    /// waiting for `Drop` (which cannot report one).
-    pub fn close(mut self) -> Result<(), TileError> {
-        self.closed = true;
-        fs::remove_dir_all(&self.path).map_err(|source| TileError::Scratch {
-            path: self.path.clone(),
-            source,
-        })
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
         // A `Drop` cannot report failure; best-effort cleanup, error
         // swallowed deliberately.
         let _ = fs::remove_dir_all(&self.path);

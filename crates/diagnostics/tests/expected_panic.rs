@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A panic inside a device call is held back by the panic hook: it is neither
 //! printed nor recorded when the caller confirms a device loss after the

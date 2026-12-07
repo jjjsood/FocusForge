@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`append`]: writes a new checkpoint onto an already-sealed project,
 //! extending its chain rather than starting a fresh container.
@@ -15,13 +15,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::blob::{self, Plane, PlaneBlob, StagedBlob};
+use super::capture_log::CaptureLogWarning;
 use super::checkpoint::{Checkpoint, FuseRecord};
 use super::error::ProjectError;
 use super::manifest::{
     AlignRecord, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
 };
 use super::render::unpaintable_reason;
-use super::seal::{is_raw_path, now_unix, record, source_ref};
+use super::seal::{attach_captures, is_raw_path, now_unix, record, source_ref};
 use super::{HASH_ALGORITHM, Op, Project, SealedProject, full_blob, fused_extent};
 use crate::align::Registration;
 use crate::io::RawPrecision;
@@ -50,32 +51,17 @@ pub struct AppendRequest<'a> {
 /// Appends a new checkpoint onto `request.project_path`, stamping the
 /// current wall clock.
 pub fn append(request: AppendRequest<'_>) -> Result<SealedProject, ProjectError> {
-    append_at(request, now_unix())
+    append_at_precision(request, now_unix(), None)
 }
 
 /// [`append`] with the creation timestamp supplied rather than read from the
 /// clock -- the reproducibility check's own entry point, exactly as
-/// [`super::seal::seal_at`] is for a first seal.
-pub fn append_at(
-    request: AppendRequest<'_>,
-    created_at: i64,
-) -> Result<SealedProject, ProjectError> {
-    append_checked(request, created_at, None)
-}
-
-/// [`append_at`] for a fuse whose RAW sources were developed at `precision`.
-/// A fuse of RAW frames at another precision than the project's is refused.
+/// [`super::seal::seal_at_precision`] is for a first seal.
+///
+/// `precision` is the one the incoming fuse's RAW sources were developed at,
+/// the project's own when `None`. A fuse of RAW frames at another precision
+/// than the project's is refused.
 pub fn append_at_precision(
-    request: AppendRequest<'_>,
-    created_at: i64,
-    precision: RawPrecision,
-) -> Result<SealedProject, ProjectError> {
-    append_checked(request, created_at, Some(precision))
-}
-
-/// Appends `request`; `precision` is the incoming fuse's, the project's own
-/// when `None`.
-fn append_checked(
     request: AppendRequest<'_>,
     created_at: i64,
     precision: Option<RawPrecision>,
@@ -95,12 +81,12 @@ fn append_checked(
     Ok(sealed)
 }
 
-/// [`append_at`] onto an open project, under an explicit `parent` checkpoint
-/// instead of the project's head; `None` is the head. The caller has checked
-/// that `parent` exists and commits the project. A `composite` blob already
-/// staged is written as it is and stays where it is. `colour_index` is the
-/// checkpoint's colour number; `None` is the next free one. `precision` is
-/// the incoming fuse's RAW develop precision.
+/// [`append_at_precision`] onto an open project, under an explicit `parent`
+/// checkpoint instead of the project's head; `None` is the head. The caller
+/// has checked that `parent` exists and commits the project. A `composite`
+/// blob already staged is written as it is and stays where it is.
+/// `colour_index` is the checkpoint's colour number; `None` is the next free
+/// one. `precision` is the incoming fuse's RAW develop precision.
 pub(super) fn append_onto(
     project: &mut Project,
     request: &AppendRequest<'_>,
@@ -120,6 +106,7 @@ pub(super) fn append_onto(
     for path in request.sources {
         sources.push(source_ref(path, &project_dir)?);
     }
+    let capture_warnings = attach_captures(&mut sources, request.sources);
 
     let composite = match composite {
         Some(ready) => {
@@ -150,6 +137,7 @@ pub(super) fn append_onto(
             colour_index,
             precision,
         },
+        capture_warnings,
     )
 }
 
@@ -179,6 +167,7 @@ struct FusedWrite<'a> {
 fn write_fused(
     project: &mut Project,
     write: FusedWrite<'_>,
+    capture_warnings: Vec<CaptureLogWarning>,
 ) -> Result<SealedProject, ProjectError> {
     let FusedWrite {
         parent,
@@ -288,6 +277,7 @@ fn write_fused(
         composite: composite_record,
         zmap: zmap_record,
         checkpoint: checkpoint_id,
+        capture_warnings,
     })
 }
 
@@ -306,36 +296,13 @@ pub fn append_ops(
     ops: Vec<Op>,
     label: Option<String>,
 ) -> Result<SealedProject, ProjectError> {
-    append_ops_at(project_path, ops, label, now_unix())
+    append_ops_onto(project_path, None, ops, label, now_unix())
 }
 
 /// [`append_ops`] with the creation timestamp supplied rather than read from
-/// the clock. Seals onto the project's current head.
-pub fn append_ops_at(
-    project_path: &Path,
-    ops: Vec<Op>,
-    label: Option<String>,
-    created_at: i64,
-) -> Result<SealedProject, ProjectError> {
-    append_ops_saved(project_path, None, ops, label, created_at)
-}
-
-/// [`append_ops_at`] against an explicit `parent` rather than always the
-/// project's current head -- sealing onto an older checkpoint, which is
-/// what branching is, mechanically.
+/// the clock, under `parent` (`None` is the head). Sealing onto an older
+/// checkpoint is what branching is, mechanically.
 pub fn append_ops_onto(
-    project_path: &Path,
-    parent: &str,
-    ops: Vec<Op>,
-    label: Option<String>,
-    created_at: i64,
-) -> Result<SealedProject, ProjectError> {
-    append_ops_saved(project_path, Some(parent), ops, label, created_at)
-}
-
-/// Opens `project_path`, seals `ops` under `parent` (`None` is the head) and
-/// commits.
-fn append_ops_saved(
     project_path: &Path,
     parent: Option<&str>,
     ops: Vec<Op>,
@@ -471,6 +438,7 @@ pub(super) fn append_ops_on(
         composite,
         zmap,
         checkpoint: checkpoint_id,
+        capture_warnings: Vec::new(),
     })
 }
 
@@ -723,14 +691,7 @@ mod tests {
     const FRAMES: u32 = 3;
     const CREATED_AT: i64 = 1_700_000_000;
 
-    fn whole() -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: W,
-            height: H,
-        }
-    }
+    const WHOLE: Rect = Rect::new(0, 0, W, H);
 
     fn write_tiff(path: &Path, seed: usize, description: Option<&str>) {
         let mut writer = TiffWriter::create(
@@ -746,7 +707,7 @@ mod tests {
         let samples: Vec<u16> = (0..(W * H * SPP) as usize)
             .map(|i| ((i * 31 + seed * 7) % 65_536) as u16)
             .collect();
-        writer.write_tile(whole(), &samples).unwrap();
+        writer.write_tile(WHOLE, &samples).unwrap();
         writer.finish().unwrap();
     }
 
@@ -759,7 +720,7 @@ mod tests {
         let labels: Vec<u16> = (0..(W * H) as usize)
             .map(|i| (i / 40 % FRAMES as usize) as u16)
             .collect();
-        writer.write_tile(whole(), &labels).unwrap();
+        writer.write_tile(WHOLE, &labels).unwrap();
         writer.finish().unwrap();
         let sources: Vec<PathBuf> = (0..FRAMES as usize)
             .map(|i| {

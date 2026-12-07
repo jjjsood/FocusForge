@@ -1,11 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
-//! A per-sample gain and clamp kernel, deliberately arithmetically obvious
-//! so a wrong kernel is never confused with a wrong buffer layout.
-//!
-//! Every kernel in this crate is loaded from a sibling `.wgsl` file via
-//! `include_str!`, never a Rust string literal --
-//! [`harness_gain.wgsl`](../src/harness_gain.wgsl) is the example.
+//! [`GpuBackend`], this crate's [`TileBackend`] implementation, and the
+//! process-wide backend [`gpu_backend`] hands out.
 
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +13,7 @@ use focusforge_core::gpu::{
     TileBackend,
 };
 use focusforge_core::sharpness_map::BINS;
-use focusforge_core::tile::{Rect, SampleFormat, Tile, TilePlan};
+use focusforge_core::tile::{Rect, SampleFormat, TilePlan};
 
 use crate::budget::{
     DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT, DeviceBudget, OwnedPermit, PROBE_START_MULTIPLE,
@@ -29,29 +25,22 @@ use crate::device::{GpuError, SharedDevice, block_on, settled_device, shared_dev
 use crate::ecc::{self, EccState};
 use crate::errors;
 use crate::fuse::{self, FusedSample, FusionPipelines};
-use crate::pack::{packed_len, unpack_samples};
-use crate::pipeline::{
-    Pipeline, build_pipeline, run_pass, storage_entry, uniform_entry, upload_params,
-};
 use crate::transfer::{
     contain_device_loss, create_storage_buffer, download_buffer, download_f32, operation_lost,
-    upload_tile,
 };
 use crate::vram::WgpuAllocProbe;
 use crate::warp::{self, WarpPipelines};
 
-/// [`TileBackend`] for this crate's kernels: `self_check`, `fuse_tile`,
-/// `warp_tile` and `warp_fuse_tile` on one type. Each pipeline is built
-/// lazily on first use; bind groups are rebuilt per call because each call
-/// uploads fresh buffers.
+/// [`TileBackend`] for this crate's kernels: `warp_tile` and `warp_fuse_tile`
+/// on one type. Each pipeline is built lazily on first use; bind groups are
+/// rebuilt per call because each call uploads fresh buffers.
 pub struct GpuBackend {
     device: &'static SharedDevice,
-    pipeline: OnceLock<Pipeline>,
     fuse_pipelines: FusionPipelines,
     warp_pipelines: WarpPipelines,
     /// The VRAM working-set budget: built eagerly (no `OnceLock`),
-    /// because [`VramBudget::acquire`] needs no geometry at construction --
-    /// each call takes the calling tile's own byte cost. See
+    /// because [`VramBudget::acquire_owned`] needs no geometry at
+    /// construction -- each call takes the calling tile's own byte cost. See
     /// [`Self::with_max_device_bytes`] for the non-singleton constructor a
     /// test uses to drive a deliberately tiny ceiling.
     budget: Arc<VramBudget>,
@@ -77,7 +66,6 @@ impl GpuBackend {
     ) -> Self {
         GpuBackend {
             device,
-            pipeline: OnceLock::new(),
             fuse_pipelines: FusionPipelines::new(),
             warp_pipelines: WarpPipelines::new(),
             budget: Arc::new(VramBudget::new(gate_bytes(
@@ -181,22 +169,6 @@ impl GpuBackend {
             ))
         }
     }
-
-    fn pipeline(&self) -> &Pipeline {
-        self.pipeline.get_or_init(|| {
-            build_pipeline(
-                self.device.device(),
-                include_str!("harness_gain.wgsl"),
-                "focusforge-gpu-harness-gain",
-                "main",
-                &[
-                    storage_entry(0, true),
-                    storage_entry(1, false),
-                    uniform_entry(2),
-                ],
-            )
-        })
-    }
 }
 
 impl TileBackend for GpuBackend {
@@ -232,94 +204,6 @@ impl TileBackend for GpuBackend {
             sample_format,
         );
         tile_shortfall_message(width, height, bytes, self.device_budget.bytes())
-    }
-
-    fn self_check(
-        &self,
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        samples_per_pixel: u32,
-        gain: f32,
-    ) -> Result<Tile, AlgorithmError> {
-        self.check_tile(rect.width, rect.height, samples_per_pixel, false)?;
-        let sample_count = (rect.width * rect.height * samples_per_pixel) as usize;
-        let mut samples = vec![0u16; sample_count];
-        reader.read_tile_into(frame, rect, &mut samples)?;
-        let tile = Tile {
-            rect,
-            samples_per_pixel,
-            samples,
-        };
-
-        let device = self.device.device();
-        let queue = self.device.queue();
-
-        let word_count = (packed_len(sample_count) / 4) as u32;
-        let byte_len = u64::from(word_count) * 4;
-
-        let src_buffer = upload_tile(device, queue, &tile);
-        let dst_buffer = create_storage_buffer(device, byte_len, "focusforge-gpu-harness-dst");
-
-        let mut params = [0u8; 16];
-        params[0..4].copy_from_slice(&word_count.to_le_bytes());
-        params[4..8].copy_from_slice(&(sample_count as u32).to_le_bytes());
-        params[8..12].copy_from_slice(&gain.to_le_bytes());
-        let params_buffer = upload_params(device, queue, &params);
-
-        let pipeline = self.pipeline();
-        let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: src_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: dst_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buffer.as_entire_binding(),
-            },
-        ];
-        run_pass(
-            device,
-            queue,
-            pipeline,
-            &entries,
-            word_count,
-            "focusforge-gpu-harness-pass",
-        );
-
-        let bytes = download_buffer(device, queue, &dst_buffer, byte_len)?;
-        let samples = unpack_samples(&bytes, sample_count);
-
-        Ok(Tile {
-            rect,
-            samples_per_pixel,
-            samples,
-        })
-    }
-
-    fn fuse_tile(
-        &self,
-        reader: &dyn TileReader,
-        frame_count: usize,
-        rect: Rect,
-        samples_per_pixel: u32,
-        levels: u32,
-    ) -> Result<TileOutput, AlgorithmError> {
-        self.check_tile(rect.width, rect.height, samples_per_pixel, false)?;
-        fuse::fuse_tile_gpu(
-            self.device,
-            reader,
-            &self.fuse_pipelines,
-            frame_count,
-            rect,
-            samples_per_pixel,
-            levels,
-            &[],
-        )
     }
 
     fn warp_tile(
@@ -423,7 +307,7 @@ impl GpuBackend {
         bytes: u64,
         run: impl FnOnce() -> Result<T, AlgorithmError>,
     ) -> Result<T, AlgorithmError> {
-        let _permit = self.budget.acquire(bytes);
+        let _permit = self.budget.acquire_owned(bytes);
 
         // Both scopes are pushed and popped on this one rayon worker: wgpu
         // routes an error to the innermost matching scope of the *raising*

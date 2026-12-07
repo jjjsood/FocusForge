@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The project container: what a stacking run writes instead of an image.
 //!
@@ -22,7 +22,7 @@
 //!
 //! The format enumerates four commitments rather than leaving them to
 //! whoever built the writer. Each is pinned by a named test in
-//! `crates/core/tests/project_format.rs`:
+//! `crates/core/tests/it/project_format.rs`:
 //!
 //! | Commitment | Where it lives | Test |
 //! |---|---|---|
@@ -47,6 +47,7 @@
 
 pub mod append;
 pub mod blob;
+pub mod capture_log;
 pub mod checkpoint;
 pub mod container;
 pub mod error;
@@ -58,7 +59,9 @@ pub mod review;
 pub mod seal;
 pub mod validate;
 
+#[cfg(feature = "test-algorithms")]
 use std::cell::Cell;
+#[cfg(feature = "test-algorithms")]
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -66,8 +69,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 pub use append::{
-    AppendRequest, Deleted, append, append_at, append_at_precision, append_op_chain, append_ops,
-    append_ops_at, append_ops_onto, delete_checkpoint, delete_checkpoint_in,
+    AppendRequest, Deleted, append, append_at_precision, append_op_chain, append_ops,
+    append_ops_onto, delete_checkpoint, delete_checkpoint_in,
 };
 pub use blob::{
     FileStamp, Plane, PlaneBlob, StagedBlob, short_hash, source_hash, source_hash_change_checked,
@@ -81,8 +84,8 @@ use container::{ContainerWriter, Index};
 pub use error::ProjectError;
 pub use export::{export_checkpoint, export_held, export_pending};
 pub use manifest::{
-    AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SourceRef,
-    SourceResolution, required_format_version,
+    AlignRecord, BlobKind, BlobRecord, ByteOrderTag, Manifest, Metrics, PlaneRef, SecondAxisValue,
+    SourceCapture, SourceRef, SourceResolution, required_format_version,
 };
 use manifest::{FORMAT_VERSION, FormatProbe};
 pub use pixel_grid::{GridMismatch, PixelGrid};
@@ -93,7 +96,7 @@ pub use render::{
 pub use review::ReviewMetrics;
 pub use seal::{
     GONE_KEY, HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, SealRequest,
-    SealedProject, entry_colour_index, held_index, held_key, kept_entries, now_unix, seal, seal_at,
+    SealedProject, entry_colour_index, held_index, held_key, kept_entries, now_unix, seal,
     seal_at_precision, seal_in_memory, seal_in_memory_opened, stroke_chain,
 };
 pub use validate::{
@@ -105,6 +108,7 @@ pub use validate::{
 /// `path` only once [`Project::read_plane_into`] has verified the blob's
 /// hash, so a tampered blob leaves nothing behind rather than a corrupt
 /// image.
+#[cfg(feature = "test-algorithms")]
 pub fn materialize_plane(
     project: &mut Project,
     which: Plane,
@@ -133,7 +137,7 @@ pub fn materialize_plane(
     }
 }
 
-/// The `finish()`/`write_tile()` half of both writers [`materialize_plane`]
+/// The `finish()`/`write_tile()` half of both writers `materialize_plane`
 /// drives, so the streaming loop below has one shape rather than two
 /// near-copies.
 trait PlaneWriter {
@@ -141,7 +145,7 @@ trait PlaneWriter {
     fn finish(self) -> Result<(), String>;
 }
 
-impl PlaneWriter for crate::io::TiffWriter<std::fs::File> {
+impl PlaneWriter for crate::io::TiffWriter {
     fn write_tile(&mut self, rect: crate::io::Rect, samples: &[u16]) -> Result<(), String> {
         crate::io::TiffWriter::write_tile(self, rect, samples).map_err(|err| err.to_string())
     }
@@ -150,7 +154,7 @@ impl PlaneWriter for crate::io::TiffWriter<std::fs::File> {
     }
 }
 
-impl PlaneWriter for crate::zmap::ZMapWriter<std::fs::File> {
+impl PlaneWriter for crate::zmap::ZMapWriter {
     fn write_tile(&mut self, rect: crate::io::Rect, samples: &[u16]) -> Result<(), String> {
         crate::zmap::ZMapWriter::write_tile(self, rect, samples).map_err(|err| err.to_string())
     }
@@ -217,8 +221,8 @@ pub(super) fn fused_extent(project: &Project, id: &str) -> Result<(u32, u32, u32
 
 /// Streams a Z-Map that is not necessarily the project's head: `checkpoint`
 /// names its own `zmap_blob`, resolved against [`Manifest::blobs`] to its
-/// `full` record. What [`materialize_plane`]`(Plane::ZMap)` delegates to for
-/// the head.
+/// `full` record. `materialize_plane` delegates here for the head's
+/// `Plane::ZMap`.
 pub fn materialize_zmap(
     project: &mut Project,
     checkpoint: &Checkpoint,
@@ -331,7 +335,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "equalize-max-gain".to_string(),
-            label: "Max brightness gain".to_string(),
+            label: "Max brightness boost (\u{00D7})".to_string(),
             help: "Only used when brightness equalization is on: the largest \
                    change in brightness a frame may get in either direction, \
                    so 1.25 allows gains from 0.8 to 1.25."
@@ -564,6 +568,7 @@ pub struct Project {
     /// not hashed again.
     verified: Vec<(String, u64)>,
     /// Plane reads started since open, per blob hash.
+    #[cfg(feature = "test-algorithms")]
     plane_reads: HashMap<String, u32>,
     /// The fingerprint mismatch [`PendingProject::proceed`] accepted to
     /// produce this project, carried forward as a warning.
@@ -573,12 +578,14 @@ pub struct Project {
     relocated: Option<PathBuf>,
 }
 
+#[cfg(feature = "test-algorithms")]
 thread_local! {
     static STRUCTURAL_OPENS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many times this thread has parsed a project's checkpoints to open it.
 #[doc(hidden)]
+#[cfg(feature = "test-algorithms")]
 pub fn structural_opens() -> u64 {
     STRUCTURAL_OPENS.with(Cell::get)
 }
@@ -629,6 +636,7 @@ impl ProjectSnapshot {
                 checkpoint: self.history.get(&self.manifest.checkpoint)?.clone(),
                 history: Arc::clone(&self.history),
                 verified: Vec::new(),
+                #[cfg(feature = "test-algorithms")]
                 plane_reads: HashMap::new(),
                 accepted_mismatch: None,
                 relocated: None,
@@ -697,6 +705,7 @@ impl Project {
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|err| ProjectError::container(path, format!("manifest.json: {err}")))?;
 
+        #[cfg(feature = "test-algorithms")]
         STRUCTURAL_OPENS.with(|count| count.set(count.get() + 1));
         let names: Vec<&str> = index
             .names()
@@ -809,6 +818,7 @@ impl Project {
             checkpoint,
             history: Arc::new(history),
             verified: Vec::new(),
+            #[cfg(feature = "test-algorithms")]
             plane_reads: HashMap::new(),
             accepted_mismatch: None,
             relocated: None,
@@ -848,12 +858,14 @@ impl Project {
     /// verification: `(hash, uncompressed bytes)`. Verification is lazy,
     /// so a blob this project has not read yet is not in this list; a blob
     /// on it is not hashed again while the project stays open.
+    #[cfg(feature = "test-algorithms")]
     pub fn verified_blobs(&self) -> &[(String, u64)] {
         &self.verified
     }
 
     /// How many plane reads of the blob `blob` this project has started
     /// since open, whether or not they ran to the last row.
+    #[cfg(feature = "test-algorithms")]
     pub fn plane_reads(&self, blob: &str) -> u32 {
         self.plane_reads.get(blob).copied().unwrap_or(0)
     }
@@ -887,6 +899,7 @@ impl Project {
 
     /// The whole checkpoint chain, head first, walking [`Checkpoint::parent`]
     /// down to the original parentless one.
+    #[cfg(feature = "test-algorithms")]
     pub fn checkpoint_chain(&self) -> Result<Vec<Checkpoint>, ProjectError> {
         Ok(self
             .history
@@ -977,7 +990,7 @@ impl Project {
     }
 
     /// Points every recorded source at `folder`, by file name, in memory
-    /// only -- nothing is written to the `.ffp`. What a `Locate frames…`
+    /// only -- nothing is written to the `.ffp`. What a `Find frames…`
     /// resolution applies once the folder has been verified
     /// ([`check_sources`]) against the sources' recorded content.
     pub fn relocate_sources(&mut self, folder: PathBuf) {
@@ -1182,9 +1195,9 @@ impl Project {
     /// a blob that holds the other type is refused. The first read of a blob
     /// in this project hashes every byte and checks its length and hash after
     /// the last band, whatever `rows` is. A blob already on
-    /// [`Self::verified_blobs`] is not hashed again, and the read stops after
+    /// `Self::verified_blobs` is not hashed again, and the read stops after
     /// the band that reaches row `rows` (exclusive; `plane.height` for all).
-    pub(super) fn read_plane_ref_as<S: LeSample>(
+    pub(super) fn read_plane_ref_as<S: Sample>(
         &mut self,
         plane: &PlaneRef,
         rows: u32,
@@ -1201,7 +1214,10 @@ impl Project {
                 ),
             ));
         }
-        *self.plane_reads.entry(plane.blob.clone()).or_default() += 1;
+        #[cfg(feature = "test-algorithms")]
+        {
+            *self.plane_reads.entry(plane.blob.clone()).or_default() += 1;
+        }
         let width = S::FORMAT.bytes() as usize;
         let expected_len = plane.width as u64
             * plane.height as u64
@@ -1248,15 +1264,7 @@ impl Project {
             {
                 *sample = S::from_le(chunk);
             }
-            sink(
-                &samples[..len],
-                Rect {
-                    x: 0,
-                    y,
-                    width: plane.width,
-                    height: band_rows,
-                },
-            );
+            sink(&samples[..len], Rect::new(0, y, plane.width, band_rows));
             y += band_rows;
         }
 
@@ -1282,23 +1290,6 @@ impl Project {
         }
         self.verified.push((plane.blob.clone(), total));
         Ok(())
-    }
-}
-
-/// A sample type a blob stores as little-endian bytes.
-pub(super) trait LeSample: Sample {
-    fn from_le(bytes: &[u8]) -> Self;
-}
-
-impl LeSample for u16 {
-    fn from_le(bytes: &[u8]) -> Self {
-        u16::from_le_bytes([bytes[0], bytes[1]])
-    }
-}
-
-impl LeSample for f32 {
-    fn from_le(bytes: &[u8]) -> Self {
-        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 }
 
@@ -1382,7 +1373,7 @@ mod tests {
         assert_eq!(on.default, ParamValue::Bool(false));
 
         let bound = desc("equalize-max-gain");
-        assert_eq!(bound.label, "Max brightness gain");
+        assert_eq!(bound.label, "Max brightness boost (\u{00D7})");
         assert_eq!(
             bound.kind,
             ParamKind::Float {

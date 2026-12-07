@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Host resource facts: memory totals and availability, the applicable
 //! container/cgroup limit, and the logical core count -- gathered once per

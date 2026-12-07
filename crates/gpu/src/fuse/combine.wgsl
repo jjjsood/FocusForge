@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of the Laplacian level's elementwise combine:
 // `L_k = G_k - expand(G_{k+1})` and, on collapse, `A_k = L_k +

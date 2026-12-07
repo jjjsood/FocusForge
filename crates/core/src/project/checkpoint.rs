@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `checkpoints/<id>.json`: one node of a checkpoint tree, plus all four
 //! [`Op`] variants fully defined and round-tripped here. A freshly stacked
@@ -52,11 +52,11 @@ pub struct Checkpoint {
     pub colour_index: Option<u32>,
 }
 
-/// One fused checkpoint's own planes: what [`super::seal::seal_at`] and a
-/// re-fuse `append` record beside the checkpoint they write, so branching
-/// onto an older fuse and repointing the head after a delete can read them
-/// back without depending on the manifest, which only ever caches the
-/// current head's own fuse.
+/// One fused checkpoint's own planes: what
+/// [`super::seal::seal_at_precision`] and a re-fuse `append` record beside the
+/// checkpoint they write, so branching onto an older fuse and repointing the
+/// head after a delete can read them back without depending on the manifest,
+/// which only ever caches the current head's own fuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuseRecord {
     pub composite: PlaneRef,
@@ -134,7 +134,6 @@ pub enum StrokeSource {
 /// deserialization buffered and slow (serde-rs/serde#2101).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "OpRepr", into = "OpRepr")]
-#[non_exhaustive]
 pub enum Op {
     /// Blend `source` into the result along `path` through a soft round mask
     /// of `radius` pixels and `softness` in `0.0..=1.0`. Strokes apply in
@@ -156,6 +155,7 @@ pub enum Op {
 
 impl Op {
     /// A [`BrushMode::Normal`] stroke at full opacity painted from frame `frame`.
+    #[cfg(feature = "test-algorithms")]
     pub fn frame_stroke(frame: u16, path: Vec<Point>, radius: f32, softness: f32) -> Op {
         Op::BrushStroke {
             source: StrokeSource::Frame(frame),
@@ -647,6 +647,7 @@ impl History {
     }
 
     /// The direct children of `id`.
+    #[cfg(feature = "test-algorithms")]
     pub fn children(&self, id: &str) -> Vec<&Checkpoint> {
         self.children
             .get(id)
@@ -655,6 +656,7 @@ impl History {
     }
 
     /// Every checkpoint descended from `id`, not including `id` itself.
+    #[cfg(feature = "test-algorithms")]
     pub fn descendants(&self, id: &str) -> Vec<&Checkpoint> {
         let mut result = Vec::new();
         let mut stack: Vec<String> = self.children.get(id).cloned().unwrap_or_default();

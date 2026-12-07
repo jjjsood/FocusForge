@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Path helpers shared by this crate's integration tests, resolving upward
 //! from `CARGO_MANIFEST_DIR`, the idiom `crates/core/tests/common/mod.rs`
@@ -12,9 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
-use focusforge_core::params::ParamValue;
+use focusforge_core::params::{ParamKind, ParamValue};
+use focusforge_core::tile::SampleFormat;
+use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::job::Op;
-use focusforge_gui::{AppController, OpenAs, OpenOutcome, ShellEvent, ShellMode};
+use focusforge_gui::settings_panel::slider_fraction;
+use focusforge_gui::{AppController, AppWindow, OpenAs, OpenOutcome, ShellEvent, ShellMode};
+use i_slint_backend_testing::{ElementHandle, ElementQuery};
+use slint::ComponentHandle;
+use slint::platform::{PointerEventButton, WindowEvent};
+
+#[cfg(feature = "capture-simulator")]
+pub mod capture;
 
 #[path = "../../../core/tests/common/reference_stack.rs"]
 mod reference_stack;
@@ -173,20 +182,32 @@ pub fn copy_frame_from(set: &str, dest_dir: &Path, name: &str, source_index: usi
 }
 
 /// Runs the calling test again alone in a child process -- timing
-/// accounting is process-global. Returns true in the parent, which is done.
+/// accounting is process-global. `test` is the full libtest name,
+/// `<module>::<test>`. Returns true in the parent, which is done.
 #[allow(dead_code)]
 pub fn ran_in_child(test: &str) -> bool {
     const CHILD: &str = "FOCUSFORGE_GUI_ISOLATED_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return false;
     }
-    let status =
+    let output =
         std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
             .args(["--exact", test, "--test-threads=1"])
             .env(CHILD, "1")
-            .status()
+            .output()
             .expect("the isolated test starts");
-    assert!(status.success(), "the isolated test passes: {status}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the isolated test passes: {}\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A name that matches nothing passes with zero tests run.
+    assert!(
+        stdout.contains("1 passed;"),
+        "`{test}` names exactly one test of this binary:\n{stdout}"
+    );
     true
 }
 
@@ -305,6 +326,17 @@ pub fn plus_button(app: &focusforge_gui::AppWindow) -> i_slint_backend_testing::
         .expect("the tab strip has a plus button")
 }
 
+/// The loading indicator panel's drawn opacity, 0 while the panel is hidden.
+///
+/// The panel's opacity is animated, and a headless window keeps the last
+/// value it read: read it once before the gate opens, then again after.
+#[allow(dead_code)]
+pub fn loading_indicator_opacity(app: &focusforge_gui::AppWindow) -> f32 {
+    ElementHandle::find_by_element_id(app, "FFLoadingIndicator::panel")
+        .next()
+        .map_or(0.0, |panel| panel.computed_opacity())
+}
+
 /// Whether `outer`'s rectangle contains `inner`'s entirely, in window
 /// coordinates.
 #[allow(dead_code)]
@@ -352,15 +384,7 @@ fn write_tiled_frames(root: &Path, count: usize) {
         let source = TiffStack::open_files(&[fixture_frame("mantis-512", i)])
             .expect("the fixture frame opens");
         let tile = source
-            .read_tile(
-                0,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: SIDE,
-                    height: SIDE,
-                },
-            )
+            .read_tile(0, Rect::new(0, 0, SIDE, SIDE))
             .expect("the fixture frame reads")
             .samples;
         let row = SIDE as usize * 3;
@@ -382,15 +406,7 @@ fn write_tiled_frames(root: &Path, count: usize) {
         )
         .expect("the tiled frame is created");
         writer
-            .write_tile(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 2 * SIDE,
-                    height: 2 * SIDE,
-                },
-                &samples,
-            )
+            .write_tile(Rect::new(0, 0, 2 * SIDE, 2 * SIDE), &samples)
             .expect("the tiled frame is written");
         writer.finish().expect("the tiled frame is finished");
     }
@@ -777,7 +793,7 @@ pub fn add_and_settle(
     Ok(())
 }
 
-/// Starts a `Locate frames…` verification, blocks until its worker
+/// Starts a `Find frames…` verification, blocks until its worker
 /// finishes, and settles it -- `AppController::locate_frames` runs
 /// off-thread too, the same as [`open_and_settle`]. A no-op with nothing to
 /// verify against.
@@ -993,6 +1009,38 @@ pub fn enter_editor(controller: &mut AppController) {
     }
 }
 
+/// Moves one Brush flyout slider (`size`, `softness` or `opacity`) to
+/// `value`, opening the flyout first and closing it again if it was closed.
+/// Size is mapped over `1..=size_ceiling`, as the flyout draws it.
+#[allow(dead_code)]
+pub fn set_brush_through_flyout(c: &mut AppController, setting: &str, value: f64) {
+    let id = FunctionId::BRUSH;
+    let was_open = c
+        .open_flyout()
+        .is_some_and(|flyout| flyout.title == id.entry().label);
+    if !was_open {
+        c.toggle_function_flyout(id);
+    }
+    let ceiling = c.brush_toolbar_view().size_ceiling;
+    let mut kind = id
+        .entry()
+        .settings()
+        .into_iter()
+        .find(|desc| desc.id == setting)
+        .unwrap_or_else(|| panic!("the brush has no `{setting}` setting"))
+        .kind;
+    if let ParamKind::Float { max, .. } = &mut kind
+        && setting == "size"
+        && ceiling > 1
+    {
+        *max = f64::from(ceiling);
+    }
+    c.flyout_fraction_changed(setting, slider_fraction(value, &kind));
+    if !was_open {
+        c.close_function_flyout();
+    }
+}
+
 /// The centre of `handle` in window coordinates.
 #[allow(dead_code)]
 pub fn element_center(handle: &i_slint_backend_testing::ElementHandle) -> slint::LogicalPosition {
@@ -1124,14 +1172,7 @@ pub const RAW_H: u32 = 23;
 
 /// The whole `RAW_W` x `RAW_H` plane.
 #[allow(dead_code)]
-pub fn raw_whole() -> focusforge_core::io::Rect {
-    focusforge_core::io::Rect {
-        x: 0,
-        y: 0,
-        width: RAW_W,
-        height: RAW_H,
-    }
-}
+pub const RAW_WHOLE: Rect = Rect::new(0, 0, RAW_W, RAW_H);
 
 /// Three DNG frames of `RAW_W` x `RAW_H`, an f32 staged composite holding
 /// samples above 65535, below 0 and inside, and a Z-Map over them.
@@ -1187,7 +1228,7 @@ pub fn raw_files_with_patch(name: &str, patch: Option<focusforge_core::io::Rect>
     write_float_composite(&composite, &stored);
     let zmap = dir.join("zmap.tif");
     let mut map = ZMapWriter::create(&zmap, ZMapInfo::new(RAW_W, RAW_H, 3).unwrap()).unwrap();
-    map.write_tile(raw_whole(), &vec![0u16; (RAW_W * RAW_H) as usize])
+    map.write_tile(RAW_WHOLE, &vec![0u16; (RAW_W * RAW_H) as usize])
         .unwrap();
     map.finish().unwrap();
     RawFiles {
@@ -1205,7 +1246,7 @@ pub fn raw_files_with_patch(name: &str, patch: Option<focusforge_core::io::Rect>
 pub fn write_float_composite(path: &Path, samples: &[f32]) {
     use focusforge_core::io::{TiffSpec, TiffWriter};
 
-    let mut writer = TiffWriter::create_f32(
+    let mut writer = TiffWriter::create_as(
         path,
         TiffSpec {
             width: RAW_W,
@@ -1213,9 +1254,10 @@ pub fn write_float_composite(path: &Path, samples: &[f32]) {
             samples_per_pixel: 3,
             description: Some("staged composite".to_string()),
         },
+        SampleFormat::F32,
     )
     .unwrap();
-    writer.write_tile_f32(raw_whole(), samples).unwrap();
+    writer.write_tile(RAW_WHOLE, samples).unwrap();
     writer.finish().unwrap();
 }
 
@@ -1235,4 +1277,282 @@ pub fn raw_pending(
         description: "staged composite".to_string(),
         raw_precision: Default::default(),
     }
+}
+
+/// A headless window over `controller`, installed through the bridge.
+#[allow(dead_code)]
+pub struct Headless {
+    pub app: AppWindow,
+    pub controller: Arc<Mutex<AppController>>,
+    _installed: focusforge_gui::bridge::Installed,
+}
+
+#[allow(dead_code)]
+pub fn headless(controller: AppController) -> Headless {
+    init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = Arc::new(Mutex::new(controller));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        empty_canvas(),
+        Rc::new(RefCell::new(None)),
+    );
+    Headless {
+        app,
+        controller,
+        _installed: installed,
+    }
+}
+
+#[allow(dead_code)]
+impl Headless {
+    /// Pushes the controller's state to the window, as the bridge does on the
+    /// event loop this headless window does not run.
+    pub fn pump(&self) {
+        focusforge_gui::bridge::push_projects(&self.app, &self.controller);
+        focusforge_gui::bridge::push_overlays(&self.app, &self.controller);
+        let job = self.controller.lock().unwrap().job_view();
+        focusforge_gui::bridge::push_job(&self.app, &job);
+        slint::platform::update_timers_and_animations();
+    }
+
+    pub fn click(&self, handle: &ElementHandle) {
+        self.click_unpushed(handle);
+        self.pump();
+    }
+
+    /// A left click on `handle` that leaves every view push to the window's
+    /// own callbacks.
+    pub fn click_unpushed(&self, handle: &ElementHandle) {
+        let (pos, size) = (handle.absolute_position(), handle.size());
+        self.click_at(slint::LogicalPosition::new(
+            pos.x + size.width / 2.0,
+            pos.y + size.height / 2.0,
+        ));
+    }
+
+    /// A left click at `position` in the window that leaves every view push
+    /// to the window's own callbacks.
+    pub fn click_at(&self, position: slint::LogicalPosition) {
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            },
+            WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            },
+        ] {
+            self.app.window().dispatch_event(event);
+            slint::platform::update_timers_and_animations();
+        }
+    }
+
+    /// Every accessible label of an element with a non-zero size.
+    pub fn labels(&self) -> Vec<String> {
+        ElementQuery::from_root(&self.app)
+            .match_descendants()
+            .find_all()
+            .iter()
+            .filter(|e| e.size().width > 0.0 && e.size().height > 0.0)
+            .filter_map(|e| e.accessible_label())
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    pub fn shows(&self, text: &str) -> bool {
+        self.labels().iter().any(|l| l == text)
+    }
+
+    /// Whether element `id` is on screen; queries skip invisible elements.
+    pub fn found(&self, id: &str) -> bool {
+        ElementQuery::from_root(&self.app)
+            .match_id(id)
+            .find_first()
+            .is_some()
+    }
+
+    pub fn press(&self, label: &str) {
+        let button = ElementQuery::from_root(&self.app)
+            .match_accessible_label(label)
+            .find_first()
+            .unwrap_or_else(|| panic!("{label} is on screen"));
+        self.click(&button);
+    }
+}
+
+/// Types `text` into the focused field, one key press and release per char.
+#[allow(dead_code)]
+pub fn type_into(app: &AppWindow, text: &str) {
+    for ch in text.chars() {
+        let key: slint::SharedString = ch.to_string().into();
+        app.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        app.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key });
+    }
+}
+
+/// Presses `keys` together and releases them in reverse.
+fn chord(app: &AppWindow, keys: &[slint::platform::Key]) {
+    for key in keys {
+        app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: (*key).into(),
+        });
+    }
+    for key in keys.iter().rev() {
+        app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: (*key).into(),
+        });
+    }
+}
+
+/// Moves the focused field's cursor to the start (`end == false`) or the end
+/// of its line. Plain Home and End move no cursor on Apple platforms, where
+/// Command with an arrow does.
+fn cursor_to_line_edge(app: &AppWindow, end: bool) {
+    use slint::platform::Key;
+    match (cfg!(target_vendor = "apple"), end) {
+        (false, false) => chord(app, &[Key::Home]),
+        (false, true) => chord(app, &[Key::End]),
+        // Slint names the Command key `Control` on Apple platforms.
+        (true, false) => chord(app, &[Key::Control, Key::LeftArrow]),
+        (true, true) => chord(app, &[Key::Control, Key::RightArrow]),
+    }
+}
+
+/// Types past the width of the focused `FFTextField` that `field` finds and
+/// checks that it scrolls with the cursor: the text never moves right of its
+/// origin, the cursor at the end of the text sits `min(4, width / 2)` px
+/// inside the right edge, and the cursor back at the start restores offset 0.
+#[allow(dead_code)]
+pub fn assert_field_follows_cursor(app: &AppWindow, field: &dyn Fn() -> ElementHandle) {
+    // Theme.space-2: the text's inset from each edge.
+    const INSET: f32 = 8.0;
+    let input = || {
+        field()
+            .query_descendants()
+            .match_id("FFTextField::input")
+            .find_first()
+            .expect("the field holds its text input")
+    };
+    cursor_to_line_edge(app, false);
+    let rest = input().absolute_position().x;
+    let viewport = field().size().width - 2.0 * INSET;
+    let margin = 4.0_f32.min(viewport / 2.0);
+
+    cursor_to_line_edge(app, true);
+    let mut overflowed = 0;
+    for _ in 0..8 {
+        type_into(app, "1234567890");
+        let text_width = input().size().width;
+        let offset = input().absolute_position().x - rest;
+        assert!(
+            offset <= 0.0,
+            "the text moved right of its origin: {offset}"
+        );
+        if text_width > viewport + 0.5 {
+            overflowed += 1;
+            let cursor = text_width + offset;
+            assert!(
+                (cursor - (viewport - margin)).abs() <= 1.0,
+                "the cursor at the end of the text sits {margin} px inside the edge of a \
+                 {viewport} px field, got {cursor}"
+            );
+        }
+    }
+    assert!(
+        overflowed > 0,
+        "the typed text never outgrew a {viewport} px field"
+    );
+
+    cursor_to_line_edge(app, false);
+    assert_eq!(
+        input().absolute_position().x,
+        rest,
+        "the cursor back at the start shows the start of the text"
+    );
+}
+
+/// The entry points of one scrollable pane owned by a `C`.
+#[allow(dead_code)]
+pub struct ScrollbarPane<C> {
+    pub press: fn(&mut C, focusforge_gui::input_map::PointerKind, f32),
+    pub drag: fn(&mut C, f32),
+    pub offset: fn(&C) -> f32,
+    pub resize: fn(&mut C, f32),
+    /// The pane's content height, taller than `viewport`.
+    pub content: f32,
+    pub viewport: f32,
+}
+
+/// Runs one pane's scrollbar through a press on the thumb (no jump), a drag
+/// by the thumb's distance scaled by content over viewport, a release, a press
+/// on the bare track (centres the thumb), a drag past both ends (clamps) and a
+/// resize that makes the content fit (back to 0).
+#[allow(dead_code)]
+pub fn assert_scrollbar_pane<C>(c: &mut C, pane: &ScrollbarPane<C>, label: &str) {
+    use focusforge_gui::input_map::PointerKind::{Down, Up};
+    let (content, viewport) = (pane.content, pane.viewport);
+    let max = content - viewport;
+    let thumb = (viewport * viewport / content).max(16.0);
+    let step = 5.0;
+    let near = |actual: f32, expected: f32, what: &str| {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{label}: {what}: offset {actual}, expected {expected}"
+        );
+    };
+    assert!(
+        max > 0.0 && step * content / viewport < max && viewport - 10.0 > thumb,
+        "{label}: the pane's content and viewport leave room for every step"
+    );
+
+    (pane.resize)(c, viewport);
+    near((pane.offset)(c), 0.0, "start");
+
+    (pane.press)(c, Down, thumb / 2.0);
+    near((pane.offset)(c), 0.0, "a thumb press must not jump");
+    (pane.drag)(c, thumb / 2.0 + step);
+    near(
+        (pane.offset)(c),
+        step * content / viewport,
+        "a drag moves by the distance scaled by content over viewport",
+    );
+    (pane.press)(c, Up, thumb / 2.0 + step);
+    let released = (pane.offset)(c);
+    (pane.drag)(c, thumb / 2.0 + 2.0 * step);
+    near((pane.offset)(c), released, "a drag after the release");
+
+    let track = viewport - 10.0;
+    (pane.press)(c, Down, track);
+    near(
+        (pane.offset)(c),
+        ((track - thumb / 2.0) * content / viewport).clamp(0.0, max),
+        "a bare-track press centres the thumb on the pointer",
+    );
+    (pane.drag)(c, -500.0);
+    near(
+        (pane.offset)(c),
+        0.0,
+        "a drag above the track clamps at the top",
+    );
+    (pane.drag)(c, viewport + 5000.0);
+    near(
+        (pane.offset)(c),
+        max,
+        "a drag below the track clamps at the end",
+    );
+    (pane.press)(c, Up, viewport);
+
+    (pane.resize)(c, content);
+    near(
+        (pane.offset)(c),
+        0.0,
+        "a resize that fits the content re-clamps",
+    );
 }

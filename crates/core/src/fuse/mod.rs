@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Pure pyramid math over a single buffer: Gaussian reduce, Laplacian
 //! expand, build to `N` levels, collapse back to one buffer. No file I/O,
@@ -28,7 +28,7 @@
 //! - **Ties.** Comparisons are strictly greater, so the lowest eligible
 //!   frame index wins an exact tie or a flat region.
 //! - **Eligibility.** A frame whose warp leaves part of a tile without a
-//!   source supplies a coverage mask ([`crate::algorithm::TileCtx::for_each_frame`]).
+//!   source supplies a coverage mask ([`crate::algorithm::TileCtx::for_each_frame_as`]).
 //!   A frame takes part at a pixel only if its mask, eroded by the reach of
 //!   the method's score there, is true: uncovered samples never score,
 //!   weigh or get copied. Unaligned frames and frames whose warp covers the
@@ -49,14 +49,18 @@ pub mod depth_map;
 pub mod description;
 mod error;
 pub mod laplacian;
+pub mod live;
 pub mod metrics;
 pub mod pyramid;
 pub(crate) mod sharpness;
+#[cfg(test)]
+mod test_support;
 pub mod weighted_average;
 
 pub use backend_consumer::BackendFusionConsumer;
 pub use consumer::{FusionConsumer, FusionGeometry};
 pub use error::PyramidError;
+pub use live::{FoldAlignment, FoldReport, LiveDepthMap, LiveFold};
 pub use pyramid::{
     MEASURED_MARGIN, Plane, Pyramid, build, build_from_plane, collapse, collapse_into,
     gaussian_levels, max_levels,

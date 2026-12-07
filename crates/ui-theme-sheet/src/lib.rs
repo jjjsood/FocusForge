@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Generated Rust bindings for `ThemeSheet`, the design-token specimen sheet.
 //! The library is empty unless the `generate` feature is on; its `Theme` and

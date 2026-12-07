@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A tab's or row's leading glyph, vertically centred: the failure colour for
+// a failure, accent while selected, the disabled colour while disabled, the
+// secondary text colour otherwise.
+
+import { Theme } from "../theme.slint";
+
+export component FFTabGlyph inherits Rectangle {
+    in property <image> icon;
+    in property <bool> selected: false;
+    in property <bool> disabled: false;
+    in property <bool> failure: false;
+
+    width: Theme.icon-md;
+
+    Image {
+        source: root.icon;
+        colorize: root.failure ? Theme.status-failure
+            : root.disabled ? Theme.text-disabled
+            : root.selected ? Theme.accent-default : Theme.text-secondary;
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+    }
+}

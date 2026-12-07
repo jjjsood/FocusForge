@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -20,13 +20,14 @@ use rawler::rawimage::{CFAConfig, RawImage, RawImageData, RawPhotometricInterpre
 use rawler::rawsource::RawSource;
 use serde::{Deserialize, Serialize};
 
+use super::frame::develop_counts_of;
 use super::frame_cache::{CacheFault, CachedFrame, FrameCache, TileFault, check_tile};
 use super::grouping::parse_exif_datetime;
 use super::{
     DevelopStore, FrameDesc, FrameError, FrameReader, RAW_EXTENSIONS, RawIdentity,
     cache_refusal_message, has_extension,
 };
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use crate::equalize::UNIT_GAIN;
 use crate::pool::for_each_chunk_mut;
 use crate::tile::budget::DECODED_CACHE_SHARE_DIVISOR;
@@ -563,12 +564,12 @@ impl StoredFrame {
             rect.x.saturating_sub(SCRATCH_BLOCK as u32),
             rect.y.saturating_sub(SCRATCH_BLOCK as u32),
         );
-        let padded = Rect {
+        let padded = Rect::new(
             x,
             y,
-            width: rect.width + (rect.x - x) + SCRATCH_BLOCK as u32,
-            height: rect.height + (rect.y - y) + SCRATCH_BLOCK as u32,
-        };
+            rect.width + (rect.x - x) + SCRATCH_BLOCK as u32,
+            rect.height + (rect.y - y) + SCRATCH_BLOCK as u32,
+        );
         self.block_row_ranges(padded).collect()
     }
 
@@ -977,6 +978,7 @@ impl RawStack {
     }
 
     /// Bytes one developed frame occupies in its scratch file.
+    #[cfg(feature = "test-algorithms")]
     pub fn scratch_frame_bytes(&self) -> Result<u64, RawError> {
         self.scratch_total(1)
     }
@@ -1323,12 +1325,7 @@ impl FrameReader for RawStack {
     }
 
     fn develop_counts(&self) -> Option<Vec<u64>> {
-        Some(
-            self.develops
-                .iter()
-                .map(|count| count.load(Ordering::Relaxed))
-                .collect(),
-        )
+        Some(develop_counts_of(&self.develops))
     }
 
     /// Develops every frame once, in parallel, into `store`: scratch files in
@@ -1652,26 +1649,11 @@ impl TileReader for RawStack {
         SampleFormat::F32
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.read_gained(frame, rect, NonZeroU32::MIN, UNIT_GAIN, out)
     }
 
-    fn read_tile_gained_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, NonZeroU32::MIN, gain, out)
-    }
-
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
@@ -1680,60 +1662,16 @@ impl TileReader for RawStack {
         self.read_gained(frame, rect, NonZeroU32::MIN, UNIT_GAIN, out)
     }
 
-    fn read_tile_gained_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, NonZeroU32::MIN, gain, out)
-    }
-
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, step, UNIT_GAIN, out)
-    }
-
-    fn read_tile_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, step, UNIT_GAIN, out)
-    }
-
-    fn read_tile_gained_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, step, gain, out)
-    }
-
-    fn read_tile_gained_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.read_gained(frame, rect, step, gain, out)
+    /// Every request is one pass over the camera-linear values: the gain
+    /// lands on them, and a stepped read converts only the sampled pixels.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        req.check()?;
+        let gain = req.gain.unwrap_or(UNIT_GAIN);
+        match out {
+            ReadBuf::U16(out) => self.read_gained(req.frame, req.rect, req.step, gain, out),
+            ReadBuf::F32(out) => self.read_gained(req.frame, req.rect, req.step, gain, out),
+        }
+        .map(|()| None)
     }
 
     fn linear_means(&self, frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {
@@ -3058,12 +2996,7 @@ mod tests {
                 frame(FrameBytes::Memory(memory.into_boxed_slice())),
             ] {
                 for (x, y, w, h) in [(0, 0, 150, 97), (63, 1, 70, 65), (128, 64, 22, 33)] {
-                    let rect = Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    };
+                    let rect = Rect::new(x, y, w, h);
                     let line = w as usize * pixel_bytes;
                     let mut got = vec![0u8; line * h as usize];
                     stored
@@ -3137,12 +3070,7 @@ mod tests {
             let (second_band, sibling_started) = (second_band.clone(), sibling_started.clone());
             move || {
                 let _permit = gate.acquire(&NoControl);
-                let rect = Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 2 * LOOK_BAND_ROWS as u32,
-                };
+                let rect = Rect::new(0, 0, 1, 2 * LOOK_BAND_ROWS as u32);
                 let mut out = vec![0u16; rect.height as usize * 3];
                 look_in_bands(rect, &mut out, |band, _| {
                     if band.y == rect.y {
@@ -3399,12 +3327,7 @@ mod tests {
                     for gain in gains {
                         let scale = gain as f32 / UNIT_GAIN as f32;
                         for &(x, y, width, height) in &rects {
-                            let rect = Rect {
-                                x,
-                                y,
-                                width,
-                                height,
-                            };
+                            let rect = Rect::new(x, y, width, height);
                             let message = format!(
                                 "{w}x{h} {store} {name} gain {gain} rect ({x},{y}) {width}x{height}"
                             );
@@ -3452,12 +3375,7 @@ mod tests {
             [2.1, 1.0, 1.5, f32::NAN],
             [[0.9, -0.2, 0.1], [-0.3, 1.1, 0.2], [0.05, 0.1, 0.8]],
         );
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: width as u32,
-            height: height as u32,
-        };
+        let rect = Rect::new(0, 0, width as u32, height as u32);
         // Filled, so the timed read does not pay for first-touch page faults.
         let mut out = vec![1u16; width * height * 3];
         let limit_ms: f64 = std::env::var("FOCUSFORGE_LOOK_LIMIT_MS")
@@ -3706,24 +3624,9 @@ mod tests {
                 .map(|()| runs)
         };
         let rects = [
-            Rect {
-                x: 0,
-                y: 0,
-                width: 64,
-                height: 64,
-            },
-            Rect {
-                x: 17,
-                y: 5,
-                width: 120,
-                height: 60,
-            },
-            Rect {
-                x: 80,
-                y: 60,
-                width: 70,
-                height: 10,
-            },
+            Rect::new(0, 0, 64, 64),
+            Rect::new(17, 5, 120, 60),
+            Rect::new(80, 60, 70, 10),
         ];
 
         let held = stack
@@ -3802,36 +3705,11 @@ mod tests {
         let rects = |width: usize, height: usize| {
             let (w, h) = (width as u32, height as u32);
             vec![
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                },
-                Rect {
-                    x: w - 1,
-                    y: h - 1,
-                    width: 1,
-                    height: 1,
-                },
-                Rect {
-                    x: 3,
-                    y: 0,
-                    width: w - 3,
-                    height: 1,
-                },
-                Rect {
-                    x: 60,
-                    y: 63,
-                    width: 10.min(w - 60),
-                    height: 2.min(h - 63),
-                },
-                Rect {
-                    x: 1,
-                    y: 65.min(h - 2),
-                    width: w - 2,
-                    height: 1,
-                },
+                Rect::new(0, 0, w, h),
+                Rect::new(w - 1, h - 1, 1, 1),
+                Rect::new(3, 0, w - 3, 1),
+                Rect::new(60, 63, 10.min(w - 60), 2.min(h - 63)),
+                Rect::new(1, 65.min(h - 2), w - 2, 1),
             ]
         };
         for precision in [RawPrecision::F16, RawPrecision::F32] {
@@ -3907,12 +3785,7 @@ mod tests {
             64 * row_bytes..128 * row_bytes,
             128 * row_bytes..131 * row_bytes,
         ];
-        let rect = |y: u32| Rect {
-            x: 0,
-            y,
-            width: width as u32,
-            height: 1,
-        };
+        let rect = |y: u32| Rect::new(0, y, width as u32, 1);
         for (y, expected) in [
             (0, vec![0, 1]),
             (63, vec![0, 1]),
@@ -3943,12 +3816,7 @@ mod tests {
             &coordinate_samples(width, height),
             RawPrecision::F32,
         );
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: width as u32,
-            height: 1,
-        };
+        let rect = Rect::new(0, 0, width as u32, 1);
         let files = advice_files(std::iter::once(&frame), rect);
         let ranges = files[0].2.clone();
         assert!(
@@ -3994,12 +3862,7 @@ mod tests {
             &coordinate_samples(width, height),
             RawPrecision::F32,
         );
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: width as u32,
-            height: 1,
-        };
+        let rect = Rect::new(0, 0, width as u32, 1);
         let files = advice_files(std::iter::once(&frame), rect);
         let newer = Arc::new(AtomicU64::new(1));
 
@@ -4030,12 +3893,7 @@ mod tests {
         let pixel_bytes = RawPrecision::F16.pixel_bytes();
         let block = SCRATCH_BLOCK;
         // Block columns 3 and 4 of ten, in the second block row.
-        let rect = Rect {
-            x: 3 * block as u32 + 5,
-            y: block as u32 + 2,
-            width: block as u32 + 10,
-            height: 4,
-        };
+        let rect = Rect::new(3 * block as u32 + 5, block as u32 + 2, block as u32 + 10, 4);
         let ranges = frame.advice_ranges(rect);
 
         // The first block row is padded in; the third does not exist.
@@ -4074,12 +3932,7 @@ mod tests {
                 .0
             })
             .collect();
-        let rect = Rect {
-            x: 3,
-            y: 2,
-            width: 20,
-            height: 4,
-        };
+        let rect = Rect::new(3, 2, 20, 4);
         let files = || advice_files(frames.iter(), rect);
         let wanted: u64 = files()
             .iter()
@@ -4145,12 +3998,7 @@ mod tests {
         )
         .expect("the frame develops into the store");
         let (width, height) = stack.dimensions();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let rect = Rect::new(0, 0, width, height);
 
         FrameReader::advise_read(&stack, &[0], rect);
 
@@ -4196,12 +4044,7 @@ mod tests {
                 }
             }
             for (x0, y0, columns, rows) in rects {
-                let rect = Rect {
-                    x: x0 as u32,
-                    y: y0 as u32,
-                    width: columns as u32,
-                    height: rows as u32,
-                };
+                let rect = Rect::new(x0 as u32, y0 as u32, columns as u32, rows as u32);
                 let want: Vec<[f32; 3]> = (y0..y0 + rows)
                     .flat_map(|y| {
                         reference[y * width + x0..y * width + x0 + columns]
@@ -4249,18 +4092,8 @@ mod tests {
             let samples = fractional_samples(width, height);
             for precision in [RawPrecision::F16, RawPrecision::F32] {
                 let stores = stored_frames(dir.path(), width, height, &samples, precision);
-                let whole = Rect {
-                    x: 0,
-                    y: 0,
-                    width: width as u32,
-                    height: height as u32,
-                };
-                let corner = Rect {
-                    x: width as u32 - 1,
-                    y: height as u32 - 1,
-                    width: 1,
-                    height: 1,
-                };
+                let whole = Rect::new(0, 0, width as u32, height as u32);
+                let corner = Rect::new(width as u32 - 1, height as u32 - 1, 1, 1);
                 for (store, frame) in [("file", &stores.0), ("memory", &stores.1)] {
                     for rect in [whole, corner] {
                         let want: Vec<[f32; 3]> = (rect.y..rect.y + rect.height)

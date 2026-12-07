@@ -1,9 +1,8 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The settings panel: one row per parameter, generated entirely from the
 // flat list Rust hands it.
 
-import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFSlider } from "../../components/ff_slider.slint";
 import { FFToggle } from "../../components/ff_toggle.slint";
@@ -17,66 +16,10 @@ import { FFMoreToggle } from "../../components/ff_more_toggle.slint";
 import { FFRowLabel } from "../../components/ff_row_label.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
 import { FFDisabledScrim } from "../../components/ff_disabled_scrim.slint";
-
-/// One row of the panel's flat list -- the `.slint` twin of
-/// `crate::settings_panel::SettingsRow`. `kind` is one of `"heading"`,
-/// `"picker"`, `"linear-float"`, `"log-float"`, `"int"`, `"bool"`,
-/// `"enum"`, `"error"`, `"reset-all"`, `"more"` or `"more-end"`; `heading-state` is one of
-/// `"default"`, `"explicit"` or `"pending"`, meaningless off a `"heading"`
-/// row. `"reset-all"` carries its own enabled state in `selected`
-/// (`"true"`/`"false"`), the same convention a `"bool"` row's value uses; a
-/// `"more"` row carries its open state the same way and, in `extent`, the
-/// height of its band including the rows it holds, which are `nested`.
-export struct SettingsRow {
-    kind: string,
-    section: string,
-    id: string,
-    label: string,
-    value-text: string,
-    fraction: float,
-    choices: [string],
-    choice-ids: [string],
-    selected: string,
-    menu-open: bool,
-    heading-state: string,
-    top: length,
-    disabled: bool,
-    nested: bool,
-    extent: length,
-}
-
-/// The section heading currently stuck to the panel's own top edge, drawn
-/// once more over the scrolling content below it. `visible` is false while
-/// no heading has scrolled past yet.
-export struct SectionHeadView {
-    visible: bool,
-    section: string,
-    label: string,
-    provenance: string,
-    // How far the next heading has already pushed this one up and off the
-    // viewport's own top edge, `0` until the next heading is closer than
-    // one heading-band away.
-    push: length,
-}
+import { FFUnfold } from "../../components/ff_unfold.slint";
+import { Shell } from "../../shell_state.slint";
 
 export component FFSettingsPanel inherits Rectangle {
-    in property <[SettingsRow]> rows: [];
-    in property <SectionHeadView> sticky: { visible: false, section: "", label: "", provenance: "default", push: 0px };
-    in property <length> scroll-y: 0px;
-    in property <length> content-height: 0px;
-    in property <bool> enabled: true;
-
-    callback param-changed(string, string, float);
-    callback param-stepped(string, string, int);
-    callback param-text-edited(string, string, string);
-    callback algorithm-selected(string, string);
-    callback reset-all();
-    callback menu-toggled(string, string);
-    callback more-toggled(string);
-    callback scrolled(length);
-    callback scrollbar-pointer(int, length);
-    callback scrollbar-dragged(length);
-    callback viewport-height-changed(length);
     callback slider-other-key-pressed(KeyEvent) -> EventResult;
     callback slider-other-key-released(KeyEvent) -> EventResult;
 
@@ -87,25 +30,25 @@ export component FFSettingsPanel inherits Rectangle {
         height: parent.height;
         clip: true;
 
-        changed height => { root.viewport-height-changed(self.height); }
+        changed height => { Shell.settings-viewport-height-changed(self.height); }
 
         hit-area := TouchArea {
             width: 100%;
             height: 100%;
-            enabled: root.enabled;
+            enabled: Shell.settings-enabled;
             scroll-event(event) => {
-                root.scrolled(-event.delta-y);
+                Shell.settings-scrolled(-event.delta-y);
                 accept
             }
         }
 
         content := Rectangle {
             x: ShellGeometry.dock-content-inset;
-            y: -root.scroll-y;
+            y: -Shell.settings-scroll-y;
             width: ShellGeometry.panel-content-width;
-            height: root.content-height;
+            height: Shell.settings-content-height;
 
-            for row[i] in root.rows: row-area := Rectangle {
+            for row[i] in Shell.settings-rows: row-area := Rectangle {
                 x: 0px;
                 y: row.top;
                 width: 100%;
@@ -140,10 +83,10 @@ export component FFSettingsPanel inherits Rectangle {
                         choice-ids: row.choice-ids;
                         selected: row.selected;
                         open: row.menu-open;
-                        disabled: !root.enabled || row.disabled;
+                        disabled: !Shell.settings-enabled || row.disabled;
                         external-list: true;
-                        toggled => { root.menu-toggled(row.section, row.id); }
-                        option-selected(picked) => { root.algorithm-selected(row.section, picked); }
+                        toggled => { Shell.settings-menu-toggled(row.section, row.id); }
+                        option-selected(picked) => { Shell.settings-algorithm-selected(row.section, picked); }
                     }
                 }
 
@@ -159,11 +102,11 @@ export component FFSettingsPanel inherits Rectangle {
                         choice-ids: row.choice-ids;
                         selected: row.selected;
                         open: row.menu-open;
-                        disabled: !root.enabled || row.disabled;
+                        disabled: !Shell.settings-enabled || row.disabled;
                         recessed: row.nested;
                         external-list: true;
-                        toggled => { root.menu-toggled(row.section, row.id); }
-                        option-selected(picked) => { root.param-text-edited(row.section, row.id, picked); }
+                        toggled => { Shell.settings-menu-toggled(row.section, row.id); }
+                        option-selected(picked) => { Shell.settings-param-text-edited(row.section, row.id, picked); }
                     }
                 }
 
@@ -176,10 +119,10 @@ export component FFSettingsPanel inherits Rectangle {
                         scale: "linear";
                         fraction: row.fraction;
                         value-text: row.value-text;
-                        disabled: !root.enabled || row.disabled;
+                        disabled: !Shell.settings-enabled || row.disabled;
                         recessed: row.nested;
-                        fraction-changed(f) => { root.param-changed(row.section, row.id, f); }
-                        stepped(direction) => { root.param-stepped(row.section, row.id, direction); }
+                        fraction-changed(f) => { Shell.settings-param-changed(row.section, row.id, f); }
+                        stepped(direction) => { Shell.settings-param-stepped(row.section, row.id, direction); }
                         other-key-pressed(event) => { return root.slider-other-key-pressed(event); }
                         other-key-released(event) => { return root.slider-other-key-released(event); }
                     }
@@ -194,9 +137,9 @@ export component FFSettingsPanel inherits Rectangle {
                         scale: "logarithmic";
                         fraction: row.fraction;
                         value-text: row.value-text;
-                        disabled: !root.enabled || row.disabled;
+                        disabled: !Shell.settings-enabled || row.disabled;
                         recessed: row.nested;
-                        fraction-changed(f) => { root.param-changed(row.section, row.id, f); }
+                        fraction-changed(f) => { Shell.settings-param-changed(row.section, row.id, f); }
                         other-key-pressed(event) => { return root.slider-other-key-pressed(event); }
                         other-key-released(event) => { return root.slider-other-key-released(event); }
                     }
@@ -214,10 +157,10 @@ export component FFSettingsPanel inherits Rectangle {
                         FFToggle {
                             name: row.label;
                             on: row.selected == "true";
-                            disabled: !root.enabled || row.disabled;
+                            disabled: !Shell.settings-enabled || row.disabled;
                             recessed: row.nested;
                             toggled => {
-                                root.param-text-edited(row.section, row.id, row.selected == "true" ? "false" : "true");
+                                Shell.settings-param-text-edited(row.section, row.id, row.selected == "true" ? "false" : "true");
                             }
                         }
                     }
@@ -235,7 +178,7 @@ export component FFSettingsPanel inherits Rectangle {
                     width: 100%;
                     height: ShellGeometry.reset-all-height;
                     enabled: row.selected == "true";
-                    clicked => { root.reset-all(); }
+                    clicked => { Shell.settings-reset-all(); }
                 }
 
                 if row.kind == "more": FFMoreToggle {
@@ -244,8 +187,8 @@ export component FFSettingsPanel inherits Rectangle {
                     width: ShellGeometry.dock-width;
                     height: row.extent;
                     open: row.selected == "true";
-                    disabled: !root.enabled || row.disabled;
-                    toggled => { root.more-toggled(row.section); }
+                    disabled: !Shell.settings-enabled || row.disabled;
+                    toggled => { Shell.settings-more-toggled(row.section); }
                 }
             }
 
@@ -254,30 +197,37 @@ export component FFSettingsPanel inherits Rectangle {
             // row comes next on top of an open list that reaches past this
             // row's own bottom edge. `FFMenu` draws none of its own in this
             // panel (`external-list: true` above); this is the only copy.
-            for row[i] in root.rows: Rectangle {
+            for row[i] in Shell.settings-rows: Rectangle {
                 x: 0px;
                 y: row.top;
                 width: 100%;
-                visible: row.menu-open;
 
-                if row.kind == "picker": FFMenuList {
+                if row.kind == "picker": FFUnfold {
                     x: 0px;
                     y: ShellGeometry.param-label-height + ShellGeometry.field-height;
                     width: ShellGeometry.panel-content-width;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    selected: row.selected;
-                    option-selected(picked) => { root.algorithm-selected(row.section, picked); }
+                    shown: row.menu-open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        selected: row.selected;
+                        option-selected(picked) => { Shell.settings-algorithm-selected(row.section, picked); }
+                    }
                 }
 
-                if row.kind == "enum": FFMenuList {
+                if row.kind == "enum": FFUnfold {
                     x: 0px;
                     y: ShellGeometry.param-label-height + ShellGeometry.field-height;
                     width: ShellGeometry.panel-content-width;
-                    choices: row.choices;
-                    choice-ids: row.choice-ids;
-                    selected: row.selected;
-                    option-selected(picked) => { root.param-text-edited(row.section, row.id, picked); }
+                    shown: row.menu-open;
+
+                    FFMenuList {
+                        choices: row.choices;
+                        choice-ids: row.choice-ids;
+                        selected: row.selected;
+                        option-selected(picked) => { Shell.settings-param-text-edited(row.section, row.id, picked); }
+                    }
                 }
             }
         }
@@ -285,14 +235,14 @@ export component FFSettingsPanel inherits Rectangle {
         // Drawn last, inside `clip-area` but outside `content` -- unmoved
         // by its own `-scroll-y` binding, and clipped at the panel's own
         // top edge when `sticky.push` slides it upward off-screen.
-        if root.sticky.visible: FFSectionHeading {
+        if Shell.settings-sticky.visible: FFSectionHeading {
             x: 0px;
-            y: -root.sticky.push;
+            y: -Shell.settings-sticky.push;
             width: parent.width;
             inset: ShellGeometry.dock-content-inset;
             inset-end: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.panel-content-width;
-            label: root.sticky.label;
-            provenance: root.sticky.provenance;
+            label: Shell.settings-sticky.label;
+            provenance: Shell.settings-sticky.provenance;
         }
     }
 
@@ -300,14 +250,14 @@ export component FFSettingsPanel inherits Rectangle {
         x: parent.width - self.width;
         y: 0px;
         height: parent.height;
-        content-height: root.content-height;
+        content-height: Shell.settings-content-height;
         viewport-height: clip-area.height;
-        offset: root.scroll-y;
-        pointer(kind, y) => { root.scrollbar-pointer(kind, y); }
-        dragged(y) => { root.scrollbar-dragged(y); }
+        offset: Shell.settings-scroll-y;
+        pointer(kind, y) => { Shell.settings-scrollbar-pointer(kind, y); }
+        dragged(y) => { Shell.settings-scrollbar-dragged(y); }
     }
 
-    if !root.enabled: disabled-scrim := FFDisabledScrim {
+    if !Shell.settings-enabled: disabled-scrim := FFDisabledScrim {
         x: -ShellGeometry.dock-content-inset;
         width: ShellGeometry.dock-width;
         height: 100%;

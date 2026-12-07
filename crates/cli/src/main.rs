@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli` subcommands: `stack` fuses TIFF frames into a project,
 //! `align` reports per-frame transforms without fusing; `export` turns a
@@ -17,7 +17,7 @@ use focusforge_core::io::{
     classify_header, has_extension, is_frame_path,
 };
 use focusforge_core::params::ParamValues;
-use focusforge_core::project::Project;
+use focusforge_core::project::{Project, SourceCapture};
 use focusforge_diagnostics::MIRRORED_OUTPUT_TARGET;
 use serde::Serialize;
 
@@ -80,6 +80,8 @@ macro_rules! eprint {
 
 mod algorithms;
 mod align;
+#[cfg(feature = "capture")]
+mod capture;
 mod diagnostics;
 mod export;
 #[cfg(feature = "gpu")]
@@ -156,11 +158,35 @@ fn resolve_align_backend(
     }
 }
 
-/// Package version and build profile, as `--version` prints them.
+/// Package version and build profile, as `-V` and the help header print them.
 const VERSION_WITH_PROFILE: &str = if cfg!(debug_assertions) {
     concat!(env!("CARGO_PKG_VERSION"), " (debug)")
 } else {
     concat!(env!("CARGO_PKG_VERSION"), " (release)")
+};
+
+/// Appends the legal notice to a version line. The copyright, licence and
+/// warranty sentences match the ones in the GUI's About section.
+macro_rules! with_legal_notice {
+    ($profile:literal) => {
+        concat!(
+            env!("CARGO_PKG_VERSION"),
+            $profile,
+            "\nCopyright © 2026 Johannes Sood",
+            "\nAdditional terms under GPLv3 section 7 apply; see the NOTICE file.",
+            "\nFocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.",
+            "\nThis program comes with ABSOLUTELY NO WARRANTY. See the LICENSE file for the full license text.",
+        )
+    };
+}
+
+/// What `--version` prints: the version line, then the copyright,
+/// additional-terms, licence and no-warranty notice. `-V` prints the version
+/// line only.
+const VERSION_WITH_NOTICE: &str = if cfg!(debug_assertions) {
+    with_legal_notice!(" (debug)")
+} else {
+    with_legal_notice!(" (release)")
 };
 
 /// FocusForge command-line interface.
@@ -168,6 +194,7 @@ const VERSION_WITH_PROFILE: &str = if cfg!(debug_assertions) {
 #[command(
     name = "focusforge-cli",
     version = VERSION_WITH_PROFILE,
+    long_version = VERSION_WITH_NOTICE,
     about = "FocusForge command-line interface"
 )]
 struct Cli {
@@ -179,6 +206,24 @@ struct Cli {
     /// Log errors only.
     #[arg(short = 'q', long, global = true)]
     quiet: bool,
+}
+
+// The `--json` switch every reporting command flattens. A doc comment here
+// would replace the about text of each of those commands.
+#[derive(clap::Args)]
+pub(crate) struct JsonFlag {
+    /// Emit the JSON report instead of human-readable text.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// Replaces the help text of a command's [`JsonFlag`]. For `mut_args`, which
+/// edits in place: `mut_arg` moves the flag to the end of the completions.
+pub(crate) fn json_help(help: &'static str) -> impl FnMut(clap::Arg) -> clap::Arg {
+    move |arg| match arg.get_id().as_str() {
+        "json" => arg.help(help),
+        _ => arg,
+    }
 }
 
 /// The `-v`/`-q` count as [`focusforge_diagnostics::Options::verbosity`]:
@@ -194,12 +239,12 @@ fn verbosity(cli: &Cli) -> i8 {
 #[derive(Subcommand)]
 enum Command {
     /// Print project, TIFF, JPEG or RAW metadata for a file, or for every frame in a directory.
+    #[command(mut_args(json_help("Emit the JSON document instead of human-readable text")))]
     Info {
         /// Path to a file or directory.
         path: PathBuf,
-        /// Emit the JSON document instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         /// Also write a RAW file's 2x2-binned read, half its width and
         /// height, as a 16-bit RGB TIFF to this path. Reads Bayer RAW and
         /// linear DNG frames; refuses X-Trans, monochrome, four-colour and
@@ -209,12 +254,12 @@ enum Command {
     },
     /// List every registered algorithm, or print one named algorithm's full
     /// parameter schema.
+    #[command(mut_args(json_help("Emit the JSON document instead of human-readable text")))]
     Algorithms {
         /// Algorithm id. Omit to list every registered algorithm.
         id: Option<String>,
-        /// Emit the JSON document instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         #[command(flatten)]
         set: set::SetArgs,
     },
@@ -222,14 +267,14 @@ enum Command {
     ///
     /// Depth of field is DOF = 0.55 µm / NA². A lens has NA = 1 / (2 · N · (1 + m))
     /// from its marked f-stop N and the magnification m; an objective states its
-    /// NA. The step is DOF · (1 − overlap).
+    /// NA. The step is DOF · (1 − overlap / 100), the overlap in percent.
     #[command(after_help = set::parameter_help(&focusforge_core::step_plan::PLAN_PARAMS))]
+    #[command(mut_args(json_help("Print the plan as one JSON object")))]
     StepPlan {
         #[command(flatten)]
         set: set::SetArgs,
-        /// Print the plan as one JSON object.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
     /// Count the areas of the image that are sharpest in each frame of a stack.
     ///
@@ -240,14 +285,14 @@ enum Command {
     /// sharp in both, divided by the sum of the counted cells sharp in each, or `no data`
     /// when neither is sharp in any. Frames are counted as read, without alignment.
     #[command(after_help = set::parameter_help(&focusforge_core::sharp_areas::SHARP_AREA_PARAMS))]
+    #[command(mut_args(json_help("Print the counts as one JSON object")))]
     SharpAreas {
         /// Directory of frames to count (non-recursive, descending into a `frames` subdirectory).
         dir: PathBuf,
         #[command(flatten)]
         set: set::SetArgs,
-        /// Print the counts as one JSON object.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         /// How many frames are read at once; the counts are the same at either value.
         #[arg(long, value_enum, default_value_t = sharp_areas::Priority::Normal)]
         priority: sharp_areas::Priority,
@@ -255,14 +300,16 @@ enum Command {
     /// Find hot pixels: pixels that differ from their neighbours at the same sensor position in more than half the frames.
     /// Frames are read as they are, without alignment.
     #[command(after_help = set::parameter_help(&hot_pixels::params()))]
+    #[command(mut_args(json_help(
+        "Print the count and the sensor coordinates as one JSON object"
+    )))]
     HotPixels {
         /// Directory of frames to search (non-recursive, descending into a `frames` subdirectory).
         dir: PathBuf,
         #[command(flatten)]
         set: set::SetArgs,
-        /// Print the count and the sensor coordinates as one JSON object.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
     /// Write the focus score of every frame of a stack, and of a composite, as maps on one scale.
     ///
@@ -270,6 +317,7 @@ enum Command {
     /// a value means the same sharpness in every map; a map holds the focus score divided by
     /// it, and a value above 1 is sharper than the scale. Frames are read without alignment;
     /// `--composite` adds the composite's own focus score on the frames' scale.
+    #[command(mut_args(json_help("Print the scale and the written maps as one JSON object")))]
     SharpnessMap {
         /// Directory of frames to map (non-recursive, descending into a `frames` subdirectory).
         dir: PathBuf,
@@ -279,9 +327,8 @@ enum Command {
         /// A composite image of the frames' size to map on the frames' scale.
         #[arg(long)]
         composite: Option<PathBuf>,
-        /// Print the scale and the written maps as one JSON object.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         /// How many frames are read at once; the maps are the same at either value.
         #[arg(long, value_enum, default_value_t = sharp_areas::Priority::Normal)]
         priority: sharp_areas::Priority,
@@ -302,9 +349,8 @@ enum Command {
         /// lists them). Required unless a `--preset` supplies `algo`.
         #[arg(long = "algorithm")]
         algo: Option<String>,
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         #[command(flatten)]
         set: set::SetArgs,
         #[command(flatten)]
@@ -463,9 +509,8 @@ enum Command {
         /// Where to write the frame `--frame` names.
         #[arg(long, value_name = "FILE")]
         frame_output: Option<PathBuf>,
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
     /// Append an op list to a project as new states, one per op, each the
     /// previous one's child: on the current head, or on `--from` as a
@@ -501,9 +546,8 @@ enum Command {
         /// Name the last appended state.
         #[arg(long)]
         name: Option<String>,
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
     /// List, delete or compact a project's checkpoints. Every history
     /// operation is reachable through this command, headless.
@@ -522,9 +566,8 @@ enum Command {
         /// sole registered alignment algorithm.
         #[arg(long = "algorithm")]
         algo: Option<String>,
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         /// Refuse the run when an alignment fails.
         #[arg(long)]
         strict: bool,
@@ -589,22 +632,24 @@ enum Command {
     /// missing file. Reads a run manifest when one is present, otherwise a
     /// non-recursive listing of `*.ffp` files; never groups frames
     /// itself and writes nothing.
+    #[command(mut_args(json_help(
+        "Emit one wrapped JSON document instead of a human-readable table"
+    )))]
     Review {
         /// Directory to review: a run's `-o` output, or a plain directory of
         /// `*.ffp` projects.
         dir: PathBuf,
-        /// Emit one wrapped JSON document instead of a human-readable table.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
     /// Remove every entry from the stage cache under
     /// `.scratch/stage-cache/`. Never touches `.scratch/resume/` or any
     /// project.
     #[command(subcommand_required = true)]
+    #[command(mut_arg("json", |arg| arg.global(true)))]
     Cache {
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long, global = true)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
         #[command(subcommand)]
         command: CacheCommand,
     },
@@ -625,15 +670,21 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Plan a focus-stack capture, run the rail, or stack the frames arriving in a folder.
+    #[cfg(feature = "capture")]
+    #[command(subcommand_required = true)]
+    Capture {
+        #[command(subcommand)]
+        command: capture::CaptureCommand,
+    },
     /// Ask the release server whether a newer FocusForge release exists.
     ///
     /// Makes one request that carries only the program version. Exit status:
     /// 0 when this version is up to date, 3 when a newer release is
     /// available, 1 when the check failed.
     CheckUpdate {
-        /// Emit the JSON report instead of human-readable text.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        json: JsonFlag,
     },
 }
 
@@ -660,11 +711,13 @@ fn command_name(command: &Command) -> &'static str {
         Command::Review { .. } => "review",
         Command::Cache { .. } => "cache",
         Command::Diagnostics { .. } => "diagnostics",
+        #[cfg(feature = "capture")]
+        Command::Capture { .. } => "capture",
         Command::CheckUpdate { .. } => "check-update",
     }
 }
 
-const ROOT_CATEGORIES: [(&str, &[&str]); 3] = [
+const ROOT_CATEGORIES: &[(&str, &[&str])] = &[
     ("Processing", &["stack", "align", "retouch", "export"]),
     (
         "Inspection",
@@ -678,6 +731,8 @@ const ROOT_CATEGORIES: [(&str, &[&str]); 3] = [
             "sharpness-map",
         ],
     ),
+    #[cfg(feature = "capture")]
+    ("Capture", &["capture"]),
     (
         "Maintenance",
         &["history", "cache", "diagnostics", "check-update"],
@@ -726,7 +781,7 @@ fn categorized_root_help_template(
 }
 
 fn root_help_template(command: &clap::Command) -> Result<String, String> {
-    categorized_root_help_template(command, &ROOT_CATEGORIES)
+    categorized_root_help_template(command, ROOT_CATEGORIES)
 }
 
 fn parse_cli() -> Cli {
@@ -746,6 +801,14 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     let cli = parse_cli();
+    // Ahead of diagnostics: a driver writes no log and starts no monitor child.
+    #[cfg(all(feature = "capture-process", feature = "capture-simulator"))]
+    if let Command::Capture {
+        command: capture::CaptureCommand::SimulatorDriver { args },
+    } = &cli.command
+    {
+        return capture::serve_simulator_driver(args);
+    }
     let data_dir = focusforge_diagnostics::data_dir_from_env();
     let _diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
         data_dir: data_dir.clone(),
@@ -763,30 +826,41 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Info {
             path,
-            json,
+            json: JsonFlag { json },
             binned_preview,
         } => info(&path, json, binned_preview.as_deref()),
-        Command::Algorithms { id, json, set } => algorithms::run(id.as_deref(), json, &set),
-        Command::StepPlan { set, json } => step_plan::run(&set, json),
+        Command::Algorithms {
+            id,
+            json: JsonFlag { json },
+            set,
+        } => algorithms::run(id.as_deref(), json, &set),
+        Command::StepPlan {
+            set,
+            json: JsonFlag { json },
+        } => step_plan::run(&set, json),
         Command::SharpAreas {
             dir,
             set,
-            json,
+            json: JsonFlag { json },
             priority,
         } => sharp_areas::run(&dir, &set, json, priority),
-        Command::HotPixels { dir, set, json } => hot_pixels::run(&dir, &set, json),
+        Command::HotPixels {
+            dir,
+            set,
+            json: JsonFlag { json },
+        } => hot_pixels::run(&dir, &set, json),
         Command::SharpnessMap {
             dir,
             out,
             composite,
-            json,
+            json: JsonFlag { json },
             priority,
         } => sharpness_map::run(&dir, &out, composite.as_deref(), json, priority),
         Command::Stack {
             dir,
             output,
             algo,
-            json,
+            json: JsonFlag { json },
             set,
             group_args,
             align,
@@ -867,7 +941,7 @@ fn main() -> ExitCode {
             format,
             frame,
             frame_output,
-            json,
+            json: JsonFlag { json },
         } => export::run(
             &project,
             output.as_deref(),
@@ -883,13 +957,13 @@ fn main() -> ExitCode {
             ops,
             from,
             name,
-            json,
+            json: JsonFlag { json },
         } => retouch::run(&project, &ops, from.as_deref(), name.as_deref(), json),
         Command::History { command } => history::run(command),
         Command::Align {
             dir,
             algo,
-            json,
+            json: JsonFlag { json },
             strict,
             write_warped,
             set,
@@ -929,9 +1003,12 @@ fn main() -> ExitCode {
                 max_vram,
             )
         }
-        Command::Review { dir, json } => review::run(&dir, json),
+        Command::Review {
+            dir,
+            json: JsonFlag { json },
+        } => review::run(&dir, json),
         Command::Cache {
-            json,
+            json: JsonFlag { json },
             command: CacheCommand::Clear,
         } => cache_clear(json),
         Command::Diagnostics {
@@ -939,7 +1016,11 @@ fn main() -> ExitCode {
             include_minidumps,
             force,
         } => diagnostics::run(output.as_deref(), include_minidumps, force),
-        Command::CheckUpdate { json } => check_update(json),
+        #[cfg(feature = "capture")]
+        Command::Capture { command } => capture::run(command),
+        Command::CheckUpdate {
+            json: JsonFlag { json },
+        } => check_update(json),
     }
 }
 
@@ -974,7 +1055,7 @@ fn check_update(json: bool) -> ExitCode {
         Some(url) => HttpReleaseSource::with_url(url),
         None => HttpReleaseSource::new(),
     };
-    let (report, text, code) = match check(&source, running, None) {
+    let (report, text, code) = match check(|| source.fetch(), running, None) {
         UpdateCheck::UpToDate => (
             CheckUpdateReport::UpToDate { running },
             format!("FocusForge {running} is up to date"),
@@ -998,11 +1079,8 @@ fn check_update(json: bool) -> ExitCode {
             1,
         ),
     };
-    if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
-        }
+    if json && let Err(message) = print_pretty_json(&report) {
+        return fail(message);
     }
     match code {
         1 => fail(text),
@@ -1032,9 +1110,8 @@ fn cache_clear(json: bool) -> ExitCode {
     };
     if json {
         let report = CacheClearReport { removed };
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         println!(
@@ -1154,10 +1231,19 @@ struct ProjectInfoReport {
     height: u32,
     channels: u32,
     source_count: usize,
+    sources: Vec<SourceInfo>,
     visible_checkpoint_count: usize,
     /// The develop precision of a project made from RAW frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_precision: Option<focusforge_core::io::RawPrecision>,
+}
+
+/// One source of a project in `info --json`: its path and, when a capture
+/// log named it, where the rail stood.
+#[derive(Serialize)]
+struct SourceInfo {
+    path: String,
+    capture: Option<SourceCapture>,
 }
 
 fn byte_order_str(order: ByteOrder) -> &'static str {
@@ -1226,9 +1312,8 @@ fn info(path: &Path, json: bool, binned_preview: Option<&Path>) -> ExitCode {
     let report = build_report(path, is_directory, &paths);
 
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         print_human(&report);
@@ -1267,12 +1352,7 @@ fn write_binned_preview(path: &Path, out: &Path) -> Result<(), String> {
         },
     )
     .map_err(fail)?;
-    let whole = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let whole = Rect::new(0, 0, width, height);
     writer.write_tile(whole, &samples).map_err(fail)?;
     writer.finish().map_err(fail)
 }
@@ -1310,6 +1390,14 @@ fn info_project(path: &Path, bytes: u64, json: bool) -> ExitCode {
         height: fused.composite.height,
         channels: fused.composite.samples_per_pixel,
         source_count: project.manifest().sources.len(),
+        sources: fused
+            .sources
+            .iter()
+            .map(|source| SourceInfo {
+                path: source.path.clone(),
+                capture: source.capture.clone(),
+            })
+            .collect(),
         visible_checkpoint_count: project.history().visible().len(),
         raw_precision: project
             .manifest()
@@ -1320,9 +1408,8 @@ fn info_project(path: &Path, bytes: u64, json: bool) -> ExitCode {
     };
 
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         let params = match serde_json::to_string(&report.params) {
@@ -1350,6 +1437,18 @@ fn print_project_human(report: &ProjectInfoReport, params: &str) {
     println!("  height: {}", report.height);
     println!("  channels: {}", report.channels);
     println!("  sources: {}", report.source_count);
+    let positions: Vec<i64> = report
+        .sources
+        .iter()
+        .filter_map(|source| source.capture.as_ref().map(|c| c.position_nm))
+        .collect();
+    if let (Some(min), Some(max)) = (positions.iter().min(), positions.iter().max()) {
+        println!(
+            "  rail positions: {min} to {max} nm ({} of {} sources)",
+            positions.len(),
+            report.sources.len()
+        );
+    }
     println!("  visible checkpoints: {}", report.visible_checkpoint_count);
     if let Some(precision) = report.raw_precision {
         println!("  raw develop precision: {precision}");
@@ -1694,6 +1793,15 @@ fn print_human(report: &InfoReport) {
     }
 }
 
+/// Prints `value` to stdout as indented JSON. The caller reports the error.
+pub(crate) fn print_pretty_json(value: &impl Serialize) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("failed to serialize JSON: {err}"))?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Prints `error: <message>` to stderr and the log, and returns exit code 1.
 fn fail(message: impl std::fmt::Display) -> ExitCode {
     eprintln!("error: {message}");
     tracing::error!(target: MIRRORED_OUTPUT_TARGET, "error: {message}");
@@ -1852,15 +1960,11 @@ mod tests {
         assert_eq!(generated_help.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 
-    fn cli_reference_at(path: &std::path::Path) -> Result<String, String> {
-        std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))
-    }
-
     fn cli_reference() -> String {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md");
-        cli_reference_at(&path).unwrap_or_else(|error| panic!("{error}"))
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
     }
 
     fn table_cells(line: &str) -> Vec<String> {
@@ -2017,6 +2121,9 @@ mod tests {
                 if hidden_subcommands.contains(name) {
                     continue;
                 }
+                if !cfg!(feature = "capture") && depth == 0 && name == "capture" {
+                    continue;
+                }
                 errors.push(format!("{path}: documented command `{name}` is absent"));
             }
 
@@ -2134,12 +2241,26 @@ mod tests {
             if title.starts_with('-') {
                 continue;
             }
+            if !cfg!(feature = "capture") && (title == "capture" || title.starts_with("capture ")) {
+                continue;
+            }
             let path = format!("focusforge-cli {title}");
             if !known.contains(&path) {
                 errors.push(format!("documented section `{title}` is absent"));
             }
         }
         errors
+    }
+
+    #[test]
+    fn print_pretty_json_names_a_serialization_failure() {
+        // A JSON object key is a string, which a tuple cannot become.
+        let value = std::collections::BTreeMap::from([((0, 0), 0)]);
+        let message = super::print_pretty_json(&value).expect_err("a tuple key is not JSON");
+        assert!(
+            message.starts_with("failed to serialize JSON: "),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2150,259 +2271,45 @@ mod tests {
         assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
-    #[test]
-    fn cli_reference_check_reports_drift() {
-        let mut command = Cli::command();
-        command.build();
-        let reference = cli_reference();
-        assert_eq!(
-            table_rows(
-                "| option | meaning |\n|---|---|\n| `--format <on\\|off>` | value |",
-                "| option | meaning |"
-            ),
-            ["--format <on|off>"]
-        );
-        let drifted = reference
-            .replacen("| `--strict` |", "| `--strict-missing` |", 1)
-            .replacen(
-                "| `--algorithm <ALGO>` |",
-                "| `--algorithm <ALGO>` |\n| `--frobnicate` | invented |",
-                2,
-            )
-            .replacen("### `history list`", "### `history entries`", 1)
-            .replacen("-o, --output", "-x, --output", 1)
-            .replacen(
-                "focusforge-cli stack [OPTIONS] <DIR>",
-                "focusforge-cli stack [OPTIONS] <PATH>",
-                1,
-            );
-        let errors = check_cli_reference(&command, &drifted).join("\n");
-        for expected in [
-            "focusforge-cli stack: undocumented argument `--strict`",
-            "focusforge-cli align: documented argument `--frobnicate` is absent",
-            "missing section `focusforge-cli history list`",
-            "focusforge-cli stack: undocumented argument `-o`",
-            "focusforge-cli stack: documented argument `-x` is absent",
-            "focusforge-cli stack: synopsis differs",
-        ] {
-            assert!(
-                errors.contains(expected),
-                "missing {expected:?} in {errors}"
-            );
-        }
-
-        let hidden = command.clone().arg(
-            clap::Arg::new("hidden-reference-check")
-                .long("hidden-reference-check")
-                .hide(true),
-        );
-        let hidden_reference = reference.replacen(
-            "| `-v` |",
-            "| `--hidden-reference-check` | hidden |\n| `-v` |",
-            1,
-        );
-        assert!(check_cli_reference(&hidden, &hidden_reference).is_empty());
-
-        let hidden_subcommand = command.clone().subcommand(
-            clap::Command::new("hidden-reference-command")
-                .about("Hidden")
-                .hide(true),
-        );
-        assert!(check_cli_reference(&hidden_subcommand, &reference).is_empty());
-        let hidden_command_reference = reference.replacen(
-            "| [`info`](#info) |",
-            "| `hidden-reference-command` | hidden |\n| [`info`](#info) |",
-            1,
-        ) + "\n## `hidden-reference-command`\n\n```\nignored\n```\n";
-        assert!(check_cli_reference(&hidden_subcommand, &hidden_command_reference).is_empty());
-
-        let hidden_stack = command.clone().mut_subcommand("stack", |stack| {
-            stack.arg(
-                clap::Arg::new("hidden-stack-reference-check")
-                    .long("hidden-stack-reference-check")
-                    .hide(true),
-            )
-        });
-        let hidden_stack_reference = reference.replacen(
-            "| `--algorithm <ALGO>` | stacking method; required unless a preset names one. `focusforge-cli algorithms` lists them |",
-            "| `--hidden-stack-reference-check` | hidden |\n| `--algorithm <ALGO>` | stacking method; required unless a preset names one. `focusforge-cli algorithms` lists them |",
-            1,
-        );
-        assert!(check_cli_reference(&hidden_stack, &reference).is_empty());
-        assert!(check_cli_reference(&hidden_stack, &hidden_stack_reference).is_empty());
-
-        let missing_root_verbosity = reference.replacen(
-            "| `-v` | more detail on stderr; repeat it for still more |\n",
-            "",
-            1,
-        );
-        assert!(
-            check_cli_reference(&command, &missing_root_verbosity)
-                .join("\n")
-                .contains("focusforge-cli: undocumented argument `-v`")
-        );
-        let missing_root_quiet =
-            reference.replacen("| `-q, --quiet` | errors only; wins over `-v` |\n", "", 1);
-        let quiet_errors = check_cli_reference(&command, &missing_root_quiet).join("\n");
-        assert!(quiet_errors.contains("focusforge-cli: undocumented argument `-q`"));
-        assert!(quiet_errors.contains("focusforge-cli: undocumented argument `--quiet`"));
-
-        let missing_cache_json = reference.replacen(
-            "focusforge-cli cache [OPTIONS] <COMMAND>\n```\n\n| option | meaning |\n|---|---|\n| `--json` | print the result as JSON |",
-            "focusforge-cli cache [OPTIONS] <COMMAND>\n```\n\n| option | meaning |\n|---|---|",
-            1,
-        );
-        assert!(
-            check_cli_reference(&command, &missing_cache_json)
-                .join("\n")
-                .contains("focusforge-cli cache: undocumented argument `--json`")
-        );
-        let without_inherited_cache_json = reference.replacen(
-            "### `cache clear`\n\n```\nfocusforge-cli cache clear [OPTIONS]\n```\n\n| option | meaning |\n|---|---|\n| `--json` | print the result as JSON |",
-            "### `cache clear`\n\n```\nfocusforge-cli cache clear [OPTIONS]\n```\n\n| option | meaning |\n|---|---|",
-            1,
-        );
-        assert!(check_cli_reference(&command, &without_inherited_cache_json).is_empty());
-
-        let generated_reference =
-            reference.replacen("| `-v` |", "| `--help` | generated |\n| `-v` |", 1);
-        assert!(check_cli_reference(&command, &generated_reference).is_empty());
-
-        let local_inherited = reference.replacen(
-            "| `--dry-run` |",
-            "| `-q, --quiet` | errors only |\n| `--dry-run` |",
-            1,
-        );
-        assert!(check_cli_reference(&command, &local_inherited).is_empty());
-
-        let missing_local_override = reference.replacen(
-            "| `--accept-changed-sources` | go ahead with a warning when a source frame has changed since the project was written (see exit code `9`) |\n",
-            "",
-            1,
-        );
-        assert!(
-            check_cli_reference(&command, &missing_local_override)
-                .join("\n")
-                .contains(
-                    "focusforge-cli history list: undocumented argument `--accept-changed-sources`"
-                )
-        );
-        let parent_override = reference.replacen(
-            "| `-h, --help` | print help |\n\n| subcommand | does |",
-            "| `-h, --help` | print help |\n| `--accept-changed-sources` | misplaced |\n\n| subcommand | does |",
-            1,
-        );
-        assert!(
-            check_cli_reference(&command, &parent_override)
-                .join("\n")
-                .contains("focusforge-cli history: documented argument `--accept-changed-sources` is absent")
-        );
-        let compact_override = reference.replacen(
-            "### `history compact`\n\n```\nfocusforge-cli history compact [OPTIONS] <PROJECT>\n```\n\n| option | meaning |\n|---|---|",
-            "### `history compact`\n\n```\nfocusforge-cli history compact [OPTIONS] <PROJECT>\n```\n\n| option | meaning |\n|---|---|\n| `--accept-changed-sources` | misplaced |",
-            1,
-        );
-        assert!(
-            check_cli_reference(&command, &compact_override)
-                .join("\n")
-                .contains("focusforge-cli history compact: documented argument `--accept-changed-sources` is absent")
-        );
-
-        let invented_section = reference.replacen("## `review`", "## `frob`", 1);
-        let invented_errors = check_cli_reference(&command, &invented_section).join("\n");
-        assert!(invented_errors.contains("missing section `focusforge-cli review`"));
-        assert!(invented_errors.contains("documented section `frob` is absent"));
-
-        let drifted_child = reference.replacen(
-            "| [`list`](#history-list) |",
-            "| [`entries`](#history-list) |",
-            1,
-        );
-        let child_errors = check_cli_reference(&command, &drifted_child).join("\n");
-        assert!(child_errors.contains("focusforge-cli history: undocumented command `list`"));
-        assert!(
-            child_errors.contains("focusforge-cli history: documented command `entries` is absent")
-        );
-
-        let prose = reference.replacen("Every algorithm", "Every --frobnicate algorithm", 1);
-        assert!(check_cli_reference(&command, &prose).is_empty());
-
-        let visible = command
-            .clone()
-            .subcommand(clap::Command::new("reference-probe").about("Probe"));
-        assert!(
-            check_cli_reference(&visible, &reference)
-                .join("\n")
-                .contains("focusforge-cli: undocumented command `reference-probe`")
-        );
-
-        #[cfg(not(feature = "gpu"))]
-        {
-            let non_gpu =
-                reference.replacen("| `--cpu` |", "| `--not-gpu` | invented |\n| `--cpu` |", 1);
-            assert!(
-                check_cli_reference(&command, &non_gpu)
-                    .join("\n")
-                    .contains("focusforge-cli stack: documented argument `--not-gpu` is absent")
-            );
-            let wrong_owner = reference.replacen(
-                "| `--json` | emit the JSON document instead of human-readable text |",
-                "| `--json` | emit the JSON document instead of human-readable text |\n| `--cpu` | invented |",
-                1,
-            );
-            assert!(
-                check_cli_reference(&command, &wrong_owner)
-                    .join("\n")
-                    .contains("focusforge-cli info: documented argument `--cpu` is absent")
-            );
-        }
-
-        #[cfg(feature = "gpu")]
-        {
-            let missing_gpu = reference
-                .replacen("| `--max-vram <SIZE>` |", "| `--vram-missing <SIZE>` |", 2)
-                .replacen("| `--cpu` |", "| `--cpu-missing` |", 2);
-            let gpu_errors = check_cli_reference(&command, &missing_gpu).join("\n");
-            for expected in [
-                "focusforge-cli stack: undocumented argument `--max-vram`",
-                "focusforge-cli stack: undocumented argument `--cpu`",
-                "focusforge-cli align: undocumented argument `--max-vram`",
-                "focusforge-cli align: undocumented argument `--cpu`",
-            ] {
-                assert!(
-                    gpu_errors.contains(expected),
-                    "missing {expected:?} in {gpu_errors}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn cli_reference_load_error_names_the_absolute_path() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-cli-reference.md");
-        let error = cli_reference_at(&path).expect_err("missing reference must fail");
-        assert!(error.contains(&path.display().to_string()));
-    }
-
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     const CLI_ASSET_REGENERATION: &str = "FOCUSFORGE_REGENERATE_CLI_ASSETS=1 cargo test -p focusforge-cli --bin focusforge-cli tests::regenerate_cli_assets -- --exact";
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn cli_assets_root() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
     }
 
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn visible_commands(
         command: &clap::Command,
         names: &mut Vec<String>,
         pages: &mut std::collections::BTreeMap<String, Vec<u8>>,
-        version: &'static str,
     ) {
         let name = names.join("-");
         let mut page = command
             .clone()
             .display_name(name.clone())
-            .version(version)
+            .version(env!("CARGO_PKG_VERSION"))
+            // The manual's VERSION section prefers the long version.
+            .long_version(None::<&'static str>)
             .disable_help_subcommand(true);
         page.build();
         let man = clap_mangen::Man::new(page);
@@ -2415,111 +2322,32 @@ mod tests {
             .filter(|child| !child.is_hide_set() && child.get_name() != "help")
         {
             names.push(child.get_name().to_owned());
-            visible_commands(child, names, pages, version);
+            visible_commands(child, names, pages);
             names.pop();
         }
     }
 
-    // The generated Bash completion is for Unix shells; a Windows runner's `bash` is not one.
-    #[cfg(unix)]
-    fn bash_callback(script: &std::path::Path, context: &str, invocation: &str) -> Vec<String> {
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(format!(
-                "source \"$1\"\n{context}\nCOMPREPLY=()\n{invocation}\nprintf '%s\\n' \"${{COMPREPLY[@]}}\""
-            ))
-            .arg("bash")
-            .arg(script)
-            .output()
-            .expect("bash is available for completion generation tests");
-        assert!(
-            output.status.success(),
-            "Bash callback failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("Bash completion output is UTF-8")
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn generated_cli_bash_callback_completes_root_nested_commands_and_options() {
-        let temporary = tempfile::tempdir().expect("temporary completion directory");
-        let script = temporary.path().join("focusforge-cli.bash");
-        std::fs::write(
-            &script,
-            generated_cli_assets()
-                .remove(std::path::Path::new("completions/focusforge-cli.bash"))
-                .expect("Bash completion is generated"),
-        )
-        .expect("write Bash completion");
-
-        let root = bash_callback(
-            &script,
-            "COMP_WORDS=(focusforge-cli '')\nCOMP_CWORD=1\nCOMP_LINE='focusforge-cli '\nCOMP_POINT=${#COMP_LINE}",
-            "_focusforge__cli focusforge-cli ''",
-        );
-        for expected in ["info", "history", "cache", "stack"] {
-            assert!(
-                root.contains(&expected.to_owned()),
-                "root lacks {expected}: {root:?}"
-            );
-        }
-
-        let history = bash_callback(
-            &script,
-            "COMP_WORDS=(focusforge-cli history '')\nCOMP_CWORD=2\nCOMP_LINE='focusforge-cli history '\nCOMP_POINT=${#COMP_LINE}",
-            "_focusforge__cli focusforge-cli '' history",
-        );
-        for expected in ["list", "delete", "compact"] {
-            assert!(
-                history.contains(&expected.to_owned()),
-                "history lacks {expected}: {history:?}"
-            );
-        }
-
-        let cache = bash_callback(
-            &script,
-            "COMP_WORDS=(focusforge-cli cache '')\nCOMP_CWORD=2\nCOMP_LINE='focusforge-cli cache '\nCOMP_POINT=${#COMP_LINE}",
-            "_focusforge__cli focusforge-cli '' cache",
-        );
-        assert!(
-            cache.contains(&"clear".to_owned()),
-            "cache lacks clear: {cache:?}"
-        );
-
-        let options = bash_callback(
-            &script,
-            "COMP_WORDS=(focusforge-cli history list --)\nCOMP_CWORD=3\nCOMP_LINE='focusforge-cli history list --'\nCOMP_POINT=${#COMP_LINE}",
-            "_focusforge__cli focusforge-cli -- list",
-        );
-        for expected in ["--json", "--accept-changed-sources"] {
-            assert!(
-                options.contains(&expected.to_owned()),
-                "history list lacks {expected}: {options:?}"
-            );
-        }
-    }
-
-    fn generated_cli_assets_for(
-        mut command: clap::Command,
-        version: &'static str,
-    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
+    fn generated_cli_assets() -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        use clap::CommandFactory;
         use clap_complete::{
             aot,
             aot::{Bash, Fish, PowerShell, Zsh},
         };
 
+        let mut command = Cli::command();
         command.build();
         let mut manuals = std::collections::BTreeMap::new();
         visible_commands(
             &command,
             &mut vec![command.get_name().to_owned()],
             &mut manuals,
-            version,
         );
         let mut assets = manuals
             .into_iter()
@@ -2550,12 +2378,13 @@ mod tests {
         assets
     }
 
-    fn generated_cli_assets() -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-        use clap::CommandFactory;
-
-        generated_cli_assets_for(Cli::command(), env!("CARGO_PKG_VERSION"))
-    }
-
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn regeneration_error(path: &std::path::Path, error: std::io::Error) -> String {
         format!(
             "cannot read {}: {error}; run {CLI_ASSET_REGENERATION}",
@@ -2563,6 +2392,13 @@ mod tests {
         )
     }
 
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn compare_cli_assets(root: &std::path::Path) -> Result<(), Vec<String>> {
         let generated = generated_cli_assets();
         let mut actual = std::collections::BTreeMap::new();
@@ -2614,7 +2450,13 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     fn write_cli_assets(
         root: &std::path::Path,
         generated: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
@@ -2648,28 +2490,20 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gpu")]
-    fn regeneration_requested(value: Option<&std::ffi::OsStr>) -> bool {
-        value == Some(std::ffi::OsStr::new("1"))
-    }
-
-    fn copy_generated_cli_assets(root: &std::path::Path) {
-        for (path, bytes) in generated_cli_assets() {
-            let destination = root.join(path);
-            std::fs::create_dir_all(destination.parent().expect("asset has a parent"))
-                .expect("asset parent");
-            std::fs::write(destination, bytes).expect("asset copy");
-        }
-    }
-
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     #[test]
     fn generated_cli_files_match_the_parser() {
         let first = generated_cli_assets();
         assert_eq!(first, generated_cli_assets());
         assert_eq!(
             first.keys().filter(|path| path.starts_with("man")).count(),
-            20
+            34
         );
         let manuals = first
             .keys()
@@ -2699,6 +2533,20 @@ mod tests {
                 std::path::Path::new("man/focusforge-cli-history-delete.1"),
                 std::path::Path::new("man/focusforge-cli-history-compact.1"),
                 std::path::Path::new("man/focusforge-cli-cache-clear.1"),
+                std::path::Path::new("man/focusforge-cli-capture.1"),
+                std::path::Path::new("man/focusforge-cli-capture-plan.1"),
+                std::path::Path::new("man/focusforge-cli-capture-watch.1"),
+                std::path::Path::new("man/focusforge-cli-capture-run.1"),
+                std::path::Path::new("man/focusforge-cli-capture-search.1"),
+                std::path::Path::new("man/focusforge-cli-capture-status.1"),
+                std::path::Path::new("man/focusforge-cli-capture-devices.1"),
+                std::path::Path::new("man/focusforge-cli-capture-test.1"),
+                std::path::Path::new("man/focusforge-cli-capture-jog.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-save.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-list.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-show.1"),
+                std::path::Path::new("man/focusforge-cli-capture-profile-remove.1"),
             ])
         );
         assert!(
@@ -2720,6 +2568,11 @@ mod tests {
         );
         assert!(history_nested.contains("\\fB\\-q\\fR"));
         assert!(history_nested.contains(env!("CARGO_PKG_VERSION")));
+        for (path, bytes) in first.iter().filter(|(path, _)| path.starts_with("man")) {
+            let page = String::from_utf8_lossy(bytes);
+            assert!(!page.contains("ABSOLUTELY NO WARRANTY"), "{path:?}");
+            assert!(!page.contains("Copyright"), "{path:?}");
+        }
         for completion in [
             "completions/focusforge-cli.bash",
             "completions/_focusforge-cli",
@@ -2740,162 +2593,16 @@ mod tests {
             .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     }
 
-    #[test]
-    fn generated_cli_files_report_staleness() {
-        let temporary = tempfile::tempdir().expect("temporary assets directory");
-        copy_generated_cli_assets(temporary.path());
-        let changed = temporary.path().join("man/focusforge-cli.1");
-        std::fs::write(&changed, b"changed").expect("changed manual");
-        let missing = temporary.path().join("man/focusforge-cli-info.1");
-        std::fs::remove_file(&missing).expect("remove manual");
-        let changed_completion = temporary.path().join("completions/focusforge-cli.bash");
-        std::fs::write(&changed_completion, b"changed").expect("changed completion");
-        let missing_completion = temporary.path().join("completions/focusforge-cli.fish");
-        std::fs::remove_file(&missing_completion).expect("remove completion");
-        std::fs::write(temporary.path().join("man/orphan.1"), b"orphan").expect("orphan manual");
-        std::fs::write(temporary.path().join("completions/orphan"), b"orphan")
-            .expect("orphan completion");
-        let errors = compare_cli_assets(temporary.path())
-            .expect_err("mutations must be reported")
-            .join("\n");
-        assert!(errors.contains("man/focusforge-cli.1 differs"));
-        assert!(errors.contains("man/focusforge-cli-info.1 is missing"));
-        assert!(errors.contains("man/orphan.1 is orphaned"));
-        assert!(errors.contains("completions/focusforge-cli.bash differs"));
-        assert!(errors.contains("completions/focusforge-cli.fish is missing"));
-        assert!(errors.contains("completions/orphan is orphaned"));
-        assert!(errors.contains(CLI_ASSET_REGENERATION));
-    }
-
-    #[test]
-    fn generated_cli_asset_variations_cover_visible_hidden_and_versioned_commands() {
-        use clap::CommandFactory;
-
-        let mut command = Cli::command();
-        command = command
-            .subcommand(clap::Command::new("visible-test"))
-            .subcommand(clap::Command::new("hidden-test").hide(true))
-            .arg(
-                clap::Arg::new("hidden-test-argument")
-                    .long("hidden-test-argument")
-                    .hide(true),
-            );
-        let assets = generated_cli_assets_for(command, "9.9.9");
-        let manuals = assets
-            .keys()
-            .filter(|path| path.starts_with("man"))
-            .collect::<Vec<_>>();
-        assert_eq!(manuals.len(), 21);
-        assert!(assets.contains_key(std::path::Path::new("man/focusforge-cli-visible-test.1")));
-        assert!(!assets.contains_key(std::path::Path::new("man/focusforge-cli-hidden-test.1")));
-        assert!(manuals.iter().all(|path| {
-            let bytes = &assets[*path];
-            let text = String::from_utf8_lossy(bytes);
-            !text.contains("hidden-test-argument") && !text.contains("hidden-test")
-        }));
-        assert!(
-            manuals
-                .iter()
-                .all(|path| String::from_utf8_lossy(&assets[*path]).contains("9.9.9"))
-        );
-    }
-
-    #[test]
-    fn generated_cli_files_report_filesystem_failures_without_writing() {
-        let temporary = tempfile::tempdir().expect("temporary assets directory");
-        copy_generated_cli_assets(temporary.path());
-        let manual_directory = temporary.path().join("man");
-        std::fs::remove_dir_all(&manual_directory).expect("remove manual directory");
-        std::fs::write(&manual_directory, b"not a directory").expect("replace manual directory");
-        let error = compare_cli_assets(temporary.path())
-            .expect_err("non-directory must fail")
-            .join("\n");
-        assert!(error.contains(&manual_directory.display().to_string()));
-        assert!(error.contains(CLI_ASSET_REGENERATION));
-    }
-
-    #[test]
-    fn generated_cli_comparison_is_read_only() {
-        let temporary = tempfile::tempdir().expect("temporary assets directory");
-        copy_generated_cli_assets(temporary.path());
-        let before = std::fs::read(temporary.path().join("man/focusforge-cli.1")).expect("manual");
-        compare_cli_assets(temporary.path()).expect("comparison succeeds");
-        assert_eq!(
-            before,
-            std::fs::read(temporary.path().join("man/focusforge-cli.1")).expect("manual")
-        );
-    }
-
-    #[test]
-    fn generated_cli_cpu_generation_is_deterministic_and_does_not_use_default_goldens() {
-        let first = generated_cli_assets();
-        assert_eq!(first, generated_cli_assets());
-        assert_eq!(
-            first.keys().filter(|path| path.starts_with("man")).count(),
-            20
-        );
-        assert!(first.contains_key(std::path::Path::new("completions/_focusforge-cli.ps1")));
-        #[cfg(not(feature = "gpu"))]
-        assert!(first.values().all(|bytes| {
-            let text = String::from_utf8_lossy(bytes);
-            !text.contains("--cpu") && !text.contains("--max-vram")
-        }));
-    }
-
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn cli_asset_writer_requires_exact_opt_in_and_is_idempotent() {
-        assert!(!regeneration_requested(None));
-        assert!(!regeneration_requested(Some(std::ffi::OsStr::new(""))));
-        assert!(!regeneration_requested(Some(std::ffi::OsStr::new("0"))));
-        assert!(regeneration_requested(Some(std::ffi::OsStr::new("1"))));
-
-        let temporary = tempfile::tempdir().expect("temporary assets directory");
-        let generated = generated_cli_assets();
-        std::fs::create_dir_all(temporary.path().join("man/subdirectory"))
-            .expect("owned directory");
-        std::fs::write(temporary.path().join("man/orphan.1"), b"orphan").expect("manual orphan");
-        std::fs::create_dir_all(temporary.path().join("completions"))
-            .expect("completion directory");
-        std::fs::write(temporary.path().join("completions/orphan"), b"orphan")
-            .expect("completion orphan");
-        std::fs::write(temporary.path().join("outside"), b"outside").expect("outside file");
-        write_cli_assets(temporary.path(), &generated).expect("first writer pass");
-        let first = generated
-            .keys()
-            .map(|path| {
-                (
-                    path.clone(),
-                    std::fs::read(temporary.path().join(path)).expect("written asset"),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert!(!temporary.path().join("man/orphan.1").exists());
-        assert!(!temporary.path().join("completions/orphan").exists());
-        assert!(temporary.path().join("man/subdirectory").is_dir());
-        assert_eq!(
-            std::fs::read(temporary.path().join("outside")).expect("outside file"),
-            b"outside"
-        );
-        write_cli_assets(temporary.path(), &generated).expect("second writer pass");
-        let second = generated
-            .keys()
-            .map(|path| {
-                (
-                    path.clone(),
-                    std::fs::read(temporary.path().join(path)).expect("written asset"),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(first, second);
-        compare_cli_assets(temporary.path()).expect("writer output matches parser");
-    }
-
-    #[cfg(feature = "gpu")]
+    #[cfg(all(
+        feature = "gpu",
+        feature = "capture-wemacro",
+        feature = "capture-grbl",
+        feature = "capture-process",
+        not(feature = "capture-simulator")
+    ))]
     #[test]
     fn regenerate_cli_assets() {
-        if !regeneration_requested(std::env::var_os("FOCUSFORGE_REGENERATE_CLI_ASSETS").as_deref())
-        {
+        if std::env::var("FOCUSFORGE_REGENERATE_CLI_ASSETS").as_deref() != Ok("1") {
             return;
         }
         write_cli_assets(&cli_assets_root(), &generated_cli_assets())

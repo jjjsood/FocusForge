@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The soft brush stroke: `out = mix(out, source, alpha)` over a disc of
 //! `radius` pixels around the stroke's path, in integer fixed point.
@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use crate::algorithm::TileReader;
+use crate::algorithm::{ReadReq, TileReader};
 use crate::project::{BrushMode, Op, Point, StrokeSource};
 use crate::tile::{Rect, Sample};
 use crate::zmap::ZMapInfo;
@@ -132,12 +132,7 @@ pub fn grow(rect: Rect, margin: u32, info: ZMapInfo) -> Rect {
     let x1 = rect.x.saturating_add(rect.width).saturating_add(margin);
     let y1 = rect.y.saturating_add(rect.height).saturating_add(margin);
     let (x1, y1) = (x1.min(info.width()), y1.min(info.height()));
-    Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// The part of the map a render of `write` must read, given the `strokes`
@@ -187,12 +182,12 @@ pub(super) fn stroke_footprint(stroke: &Stroke, info: ZMapInfo) -> Option<Rect> 
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some(Rect {
-        x: x0 as u32,
-        y: y0 as u32,
-        width: (x1 - x0) as u32,
-        height: (y1 - y0) as u32,
-    })
+    Some(Rect::new(
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ))
 }
 
 /// Segment `i` of the stroke's path; a one-point path is one zero-length
@@ -913,12 +908,12 @@ pub fn replay_mode_conditions<'r, S: Blend>(
             continue;
         }
         let (columns, rows) = (i1 - i0, j1 - j0);
-        let lattice = Rect {
-            x: rect.x + i0 * step,
-            y: rect.y + j0 * step,
-            width: (columns - 1) * step + 1,
-            height: (rows - 1) * step + 1,
-        };
+        let lattice = Rect::new(
+            rect.x + i0 * step,
+            rect.y + j0 * step,
+            (columns - 1) * step + 1,
+            (rows - 1) * step + 1,
+        );
         let earlier = &placed[..before(op_index)];
         let extent = read_extent(info, earlier, lattice);
         if earlier
@@ -967,7 +962,7 @@ pub fn replay_mode_conditions<'r, S: Blend>(
     for (bound, _, members) in &groups {
         let mut area = *bound;
         let mut result = vec![S::default(); samples(area)];
-        S::read_tile(base, 0, area, &mut result)?;
+        base.read(ReadReq::plain(0, area), S::buf(&mut result))?;
         let mut rendered: Vec<(Rect, Vec<S>)> = vec![(area, Vec::new()); slots.len()];
         let mut from = 0;
         for (m, member) in members.iter().enumerate() {
@@ -992,7 +987,7 @@ pub fn replay_mode_conditions<'r, S: Blend>(
                         .1
                         .expect("a missing render's strokes are left out");
                     let mut buffer = vec![S::default(); samples(area)];
-                    S::read_tile(reader, 0, area, &mut buffer)?;
+                    reader.read(ReadReq::plain(0, area), S::buf(&mut buffer))?;
                     rendered[slot] = (area, buffer);
                 }
             }
@@ -1011,14 +1006,19 @@ pub fn replay_mode_conditions<'r, S: Blend>(
             let lattice = member.lattice;
             let mut source = vec![S::default(); samples(lattice)];
             match (member.own, member.own_render) {
-                (_, Some(reader)) => S::read_tile(reader, 0, lattice, &mut source)?,
+                (_, Some(reader)) => {
+                    reader.read(ReadReq::plain(0, lattice), S::buf(&mut source))?;
+                }
                 (StrokeSource::Frame(frame), None) => {
                     let at_frame = Rect {
                         x: lattice.x + origin.0,
                         y: lattice.y + origin.1,
                         ..lattice
                     };
-                    S::read_tile(frames, usize::from(*frame), at_frame, &mut source)?;
+                    frames.read(
+                        ReadReq::plain(usize::from(*frame), at_frame),
+                        S::buf(&mut source),
+                    )?;
                 }
                 (StrokeSource::Checkpoint(_), None) => {
                     unreachable!("a checkpoint stroke without a render was skipped")
@@ -1488,14 +1488,14 @@ pub fn apply_strokes<S: Sample>(
                         bound.width as usize * bound.height as usize * spp,
                         S::default(),
                     );
-                    S::read_tile(frames, frame, at_frame(bound), &mut shared)?;
+                    frames.read(ReadReq::plain(frame, at_frame(bound)), S::buf(&mut shared))?;
                     shared_rect = bound;
                     shared_until = i + until;
                 }
                 if i < shared_until {
                     copy_region(&mut source, region, shared_rect, &shared, spp);
                 } else {
-                    S::read_tile(frames, frame, at_frame(region), &mut source)?;
+                    frames.read(ReadReq::plain(frame, at_frame(region)), S::buf(&mut source))?;
                 }
             }
             PlacedSource::Rendered(k) => {
@@ -1568,12 +1568,7 @@ fn hull(a: Rect, b: Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let x1 = (a.x + a.width).max(b.x + b.width);
     let y1 = (a.y + a.height).max(b.y + b.height);
-    Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// Copies `region`'s rows out of `samples`, the samples of `area`, into
@@ -1591,6 +1586,8 @@ fn copy_region<S: Copy>(dst: &mut [S], region: Rect, area: Rect, samples: &[S], 
 mod tests {
     use super::*;
     use crate::algorithm::AlgorithmError;
+    use crate::algorithm::ReadBuf;
+    use crate::test_algorithms::MemStack;
 
     fn pt(x: i32, y: i32) -> Point {
         Point { x, y }
@@ -2394,7 +2391,7 @@ mod tests {
     }
 
     impl crate::algorithm::TileReader for Framed {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             r: Rect,
@@ -2429,8 +2426,12 @@ mod tests {
         };
         let base: Vec<u16> = (0..40 * 30).map(|i| (i * 37 % 65536) as u16).collect();
         let mut full = vec![0u16; 40 * 30];
-        crate::algorithm::TileReader::read_tile_into(&frames, 1, rect(7, 3, 40, 30), &mut full)
-            .unwrap();
+        crate::algorithm::TileReader::read(
+            &frames,
+            ReadReq::plain(1, rect(7, 3, 40, 30)),
+            ReadBuf::U16(&mut full),
+        )
+        .unwrap();
         let edges = [
             (-2, 15),
             (0, 0),
@@ -2600,12 +2601,7 @@ mod tests {
     }
 
     fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
+        Rect::new(x, y, width, height)
     }
 
     /// The path from its first segment whose bounding box, widened by
@@ -3369,7 +3365,7 @@ mod tests {
     }
 
     impl crate::algorithm::TileReader for Ramps {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             r: Rect,
@@ -3500,11 +3496,10 @@ mod tests {
                 region.width,
                 region.height,
             );
-            crate::algorithm::TileReader::read_tile_into(
+            crate::algorithm::TileReader::read(
                 &frames,
-                usize::from(source_frame(stroke.op).unwrap()),
-                at_frame,
-                &mut frame,
+                ReadReq::plain(usize::from(source_frame(stroke.op).unwrap()), at_frame),
+                ReadBuf::U16(&mut frame),
             )
             .unwrap();
             apply(stroke.op, info, out_rect, &mut expected, region, &frame, 1).unwrap();
@@ -3600,11 +3595,10 @@ mod tests {
                     area.height,
                 );
                 let mut samples = vec![0u16; (area.width * area.height) as usize];
-                crate::algorithm::TileReader::read_tile_into(
+                crate::algorithm::TileReader::read(
                     &frames,
-                    frame,
-                    at_frame,
-                    &mut samples,
+                    ReadReq::plain(frame, at_frame),
+                    ReadBuf::U16(&mut samples),
                 )
                 .unwrap();
                 (area, samples)
@@ -3654,17 +3648,17 @@ mod tests {
     /// `0..65536`, different per frame and `seed`.
     fn noise_planes(width: u32, height: u32, spp: usize, frames: usize, seed: u32) -> Planes {
         let len = width as usize * height as usize * spp;
-        Planes {
+        plane_stack(
             width,
             spp,
-            planes: (0..frames as u32)
+            (0..frames as u32)
                 .map(|f| {
                     (0..len as u32)
                         .map(|i| ((i ^ (f * 7919 + seed)).wrapping_mul(2_654_435_761) >> 16) as f32)
                         .collect()
                 })
                 .collect(),
-        }
+        )
     }
 
     /// Each op placed on its own source frame.
@@ -3818,12 +3812,14 @@ mod tests {
         origin: (u32, u32),
         rendered: &[(Rect, Vec<S>)],
     ) -> Vec<(usize, Rect)> {
-        let spp = planes.spp;
+        let spp = planes.spp as usize;
         let len = (out_rect.width * out_rect.height) as usize * spp;
         let mut base = vec![S::default(); len];
         let base_planes = noise_planes(out_rect.width, out_rect.height, spp, 1, 99);
         let whole = rect(0, 0, out_rect.width, out_rect.height);
-        S::read_tile(&base_planes, 0, whole, &mut base).unwrap();
+        base_planes
+            .read(ReadReq::plain(0, whole), S::buf(&mut base))
+            .unwrap();
         let recording = Recording::new(planes);
         let mut out = base.clone();
         apply_strokes(
@@ -3853,7 +3849,12 @@ mod tests {
         let planes = noise_planes(72, 56, spp, 4, 7);
         let area = rect(0, 0, 64, 48);
         let mut samples = vec![S::default(); (64 * 48) as usize * spp];
-        S::read_tile(&planes, 2, shifted(area, origin), &mut samples).unwrap();
+        planes
+            .read(
+                ReadReq::plain(2, shifted(area, origin)),
+                S::buf(&mut samples),
+            )
+            .unwrap();
         let rendered = vec![(area, samples)];
         let miss = rect(0, 0, 3, 3);
         let label = |case: &str| format!("{case}, spp {spp}, {}", std::any::type_name::<S>());
@@ -3997,7 +3998,7 @@ mod tests {
     }
 
     impl TileReader for FailingFrame<'_> {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -4009,7 +4010,9 @@ mod tests {
                     frame_count: 0,
                 });
             }
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
     }
 
@@ -4141,7 +4144,9 @@ mod tests {
                 let held = rect(3, 2, w, h);
                 let planes = noise_planes(w, h, spp, 1, p);
                 let mut buf = vec![S::default(); (w * h) as usize * spp];
-                S::read_tile(&planes, 0, rect(0, 0, w, h), &mut buf).unwrap();
+                planes
+                    .read(ReadReq::plain(0, rect(0, 0, w, h)), S::buf(&mut buf))
+                    .unwrap();
                 let inner = (w > 2 && h > 2).then(|| rect(4, 3, w - 2, h - 2));
                 for at in [Some(held), inner].into_iter().flatten() {
                     assert_eq!(
@@ -4501,72 +4506,20 @@ mod tests {
 
     /// A stack of `f32` planes, `width` pixels wide with `spp` samples each; a
     /// `u16` read casts, so `u16` scenes hold whole numbers in range.
-    struct Planes {
-        width: u32,
-        spp: usize,
-        planes: Vec<Vec<f32>>,
-    }
+    type Planes = MemStack<f32>;
 
-    impl Planes {
-        fn copy<T>(
-            &self,
-            frame: usize,
-            r: Rect,
-            out: &mut [T],
-            convert: impl Fn(f32) -> T,
-        ) -> Result<(), AlgorithmError> {
-            let plane = self
-                .planes
-                .get(frame)
-                .ok_or(AlgorithmError::FrameOutOfRange {
-                    frame,
-                    frame_count: self.planes.len(),
-                })?;
-            let row_len = r.width as usize * self.spp;
-            for (j, row) in out.chunks_exact_mut(row_len).enumerate() {
-                let from = ((r.y as usize + j) * self.width as usize + r.x as usize) * self.spp;
-                for (o, &v) in row.iter_mut().zip(&plane[from..from + row_len]) {
-                    *o = convert(v);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl TileReader for Planes {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            self.copy(frame, rect, out, |v| v as u16)
-        }
-
-        fn read_tile_f32_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [f32],
-        ) -> Result<(), AlgorithmError> {
-            self.copy(frame, rect, out, |v| v)
-        }
-
-        fn sample_format(&self) -> crate::tile::SampleFormat {
-            crate::tile::SampleFormat::F32
-        }
+    /// `planes` of `width` pixels a row, as tall as their length says.
+    fn plane_stack(width: u32, spp: usize, planes: Vec<Vec<f32>>) -> Planes {
+        let row = width as usize * spp;
+        let height = planes.first().map_or(0, |first| first.len() / row);
+        MemStack::new(width, height as u32, spp as u32, planes)
     }
 
     /// A reader whose every read fails.
     struct Failing;
 
     impl TileReader for Failing {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            _: Rect,
-            _: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
+        fn read_plain(&self, frame: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
             Err(AlgorithmError::FrameOutOfRange {
                 frame,
                 frame_count: 0,
@@ -4634,30 +4587,19 @@ mod tests {
         Scene {
             map: info(w, h),
             spp,
-            base: Planes {
-                width: w,
+            base: plane_stack(w, spp, vec![plane(0, (w, h), (0, 0))]),
+            frames: plane_stack(
+                w + ORIGIN.0,
                 spp,
-                planes: vec![plane(0, (w, h), (0, 0))],
-            },
-            frames: Planes {
-                width: w + ORIGIN.0,
-                spp,
-                planes: (0..4)
+                (0..4)
                     .map(|f| plane(f, (w + ORIGIN.0, h + ORIGIN.1), ORIGIN))
                     .collect(),
-            },
+            ),
             // Frame indices past the four source frames: values no frame holds.
             checkpoints: [("amber", 4), ("teal", 5)]
                 .map(|(id, frame)| {
                     let planes = vec![plane(frame, (w, h), (0, 0))];
-                    (
-                        id,
-                        Planes {
-                            width: w,
-                            spp,
-                            planes,
-                        },
-                    )
+                    (id, plane_stack(w, spp, planes))
                 })
                 .into(),
         }
@@ -4693,7 +4635,10 @@ mod tests {
         let whole = rect(0, 0, w, h);
         let spp = scene.spp;
         let mut result = vec![S::default(); (w * h) as usize * spp];
-        S::read_tile(&scene.base, 0, whole, &mut result).unwrap();
+        scene
+            .base
+            .read(ReadReq::plain(0, whole), S::buf(&mut result))
+            .unwrap();
         let sum = |pixel: &[S]| pixel.iter().map(|s| f64::from(s.widen())).sum::<f64>();
         let mut acts = Vec::new();
         let mut missing: Vec<Rect> = Vec::new();
@@ -4713,11 +4658,16 @@ mod tests {
             let readable = match source {
                 StrokeSource::Frame(n) => {
                     let at_frame = rect(ORIGIN.0, ORIGIN.1, w, h);
-                    S::read_tile(&scene.frames, usize::from(*n), at_frame, &mut src).unwrap();
+                    scene
+                        .frames
+                        .read(ReadReq::plain(usize::from(*n), at_frame), S::buf(&mut src))
+                        .unwrap();
                     true
                 }
                 StrokeSource::Checkpoint(id) => scene.checkpoint(id).is_some_and(|planes| {
-                    S::read_tile(planes, 0, whole, &mut src).unwrap();
+                    planes
+                        .read(ReadReq::plain(0, whole), S::buf(&mut src))
+                        .unwrap();
                     true
                 }),
             };
@@ -5027,9 +4977,9 @@ mod tests {
     /// not gray), on the next a gray pixel the base shares (equal sum, gray).
     fn with_ties(mut scene: Scene) -> Scene {
         let (w, spp) = (scene.map.width(), scene.spp);
-        let base = &mut scene.base.planes[0];
+        let base = &mut scene.base.frames[0];
         for (_, planes) in &mut scene.checkpoints {
-            let plane = &mut planes.planes[0];
+            let plane = &mut planes.frames[0];
             for (at, pixel) in plane.chunks_exact_mut(spp).enumerate() {
                 let (x, y) = (at as u32 % w, at as u32 / w);
                 let own = &mut base[at * spp..(at + 1) * spp];
@@ -5115,16 +5065,8 @@ mod tests {
         let plane = |pick: fn(&Triples) -> [u32; 3]| -> Vec<f32> {
             PIXELS.iter().flat_map(|p| pick(p).map(level)).collect()
         };
-        let base = Planes {
-            width: 6,
-            spp: 3,
-            planes: vec![plane(|p| p.0)],
-        };
-        let frames = Planes {
-            width: 6,
-            spp: 3,
-            planes: vec![plane(|p| p.0), plane(|p| p.1), plane(|p| p.2)],
-        };
+        let base = plane_stack(6, 3, vec![plane(|p| p.0)]);
+        let frames = plane_stack(6, 3, vec![plane(|p| p.0), plane(|p| p.1), plane(|p| p.2)]);
         let cover = |source_id, mode| mode_op(source_id, mode, 1.0, vec![pt(3, 0)], 20.0, 0.0);
         let normal = cover(1, BrushMode::Normal);
         let lighten = cover(2, BrushMode::Lighten);
@@ -5298,11 +5240,7 @@ mod tests {
 
     #[test]
     fn replay_mode_conditions_returns_read_errors() {
-        let good = Planes {
-            width: 40,
-            spp: 1,
-            planes: vec![vec![7.0; 40 * 30]; 4],
-        };
+        let good = plane_stack(40, 1, vec![vec![7.0; 40 * 30]; 4]);
         let frame_ops = [
             mode_op(1, BrushMode::Normal, 1.0, vec![pt(10, 10)], 6.0, 0.5),
             mode_op(2, BrushMode::Lighten, 1.0, vec![pt(12, 10)], 6.0, 0.5),
@@ -5503,24 +5441,28 @@ mod tests {
     }
 
     impl TileReader for Recording<'_> {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
             self.reads.lock().unwrap().push((frame, rect));
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
 
-        fn read_tile_f32_into(
+        fn read_plain_f32(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [f32],
         ) -> Result<(), AlgorithmError> {
             self.reads.lock().unwrap().push((frame, rect));
-            self.inner.read_tile_f32_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                .map(drop)
         }
 
         fn sample_format(&self) -> crate::tile::SampleFormat {
@@ -5687,12 +5629,12 @@ mod tests {
                 continue;
             }
             let (columns, rows) = (i1 - i0, j1 - j0);
-            let lattice = Rect {
-                x: rect.x + i0 * step,
-                y: rect.y + j0 * step,
-                width: (columns - 1) * step + 1,
-                height: (rows - 1) * step + 1,
-            };
+            let lattice = Rect::new(
+                rect.x + i0 * step,
+                rect.y + j0 * step,
+                (columns - 1) * step + 1,
+                (rows - 1) * step + 1,
+            );
             // One slot per distinct checkpoint among the earlier strokes.
             let mut slots: Vec<(&str, Option<&'r dyn TileReader>)> = Vec::new();
             let placed: Vec<PlacedStroke> = ops[..op_index]
@@ -5735,13 +5677,13 @@ mod tests {
                 continue;
             }
             let mut result = vec![S::default(); samples(extent)];
-            S::read_tile(base, 0, extent, &mut result)?;
+            base.read(ReadReq::plain(0, extent), S::buf(&mut result))?;
             let mut rendered = Vec::with_capacity(slots.len());
             for (slot, (_, reader)) in slots.iter().enumerate() {
                 let mut buffer = Vec::new();
                 if let (Some(reader), true) = (reader, used(slot)) {
                     buffer = vec![S::default(); samples(extent)];
-                    S::read_tile(*reader, 0, extent, &mut buffer)?;
+                    reader.read(ReadReq::plain(0, extent), S::buf(&mut buffer))?;
                 }
                 rendered.push((extent, buffer));
             }
@@ -5758,14 +5700,19 @@ mod tests {
             )?;
             let mut source = vec![S::default(); samples(lattice)];
             match (own, own_render) {
-                (_, Some(reader)) => S::read_tile(reader, 0, lattice, &mut source)?,
+                (_, Some(reader)) => {
+                    reader.read(ReadReq::plain(0, lattice), S::buf(&mut source))?;
+                }
                 (StrokeSource::Frame(frame), None) => {
                     let at_frame = Rect {
                         x: lattice.x + origin.0,
                         y: lattice.y + origin.1,
                         ..lattice
                     };
-                    S::read_tile(frames, usize::from(*frame), at_frame, &mut source)?;
+                    frames.read(
+                        ReadReq::plain(usize::from(*frame), at_frame),
+                        S::buf(&mut source),
+                    )?;
                 }
                 (StrokeSource::Checkpoint(_), None) => {
                     unreachable!("a checkpoint stroke without a render was skipped")

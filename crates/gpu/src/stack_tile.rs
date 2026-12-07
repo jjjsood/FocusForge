@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The whole-tile pipeline: warp every frame's contribution to `rect` on the
 //! GPU and fuse the result, with every intermediate kept on the device.
@@ -6,7 +6,7 @@
 //! `crate::fuse::fuse_planes_gpu` (composite and Z-Map together) is the only
 //! read back to the host on this path.
 
-use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileOutput, TileReader};
 use focusforge_core::align::Transform;
 use focusforge_core::tile::{Rect, SampleFormat};
 use focusforge_core::timing::{TimingCounter, gpu_tile_stage};
@@ -31,7 +31,7 @@ pub fn upload_frame_f32(
 ) -> Result<wgpu::Buffer, AlgorithmError> {
     {
         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
-        reader.read_tile_f32_into(frame_index, rect, samples)?;
+        reader.read(ReadReq::plain(frame_index, rect), ReadBuf::F32(samples))?;
     }
     Ok(upload_f32(shared.device(), shared.queue(), samples))
 }
@@ -87,7 +87,7 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
                     host_u16.resize(sample_count, 0);
                     {
                         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
-                        reader.read_tile_into(i, rect, &mut host_u16)?;
+                        reader.read(ReadReq::plain(i, rect), ReadBuf::U16(&mut host_u16))?;
                     }
                     (
                         upload_samples(device, queue, &host_u16, "focusforge-gpu-tile-upload"),

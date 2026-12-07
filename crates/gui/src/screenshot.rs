@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Writes a [`slint::Window::take_snapshot`] buffer to a PNG file. Slint
 //! 1.19.1 gates `take_snapshot` only on its `std` feature, which this crate

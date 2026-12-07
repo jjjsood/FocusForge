@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Errors for the TIFF reader.
 //!
@@ -198,7 +198,7 @@ pub enum TiffError {
     },
 
     /// A `TiffWriter` was handed samples of the other type than its file
-    /// holds (`write_tile` on a float writer, `write_tile_f32` on a 16-bit one).
+    /// holds (`u16` samples on a float writer, `f32` on a 16-bit one).
     #[error("{}: this writer holds {expected:?} samples, got {got:?}", path.display())]
     SampleType {
         path: PathBuf,

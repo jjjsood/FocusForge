@@ -26,6 +26,12 @@ opt-level = 2
 # 16.70 to 15.39 GB; `incremental = false` cuts the compile time from 387 to
 # 205 s and the peak to 16.22 GB. `codegen-units = 16` (20.32 GB) and
 # `opt-level = 1` (17.05 GB) raise the peak and stay off.
+# The core crate builds at opt-level 1: its tests are the bulk of the suite's
+# CPU time and run about three times faster, while the crate still keeps
+# debug assertions, overflow checks and incremental builds.
+[profile.dev.package.focusforge-core]
+opt-level = 1
+
 [profile.dev.package.focusforge-ui]
 debug = false
 incremental = false

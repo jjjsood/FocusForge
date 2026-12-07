@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `weighted-average`: a [`StackAlgorithm`] that blends every frame at every
 //! pixel by a windowed sharpness weight, rather than selecting a single
@@ -72,7 +72,7 @@
 //! `den(p) == 0.0` can only mean every term was `0.0`, checked exactly.
 //!
 //! A frame is eligible at `p` when its coverage mask
-//! ([`crate::algorithm::TileCtx::for_each_frame`]), eroded by the full reach of its
+//! ([`crate::algorithm::TileCtx::for_each_frame_as`]), eroded by the full reach of its
 //! weight, `DETAIL_REACH + radius` (`sharpness::eligible`), is true there. An
 //! ineligible frame adds nothing; a pixel with no eligible frame is
 //! [`crate::zmap::NO_SOURCE`] with zero samples.
@@ -116,7 +116,6 @@ use crate::fuse::laplacian::{ScoreScratch, score_plane_into, window_score_ceilin
 use crate::fuse::pyramid::{Pyramid, build_reusing};
 use crate::fuse::sharpness::{DETAIL_REACH, eligible as sharpness_eligible};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
-use crate::registry::StackRegistration;
 use crate::tile::plan::TileSupport;
 use crate::tile::{Sample, SampleFormat, Tile};
 use crate::zmap::NO_SOURCE;
@@ -141,7 +140,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
             id: "radius".to_string(),
-            label: "Radius".to_string(),
+            label: "Sharpness radius (px)".to_string(),
             help: "How far, in pixels, each pixel looks around itself to judge \
                    how sharp it is."
                 .to_string(),
@@ -154,7 +153,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "weight-exponent".to_string(),
-            label: "Sharp-source preference".to_string(),
+            label: "Prefer sharpest frame".to_string(),
             help: "How strongly the sharpest frame is preferred where frames \
                    overlap: low values blend smoothly, high values lean \
                    toward picking the sharpest source."
@@ -388,24 +387,16 @@ impl WeightedAverage {
     }
 }
 
-inventory::submit! { StackRegistration::new(&WeightedAverage) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fuse::laplacian::score_plane;
     use crate::fuse::sharpness::detail_plane;
+    use crate::fuse::test_support::{
+        checkerboard, checkerboard_amplitude, declared_int_max, tile_of,
+    };
     use crate::tile::plan::{DEFAULT_TILE_SIZE, TilePlan, margin_for_levels};
     use crate::tile::{Rect, TileError};
-
-    fn rect(width: u32, height: u32) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        }
-    }
 
     fn masked_tile(w: u32, h: u32, spp: u32, f: impl Fn(u32, u32, u32) -> u16) -> Tile {
         let mut samples = Vec::new();
@@ -417,7 +408,7 @@ mod tests {
             }
         }
         Tile {
-            rect: rect(w, h),
+            rect: Rect::new(0, 0, w, h),
             samples_per_pixel: spp,
             samples,
         }
@@ -442,7 +433,7 @@ mod tests {
     }
 
     fn fuse_masked(tiles: &[Tile], coverage: &[Option<Vec<bool>>], w: u32, h: u32) -> TileOutput {
-        let ctx = TileCtx::new(rect(w, h), tiles).with_coverage(coverage);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), tiles).with_coverage(coverage);
         let mut cfg = ParamValues::new();
         cfg.insert("radius".to_string(), ParamValue::Int(2));
         cfg.insert("weight-exponent".to_string(), ParamValue::Float(2.0));
@@ -570,33 +561,8 @@ mod tests {
         assert!(checked > 0, "no pixel blended both frames");
     }
 
-    fn tile_of(width: u32, height: u32, spp: u32, samples: Vec<u16>) -> Tile {
-        Tile {
-            rect: rect(width, height),
-            samples_per_pixel: spp,
-            samples,
-        }
-    }
-
     fn flat(width: u32, height: u32, spp: u32, value: u16) -> Vec<u16> {
         vec![value; width as usize * height as usize * spp as usize]
-    }
-
-    fn checkerboard(width: u32, height: u32, spp: u32) -> Vec<u16> {
-        checkerboard_amplitude(width, height, spp, 20000, 40000)
-    }
-
-    fn checkerboard_amplitude(width: u32, height: u32, spp: u32, lo: u16, hi: u16) -> Vec<u16> {
-        let mut out = vec![0u16; width as usize * height as usize * spp as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let v = if (x + y) % 2 == 0 { hi } else { lo };
-                for c in 0..spp {
-                    out[((y * width + x) * spp + c) as usize] = v;
-                }
-            }
-        }
-        out
     }
 
     fn cfg(radius: i64, weight_exponent: f64) -> ParamValues {
@@ -607,17 +573,6 @@ mod tests {
             ParamValue::Float(weight_exponent),
         );
         cfg
-    }
-
-    fn declared_int_max(id: &str) -> i64 {
-        PARAMS
-            .iter()
-            .find(|parameter| parameter.id == id)
-            .and_then(|parameter| match &parameter.kind {
-                ParamKind::Int { max, .. } => Some(*max),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{id} must be declared as an integer parameter"))
     }
 
     #[test]
@@ -637,7 +592,7 @@ mod tests {
             spp,
             checkerboard(width, height, spp),
         )];
-        let ctx = TileCtx::new(rect(width, height), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, width, height), &tiles);
         for radius in [0, 16] {
             algo.fuse(&ctx, &cfg(radius, WEIGHT_EXPONENT_DEFAULT))
                 .unwrap_or_else(|error| panic!("radius={radius} must fuse: {error}"));
@@ -672,7 +627,7 @@ mod tests {
         let algo = WeightedAverage;
         let (w, h, spp) = (8u32, 8u32, 3u32);
         let tiles = vec![tile_of(w, h, spp, flat(w, h, spp, 100))];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let err = algo.fuse(&ctx, &ParamValues::new()).unwrap_err();
         match err {
             AlgorithmError::Failed { algorithm, detail } => {
@@ -689,7 +644,7 @@ mod tests {
         let (w, h, spp) = (16u32, 16u32, 3u32);
         let content = checkerboard(w, h, spp);
         let tiles = vec![tile_of(w, h, spp, content.clone())];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg(8, 2.0)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 0),
@@ -714,7 +669,7 @@ mod tests {
             tile_of(w, h, spp, content.clone()),
             tile_of(w, h, spp, content),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg(8, 2.0)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 0),
@@ -734,7 +689,7 @@ mod tests {
             tile_of(w, h, spp, sharp.clone()),
             tile_of(w, h, spp, flat_c),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg(8, 2.0)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 1),
@@ -759,7 +714,7 @@ mod tests {
             tile_of(w, h, spp, flat(w, h, spp, 20000)),
             tile_of(w, h, spp, flat(w, h, spp, 30000)),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg(8, 2.0)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 0),
@@ -785,7 +740,7 @@ mod tests {
             tile_of(w, h, spp, sharp.clone()),
             tile_of(w, h, spp, mild.clone()),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let algo = WeightedAverage;
 
         let low = algo.fuse(&ctx, &cfg(4, 1.0)).unwrap();
@@ -825,7 +780,7 @@ mod tests {
         let sharp = checkerboard_amplitude(w, h, spp, 0, 65535);
         let mild = checkerboard_amplitude(w, h, spp, 30000, 35000);
         let tiles = vec![tile_of(w, h, spp, sharp.clone()), tile_of(w, h, spp, mild)];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
 
         let out = WeightedAverage
             .fuse(&ctx, &cfg(16, 8.0))
@@ -851,7 +806,7 @@ mod tests {
     #[test]
     fn declared_ranges_fit_the_shipped_geometry() {
         let algo = WeightedAverage;
-        let max_radius = declared_int_max("radius");
+        let max_radius = declared_int_max(&PARAMS, "radius");
         for radius in 0..=max_radius {
             let support = algo.tile_support(&cfg(radius, 2.0));
             let reach = DETAIL_REACH + radius as u32;
@@ -916,7 +871,7 @@ mod tests {
         let mut cfg = ParamValues::new();
         cfg.insert("radius".to_string(), ParamValue::Int(2));
         cfg.insert("weight-exponent".to_string(), ParamValue::Float(exponent));
-        let ctx = TileCtx::new(rect(w, h), tiles).with_coverage(coverage);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), tiles).with_coverage(coverage);
         WeightedAverage.fuse(&ctx, &cfg).unwrap()
     }
 

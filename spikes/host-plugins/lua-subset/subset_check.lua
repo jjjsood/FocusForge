@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Checks the rules a Lua file keeps to run unchanged on Lua 5.1 (an embedded
 -- host) and Lua 5.4 (darktable). A fallback pair such as
 -- `table.unpack or unpack` only works when each version finds one of the two,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The design language as code, read back through the generated Rust API.
 //! Every value here is pinned so the `.slint` theme and this file cannot
@@ -482,6 +482,88 @@ fn layer_hits(source: &str, components: &HashSet<String>) -> Vec<LayerHit> {
     hits
 }
 
+/// Every `opacity` binding whose expression names `disabled`, `enabled` or
+/// `locked`, as the line it starts on and the binding up to its `;`.
+fn disabled_opacity_hits(source: &str) -> Vec<(usize, String)> {
+    let code = blank_comments_and_strings(source);
+    let in_name = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    code.match_indices("opacity")
+        .filter_map(|(at, name)| {
+            if code[..at].ends_with(in_name) {
+                return None;
+            }
+            let value = code[at + name.len()..].trim_start().strip_prefix(':')?;
+            let (value, _) = value.split_once(';')?;
+            value
+                .split(|c| !in_name(c))
+                .any(|word| matches!(word, "disabled" | "enabled" | "locked"))
+                .then(|| {
+                    let end = code[at..].find(';').expect("the value ends at a `;`");
+                    let text: Vec<_> = source[at..=at + end].split_whitespace().collect();
+                    (code[..at].matches('\n').count() + 1, text.join(" "))
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn no_disabled_opacity_in_the_primitives() {
+    let ui = common::ui_dir();
+    let mut found = Vec::new();
+    for dir in ["components", "shell"] {
+        for path in common::find_slint_files(&ui.join(dir)) {
+            let source = fs::read_to_string(&path).unwrap();
+            for (line, text) in disabled_opacity_hits(&source) {
+                found.push(format!("{}:{line}: {text}", path.display()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "disabled state(s) drawn through opacity: {found:#?}"
+    );
+}
+
+#[test]
+fn the_disabled_opacity_scanner_catches_a_disabled_binding() {
+    let hit = |line: usize, text: &str| vec![(line, text.to_string())];
+    assert_eq!(
+        disabled_opacity_hits("Rectangle {\n    opacity: root.disabled ? 0.5 : 1.0;\n}"),
+        hit(2, "opacity: root.disabled ? 0.5 : 1.0;"),
+    );
+    for binding in [
+        "opacity: root.enabled ? 1.0 : 0.5;",
+        "opacity: root.locked ? 0.5 : 1.0;",
+        "opacity: enabled ? 1.0 : 0.5;",
+        "opacity: parent.disabled ? 0.5 : 1.0;",
+    ] {
+        assert_eq!(
+            disabled_opacity_hits(&format!("Text {{\n    {binding}\n}}")),
+            hit(2, binding),
+        );
+    }
+    assert_eq!(
+        disabled_opacity_hits(
+            "Text {\n    opacity: root.busy\n        || root.locked ? 0.5 : 1.0;\n}"
+        ),
+        hit(2, "opacity: root.busy || root.locked ? 0.5 : 1.0;"),
+        "a binding split over two lines"
+    );
+    for near_miss in [
+        "opacity: root.dimmed ? 0.5 : 1.0;",
+        "opacity: root.search-enabled ? 1 : 0;",
+        "// opacity: root.disabled ? 0.5 : 1.0;",
+        "/* opacity: root.disabled ? 0.5 : 1.0; */",
+        "opacity: 0.5; color: root.disabled ? red : blue;",
+    ] {
+        assert_eq!(
+            disabled_opacity_hits(&format!("Text {{\n    {near_miss}\n}}")),
+            [],
+            "`{near_miss}` draws no disabled state through opacity"
+        );
+    }
+}
+
 const FADE: &str = "transient fade; the element is at full opacity once settled";
 const SMALL_CONTROL: &str = "small control; layer measured without gain in an A/B (2026-11-18)";
 const SMALL_CLIP: &str = "small rounded clip; layer measured without gain in an A/B (2026-11-18)";
@@ -531,16 +613,6 @@ const ALLOWED_LAYERS: &[(&str, &str, &str)] = &[
         SMALL_CONTROL,
     ),
     (
-        "ff_icon_button.slint",
-        "opacity: root.enabled || root.filled ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
-    (
-        "ff_field.slint",
-        "opacity: root.disabled ? 0.5 : 1.0;",
-        SMALL_CONTROL,
-    ),
-    (
         "ff_dialog_footer.slint",
         "opacity: root.dimmed ? 0.5 : 1.0;",
         SMALL_CONTROL,
@@ -550,55 +622,20 @@ const ALLOWED_LAYERS: &[(&str, &str, &str)] = &[
         "opacity: root.presence;",
         SMALL_CONTROL,
     ),
-    (
-        "ff_toggle.slint",
-        "opacity: root.disabled ? 0.5 : 1.0;",
-        SMALL_CONTROL,
-    ),
-    (
-        "ff_button.slint",
-        "opacity: root.dim-label-only ? 1.0 : (root.enabled ? 1.0 : root.kind == \"secondary\" ? 0.4 : 0.5);",
-        SMALL_CONTROL,
-    ),
-    (
-        "ff_undock_control.slint",
-        "opacity: root.enabled ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
-    (
-        "ff_text_field.slint",
-        "opacity: root.enabled ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
-    (
-        "zoom_cluster.slint",
-        "opacity: root.project-loaded ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
-    (
-        "rail.slint",
-        "opacity: root.enabled ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
-    (
-        "tab_strip.slint",
-        "opacity: root.enabled ? 1.0 : 0.5;",
-        SMALL_CONTROL,
-    ),
     ("ff_progress_bar.slint", "clip: true;", SMALL_CLIP),
     ("ff_segmented.slint", "clip: true;", SMALL_CLIP),
-    (
-        "ff_segmented.slint",
-        "opacity: root.disabled ? 0.5 : 1.0;",
-        "small control, dimmed only while a muted function's flyout is open; layer not measured",
-    ),
     ("ff_overlap_segment.slint", "clip: true;", SMALL_CLIP),
     ("ff_manifest_list.slint", "clip: true;", SMALL_CLIP),
     ("ff_text_field.slint", "clip: true;", SMALL_CLIP),
     ("ff_project_card.slint", "clip: true;", SMALL_CLIP),
     (
+        "ff_press_ripple.slint",
+        "clip: true;",
+        "transient; the clip is drawn only while a press ripple runs",
+    ),
+    (
         "diagnostics_panel.slint",
-        "opacity: root.include-minidumps ? 1.0 : 0.0;",
+        "opacity: Shell.diagnostics-include-minidumps ? 1.0 : 0.0;",
         TEXT_ONLY,
     ),
     (
@@ -1054,6 +1091,34 @@ mod sheet {
                 vec![Some(false); 5],
                 "the muted settings refuse input"
             );
+        });
+    }
+
+    /// The rig editor's four primitives each show their variant on the sheet:
+    /// the numbered column badge in its three states, the large name field,
+    /// the required dot of a row label and the linked note.
+    #[test]
+    fn rig_editor_primitives_show_their_variants_on_the_sheet() {
+        on_controls_tab(|sheet| {
+            let round = all(sheet, "FFBadge")
+                .into_iter()
+                .filter(|b| b.size().width == b.size().height)
+                .count();
+            assert_eq!(round, 3, "filled, missing a required value, waiting");
+            let large = all(sheet, "FFTextField")
+                .into_iter()
+                .filter(|f| f.size().height == 36.0)
+                .count();
+            assert_eq!(large, 2, "a name, and the empty field with its prompt");
+            let described = |text: &'static str| {
+                ElementQuery::from_root(sheet)
+                    .match_descendants()
+                    .match_predicate(move |e| e.accessible_description().is_some_and(|d| d == text))
+                    .find_all()
+                    .len()
+            };
+            assert!(described("required") > 0, "a row label with the dot");
+            assert!(described("linked") > 0, "the linked note");
         });
     }
 

@@ -55,11 +55,11 @@ The preview is the picture drawn inside the brush ring of the Composite while th
     Expect: the preview is present in the second window (`shot <png> --window 1 --crop FFBrushCursor::preview` writes a picture) and absent in the main window (`shot <png> --window 0 --crop FFBrushCursor::preview` reports `0 elements`).
 24. Hover the main window's pane (`FFCanvas::pane-left`, `--window 0`).
     Expect: Must not: the main window shows a preview (its crop shot reports `0 elements`); the second window's crop shot still writes a picture.
-25. Click the dock control (`FFUndockControl::area` 0, in the second window, `--window 1`, by id: `click-id FFUndockControl::area 0 --window 1`; a lookup by the label "Dock pane" finds no button).
+25. Click the dock control (`FFUndockControl::area` 0, in the second window, `--window 1`, by id: `click-id FFUndockControl::area 0 --window 1`; a lookup by the label "Back to main window" finds no button).
     Expect: the main window shows two panes, the frame pane and the pane labelled "Composite"; `buttons AppWindow::editor-toolbar` lists **Undo**, **Redo** and **Save checkpoint** with enabled false; the CHECKPOINTS list shows 1 row.
 ## Hovering changed nothing
 26. Click **Export image** (`FFCheckpointPanel::checkpoint-export`).
-    Expect: the dialog "Export image" shows the line "Exporting the unsaved fuse result held in this tab."; the line "Exporting your current unsaved retouch edits." is not shown.
+    Expect: the dialog "Export image" shows the context line "Unsaved result"; no context line starting "Unsaved edits on" is shown.
 27. Press Escape.
     Expect: Must not: an edit shows; the dialog is gone, `buttons AppWindow::editor-toolbar` lists **Undo**, **Redo** and **Save checkpoint** with enabled false and the CHECKPOINTS list shows 1 row.
 ## A stroke with the preview on

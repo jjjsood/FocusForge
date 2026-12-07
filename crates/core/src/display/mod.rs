@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The 16-to-8-bit display reduction and the constants both sides of the
 //! GPU/CPU parity claim share -- no tone curve, ordered dither only. Every
@@ -56,6 +56,7 @@ pub fn reduce16to8(v: u16, x: u32, y: u32) -> u8 {
 /// under integer division, `0` when `frame_count <= 1` so a single-frame
 /// map divides by nothing. `frame_count` is never `0`
 /// (`crate::zmap::ZMapInfo::new` refuses it).
+#[cfg(feature = "test-algorithms")]
 pub fn zmap_index_scale(frame_count: u32) -> u32 {
     if frame_count <= 1 {
         0
@@ -68,8 +69,8 @@ pub fn zmap_index_scale(frame_count: u32) -> u32 {
 /// as, read next to it and used by both this twin and the WGSL kernel.
 pub const NO_SOURCE_DISPLAY: u8 = 0;
 
-/// The rayon CPU twin of `crates/gpu`'s display kernel, in the RGBA8-output
-/// shape [`crate::gpu::self_check_cpu`] already uses.
+/// The rayon CPU twin of `crates/gpu`'s display kernel, producing RGBA8
+/// output.
 ///
 /// `samples_per_pixel == 1` is the Z-Map path: [`NO_SOURCE`] maps straight
 /// to [`NO_SOURCE_DISPLAY`] (never through the reduction, so it can never

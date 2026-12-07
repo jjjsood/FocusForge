@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary, holding the one memory test that needs isolation --
 //! a counting `#[global_allocator]` is process-wide, so a sibling test in the
@@ -18,9 +18,8 @@ mod common;
 
 use common::align::{open_stack_context, resolved_defaults};
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use focusforge_core::algorithm::{AlgorithmError, AlignAlgorithm, AlignContext, TileReader};
 use focusforge_core::align::{
@@ -32,59 +31,12 @@ use focusforge_core::params::{ParamValue, ParamValues, StackContext};
 use focusforge_core::tile::plan::DEFAULT_TILE_SIZE;
 use focusforge_core::tile::{HostBudget, Rect};
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAllocator;
-
-// SAFETY: delegates every operation straight to `System`, the platform
-// allocator that is already sound; the only addition is byte-counting
-// bookkeeping around each call, which touches no allocation itself.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: `layout` is exactly what the caller of `GlobalAlloc::alloc`
-        // must already guarantee is valid; forwarded unchanged to `System`.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let cur = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            PEAK.fetch_max(cur, Ordering::SeqCst);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            if new_size >= layout.size() {
-                let delta = new_size - layout.size();
-                let cur = LIVE.fetch_add(delta, Ordering::SeqCst) + delta;
-                PEAK.fetch_max(cur, Ordering::SeqCst);
-            } else {
-                let delta = layout.size() - new_size;
-                LIVE.fetch_sub(delta, Ordering::SeqCst);
-            }
-        }
-        new_ptr
-    }
-}
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::{LIVE, peak_since_reset, reset_peak};
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn reset_peak() {
-    PEAK.store(LIVE.load(Ordering::SeqCst), Ordering::SeqCst);
-}
-
-fn peak_since_reset() -> usize {
-    PEAK.load(Ordering::SeqCst)
-}
+static ALLOCATOR: counting_alloc::ProcessWide = counting_alloc::ProcessWide;
 
 /// Serializes memory-measuring tests in this binary against each other.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -351,12 +303,7 @@ struct SyntheticFrames {
 }
 
 impl TileReader for SyntheticFrames {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         for row in 0..rect.height as usize {
             let src = (rect.y as usize + row) * self.width as usize + rect.x as usize;
             out[row * rect.width as usize..][..rect.width as usize]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-gui`'s entry point. Every flag below exists so the window
 //! can be observed without a person in front of it.
@@ -16,7 +16,8 @@ use clap::Parser;
 #[cfg(feature = "theme-sheet")]
 use focusforge_gui::ThemeSheet;
 use focusforge_gui::bridge::Canvas;
-use focusforge_gui::{AppController, AppWindow, Theme, bridge, job, picker, screenshot};
+use focusforge_gui::live_stack::RangeField;
+use focusforge_gui::{AppController, AppWindow, Shell, Theme, bridge, job, picker, screenshot};
 use slint::ComponentHandle;
 use slint::wgpu_30::wgpu;
 #[cfg(target_os = "linux")]
@@ -102,18 +103,6 @@ struct Args {
     /// apply or persist a source-presentation preference.
     #[arg(long, value_enum)]
     appearance_preview: Option<AppearancePreview>,
-    /// Displays a deterministic compact Images-panel state for native
-    /// inspection without reading source files.
-    #[arg(long, value_enum, conflicts_with = "open")]
-    list_preview: Option<ListPreview>,
-    /// Displays deterministic Image list states for native inspection without
-    /// reading source files.
-    #[arg(long, value_enum, conflicts_with_all = ["open", "list_preview"])]
-    image_list_preview: Option<ImageListPreview>,
-    /// Displays deterministic Large preview states for native inspection
-    /// without reading source files.
-    #[arg(long, value_enum, conflicts_with_all = ["open", "list_preview", "image_list_preview"])]
-    large_preview: Option<LargePreview>,
     /// Selects the dock's tab row at startup: `images` or `settings`.
     #[arg(long)]
     dock_tab: Option<String>,
@@ -138,6 +127,72 @@ struct Args {
     /// load lands.
     #[arg(long)]
     projects_overlay: bool,
+    /// Opens the Live stack tab at startup, as "Take live stack" does. With
+    /// `--open`, the loaded project's tab is selected once it lands.
+    #[arg(long)]
+    live_stack: bool,
+    /// Reads capture profiles and confirmed drivers under DIR instead of the
+    /// configuration folder.
+    #[arg(long, value_name = "DIR")]
+    capture_config_dir: Option<PathBuf>,
+    /// With `--live-stack`, chooses the saved capture profile NAME.
+    #[arg(long, requires = "live_stack", value_name = "NAME")]
+    rig_profile: Option<String>,
+    /// With `--rig-profile`, connects the chosen rig at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_connect: bool,
+    /// With `--rig-profile`, runs the connection test at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_test: bool,
+    /// With `--rig-profile`, opens the Rig settings overlay at startup.
+    #[arg(long, requires = "rig_profile")]
+    rig_settings: bool,
+    /// With `--rig-settings`, types TEXT into the overlay's MOTION field
+    /// ID (prerun_mm, jog_step_um, fine_jog_step_um).
+    #[arg(long, requires = "rig_settings", value_name = "ID=TEXT")]
+    rig_type: Vec<String>,
+    /// With `--rig-settings`, presses the search button of the rail's device
+    /// field ID (port, device).
+    #[arg(long, requires = "rig_settings", value_name = "ID")]
+    rig_search: Option<String>,
+    /// Lists the overlay's devices from a canned scenario instead of this
+    /// machine's: `one`, `several`, `many`, `none`, `error` or `slow`.
+    #[cfg(feature = "capture-simulator")]
+    #[arg(
+        long,
+        value_name = "SCENARIO",
+        value_parser = ["one", "several", "many", "none", "error", "slow"]
+    )]
+    simulated_devices: Option<String>,
+    /// With `--rig-settings`, presses the overlay's Delete, which asks first.
+    #[arg(long, requires = "rig_settings")]
+    rig_delete: bool,
+    /// With `--live-stack`, opens the Rig settings overlay on a new profile.
+    #[arg(long, requires = "live_stack", conflicts_with = "rig_settings")]
+    rig_new_profile: bool,
+    /// With `--rig-new-profile`, types NAME into the profile name field.
+    #[arg(long, requires = "rig_new_profile", value_name = "NAME")]
+    rig_name: Option<String>,
+    /// With `--live-stack`, opens the rig popover at startup.
+    #[arg(long, requires = "live_stack")]
+    rig_menu: bool,
+    /// With `--live-stack`, chooses Fine on the jog bar.
+    #[arg(long, requires = "live_stack")]
+    jog_fine: bool,
+    /// With `--live-stack`, opens the jog bar's Set | Go to list.
+    #[arg(long, requires = "live_stack")]
+    jog_mode_menu: bool,
+    /// With `--rig-connect` and `--capture-config-dir`, presses the jog bar's
+    /// Back, Forward, Start or End, or chooses its Go to mode, once the rig is
+    /// connected and idle; `start=TEXT` and `end=TEXT` type into that RANGE
+    /// field at their turn. Repeatable; each press waits for the last.
+    #[arg(long, requires_all = ["rig_connect", "capture_config_dir"], value_name = "back|forward|goto|start|end|FIELD=TEXT")]
+    jog_press: Vec<String>,
+    /// With `--live-stack`, types TEXT into the Settings field FIELD
+    /// (start, end, step, settle_s, post_shot_s, frame_timeout_s).
+    /// Repeatable.
+    #[arg(long, requires = "live_stack", value_name = "FIELD=TEXT")]
+    live_type: Vec<String>,
     /// Opens the step calculator overlay at startup.
     #[arg(long)]
     calculator: bool,
@@ -153,14 +208,10 @@ struct Args {
     /// With `--analytics`, pauses the count MS milliseconds after each tile.
     #[arg(long, requires = "analytics", value_name = "MS")]
     analytics_tile_pause_ms: Option<u64>,
-    /// With `--calculator`, selects the objective optics.
-    #[arg(long, requires = "calculator")]
-    calculator_objective: bool,
-    /// With `--calculator`, types TEXT into field slot SLOT (0 time per
-    /// frame, 1 magnification, 2 f-stop or numerical aperture, 3 overlap,
-    /// 4 depth range). Repeatable.
-    #[arg(long, requires = "calculator", value_name = "SLOT=TEXT")]
-    calculator_type: Vec<String>,
+    /// With `--calculator` and `--live-stack`, presses "Apply values" after
+    /// the typed entries.
+    #[arg(long, requires_all = ["calculator", "live_stack"])]
+    calculator_apply: bool,
     /// Presses `Save project` once the last `--fuse-tabs` run settles,
     /// accepting the proposed path without a dialog -- for inspecting the
     /// saved state with no click sequence.
@@ -246,34 +297,6 @@ enum AppearancePreview {
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
-enum ListPreview {
-    Complete,
-    Dragging,
-    Empty,
-    Editor,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum ImageListPreview {
-    Complete,
-    States,
-    Tooltip,
-    Dragging,
-    Empty,
-    Editor,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum LargePreview {
-    Complete,
-    States,
-    Tooltip,
-    Dragging,
-    Empty,
-    Editor,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
 enum UndockPane {
     Frame,
     Composite,
@@ -288,7 +311,7 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     use focusforge_gui::job::ExportFormat;
     // `ready`, `ready-png`, `ready-jpeg`, `ready-dng`, `ready-menu` (TIFF
     // compression list open), `writing`, `refused` or `refused-format` (a
-    // format cause, no `Locate frames…`).
+    // format cause, no `Find frames…`).
     let (stage, variant) = spec.split_once('-').unwrap_or((spec, ""));
     let choice = focusforge_gui::export_settings::ExportChoice {
         format: match variant {
@@ -301,16 +324,12 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     };
     let open = (variant == "menu").then_some("tiff-compression");
     focusforge_gui::bridge::push_export_view(app, &choice.view(open));
-    app.set_export_open(true);
-    app.set_export_context("mantis-512.ffp · Details · 2026-09-28 14:32".into());
-    app.set_export_what("Exporting the saved checkpoint you selected.".into());
-    app.set_export_stage(stage.into());
-    app.set_export_writing_file_name(if stage == "writing" {
-        "mantis-512-checkpoint-3.tif".into()
-    } else {
-        slint::SharedString::default()
-    });
-    app.set_export_can_locate(!(stage == "refused" && variant == "format"));
+    app.global::<Shell>().set_export_open(true);
+    app.global::<Shell>()
+        .set_export_context("Details · 2026-09-28 14:32".into());
+    app.global::<Shell>().set_export_stage(stage.into());
+    app.global::<Shell>()
+        .set_export_can_locate(!(stage == "refused" && variant == "format"));
     let lines: Vec<slint::SharedString> = if stage == "refused" && variant == "format" {
         vec![
             "JPEG can't be bigger than 65,535 pixels on a side. This image is 70,000 × 40,000."
@@ -324,7 +343,8 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     } else {
         Vec::new()
     };
-    app.set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
+    app.global::<Shell>()
+        .set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
 }
 
 /// The post-fuse actions `start_fuse_tabs_timer` may run once every pressed
@@ -397,8 +417,8 @@ fn start_fuse_tabs_timer(
             pressed.push(index);
             // The window's own callbacks, so a press here arms the poll
             // timer exactly as a click on the button does.
-            app.invoke_tab_selected(index as i32);
-            app.invoke_fuse_requested();
+            app.global::<Shell>().invoke_tab_selected(index as i32);
+            app.global::<Shell>().invoke_fuse_requested();
         }
         presses_left.set(false);
         if (save || close || quit || overlay || enter_editor || cancel_quit_after.is_some()) && {
@@ -412,7 +432,7 @@ fn start_fuse_tabs_timer(
             return;
         }
         if enter_editor {
-            app.invoke_mode_selected("editor".into());
+            app.global::<Shell>().invoke_mode_selected("editor".into());
         }
         if save {
             controller
@@ -434,7 +454,7 @@ fn start_fuse_tabs_timer(
             let app_weak = app.as_weak();
             slint::Timer::single_shot(Duration::from_millis(ms), move || {
                 if let Some(app) = app_weak.upgrade() {
-                    app.invoke_close_guard_cancelled();
+                    app.global::<Shell>().invoke_close_guard_cancelled();
                 }
             });
         }
@@ -474,9 +494,53 @@ fn start_frame_remove_timer(
         {
             return;
         }
-        app.invoke_images_frame_remove_requested(index as i32);
+        app.global::<Shell>()
+            .invoke_images_frame_remove_requested(index as i32);
         if let Some(t) = timer_slot.borrow().as_ref() {
             t.stop();
+        }
+    });
+    *slot.borrow_mut() = Some(timer);
+}
+
+/// Presses the jog bar's control named by each of `presses` in turn, each
+/// once the rig is connected and no move runs. The timer holds itself and stops
+/// after the last press.
+fn start_jog_press_timer(
+    app_weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<AppController>>,
+    presses: Vec<String>,
+) {
+    let slot: Rc<RefCell<Option<slint::Timer>>> = Rc::default();
+    let timer_slot = slot.clone();
+    let mut presses = presses.into_iter();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, job::POLL, move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if !controller.lock().unwrap().jog_bar_view().idle {
+            return;
+        }
+        match presses.next().as_deref() {
+            Some("back") => app.global::<Shell>().invoke_jog_back_pressed(),
+            Some("forward") => app.global::<Shell>().invoke_jog_forward_pressed(),
+            Some("goto") => app.global::<Shell>().invoke_jog_mode_chosen("goto".into()),
+            Some("start") => app.global::<Shell>().invoke_jog_start_pressed(),
+            Some("end") => app.global::<Shell>().invoke_jog_end_pressed(),
+            Some(other) => match other.split_once('=') {
+                Some((field @ ("start" | "end"), text)) => {
+                    app.global::<Shell>().invoke_live_range_edited(field.into(), text.into());
+                }
+                _ => tracing::warn!(
+                    "--jog-press expects back, forward, goto, start, end, start=TEXT or end=TEXT, got {other:?}"
+                ),
+            },
+            None => {
+                if let Some(timer) = timer_slot.borrow().as_ref() {
+                    timer.stop();
+                }
+            }
         }
     });
     *slot.borrow_mut() = Some(timer);
@@ -1033,8 +1097,10 @@ fn run_window<T: ComponentHandle + 'static>(
                             return;
                         }
                         if let Some(app) = app_handle.and_then(|app| app.upgrade()) {
-                            app.set_frame_source(slint::Image::default());
-                            app.set_composite_source(slint::Image::default());
+                            app.global::<Shell>()
+                                .set_frame_source(slint::Image::default());
+                            app.global::<Shell>()
+                                .set_composite_source(slint::Image::default());
                         }
                         if let Some(canvas) = canvas {
                             canvas.borrow_mut().detach_device();
@@ -1054,7 +1120,7 @@ fn run_window<T: ComponentHandle + 'static>(
                             != app.window().scale_factor()
                     {
                         slint::Timer::single_shot(Duration::ZERO, move || {
-                            app.invoke_canvas_resized();
+                            app.global::<Shell>().invoke_canvas_resized();
                         });
                     }
                 }
@@ -1238,8 +1304,10 @@ fn run_window<T: ComponentHandle + 'static>(
         controller.remove_own_stores();
     }
     if let Some(app) = app_handle.and_then(|app| app.upgrade()) {
-        app.set_frame_source(slint::Image::default());
-        app.set_composite_source(slint::Image::default());
+        app.global::<Shell>()
+            .set_frame_source(slint::Image::default());
+        app.global::<Shell>()
+            .set_composite_source(slint::Image::default());
     }
     if let Some(canvas) = canvas {
         canvas.borrow_mut().detach_device();
@@ -1309,11 +1377,12 @@ fn install_input_table(
 
     if let Some(section) = &args.settings_section {
         controller.open_settings();
-        app.set_settings_open(true);
+        app.global::<Shell>().set_settings_open(true);
         let parsed = focusforge_gui::SettingsSection::from_slug(section)
             .expect("`--settings-section` was validated against the section list in `run`");
         controller.select_settings_section(parsed);
-        app.set_settings_section(parsed.slug().into());
+        app.global::<Shell>()
+            .set_settings_section(parsed.slug().into());
     }
 }
 
@@ -1327,47 +1396,26 @@ fn apply_appearance_preview(app: &AppWindow, preview: Option<AppearancePreview>)
             false,
             false,
             false,
-            "Could not save settings. Previous saved view kept.",
+            "Couldn't save settings.toml: Permission denied (os error 13)",
         ),
         Some(AppearancePreview::Default) | None => ("image-list", false, false, false, ""),
     };
-    app.set_appearance_presentation(presentation.into());
-    app.set_appearance_menu_open(menu_open);
-    app.set_appearance_menu_focused(menu_focused);
-    app.set_appearance_menu_disabled(menu_disabled);
-    app.set_appearance_save_error(save_error.into());
-}
-
-fn preview_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRowView {
-    focusforge_gui::ImageRowView {
-        kind: "frame".into(),
-        method: "".into(),
-        strokes: "".into(),
-        badges: Default::default(),
-        collapsed: false,
-        top: 0.0,
-        height: 0.0,
-        index: 0,
-        chip: slint::Color::from_rgb_u8(chip[0], chip[1], chip[2]),
-        name: name.into(),
-        time_text: time.into(),
-        capture_stamp: "".into(),
-        full_name: "".into(),
-        excluded: false,
-        unresolved: false,
-        selected: false,
-        hovered: false,
-        focused: false,
-        job_disabled: false,
-        preview: preview_image(),
-        preview_state: "ready".into(),
-    }
+    app.global::<Shell>()
+        .set_appearance_presentation(presentation.into());
+    app.global::<Shell>().set_appearance_menu_open(menu_open);
+    app.global::<Shell>()
+        .set_appearance_menu_focused(menu_focused);
+    app.global::<Shell>()
+        .set_appearance_menu_disabled(menu_disabled);
+    app.global::<Shell>()
+        .set_appearance_save_error(save_error.into());
 }
 
 #[cfg(feature = "theme-sheet")]
 fn run_sheet(args: &Args, inspection: &Inspection) -> i32 {
     let sheet = ThemeSheet::new().expect("failed to instantiate ThemeSheet");
     fill_stage_sheet(&sheet);
+    fill_gap_sheet(&sheet);
     match focusforge_gui::sheet_specimens::preview_specimens() {
         Ok(specimens) => {
             sheet.set_preview_specimens(slint::ModelRc::new(slint::VecModel::from(specimens)));
@@ -1380,6 +1428,28 @@ fn run_sheet(args: &Args, inspection: &Inspection) -> i32 {
 #[cfg(not(feature = "theme-sheet"))]
 fn run_sheet(_args: &Args, _inspection: &Inspection) -> i32 {
     unreachable!("`--theme-sheet` is refused before a window is created")
+}
+
+/// The gap colours of the sheet's gap samples: the palette the live run view
+/// draws, for 2, 5 and 12 gaps, and the grey of a row with no source.
+#[cfg(feature = "theme-sheet")]
+fn fill_gap_sheet(sheet: &ThemeSheet) {
+    use focusforge_gui::live_stack::gap_color;
+    use focusforge_gui::theme_sheet::GapSamples;
+    let color = |[r, g, b]: [u8; 3]| slint::Color::from_rgb_u8(r, g, b);
+    let palette = |gaps: usize| {
+        slint::ModelRc::new(slint::VecModel::from_iter(
+            (0..gaps).map(|gap| color(gap_color(gap, gaps))),
+        ))
+    };
+    let samples = sheet.global::<GapSamples>();
+    samples.set_of_2(palette(2));
+    samples.set_of_5(palette(5));
+    samples.set_of_12(palette(12));
+    samples.set_no_source(color(focusforge_gui::job::source_color(
+        focusforge_gui::job::NO_SOURCE,
+        0,
+    )));
 }
 
 /// Samples for the sheet's stage view: a 5 x 4 tile grid over a synthetic
@@ -1460,570 +1530,6 @@ fn fill_stage_sheet(sheet: &ThemeSheet) {
     sheet.set_checkpoint_c3(chip(3));
 }
 
-fn preview_image() -> slint::Image {
-    let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(2, 2);
-    pixels.make_mut_bytes().copy_from_slice(&[
-        220, 201, 55, 255, 112, 132, 48, 255, 160, 222, 58, 255, 180, 171, 53, 255,
-    ]);
-    slint::Image::from_rgba8(pixels)
-}
-
-/// Installs `rows` stacked from the top of the list at `row_height` each, as
-/// the live panel places them, with the content height they add up to.
-fn set_stacked_preview_rows(
-    app: &AppWindow,
-    rows: Vec<focusforge_gui::ImageRowView>,
-    row_height: f32,
-) {
-    let content_height = rows.len() as f32 * row_height;
-    let rows: Vec<_> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, row)| focusforge_gui::ImageRowView {
-            top: index as f32 * row_height,
-            height: row_height,
-            index: index as i32,
-            ..row
-        })
-        .collect();
-    app.set_list_preview_content_height(content_height);
-    app.set_list_preview_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
-}
-
-fn image_list_row(chip: [u8; 3], name: &str, time: &str) -> focusforge_gui::ImageRowView {
-    let mut row = preview_row(chip, name, time);
-    row.capture_stamp = time.into();
-    row
-}
-
-/// Installs native-inspection data for the compact source-list surface.
-/// The normal source model continues to own all live rows and interactions.
-fn apply_list_preview(app: &AppWindow, preview: Option<ListPreview>) {
-    let Some(preview) = preview else {
-        return;
-    };
-
-    let (mode, header, rows, dragging, target, offset) = match preview {
-        ListPreview::Complete | ListPreview::Dragging => (
-            "stacking",
-            "6 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: true,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([220, 201, 55], "IMG_9819.tif", "16:42:09")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: true,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([180, 171, 53], "IMG_9820.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: true,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([112, 132, 48], "IMG_9823.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: true,
-                    job_disabled: true,
-                    ..preview_row([160, 222, 58], "IMG_9824.tif", "16:42:09")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([220, 201, 55], "IMG_9819-long-filename.tif", "16:42:09")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([220, 201, 55], "IMG_9825.tif", "16:44:11")
-                },
-            ],
-            if matches!(preview, ListPreview::Dragging) {
-                4
-            } else {
-                -1
-            },
-            if matches!(preview, ListPreview::Dragging) {
-                3
-            } else {
-                -1
-            },
-            if matches!(preview, ListPreview::Dragging) {
-                -26.0
-            } else {
-                0.0
-            },
-        ),
-        ListPreview::Empty => ("stacking", "0 images", Vec::new(), -1, -1, 0.0),
-        ListPreview::Editor => (
-            "editor",
-            "Source legend",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([220, 201, 55], "IMG_9819.tif", "10")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([180, 171, 53], "IMG_9820.tif", "11")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([160, 222, 58], "IMG_9821.tif", "12")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    ..preview_row([112, 132, 48], "IMG_9822.tif", "13")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-        ),
-    };
-
-    app.set_list_preview_active(true);
-    app.set_list_preview_mode(mode.into());
-    app.set_list_preview_presentation("list".into());
-    app.set_list_preview_header_text(header.into());
-    set_stacked_preview_rows(app, rows, focusforge_gui::images::ROW_HEIGHT);
-    app.set_list_preview_drag_offset(offset);
-    app.set_list_preview_dragging_row(dragging);
-    app.set_list_preview_drag_target_row(target);
-}
-
-/// Installs bounded source-view examples for the Image list inspection path.
-/// It shares the static dock seam with List while leaving controller data intact.
-fn apply_image_list_preview(app: &AppWindow, preview: Option<ImageListPreview>) {
-    let Some(preview) = preview else {
-        return;
-    };
-
-    let (header, rows, dragging, target, offset, editor) = match preview {
-        ImageListPreview::Complete => (
-            "4 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: true,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "11.10.26\n16:42")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: true,
-                    unresolved: false,
-                    selected: false,
-                    hovered: true,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: true,
-                    job_disabled: true,
-                    preview_state: "ready".into(),
-                    ..image_list_row([112, 132, 48], "IMG_9823.tif", "11.10.26\n16:43")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([160, 222, 58], "IMG_9824.tif", "11.10.26\n16:44")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        ImageListPreview::States => (
-            "3 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: true,
-                    job_disabled: false,
-                    preview_state: "loading".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9821.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: true,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "missing".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9822.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: true,
-                    focused: true,
-                    job_disabled: false,
-                    preview_state: "error".into(),
-                    ..image_list_row([160, 222, 58], "IMG_9824.tif", "11.10.26\n16:44")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        ImageListPreview::Tooltip => (
-            "1 image",
-            vec![focusforge_gui::ImageRowView {
-                excluded: false,
-                unresolved: false,
-                selected: false,
-                hovered: false,
-                focused: false,
-                job_disabled: false,
-                preview_state: "ready".into(),
-                ..image_list_row(
-                    [220, 201, 55],
-                    "IMG_9819_composite-exposure-calibrated-master-source-frame.tif",
-                    "11.10.26\n16:42",
-                )
-            }],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        ImageListPreview::Dragging => (
-            "3 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "11.10.26\n16:42")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "11.10.26\n16:42")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([160, 222, 58], "IMG_9821.tif", "11.10.26\n16:42")
-                },
-            ],
-            1,
-            0,
-            -120.0,
-            false,
-        ),
-        ImageListPreview::Empty => ("0 images", Vec::new(), -1, -1, 0.0, false),
-        ImageListPreview::Editor => (
-            "Source legend",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "10")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "11")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            true,
-        ),
-    };
-
-    app.set_list_preview_active(true);
-    app.set_list_preview_mode(if editor { "editor" } else { "stacking" }.into());
-    app.set_list_preview_presentation("image-list".into());
-    app.set_list_preview_header_text(header.into());
-    set_stacked_preview_rows(app, rows, 120.0);
-    app.set_list_preview_dragging_row(dragging);
-    app.set_list_preview_drag_target_row(target);
-    app.set_list_preview_drag_offset(offset);
-}
-
-/// Installs bounded source-view examples for the Large preview inspection
-/// path. It shares Image list's preview-only seam and leaves controller data
-/// intact.
-fn apply_large_preview(app: &AppWindow, preview: Option<LargePreview>) {
-    let Some(preview) = preview else {
-        return;
-    };
-
-    let (header, rows, dragging, target, offset, editor) = match preview {
-        LargePreview::Complete => (
-            "3 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: true,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "16:42:09")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: true,
-                    unresolved: false,
-                    selected: false,
-                    hovered: true,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: true,
-                    job_disabled: true,
-                    preview_state: "ready".into(),
-                    ..image_list_row([112, 132, 48], "IMG_9823.tif", "16:43:11")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        LargePreview::States => (
-            "3 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: true,
-                    job_disabled: false,
-                    preview_state: "loading".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9821.tif", "")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: true,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "missing".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9822.tif", "Unavailable")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: true,
-                    focused: true,
-                    job_disabled: false,
-                    preview_state: "error".into(),
-                    ..image_list_row([160, 222, 58], "IMG_9824.tif", "16:44:19")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        LargePreview::Tooltip => (
-            "1 image",
-            vec![focusforge_gui::ImageRowView {
-                excluded: false,
-                unresolved: false,
-                selected: false,
-                hovered: false,
-                focused: false,
-                job_disabled: false,
-                preview_state: "ready".into(),
-                ..image_list_row(
-                    [220, 201, 55],
-                    "IMG_9819_composite-exposure-calibrated-master-source-frame.tif",
-                    "16:42:09",
-                )
-            }],
-            -1,
-            -1,
-            0.0,
-            false,
-        ),
-        LargePreview::Dragging => (
-            "3 images",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "16:42:09")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "16:42:37")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([160, 222, 58], "IMG_9821.tif", "16:43:02")
-                },
-            ],
-            1,
-            0,
-            -200.0,
-            false,
-        ),
-        LargePreview::Empty => ("0 images", Vec::new(), -1, -1, 0.0, false),
-        LargePreview::Editor => (
-            "Source legend",
-            vec![
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: true,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([220, 201, 55], "IMG_9819.tif", "10")
-                },
-                focusforge_gui::ImageRowView {
-                    excluded: false,
-                    unresolved: false,
-                    selected: false,
-                    hovered: false,
-                    focused: false,
-                    job_disabled: false,
-                    preview_state: "ready".into(),
-                    ..image_list_row([180, 171, 53], "IMG_9820.tif", "11")
-                },
-            ],
-            -1,
-            -1,
-            0.0,
-            true,
-        ),
-    };
-
-    app.set_list_preview_active(true);
-    app.set_list_preview_mode(if editor { "editor" } else { "stacking" }.into());
-    app.set_list_preview_presentation("large".into());
-    app.set_list_preview_header_text(header.into());
-    set_stacked_preview_rows(app, rows, 200.0);
-    app.set_list_preview_dragging_row(dragging);
-    app.set_list_preview_drag_target_row(target);
-    app.set_list_preview_drag_offset(offset);
-}
-
 /// Sets the diagnostics directories, starts a scan for them on a background
 /// thread, and pushes the panel's first view -- which carries no rows yet,
 /// since nothing on this path reads either directory itself.
@@ -2073,9 +1579,12 @@ fn install_recent(
     controller.install_updates(updates);
     controller.install_editor(editor);
     controller.set_pinned_functions(&pinned);
-    app.set_appearance_presentation(controller.source_presentation().slug().into());
-    app.set_appearance_sharpness_heatmap(controller.sharpness_heatmap());
-    app.set_appearance_reduce_motion(controller.reduce_motion());
+    app.global::<Shell>()
+        .set_appearance_presentation(controller.source_presentation().slug().into());
+    app.global::<Shell>()
+        .set_appearance_sharpness_heatmap(controller.sharpness_heatmap());
+    app.global::<Shell>()
+        .set_appearance_reduce_motion(controller.reduce_motion());
     app.global::<Theme>()
         .set_reduce_motion(controller.reduce_motion());
     controller.install_recent(entries, config_dir);
@@ -2091,11 +1600,15 @@ fn start_update_check(
 ) {
     let preview = args.update_notice_preview.clone();
     let factory: focusforge_gui::ReleaseSourceFactory =
-        std::sync::Arc::new(move || match &preview {
-            Some(version) => Box::new(focusforge_gui::update_settings::PreviewRelease::new(
-                version,
-            )) as Box<dyn focusforge_gui::job::ReleaseSource + Send>,
-            None => Box::new(focusforge_gui::job::HttpReleaseSource::new()),
+        std::sync::Arc::new(move || match preview.clone() {
+            Some(version) => {
+                Box::new(move || Ok(focusforge_gui::update_settings::preview_release(&version)))
+                    as focusforge_gui::ReleaseFetch
+            }
+            None => {
+                let source = focusforge_gui::job::HttpReleaseSource::new();
+                Box::new(move || source.fetch())
+            }
         });
     let mut controller = controller.lock().unwrap();
     let settings = controller.update_settings().clone();
@@ -2428,7 +1941,11 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
     // Built before `select_backend`: the drop route (`bridge::DropHandler`)
     // installs on the `BackendSelector` chain before any window exists, and
     // needs the same renderer cell every other open path feeds.
-    let mut controller_state = AppController::new();
+    let mut controller_state = AppController::with_capture_config_dir(
+        args.capture_config_dir
+            .clone()
+            .or_else(focusforge_diagnostics::config_dir_from_env),
+    );
     let removed = controller_state.remove_orphaned_stores();
     if removed > 0 {
         tracing::info!(
@@ -2437,6 +1954,12 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         );
     }
     controller_state.set_analytics_background(true);
+    #[cfg(feature = "capture-simulator")]
+    if let Some(scenario) = &args.simulated_devices
+        && let Some(lister) = focusforge_gui::rig::simulated_devices(scenario)
+    {
+        controller_state.set_device_lister(lister);
+    }
     let controller = Arc::new(Mutex::new(controller_state));
     let canvas: Rc<RefCell<Canvas>> = Rc::new(RefCell::new(Canvas::default()));
     let app_handle: Rc<RefCell<Option<slint::Weak<AppWindow>>>> = Rc::new(RefCell::new(None));
@@ -2461,7 +1984,7 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
     } else {
         let app = AppWindow::new().expect("failed to instantiate AppWindow");
         *app_handle.borrow_mut() = Some(app.as_weak());
-        app.set_drop_unavailable(drop_unavailable);
+        app.global::<Shell>().set_drop_unavailable(drop_unavailable);
         let focusforge_gui::bridge::Installed {
             controller,
             job_timer,
@@ -2565,14 +2088,18 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                     let Some(app) = app_weak.upgrade() else {
                         return;
                     };
-                    if app.get_project_loaded() {
+                    if app.global::<Shell>().get_project_loaded() {
                         timer.stop();
                         if let Some(ms) = exit_after {
                             inspection.watchdog.set_interval(Duration::from_millis(ms));
                         }
                         match pane {
-                            UndockPane::Frame => app.invoke_frame_undock_requested(),
-                            UndockPane::Composite => app.invoke_composite_undock_requested(),
+                            UndockPane::Frame => {
+                                app.global::<Shell>().invoke_frame_undock_requested()
+                            }
+                            UndockPane::Composite => {
+                                app.global::<Shell>().invoke_composite_undock_requested()
+                            }
                         }
                         if let Some(ms) = dock_after {
                             let app_weak = app.as_weak();
@@ -2590,12 +2117,12 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                                     move || {
                                         if let Some(app) = app_weak.upgrade() {
                                             match pane {
-                                                UndockPane::Frame => {
-                                                    app.invoke_frame_undock_requested()
-                                                }
-                                                UndockPane::Composite => {
-                                                    app.invoke_composite_undock_requested()
-                                                }
+                                                UndockPane::Frame => app
+                                                    .global::<Shell>()
+                                                    .invoke_frame_undock_requested(),
+                                                UndockPane::Composite => app
+                                                    .global::<Shell>()
+                                                    .invoke_composite_undock_requested(),
                                             }
                                         }
                                         settled.set(true);
@@ -2609,7 +2136,7 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                             let app_weak = app.as_weak();
                             slint::Timer::single_shot(Duration::from_millis(ms), move || {
                                 if let Some(app) = app_weak.upgrade() {
-                                    app.invoke_window_close_requested();
+                                    app.global::<Shell>().invoke_window_close_requested();
                                 }
                             });
                         }
@@ -2631,25 +2158,77 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
             controller.lock().unwrap().toggle_images_sort_menu();
         }
 
-        apply_list_preview(&app, args.list_preview);
-        apply_image_list_preview(&app, args.image_list_preview);
-        apply_large_preview(&app, args.large_preview);
-
         if args.projects_overlay && args.fuse_tabs.is_empty() {
             controller.lock().unwrap().toggle_projects_overlay();
+        }
+        if args.live_stack {
+            let mut controller = controller.lock().unwrap();
+            controller.take_live_stack();
+            for entry in &args.live_type {
+                match entry.split_once('=') {
+                    Some(("start", text)) => controller.live_edit_range(RangeField::Start, text),
+                    Some(("end", text)) => controller.live_edit_range(RangeField::End, text),
+                    Some(("step", text)) => controller.live_edit_range(RangeField::Step, text),
+                    Some((id, text)) => controller.live_edit_timing(id, text),
+                    None => tracing::warn!("--live-type expects FIELD=TEXT, got {entry:?}"),
+                }
+            }
+            if let Some(name) = &args.rig_profile {
+                if let Err(err) = controller.select_rig_profile(name) {
+                    tracing::warn!("--rig-profile {name}: {err}");
+                } else {
+                    if args.rig_connect {
+                        controller.connect_rig();
+                    }
+                    if args.rig_test {
+                        controller.test_rig();
+                    }
+                    if args.rig_settings {
+                        controller.open_rig_settings();
+                    }
+                    for entry in &args.rig_type {
+                        match entry.split_once('=') {
+                            Some((id, text)) => {
+                                controller.edit_rig_settings(|e| {
+                                    e.edit_field(focusforge_gui::rig::Column::Rail, id, text);
+                                });
+                            }
+                            None => tracing::warn!("--rig-type expects ID=TEXT, got {entry:?}"),
+                        }
+                    }
+                    if let Some(id) = &args.rig_search {
+                        controller.press_rig_device_search(focusforge_gui::rig::Column::Rail, id);
+                    }
+                    if args.rig_delete {
+                        controller.ask_rig_profile_delete();
+                    }
+                }
+            }
+            if args.rig_new_profile {
+                controller.open_new_rig_profile();
+                if let Some(name) = &args.rig_name {
+                    controller.edit_rig_settings(|e| e.edit_name(name));
+                }
+            }
+            if args.rig_menu {
+                controller.toggle_rig_menu();
+            }
+            if args.jog_fine {
+                controller.set_jog_fine(true);
+            }
+            if args.jog_mode_menu {
+                controller.toggle_jog_mode_menu();
+            }
+        }
+        bridge::arm_rig_poll(&app.as_weak(), &controller);
+        if !args.jog_press.is_empty() {
+            start_jog_press_timer(app.as_weak(), controller.clone(), args.jog_press.clone());
         }
         if args.calculator {
             let mut controller = controller.lock().unwrap();
             controller.toggle_calculator();
-            if args.calculator_objective {
-                controller.calculator_set_optics("Objective (NA)");
-            }
-            for entry in &args.calculator_type {
-                if let Some((slot, text)) = entry.split_once('=')
-                    && let Ok(slot) = slot.parse::<usize>()
-                {
-                    controller.calculator_edit(slot, text);
-                }
+            if args.calculator_apply {
+                controller.calculator_apply();
             }
         }
 
@@ -2825,9 +2404,11 @@ mod tests {
     #[test]
     fn fuse_tabs_press_for_a_later_open_waits_for_that_tab() {
         i_slint_backend_testing::init_no_event_loop();
+        // Declared before the window, whose callbacks keep the controller and
+        // its mapped frames alive: a mapped file cannot be removed on Windows.
+        let dir = tempfile::tempdir().unwrap();
         let app = AppWindow::new().unwrap();
         app.window().set_size(slint::PhysicalSize::new(1440, 900));
-        let dir = tempfile::tempdir().unwrap();
         let (first, second) = (
             mantis_folder(dir.path(), "first", 3),
             mantis_folder(dir.path(), "second", 3),
@@ -3165,46 +2746,6 @@ mod tests {
         assert!(error.contains("no wgpu adapter"), "{error}");
     }
 
-    /// Whether the Images panel's scrollbar draws a thumb, which it does
-    /// only while the list's content is taller than the list.
-    fn images_scrollbar_thumb_shown(app: &AppWindow) -> bool {
-        i_slint_backend_testing::ElementQuery::from_root(app)
-            .match_id("FFImagesPanel::scrollbar")
-            .find_first()
-            .expect("the Images panel mounts its scrollbar")
-            .query_descendants()
-            .match_id("FFScrollbar::thumb")
-            .find_first()
-            .is_some()
-    }
-
-    #[test]
-    fn a_static_preview_scrolls_by_its_own_rows() {
-        i_slint_backend_testing::init_no_event_loop();
-        let app = AppWindow::new().unwrap();
-        // Each window leaves the list shorter than the preview's rows.
-        for (name, height) in [("list", 400), ("image-list", 500), ("large", 700)] {
-            app.window()
-                .set_size(slint::PhysicalSize::new(1440, height));
-            match name {
-                "list" => apply_list_preview(&app, Some(ListPreview::Complete)),
-                "image-list" => apply_image_list_preview(&app, Some(ImageListPreview::Complete)),
-                _ => apply_large_preview(&app, Some(LargePreview::Complete)),
-            }
-            i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-            assert!(
-                images_scrollbar_thumb_shown(&app),
-                "{name} preview in a {height} px window: rows taller than the list show a scrollbar thumb"
-            );
-        }
-        app.window().set_size(slint::PhysicalSize::new(1440, 1600));
-        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
-        assert!(
-            !images_scrollbar_thumb_shown(&app),
-            "the large preview's rows fit a 1600 px window, so no thumb"
-        );
-    }
-
     #[test]
     fn export_preview_names_a_fusion_method() {
         i_slint_backend_testing::init_no_event_loop();
@@ -3215,11 +2756,8 @@ mod tests {
             .collect();
         for spec in ["ready", "writing", "refused", "refused-format"] {
             apply_export_dialog_preview(&app, spec);
-            let context = app.get_export_context().to_string();
-            let method = context
-                .split(" · ")
-                .nth(1)
-                .unwrap_or_else(|| panic!("{context:?} has no method field"));
+            let context = app.global::<Shell>().get_export_context().to_string();
+            let method = context.split(" · ").next().unwrap_or_default();
             assert!(
                 methods.contains(&method),
                 "{method:?} in {context:?} is not a registered display name ({methods:?})"

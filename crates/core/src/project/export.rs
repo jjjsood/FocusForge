@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Export format selection and per-format options: the value the CLI's
 //! `export` command and the GUI's export modal both build, and hand to
@@ -179,7 +179,7 @@ pub static TIFF_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                     },
                     EnumVariant {
                         id: "deflate".to_string(),
-                        label: "Deflate".to_string(),
+                        label: "ZIP".to_string(),
                     },
                 ],
             },
@@ -230,7 +230,7 @@ pub static PNG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                     },
                     EnumVariant {
                         id: "default".to_string(),
-                        label: "Default".to_string(),
+                        label: "Normal".to_string(),
                     },
                     EnumVariant {
                         id: "best".to_string(),
@@ -408,6 +408,7 @@ impl MetadataOptions {
     }
 
     /// The inverse of [`Self::from_values`].
+    #[cfg(feature = "test-algorithms")]
     pub fn values(&self) -> ParamValues {
         let mut out = ParamValues::new();
         out.insert("exif".to_string(), ParamValue::Bool(self.exif));

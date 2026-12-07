@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The diagnostics bundle: one ZIP holding the rotated logs, the crash
 //! evidence, a system summary, the graphics adapter record, the effective

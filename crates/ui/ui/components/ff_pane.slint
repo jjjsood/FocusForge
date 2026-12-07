@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFErrorRow } from "ff_error_row.slint";
+import { FFGapCell, GapCellMark, GapLabelMark } from "ff_gap_cell.slint";
 import { FFPaneLabel } from "ff_pane_label.slint";
 import { FFUndockControl } from "ff_undock_control.slint";
 
@@ -16,6 +17,8 @@ export component FFPane inherits Rectangle {
     in property <bool> undock-enabled: true;
     in property <bool> dock-back: false;
     in property <bool> project-loaded: false;
+    // A Live stack pane offers the undock control without a project.
+    in property <bool> live-stack: false;
     in property <length> image-x;
     in property <length> image-y;
     in property <length> image-w;
@@ -33,6 +36,10 @@ export component FFPane inherits Rectangle {
     in property <length> backdrop-w;
     in property <length> backdrop-h;
     in property <bool> accent-border: false;
+    // Gap cells and their labels, in the pane's coordinates, drawn under the
+    // name label and the undock control.
+    in property <[GapCellMark]> gap-cells: [];
+    in property <[GapLabelMark]> gap-labels: [];
     out property <bool> crop-clips: image-crop.clip;
     callback undock-requested();
 
@@ -89,6 +96,23 @@ export component FFPane inherits Rectangle {
         // Content that fills the pane, drawn under the label and the undock control.
         @children
 
+        for mark in root.gap-cells: FFGapCell {
+            x: mark.x;
+            y: mark.y;
+            width: mark.width;
+            height: mark.height;
+            gap-color: mark.color;
+        }
+        // At its cell, kept inside the pane's side edges.
+        for mark in root.gap-labels: FFPaneLabel {
+            x: clamp(mark.anchor.x, Theme.space-2, parent.width - self.width - Theme.space-2);
+            y: mark.top;
+            number: mark.number;
+            icon-color: mark.anchor.color;
+            label: mark.text;
+            bordered: true;
+        }
+
         // Fills the four corners outside the rounded outline with the colour
         // behind the pane.
         Rectangle {
@@ -117,7 +141,7 @@ export component FFPane inherits Rectangle {
         y: ShellGeometry.pane-chrome-inset;
         enabled: root.undock-enabled;
         dock-back: root.dock-back;
-        visible: root.project-loaded && root.undock-enabled;
+        visible: (root.project-loaded || root.live-stack) && root.undock-enabled;
         triggered => { root.undock-requested(); }
     }
 

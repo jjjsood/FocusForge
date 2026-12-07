@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The closed function search on the editor bar: a trigger showing the search
 // glyph, a hint and the caps of the key that opens the search.
@@ -30,7 +30,7 @@ export component FFSearchField inherits Rectangle {
     hint := Text {
         x: ShellGeometry.search-field-inset + Theme.icon-md + ShellGeometry.search-field-inset;
         height: parent.height;
-        text: "Search functions";
+        text: "Search tools";
         color: Theme.text-muted;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
@@ -45,7 +45,7 @@ export component FFSearchField inherits Rectangle {
 
     TouchArea {
         accessible-role: button;
-        accessible-label: "Search functions";
+        accessible-label: "Search tools";
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }

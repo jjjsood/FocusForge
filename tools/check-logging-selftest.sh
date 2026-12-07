@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Selftest for tools/lib/run-logged.sh failure propagation.
 set -euo pipefail
 
@@ -62,54 +62,20 @@ run_case malformed-status 1 bash -c '
   wait "${RUNLOG_BG_PIDS[0]}" || true
   printf "0\\n" >"${RUNLOG_BG_STATUS[0]}"; runlog_summary gate
 ' _ "$REPO" "$TMP"
-run_case owner-write 2 bash -c '
-  source "$1/tools/lib/run-logged.sh"
-  runlog_write_owner() { return 1; }
-  RUNLOG_ROOT="$2/owner-root"; RUNLOG_DIR=""; runlog_init owner
-' _ "$REPO" "$TMP"
 run_case progress-write 2 bash -c '
   source "$1/tools/lib/run-logged.sh"
   runlog_progress() { return 1; }
   RUNLOG_DIR="$2/progress"; run_logged pass true
 ' _ "$REPO" "$TMP"
-run_case liveness-unknown 0 bash -c '
+# Five staged directories, and the pruning run's own directory aged older than all of them.
+run_case prune-keeps-newest 0 bash -c '
   source "$1/tools/lib/run-logged.sh"
-  mkdir -p "$2/live"; printf "1 unknown\\n" >"$2/live/.owner"
-  stat() { return 1; }
-  runlog_dir_is_live "$2/live"
-' _ "$REPO" "$TMP"
-run_case liveness-old-live 0 bash -c '
-  source "$1/tools/lib/run-logged.sh"
-  RUNLOG_ROOT="$2/old-live-root"; RUNLOG_DIR=""; runlog_init old-live
-  python3 -c "import os, sys, time; os.utime(sys.argv[1], (time.time() - 172800,) * 2)" "$RUNLOG_DIR"
-  runlog_dir_is_live "$RUNLOG_DIR"
-' _ "$REPO" "$TMP"
-run_case liveness-unreadable-owner 0 bash -c '
-  source "$1/tools/lib/run-logged.sh"
-  mkdir -p "$2/unreadable"; printf "1 1\\n" >"$2/unreadable/.owner"
-  read() { return 1; }
-  runlog_dir_is_live "$2/unreadable"
-' _ "$REPO" "$TMP"
-finished_status=0
-[ -d /proc ] && finished_status=1
-run_case liveness-known-finished "$finished_status" bash -c '
-  source "$1/tools/lib/run-logged.sh"
-  mkdir -p "$2/finished"; printf "999999 1\\n" >"$2/finished/.owner"
-  runlog_dir_is_live "$2/finished"
-' _ "$REPO" "$TMP"
-run_case liveness-no-proc 0 bash -c '
-  source "$1/tools/lib/run-logged.sh"
-  function [ {
-    if builtin test "${!#}" = "]"; then
-      set -- "${@:1:$(( $# - 1 ))}"
-    fi
-    if builtin test "$#" -eq 2 && builtin test "$1" = -d && builtin test "$2" = /proc; then
-      return 1
-    fi
-    builtin test "$@"
-  }
-  mkdir -p "$2/no-proc"; printf "999999 1\\n" >"$2/no-proc/.owner"
-  runlog_dir_is_live "$2/no-proc"
+  root="$2/prune-root"; mkdir -p "$root"
+  for n in 1 2 3 4 5; do mkdir "$root/old-$n"; touch -t "202601010000.0$n" "$root/old-$n"; done
+  mkdir() { command mkdir "$@" && touch -t 200001010000 "$RUNLOG_DIR"; }
+  RUNLOG_ROOT="$root"; RUNLOG_DIR=""; RUNLOG_KEEP=2; runlog_init own
+  unset -f mkdir
+  [ "$(ls "$root" | wc -l)" -eq 3 ] && [ -d "$root/old-4" ] && [ -d "$root/old-5" ] && [ -d "$RUNLOG_DIR" ]
 ' _ "$REPO" "$TMP"
 run_case summary-closed-stdout 0 bash -c '
   source "$1/tools/lib/run-logged.sh"

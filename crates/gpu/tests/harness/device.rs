@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Adapter selection, the single-device invariant, and the limits check --
 //! `#![cfg(feature = "gpu-tests")]` lives on the crate-root `tests/harness.rs`.

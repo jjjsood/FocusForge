@@ -1,0 +1,45 @@
+[package]
+name = "focusforge-capture-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+simulator = []
+wemacro = ["dep:serialport", "dep:btleplug", "dep:futures", "dep:tokio", "dep:libdbus-sys"]
+grbl = ["dep:serialport"]
+process = ["dep:serde", "dep:serde_json", "dep:blake3"]
+ccapi = ["dep:ureq", "dep:rustls", "dep:ring", "dep:serde_json"]
+folder = ["dep:jiff"]
+
+[dependencies]
+blake3 = { version = "1.8.7", optional = true }
+btleplug = { version = "0.13.5", optional = true }
+focusforge-capture = { path = "../capture" }
+focusforge-core = { path = "../core" }
+futures = { version = "0.3.34", default-features = false, optional = true }
+jiff = { version = "1.0.0", optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+serialport = { version = "4.10.1", default-features = false, optional = true }
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-multi-thread", "time"], optional = true }
+toml = "1"
+ureq = { version = "~3.5", default-features = false, features = ["rustls-no-provider"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libdbus-sys = { version = "0.2.7", features = ["vendored"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "focusforge-sim-driver"
+path = "src/bin/sim_driver.rs"
+required-features = ["process", "simulator"]

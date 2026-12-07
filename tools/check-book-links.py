@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Check every relative link and image in a built mdBook.
 
 Usage: python3 -I tools/check-book-links.py [BOOK_DIR]

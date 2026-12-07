@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Grouping a directory of frames into stacks -- **proposed**, never
 //! decided silently.
@@ -33,6 +33,7 @@ use super::tiff::header::{TAG_DATE_TIME_ORIGINAL, TiffHeader};
 use super::{
     JPEG_EXTENSIONS, RAW_EXTENSIONS, RawStack, all_frame_paths, has_extension, read_source_metadata,
 };
+use crate::project::capture_log;
 
 /// The capture-time gap that starts a new group: frames further apart than
 /// this belong to different stacks.
@@ -83,6 +84,9 @@ pub enum GroupSignal {
     TiffBoth,
     /// Untimed TIFF frames beside timed TIFF frames.
     TiffUntimed,
+    /// A capture log beside the frames covers every one of them: the folder
+    /// is one group in rail order, however far apart the capture times are.
+    CaptureLog,
 }
 
 impl GroupSignal {
@@ -101,6 +105,7 @@ impl GroupSignal {
             GroupSignal::TiffCaptureTime => "tiff/capture-time",
             GroupSignal::TiffBoth => "tiff/directory+capture-time",
             GroupSignal::TiffUntimed => "tiff/untimed",
+            GroupSignal::CaptureLog => "capture-log",
         }
     }
 
@@ -139,7 +144,8 @@ pub struct Group {
     pub name: String,
     /// The directory its frames were enumerated from.
     pub dir: PathBuf,
-    /// In `all_frame_paths` order (bytewise by file name), always.
+    /// In rail order when a capture log covers every frame, else in
+    /// `all_frame_paths` order (bytewise by file name).
     pub frames: Vec<PathBuf>,
     pub signal: GroupSignal,
     pub first_time: Option<CaptureTime>,
@@ -259,6 +265,25 @@ pub fn propose_with_progress(
                 time_signal_available = true;
             }
             capture_times.extend(frames.iter().cloned().zip(timed.iter().cloned()));
+            if let Some(ordered) = capture_log::rail_order(&frames) {
+                groups.push(Group {
+                    name: String::new(),
+                    dir: dir.clone(),
+                    frames: ordered,
+                    signal: GroupSignal::CaptureLog,
+                    first_time: timed
+                        .iter()
+                        .flatten()
+                        .min_by_key(|t| t.epoch_seconds)
+                        .cloned(),
+                    last_time: timed
+                        .iter()
+                        .flatten()
+                        .max_by_key(|t| t.epoch_seconds)
+                        .cloned(),
+                });
+                continue;
+            }
             let mut partition_groups = group_one_directory(&dir, &frames, &timed);
             if has_raw && has_tiff {
                 for group in &mut partition_groups {

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Auto-crop: the region every frame of a stack covers, and the largest
 //! axis-aligned rectangle inscribed in it.
@@ -51,12 +51,7 @@ fn footprint_quad(t: &Transform, frame: (u32, u32)) -> Result<[(f64, f64); 4], A
         (w - 1.0 - r, h - 1.0 - r),
         (r, h - 1.0 - r),
     ];
-    let frame_rect = Rect {
-        x: 0,
-        y: 0,
-        width: frame.0,
-        height: frame.1,
-    };
+    let frame_rect = Rect::new(0, 0, frame.0, frame.1);
 
     let mut quad = [(0.0, 0.0); 4];
     for (i, &(x, y)) in src_corners.iter().enumerate() {
@@ -561,12 +556,12 @@ fn round_rect(x_lo: f64, x_hi: f64, y_lo: f64, y_hi: f64) -> Option<Rect> {
         x >= 0.0 && y >= 0.0,
         "the covered region is a subset of the reference frame's own inset rect: x={x} y={y}"
     );
-    Some(Rect {
-        x: x as u32,
-        y: y as u32,
-        width: (x_end - x + 1.0) as u32,
-        height: (y_end - y + 1.0) as u32,
-    })
+    Some(Rect::new(
+        x as u32,
+        y as u32,
+        (x_end - x + 1.0) as u32,
+        (y_end - y + 1.0) as u32,
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -716,12 +711,7 @@ mod tests {
             .expect("non-empty");
         assert_eq!(
             rect,
-            Rect {
-                x: r,
-                y: r,
-                width: w - 2 * r,
-                height: h - 2 * r,
-            },
+            Rect::new(r, r, w - 2 * r, h - 2 * r),
             "every footprint, including an identity one, is inset by KERNEL_RADIUS"
         );
     }
@@ -760,12 +750,7 @@ mod tests {
             let x_hi = (w as f64 - 1.0 - r - max_tx).floor() as u32;
             let y_lo = (r - min_ty).ceil() as u32;
             let y_hi = (h as f64 - 1.0 - r - max_ty).floor() as u32;
-            let expected = Rect {
-                x: x_lo,
-                y: y_lo,
-                width: x_hi - x_lo + 1,
-                height: y_hi - y_lo + 1,
-            };
+            let expected = Rect::new(x_lo, y_lo, x_hi - x_lo + 1, y_hi - y_lo + 1);
             assert_eq!(rect, expected, "txs = {txs:?}");
         }
     }
@@ -785,12 +770,12 @@ mod tests {
             let x_hi = (w as f64 - 1.0 - r).min((w as f64 - 1.0 - r) / s).floor();
             let y_lo = r.max(r / s).ceil();
             let y_hi = (h as f64 - 1.0 - r).min((h as f64 - 1.0 - r) / s).floor();
-            let expected = Rect {
-                x: x_lo as u32,
-                y: y_lo as u32,
-                width: (x_hi - x_lo + 1.0) as u32,
-                height: (y_hi - y_lo + 1.0) as u32,
-            };
+            let expected = Rect::new(
+                x_lo as u32,
+                y_lo as u32,
+                (x_hi - x_lo + 1.0) as u32,
+                (y_hi - y_lo + 1.0) as u32,
+            );
             assert_eq!(rect, expected, "scale {s}");
         }
     }
@@ -858,15 +843,7 @@ mod tests {
         let rect = crop_rect(&[Transform::identity()], (w, h))
             .expect("identity is affine")
             .expect("non-empty");
-        assert_eq!(
-            rect,
-            Rect {
-                x: r,
-                y: r,
-                width: w - 2 * r,
-                height: h - 2 * r,
-            }
-        );
+        assert_eq!(rect, Rect::new(r, r, w - 2 * r, h - 2 * r));
 
         assert_eq!(
             crop_rect(&[], (w, h)).expect("empty slice never touches a transform"),

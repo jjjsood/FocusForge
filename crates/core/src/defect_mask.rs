@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The set of sensor positions to repair, as one bit per pixel in sensor
 //! coordinates: [`DefectMask`]. Automatic detection ([`crate::hot_pixels`])
@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
+use crate::algorithm::{ReadBuf, ReadReq};
 use crate::equalize::strip_rows_for;
 use crate::io::{JPEG_EXTENSIONS, PNG_EXTENSIONS, TIFF_EXTENSIONS, has_extension, open_frame_set};
 use crate::tile::{HostBudget, Rect};
@@ -193,7 +194,6 @@ const HALF: u16 = 1 << 15;
 
 /// Why a defect mask file could not become a [`DefectMask`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum DefectMaskError {
     /// The mask is not exactly the frames' size; it is never cropped, scaled
     /// or rotated to fit.
@@ -303,14 +303,9 @@ fn decode_frames(
     while top < frame.1 {
         let height = rows.min(frame.1 - top);
         let samples = &mut band[..height as usize * row_samples];
-        let rect = Rect {
-            x: 0,
-            y: top,
-            width: frame.0,
-            height,
-        };
+        let rect = Rect::new(0, top, frame.0, height);
         reader
-            .read_tile_into(0, rect, samples)
+            .read(ReadReq::plain(0, rect), ReadBuf::U16(samples))
             .map_err(|e| unreadable(path, e))?;
         for (row, samples) in samples.chunks_exact(row_samples).enumerate() {
             let y = top + row as u32;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The Input map section's content: the read-only three-column table, grouped
 // under one heading per task.
@@ -9,31 +9,13 @@ import { FFScrollbar } from "../../components/ff_scrollbar.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFInputTableRow } from "../../components/ff_input_table_row.slint";
-
-export struct InputRow {
-    input: string,
-    stacking: string,
-    editor: string,
-}
-
-export struct InputGroup {
-    heading: string,
-    rows: [InputRow],
-}
+import { Shell } from "../../shell_state.slint";
 
 export component FFInputMapTab inherits Rectangle {
-    in property <[InputGroup]> input-groups: [];
-    in property <string> input-source: "";
-    in property <[string]> input-problems: [];
-    in-out property <length> viewport-y <=> scroller.content-y;
-    // Pointer kind and y, then the table's content-y, content height and
-    // viewport height at the event.
-    callback scrollbar-pointer(int, length, length, length, length);
-    callback scrollbar-dragged(length, length, length);
-
     scroller := Flickable {
         width: 100%;
         height: 100%;
+        content-y <=> Shell.input-map-viewport-y;
 
         VerticalLayout {
             padding-left: ShellGeometry.settings-content-inset-left;
@@ -48,12 +30,12 @@ export component FFInputMapTab inherits Rectangle {
                     spacing: ShellGeometry.settings-paragraph-gap;
                     padding-bottom: Theme.space-3;
 
-                    FFStatusText {
-                        text: root.input-source;
+                    if Shell.input-source != "": FFStatusText {
+                        text: Shell.input-source;
                         wrap: word-wrap;
                     }
 
-                    for problem in root.input-problems: FFStatusText {
+                    for problem in Shell.input-problems: FFStatusText {
                         text: problem;
                         tone: "failure";
                         wrap: word-wrap;
@@ -68,7 +50,7 @@ export component FFInputMapTab inherits Rectangle {
                 }
             }
 
-            for group in root.input-groups: FFSettingsSection {
+            for group in Shell.input-groups: FFSettingsSection {
                 heading: group.heading;
 
                 for row in group.rows: FFInputTableRow {
@@ -86,7 +68,7 @@ export component FFInputMapTab inherits Rectangle {
         content-height: scroller.content-height;
         viewport-height: scroller.height;
         offset: -scroller.content-y;
-        pointer(kind, y) => { root.scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height); }
-        dragged(y) => { root.scrollbar-dragged(y, scroller.content-height, scroller.height); }
+        pointer(kind, y) => { Shell.input-map-scrollbar-pointer(kind, y, scroller.content-y, scroller.content-height, scroller.height); }
+        dragged(y) => { Shell.input-map-scrollbar-dragged(y, scroller.content-height, scroller.height); }
     }
 }

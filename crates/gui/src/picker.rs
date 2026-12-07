@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The native folder/file picker. [`crate::picker::request`] runs the blocking
 //! `rfd::FileDialog` on its own thread and delivers the answer on the event
@@ -25,6 +25,22 @@ pub fn pick_entry() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Choose a folder")
         .pick_folder()
+}
+
+/// `folder` or, while that does not exist, its nearest existing parent.
+fn nearest_folder(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|path| path.is_dir())
+}
+
+/// [`pick_entry`], opening in `folder` or, while that does not exist, its
+/// nearest existing parent.
+pub fn pick_folder_at(folder: &Path) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Choose a folder");
+    match nearest_folder(folder) {
+        Some(start) => dialog.set_directory(start),
+        None => dialog,
+    }
+    .pick_folder()
 }
 
 /// Opens the OS file picker filtered to `.ffp` -- reopening a saved
@@ -131,7 +147,7 @@ fn ensure_extension(path: PathBuf, format: ExportFormat) -> Option<PathBuf> {
 }
 
 /// Opens the OS file picker, multi-select, on every supported image, with
-/// TIFF frames, JPEG frames and camera RAW as narrower filters -- the
+/// TIFF images, JPEG images and camera RAW as narrower filters -- the
 /// `Images` panel's Add path. `None` on cancel (or a missing dialog backend,
 /// rfd#320), the same as its two siblings.
 pub fn pick_frames() -> Option<Vec<PathBuf>> {
@@ -156,8 +172,8 @@ fn frame_filters() -> [(&'static str, Vec<String>); 4] {
             "All supported images",
             both_cases(&[TIFF_EXTENSIONS, JPEG_EXTENSIONS, RAW_EXTENSIONS].concat()),
         ),
-        ("TIFF frames", both_cases(TIFF_EXTENSIONS)),
-        ("JPEG frames", both_cases(JPEG_EXTENSIONS)),
+        ("TIFF images", both_cases(TIFF_EXTENSIONS)),
+        ("JPEG images", both_cases(JPEG_EXTENSIONS)),
         ("Camera RAW", both_cases(RAW_EXTENSIONS)),
     ]
 }
@@ -171,7 +187,7 @@ fn with_frame_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
 }
 
 /// Opens the OS file picker, multi-select, on every supported image, with
-/// TIFF frames, JPEG frames and camera RAW as narrower filters -- the empty
+/// TIFF images, JPEG images and camera RAW as narrower filters -- the empty
 /// state's `Open…`. `None` on cancel (or a missing dialog backend, rfd#320).
 pub fn pick_images() -> Option<Vec<PathBuf>> {
     with_frame_filters(rfd::FileDialog::new().set_title("Open images")).pick_files()
@@ -182,6 +198,8 @@ pub fn pick_images() -> Option<Vec<PathBuf>> {
 pub enum DialogRequest {
     /// The folder picker.
     Entry,
+    /// The folder picker, starting at the proposed folder.
+    FolderAt(PathBuf),
     /// The `.ffp` file picker.
     Project,
     /// The multi-select frame picker, opening on TIFF, JPEG and camera RAW
@@ -211,6 +229,7 @@ fn run(request: DialogRequest) -> DialogAnswer {
     let one = |path: Option<PathBuf>| path.map(|path| vec![path]);
     match request {
         DialogRequest::Entry => one(pick_entry()),
+        DialogRequest::FolderAt(folder) => one(pick_folder_at(&folder)),
         DialogRequest::Project => one(pick_project()),
         DialogRequest::Frames => pick_frames(),
         DialogRequest::Images => pick_images(),
@@ -331,8 +350,8 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                ("TIFF frames", both_cases(TIFF_EXTENSIONS)),
-                ("JPEG frames", both_cases(JPEG_EXTENSIONS)),
+                ("TIFF images", both_cases(TIFF_EXTENSIONS)),
+                ("JPEG images", both_cases(JPEG_EXTENSIONS)),
                 ("Camera RAW", both_cases(RAW_EXTENSIONS)),
             ]
         );
@@ -372,6 +391,7 @@ mod tests {
     fn fake_answer(request: &DialogRequest) -> Option<Vec<PathBuf>> {
         match request {
             DialogRequest::Entry => Some(vec![PathBuf::from("/pick/folder")]),
+            DialogRequest::FolderAt(folder) => Some(vec![folder.join("picked")]),
             DialogRequest::Project => Some(vec![PathBuf::from("/pick/a.ffp")]),
             DialogRequest::Frames | DialogRequest::Images => {
                 Some(vec![PathBuf::from("/f/1.tif"), PathBuf::from("/f/2.tif")])
@@ -383,12 +403,28 @@ mod tests {
     fn all_requests() -> Vec<DialogRequest> {
         vec![
             DialogRequest::Entry,
+            DialogRequest::FolderAt(PathBuf::from("/shoots")),
             DialogRequest::Project,
             DialogRequest::Frames,
             DialogRequest::Images,
             DialogRequest::SaveProject(PathBuf::from("/p/a.ffp")),
             DialogRequest::SaveImage(PathBuf::from("/p/a.png"), ExportFormat::Png),
         ]
+    }
+
+    #[test]
+    fn folder_dialog_starts_at_the_nearest_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        for (folder, start) in [
+            (dir.path().to_path_buf(), dir.path()),
+            (dir.path().join("not/made/yet"), dir.path()),
+            (file.join("under"), dir.path()),
+        ] {
+            assert_eq!(nearest_folder(&folder), Some(start), "{folder:?}");
+        }
+        assert_eq!(nearest_folder(Path::new("")), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`StatusSink`]: the `--status <path>` NDJSON stream -- one record per
 //! stack, appended and flushed as it happens.

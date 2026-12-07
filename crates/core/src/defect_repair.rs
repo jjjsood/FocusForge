@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Replaces defect pixels from their neighbourhood while frames are read:
 //! [`RepairReader`] stacks under [`crate::equalize::GainReader`], so every
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader, derived_read};
 use crate::defect_mask::DefectMask;
 use crate::tile::{Rect, SampleFormat};
 
@@ -138,22 +138,20 @@ impl<'a> RepairReader<'a> {
     fn grown(&self, rect: Rect) -> Rect {
         let x = rect.x.saturating_sub(self.reach);
         let y = rect.y.saturating_sub(self.reach);
-        Rect {
+        Rect::new(
             x,
             y,
-            width: rect
-                .x
+            rect.x
                 .saturating_add(rect.width)
                 .saturating_add(self.reach)
                 .min(self.mask.width())
                 - x,
-            height: rect
-                .y
+            rect.y
                 .saturating_add(rect.height)
                 .saturating_add(self.reach)
                 .min(self.mask.height())
                 - y,
-        }
+        )
     }
 
     fn holds_defect(&self, rect: Rect) -> bool {
@@ -237,50 +235,44 @@ impl TileReader for RepairReader<'_> {
         self.inner.sample_format()
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.read_repaired(rect, out, u16::cmp, |rect, out| {
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         })
     }
 
-    fn read_tile_gained_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.read_repaired(rect, out, u16::cmp, |rect, out| {
-            self.inner.read_tile_gained_into(frame, rect, gain, out)
-        })
-    }
-
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
         self.read_repaired(rect, out, f32::total_cmp, |rect, out| {
-            self.inner.read_tile_f32_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                .map(drop)
         })
     }
 
-    fn read_tile_gained_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.read_repaired(rect, out, f32::total_cmp, |rect, out| {
-            self.inner.read_tile_gained_f32_into(frame, rect, gain, out)
-        })
+    /// Repairs every whole-rect read, gained or not, from `inner`'s read of
+    /// the same request over the halo. Stepped and coverage requests are
+    /// [`derived_read`]'s.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        if req.step.get() > 1 || req.coverage {
+            return derived_read(self, req, out);
+        }
+        let at = |rect| ReadReq { rect, ..req };
+        match out {
+            ReadBuf::U16(out) => self.read_repaired(req.rect, out, u16::cmp, |rect, out| {
+                self.inner.read(at(rect), ReadBuf::U16(out)).map(drop)
+            }),
+            ReadBuf::F32(out) => self.read_repaired(req.rect, out, f32::total_cmp, |rect, out| {
+                self.inner.read(at(rect), ReadBuf::F32(out)).map(drop)
+            }),
+        }
+        .map(|()| None)
     }
 
     fn linear_means(&self, frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {

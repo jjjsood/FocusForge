@@ -1,11 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`ZMapWriter`]: a Z-Map written tile by tile through the existing,
 //! tag-frozen [`crate::io::TiffWriter`] -- never a new format, never a new
 //! tag.
 
-use std::fs::File;
-use std::io::{Seek, Write};
 use std::path::Path;
 
 use crate::io::{TiffSpec, TiffWriter};
@@ -16,15 +14,12 @@ use super::{ZMapError, ZMapInfo, validate_tile};
 
 /// Writes a Z-Map tile by tile as a single-channel 16-bit TIFF, with its
 /// frame count carried in `ImageDescription` under the pinned grammar.
-/// Generic over the sink for the same reason [`TiffWriter`] is: a
-/// `Cursor<Vec<u8>>` sink makes a unit test a round trip with no
-/// filesystem.
-pub struct ZMapWriter<W: Write + Seek> {
-    inner: TiffWriter<W>,
+pub struct ZMapWriter {
+    inner: TiffWriter,
     info: ZMapInfo,
 }
 
-impl ZMapWriter<File> {
+impl ZMapWriter {
     /// Create `path` and write its header now, ready for
     /// [`write_tile`](Self::write_tile) calls.
     pub fn create(path: &Path, info: ZMapInfo) -> Result<Self, ZMapError> {
@@ -56,17 +51,12 @@ impl ZMapWriter<File> {
         )?;
         Ok(ZMapWriter { inner, info })
     }
-}
 
-impl<W: Write + Seek> ZMapWriter<W> {
     /// Write `indices` (one `u16` per pixel of `rect`, `rect.width *
     /// rect.height` long) into the map. Validated against the map's frame
     /// count *before* delegating to [`TiffWriter::write_tile`], which owns
     /// the out-of-bounds and wrong-length refusals.
-    pub fn write_tile(&mut self, rect: Rect, indices: &[u16]) -> Result<(), ZMapError>
-    where
-        W: 'static,
-    {
+    pub fn write_tile(&mut self, rect: Rect, indices: &[u16]) -> Result<(), ZMapError> {
         validate_tile(indices, self.info.frame_count())?;
         self.inner.write_tile(rect, indices)?;
         Ok(())
@@ -74,10 +64,7 @@ impl<W: Write + Seek> ZMapWriter<W> {
 
     /// [`TiffWriter::write_encoded`] for indices already validated against
     /// the map's frame count and encoded little-endian.
-    pub(crate) fn write_encoded(&mut self, rect: Rect, bytes: &[u8]) -> Result<(), ZMapError>
-    where
-        W: 'static,
-    {
+    pub(crate) fn write_encoded(&mut self, rect: Rect, bytes: &[u8]) -> Result<(), ZMapError> {
         self.inner.write_encoded(rect, SampleFormat::U16, bytes)?;
         Ok(())
     }
@@ -92,10 +79,7 @@ impl<W: Write + Seek> ZMapWriter<W> {
     /// partially covered frame with `TiffError::IncompleteFrame` -- this
     /// writer does not reimplement that refusal, only inherits it through
     /// `#[from]`.
-    pub fn finish(self) -> Result<(), ZMapError>
-    where
-        W: 'static,
-    {
+    pub fn finish(self) -> Result<(), ZMapError> {
         self.inner.finish()?;
         Ok(())
     }

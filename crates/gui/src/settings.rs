@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The one file every persisted GUI setting saves through:
 //! `<config_dir>/settings.toml`, one top-level table per concern
@@ -65,30 +65,40 @@ fn clear_positions(table: &mut Table) {
 /// Every way writing one table back to `settings.toml` can fail.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    #[error("{path}: could not create the config directory: {source}")]
+    #[error(
+        "Couldn't save {}: its folder {} can't be created: {source}",
+        FILE_NAME,
+        path.display()
+    )]
     CreateDir {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("{path}: could not read the existing file, left untouched: {source}")]
+    #[error("Couldn't save {}: it can't be read: {source}", file_name(path))]
     CouldNotRead {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("{path}: not valid TOML, left untouched: {source}")]
+    #[error("Couldn't save {}: not valid TOML: {source}", file_name(path))]
     Parse {
         path: PathBuf,
         #[source]
         source: toml_edit::TomlError,
     },
-    #[error("{path}: could not write: {source}")]
+    #[error("Couldn't save {}: {source}", file_name(path))]
     Write {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
+}
+
+fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
 }
 
 /// Replaces `settings.toml`'s `[<key>]` table with `table` and writes the

@@ -1,19 +1,14 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The two-pass windowed score, the per-level selection, and the residual
 //! accumulation -- the GPU twins of `score_plane` and the selection/residual
 //! loop in `Laplacian::fuse`.
 
 use crate::fuse::{FusionPipelines, TileBatch};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, entry, words_to_bytes};
 
-fn score_params(width: u32, height: u32, spp: u32, radius: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&width.to_le_bytes());
-    bytes[4..8].copy_from_slice(&height.to_le_bytes());
-    bytes[8..12].copy_from_slice(&spp.to_le_bytes());
-    bytes[12..16].copy_from_slice(&radius.to_le_bytes());
-    bytes
+fn score_params(width: u32, height: u32, spp: u32, radius: u32) -> Vec<u8> {
+    words_to_bytes(&[width, height, spp, radius])
 }
 
 /// The two-pass windowed sharpness score of one Laplacian level -- the GPU
@@ -36,18 +31,9 @@ pub fn score(
         let pipeline = pipelines.score_rows(device);
         let params_buffer = batch.params(&score_params(width, height, spp, radius));
         let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: level.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: row_sums.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buffer.as_entire_binding(),
-            },
+            entry(0, level),
+            entry(1, &row_sums),
+            entry(2, &params_buffer),
         ];
         batch.record(
             pipeline,
@@ -62,18 +48,9 @@ pub fn score(
         let pipeline = pipelines.score_cols(device);
         let params_buffer = batch.params(&score_params(width, height, spp, radius));
         let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: row_sums.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: scores.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buffer.as_entire_binding(),
-            },
+            entry(0, &row_sums),
+            entry(1, &scores),
+            entry(2, &params_buffer),
         ];
         batch.record(
             pipeline,
@@ -86,13 +63,8 @@ pub fn score(
     scores
 }
 
-fn select_params(width: u32, height: u32, spp: u32, frame: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&width.to_le_bytes());
-    bytes[4..8].copy_from_slice(&height.to_le_bytes());
-    bytes[8..12].copy_from_slice(&spp.to_le_bytes());
-    bytes[12..16].copy_from_slice(&frame.to_le_bytes());
-    bytes
+fn select_params(width: u32, height: u32, spp: u32, frame: u32) -> Vec<u8> {
+    words_to_bytes(&[width, height, spp, frame])
 }
 
 /// One level's selection for one frame: strictly-greater, whole-pixel,
@@ -119,26 +91,11 @@ pub fn select(
         "focusforge-gpu-fuse-select-params",
     );
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: current_level.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: current_score.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: best_level.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: best.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 4,
-            resource: params_buffer.as_entire_binding(),
-        },
+        entry(0, current_level),
+        entry(1, current_score),
+        entry(2, best_level),
+        entry(3, best),
+        entry(4, &params_buffer),
     ];
     batch.record(
         pipeline,
@@ -148,11 +105,8 @@ pub fn select(
     );
 }
 
-fn residual_params(len: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&len.to_le_bytes());
-    bytes[4..8].copy_from_slice(&1.0f32.to_le_bytes());
-    bytes
+fn residual_params(len: u32) -> Vec<u8> {
+    words_to_bytes(&[len, 1.0f32.to_bits(), 0, 0])
 }
 
 /// `(hi, lo) += value`, elementwise, as an exact two-sum -- the GPU twin of
@@ -169,22 +123,10 @@ pub fn accumulate(
     let pipeline = pipelines.residual_accumulate(batch.device());
     let params_buffer = batch.params(&residual_params(len));
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: value.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: hi.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: lo.as_entire_binding(),
-        },
+        entry(0, value),
+        entry(1, hi),
+        entry(2, &params_buffer),
+        entry(3, lo),
     ];
     batch.record(
         pipeline,
@@ -194,12 +136,8 @@ pub fn accumulate(
     );
 }
 
-fn eligibility_params(len: u32, spp: u32, fill: f32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&len.to_le_bytes());
-    bytes[4..8].copy_from_slice(&spp.to_le_bytes());
-    bytes[8..12].copy_from_slice(&fill.to_le_bytes());
-    bytes
+fn eligibility_params(len: u32, spp: u32, fill: f32) -> Vec<u8> {
+    words_to_bytes(&[len, spp, fill.to_bits(), 0])
 }
 
 /// Writes `fill` over every sample of the pixels `mask` (one `u32` per pixel)
@@ -221,7 +159,7 @@ pub fn exclude(
         pipelines.eligibility_exclude(device),
         data,
         mask,
-        eligibility_params(len, spp, fill),
+        &eligibility_params(len, spp, fill),
         len,
         "focusforge-gpu-fuse-eligibility-exclude-pass",
     );
@@ -242,22 +180,10 @@ pub fn mean_by_count(
     let pipeline = pipelines.eligibility_mean_by_count(batch.device());
     let params_buffer = batch.params(&eligibility_params(len, spp, 0.0));
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: count.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: hi.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: lo.as_entire_binding(),
-        },
+        entry(0, count),
+        entry(1, hi),
+        entry(2, &params_buffer),
+        entry(3, lo),
     ];
     batch.record(
         pipeline,
@@ -273,24 +199,15 @@ fn run_eligibility(
     pipeline: &Pipeline,
     data: &wgpu::Buffer,
     per_pixel: &wgpu::Buffer,
-    params: [u8; 16],
+    params: &[u8],
     len: u32,
     label: &str,
 ) {
-    let params_buffer = batch.params(&params);
+    let params_buffer = batch.params(params);
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: per_pixel.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: data.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
+        entry(0, per_pixel),
+        entry(1, data),
+        entry(2, &params_buffer),
     ];
     batch.record(pipeline, &entries, len, label);
 }

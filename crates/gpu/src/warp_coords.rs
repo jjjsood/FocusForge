@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The host half of the warp kernel: per-destination-pixel coordinate
 //! mapping and the out-of-footprint precheck, in `f64` as `crates/core`
@@ -74,12 +74,12 @@ pub fn map_coords(
             let cols3 = clamp_tap(ix + 2, frame_w);
             let rows0 = clamp_tap(iy - 1, frame_h);
             let rows3 = clamp_tap(iy + 2, frame_h);
-            let needed = Rect {
-                x: cols0 as u32,
-                y: rows0 as u32,
-                width: (cols3 - cols0 + 1) as u32,
-                height: (rows3 - rows0 + 1) as u32,
-            };
+            let needed = Rect::new(
+                cols0 as u32,
+                rows0 as u32,
+                (cols3 - cols0 + 1) as u32,
+                (rows3 - rows0 + 1) as u32,
+            );
             let fits = needed.x >= src_rect.x
                 && needed.y >= src_rect.y
                 && needed.x + needed.width <= src_rect.x + src_rect.width
@@ -152,18 +152,7 @@ mod tests {
 
     #[test]
     fn rows_decode_to_the_cpu_twins_tap_origin_fractions_and_coverage() {
-        let whole = |w, h| Rect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
-        let rect = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
+        let rect = |x, y, width, height| Rect::new(x, y, width, height);
         // (name, transform, frame, destination, source rect or its footprint, coverage)
         let cases = [
             (
@@ -195,7 +184,7 @@ mod tests {
                 Transform::projective([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 1.0]]),
                 (100, 100),
                 rect(0, 0, 4, 4),
-                Some(whole(10, 10)),
+                Some(Rect::new(0, 0, 10, 10)),
                 Coverage::FirstColumn,
             ),
             (
@@ -282,21 +271,11 @@ mod tests {
     fn source_too_small_matches_the_cpu_twins_payload() {
         // Same geometry as the CPU twin's own too-small-source test.
         let src = Tile {
-            rect: Rect {
-                x: 5,
-                y: 5,
-                width: 1,
-                height: 1,
-            },
+            rect: Rect::new(5, 5, 1, 1),
             samples_per_pixel: 1,
             samples: vec![1000],
         };
-        let dst = Rect {
-            x: 5,
-            y: 5,
-            width: 1,
-            height: 1,
-        };
+        let dst = Rect::new(5, 5, 1, 1);
         let t = Transform::identity();
         let frame = (100, 100);
 

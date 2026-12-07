@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`align_stack`]: the whole-stack driver an [`AlignAlgorithm`] cannot be,
 //! because its per-frame trait carries no state between calls. A **free
@@ -1064,7 +1064,7 @@ mod tests {
     struct NullReader;
 
     impl TileReader for NullReader {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             _frame: usize,
             _rect: Rect,
@@ -1214,6 +1214,16 @@ mod tests {
             align_stack(&algo, stack, &reader, &cfg, FailurePolicy::IdentityFallback).unwrap();
 
         assert_eq!(result.failure_count(), 1);
+        let reference = result.frames[0];
+        assert_eq!(
+            (reference.transform, reference.residual, reference.fallback),
+            (Transform::identity(), 1.0, false),
+            "the reference is identity with a residual of 1.0"
+        );
+        assert!(
+            !result.frames[2].fallback,
+            "a converged frame keeps its fit"
+        );
         let failed = result.frames[1];
         assert_eq!(failed.transform, Transform::identity());
         assert!(failed.fallback);

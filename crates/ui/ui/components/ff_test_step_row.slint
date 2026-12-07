@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// One step of a connection test: a state glyph, the step's name and a detail
+// that wraps.
+
+import { Theme } from "../theme.slint";
+import { FFSpinner } from "ff_spinner.slint";
+
+export component FFTestStepRow inherits HorizontalLayout {
+    // "pending" | "running" | "passed" | "failed" | "not-checked".
+    in property <string> state: "pending";
+    in property <string> name;
+    in property <string> detail;
+
+    private property <length> line-height: Theme.text-body.size * Theme.text-body.line-height;
+    private property <length> ring-size: 10px;
+
+    spacing: Theme.space-2;
+
+    Rectangle {
+        width: Theme.icon-sm;
+        height: root.line-height;
+        y: 0px;
+
+        if root.state == "running": FFSpinner {
+            width: Theme.icon-sm;
+            height: Theme.icon-sm;
+        }
+        if root.state == "passed" || root.state == "failed" || root.state == "not-checked": Image {
+            width: Theme.icon-sm;
+            height: Theme.icon-sm;
+            source: root.state == "passed" ? @image-url("../../../../assets/icons/check.svg")
+                : root.state == "failed" ? @image-url("../../../../assets/icons/x.svg")
+                : @image-url("../../../../assets/icons/minus.svg");
+            colorize: root.state == "passed" ? Theme.status-success
+                : root.state == "failed" ? Theme.status-failure : Theme.text-muted;
+        }
+        if root.state == "pending": Rectangle {
+            width: root.ring-size;
+            height: root.ring-size;
+            border-radius: self.height / 2;
+            border-width: 1px;
+            border-color: Theme.text-disabled;
+        }
+    }
+
+    Text {
+        text: root.name;
+        color: root.state == "pending" ? Theme.text-disabled : Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        vertical-alignment: top;
+    }
+
+    Text {
+        text: root.detail;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        color: root.state == "failed" ? Theme.status-failure : Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: top;
+    }
+}

@@ -1,26 +1,35 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// A settings row showing one filesystem path, elided at its end, with a note for
-// a directory not created yet and an unavailable state for an unresolved one.
+// A settings row showing one filesystem path, elided at its end, with an
+// unavailable state for an unresolved one and a button opening its folder.
 
+import { Theme } from "../theme.slint";
 import { FFSettingsRow } from "ff_settings_row.slint";
 import { FFRowText } from "ff_row_text.slint";
+import { FFIconButton } from "ff_icon_button.slint";
 
 export component FFSettingsPathRow inherits FFSettingsRow {
     in property <string> path: "";
+    // The folder the button opens does not exist yet.
     in property <bool> missing: false;
     in property <bool> available: true;
+    callback open-requested();
 
     if root.available: FFRowText {
         text: root.path;
         overflow: elide;
-    }
-    if root.available && root.missing: FFRowText {
-        muted: true;
-        text: "· not created yet";
+        horizontal-stretch: 1;
     }
     if !root.available: FFRowText {
         muted: true;
         text: "Unavailable";
+        horizontal-stretch: 1;
+    }
+    FFIconButton {
+        icon: @image-url("../../../../assets/icons/folder-open.svg");
+        glyph-size: Theme.icon-sm;
+        name: "Open " + root.label + " folder";
+        enabled: root.available && !root.missing;
+        triggered => { root.open-requested(); }
     }
 }

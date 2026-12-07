@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The brush-preview layer: what a stroke at the cursor would do to the
 //! displayed result, as RGBA8 texels over the brush disc.
@@ -227,12 +227,7 @@ pub fn brush_preview_layout(
         return None;
     }
 
-    let footprint = Rect {
-        x: i0,
-        y: j0,
-        width: i1 - i0,
-        height: j1 - j0,
-    };
+    let footprint = Rect::new(i0, j0, i1 - i0, j1 - j0);
     let detail = if spec.mode == BrushMode::Detail {
         Some(detail_window(&op, info, result, footprint)?)
     } else {
@@ -401,12 +396,12 @@ fn detail_window(
     if gi0 < 0 || gj0 < 0 || gi1 > i64::from(result.columns()) || gj1 > i64::from(result.rows()) {
         return None;
     }
-    let window = Rect {
-        x: gi0 as u32,
-        y: gj0 as u32,
-        width: (gi1 - gi0) as u32,
-        height: (gj1 - gj0) as u32,
-    };
+    let window = Rect::new(
+        gi0 as u32,
+        gj0 as u32,
+        (gi1 - gi0) as u32,
+        (gj1 - gj0) as u32,
+    );
     Some((window, pass_samples))
 }
 

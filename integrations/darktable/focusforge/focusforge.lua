@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- darktable lighttable panel with two buttons for the selected images. One has focusforge-cli
 -- stack them and imports the result; the other opens focusforge-gui on them and imports what
 -- is exported there once it closes. Results are grouped with the first image. Command lines,

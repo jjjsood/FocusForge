@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The checkpoint dock panel's view model: day-grouped rows built from a
 //! project's saved history, in the local clock. Plain Rust, no `use
@@ -48,43 +48,18 @@ pub struct CheckpointEntry {
 
 pub(crate) use focusforge_core::project::{held_index, held_key, stroke_chain};
 
-/// Op kinds in the order a summary lists them; the last catches any op kind
-/// the list does not name.
-const OP_NAMES: [(&str, &str); 2] = [
-    ("brush stroke", "brush strokes"),
-    ("other change", "other changes"),
-];
-
-/// The counted phrase a question about unsaved ops opens with, in digits and
-/// grouped by kind: "12 brush strokes and 2 other changes".
+/// The counted phrase a question about unsaved ops opens with, in digits:
+/// "12 brush strokes", or empty for no ops.
 pub(crate) fn op_summary<'a>(ops: impl IntoIterator<Item = &'a Op>) -> String {
-    let mut counts = [0usize; OP_NAMES.len()];
-    for op in ops {
-        counts[match op {
-            Op::BrushStroke { .. } => 0,
-            _ => 1,
-        }] += 1;
-    }
-    counted_phrase(counts)
-}
-
-/// `counts` per [`OP_NAMES`] kind as "A", "A and B" or "A, B and C".
-fn counted_phrase(counts: [usize; OP_NAMES.len()]) -> String {
-    let parts: Vec<String> = counts
-        .iter()
-        .zip(OP_NAMES)
-        .filter(|(count, _)| **count > 0)
-        .map(|(count, (one, many))| format!("{count} {}", if *count == 1 { one } else { many }))
-        .collect();
-    match parts.as_slice() {
-        [] => String::new(),
-        [only] => only.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    match ops.into_iter().count() {
+        0 => String::new(),
+        1 => "1 brush stroke".to_string(),
+        count => format!("{count} brush strokes"),
     }
 }
 
 /// The checkpoint panel's whole state -- entries and the scroll offset
-/// [`crate::settings_panel::clamp_panel_scroll`] already clamps for the
+/// [`crate::scroll::clamp_scroll`] already clamps for the
 /// other two dock panels.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CheckpointsModel {
@@ -613,22 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn an_op_summary_counts_in_digits_per_kind() {
+    fn an_op_summary_counts_in_digits() {
         assert_eq!(op_summary(&[stroke(0)]), "1 brush stroke");
         assert_eq!(
             op_summary(&[stroke(0), stroke(1), stroke(2)]),
             "3 brush strokes"
         );
         assert_eq!(op_summary(&[]), "");
-    }
-
-    #[test]
-    fn an_op_kind_the_list_does_not_name_reads_as_other_changes() {
-        assert_eq!(counted_phrase([0, 1]), "1 other change");
-        assert_eq!(
-            counted_phrase([2, 3]),
-            "2 brush strokes and 3 other changes"
-        );
     }
 
     fn ops_entry(ops: Vec<Op>, parent: Option<ParentRef>) -> InMemoryCheckpoint {

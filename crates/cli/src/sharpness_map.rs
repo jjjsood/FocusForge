@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `sharpness-map`: the focus score of every frame of a directory, and of a
 //! composite, on one scale for the whole stack, written as `f32` TIFFs by
 //! [`focusforge_core::sharpness_map`].
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -18,7 +17,7 @@ use focusforge_core::sharpness_map::{
     stack_sharpness_scale_with_backend, stack_sharpness_scale_with_scores_on_workers,
 };
 use focusforge_core::tile::plan::DEFAULT_TILE_SIZE;
-use focusforge_core::tile::{HostBudget, Rect, TileControl};
+use focusforge_core::tile::{HostBudget, Rect, SampleFormat, TileControl};
 
 use crate::sharp_areas::Priority;
 
@@ -46,7 +45,7 @@ impl From<SharpAreasError> for MapFailed {
 
 /// A map's writer behind its own lock, so tiles of different maps are
 /// written in parallel.
-type MapWriter = Mutex<TiffWriter<File>>;
+type MapWriter = Mutex<TiffWriter>;
 
 /// One `f32` map writer per path in `final_paths`, each on the partial file
 /// that is renamed onto its path once the map is complete.
@@ -59,7 +58,7 @@ fn create_writers(
     for final_path in final_paths {
         let partial = PartialFile::new(final_path);
         writers.push(Mutex::new(
-            TiffWriter::create_f32(
+            TiffWriter::create_as(
                 partial.path(),
                 TiffSpec {
                     width,
@@ -67,6 +66,7 @@ fn create_writers(
                     samples_per_pixel: 1,
                     description: None,
                 },
+                SampleFormat::F32,
             )
             .map_err(|err| err.to_string())?,
         ));
@@ -80,7 +80,7 @@ fn write_tile(writer: &MapWriter, tile: Rect, values: &[f32]) -> Result<(), MapF
     writer
         .lock()
         .expect("no thread panics while it writes a map tile")
-        .write_tile_f32(tile, values)
+        .write_tile(tile, values)
         .map_err(|err| MapFailed(err.to_string()))
 }
 
@@ -89,7 +89,7 @@ fn write_tile(writer: &MapWriter, tile: Rect, values: &[f32]) -> Result<(), MapF
 /// unfinished after it.
 fn for_each_writer(
     writers: Vec<MapWriter>,
-    op: impl Fn(TiffWriter<File>) -> Result<(), String> + Sync,
+    op: impl Fn(TiffWriter) -> Result<(), String> + Sync,
 ) -> Result<(), String> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let count = writers.len();
@@ -322,9 +322,8 @@ pub(crate) fn run(
                 "map": mapped.map,
             })),
         });
-        match serde_json::to_string_pretty(&document) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&document) {
+            return crate::fail(message);
         }
     } else {
         println!("scale  {scale}");

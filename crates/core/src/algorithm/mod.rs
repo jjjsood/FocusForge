@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The two algorithm families: a stacking (fusion) trait and an alignment
 //! trait, sharing one shape -- `id()`, `display_name()`, `params()` and one
@@ -24,7 +24,7 @@ use crate::gpu::AlignBackend;
 pub use crate::params::StackContext;
 use crate::params::{ParamDesc, ParamValue, ParamValues};
 use crate::tile::plan::TileSupport;
-use crate::tile::{FramePreprocess, Rect, Sample, SampleFormat, Tile};
+use crate::tile::{Rect, Sample, SampleFormat, Tile};
 use crate::timing::{TimingCounter, record_timing};
 
 pub use error::AlgorithmError;
@@ -83,8 +83,8 @@ impl Sharpness {
 /// The per-tile view across every frame of a stack that
 /// [`StackAlgorithm::fuse`] reads from.
 ///
-/// A visitor, not random access: [`Self::for_each_frame`] hands every frame's
-/// tile to a callback in ascending frame order. [`Self::new`] borrows
+/// A visitor, not random access: [`Self::for_each_frame_as`] hands every frame's
+/// samples to a callback in ascending frame order. [`Self::new`] borrows
 /// frame-tiles that were already read; [`Self::on_demand`] reads each frame
 /// from a [`TileReader`] only when the visitor reaches it, into one reused
 /// buffer, so a method with running accumulators fuses an N-frame stack in the
@@ -104,7 +104,6 @@ enum Backing<'a> {
         frame_count: usize,
         samples_per_pixel: u32,
         reader: &'a dyn TileReader,
-        preprocess: &'a dyn FramePreprocess,
     },
 }
 
@@ -131,15 +130,13 @@ impl<'a> TileCtx<'a> {
     }
 
     /// A context that reads `frame_count` frames of `rect` from `reader` as
-    /// the visitor reaches them, runs `preprocess` over each, and reports the
-    /// reader's per-frame coverage. `samples_per_pixel` sizes the one tile
-    /// buffer.
+    /// the visitor reaches them and reports the reader's per-frame coverage.
+    /// `samples_per_pixel` sizes the one tile buffer.
     pub fn on_demand(
         rect: Rect,
         frame_count: usize,
         samples_per_pixel: u32,
         reader: &'a dyn TileReader,
-        preprocess: &'a dyn FramePreprocess,
     ) -> Self {
         TileCtx {
             rect,
@@ -147,7 +144,6 @@ impl<'a> TileCtx<'a> {
                 frame_count,
                 samples_per_pixel,
                 reader,
-                preprocess,
             },
             frames_read: AtomicUsize::new(0),
         }
@@ -156,6 +152,7 @@ impl<'a> TileCtx<'a> {
     /// Attaches per-frame coverage masks to a context built by [`Self::new`],
     /// index == frame index. `None` (or a frame past the end of `coverage`)
     /// means the frame has a real sample at every pixel.
+    #[cfg(feature = "test-algorithms")]
     pub fn with_coverage(mut self, coverage: &'a [Option<Vec<bool>>]) -> Self {
         debug_assert!(
             coverage
@@ -205,11 +202,8 @@ impl<'a> TileCtx<'a> {
         }
     }
 
-    /// Calls `visit(frame, tile, coverage)` for every frame in ascending
-    /// order and stops at the first error. `coverage` is the frame's mask
-    /// over [`Self::rect`], `None` when the frame is covered everywhere. The
-    /// tile and mask are only valid for the call; an on-demand context
-    /// overwrites the same tile buffer for the next frame.
+    /// [`Self::for_each_frame_as`] in `u16`, handing each frame as a [`Tile`].
+    #[cfg(feature = "test-algorithms")]
     pub fn for_each_frame(
         &self,
         mut visit: impl FnMut(usize, &Tile, Option<&[bool]>) -> Result<(), AlgorithmError>,
@@ -225,7 +219,6 @@ impl<'a> TileCtx<'a> {
                 frame_count,
                 samples_per_pixel,
                 reader,
-                preprocess,
             } => {
                 let len = self.rect.width as usize
                     * self.rect.height as usize
@@ -241,10 +234,11 @@ impl<'a> TileCtx<'a> {
                 );
                 record_timing(TimingCounter::AllocationOperations, 1);
                 for f in 0..*frame_count {
-                    let coverage =
-                        reader.read_tile_coverage_into(f, self.rect, &mut tile.samples)?;
+                    let coverage = reader.read(
+                        ReadReq::plain(f, self.rect).covered(),
+                        ReadBuf::U16(&mut tile.samples),
+                    )?;
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
-                    preprocess.preprocess(f, &mut tile)?;
                     visit(f, &tile, coverage.as_deref())?;
                 }
             }
@@ -261,10 +255,11 @@ impl<'a> TileCtx<'a> {
         }
     }
 
-    /// [`Self::for_each_frame`] handing each frame's samples in sample type
-    /// `S`: an on-demand context reads `S` from its reader and runs the
-    /// preprocess stage over it; a resident one widens its `u16` tiles when
-    /// `S` is `f32`. An algorithm picks `S` from [`Self::sample_format`].
+    /// Calls `visit(frame, samples, coverage)` for every frame in ascending
+    /// order and stops at the first error. `coverage` is the frame's mask over
+    /// [`Self::rect`], `None` when covered everywhere. Samples are in type `S`,
+    /// picked from [`Self::sample_format`] (a resident context widens its `u16`
+    /// tiles for `f32`), and valid only for the call, as is the mask.
     pub fn for_each_frame_as<S: Sample>(
         &self,
         mut visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
@@ -285,7 +280,6 @@ impl<'a> TileCtx<'a> {
                 frame_count,
                 samples_per_pixel,
                 reader,
-                preprocess,
             } => {
                 let len = self.rect.width as usize
                     * self.rect.height as usize
@@ -297,15 +291,9 @@ impl<'a> TileCtx<'a> {
                 );
                 record_timing(TimingCounter::AllocationOperations, 1);
                 for f in 0..*frame_count {
-                    let coverage = S::read_tile_coverage(*reader, f, self.rect, &mut samples)?;
+                    let coverage = reader
+                        .read(ReadReq::plain(f, self.rect).covered(), S::buf(&mut samples))?;
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
-                    samples = S::preprocess(
-                        *preprocess,
-                        f,
-                        self.rect,
-                        *samples_per_pixel,
-                        std::mem::take(&mut samples),
-                    )?;
                     visit(f, &samples, coverage.as_deref())?;
                 }
             }
@@ -313,106 +301,141 @@ impl<'a> TileCtx<'a> {
         Ok(())
     }
 
-    /// How many frame-tiles [`Self::for_each_frame`] has produced so far,
+    /// How many frame-tiles [`Self::for_each_frame_as`] has produced so far,
     /// across every call.
     pub fn frames_read(&self) -> usize {
         self.frames_read.load(Ordering::Relaxed)
     }
 }
 
-/// One tile-shaped pixel source. Mirrors
-/// [`crate::io::TiffStack::read_tile_into`] exactly, so an
-/// [`AlignAlgorithm`] reaches real pixels with no frame buffer and no
-/// device.
-///
-/// `out.len()` must equal exactly `rect.width * rect.height *
-/// samples_per_pixel`; a rect that does not fit fully inside the frame is an
-/// error, **never clamped** -- a caller that wants a clamped rect clamps it
-/// at its own call site.
-pub trait TileReader: Send + Sync {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError>;
+/// What one [`TileReader::read`] asks for. The type of the [`ReadBuf`] picks
+/// the sample type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadReq {
+    pub frame: usize,
+    pub rect: Rect,
+    /// Every `step`-th row and column of `rect`; 1 is every one.
+    pub step: NonZeroU32,
+    /// Sizes the pixels of a stepped read; ignored at step 1.
+    pub samples_per_pixel: u32,
+    /// A Q16 factor on every sample ([`crate::equalize::UNIT_GAIN`] is 1.0).
+    /// `Some(UNIT_GAIN)` is not `None`: a gained `f32` read widens the gained
+    /// `u16` one and so clips at 65535.
+    pub gain: Option<u32>,
+    /// Also report which pixels carry real samples. Takes no step and no gain.
+    pub coverage: bool,
+}
 
-    /// [`Self::read_tile_into`], also returning which pixels of `rect` carry
-    /// real samples. `None` means every pixel does; a reader that can leave
-    /// pixels without a source (a warp reaching past the frame) returns the
-    /// per-pixel mask, row-major, `rect.width * rect.height` long. Uncovered
-    /// pixels read as zero in `out`.
-    fn read_tile_coverage_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        self.read_tile_into(frame, rect, out)?;
-        Ok(None)
+impl ReadReq {
+    /// All of `rect`, ungained, without a coverage mask.
+    pub fn plain(frame: usize, rect: Rect) -> Self {
+        ReadReq {
+            frame,
+            rect,
+            step: NonZeroU32::MIN,
+            samples_per_pixel: 0,
+            gain: None,
+            coverage: false,
+        }
     }
 
-    /// [`Self::read_tile_into`] with every sample multiplied by the Q16
-    /// `gain` ([`crate::equalize::UNIT_GAIN`] is 1.0). The default scales the
-    /// encoded samples; a reader whose samples are not linear light overrides
-    /// this to apply the gain to its linear values.
-    fn read_tile_gained_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.read_tile_into(frame, rect, out)?;
-        crate::equalize::apply_gain(out, gain);
+    pub fn stepped(self, step: NonZeroU32, samples_per_pixel: u32) -> Self {
+        ReadReq {
+            step,
+            samples_per_pixel,
+            ..self
+        }
+    }
+
+    pub fn gained(self, gain: u32) -> Self {
+        ReadReq {
+            gain: Some(gain),
+            ..self
+        }
+    }
+
+    pub fn covered(self) -> Self {
+        ReadReq {
+            coverage: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), AlgorithmError> {
+        if self.coverage && (self.step.get() > 1 || self.gain.is_some()) {
+            return Err(AlgorithmError::Failed {
+                algorithm: "read".to_string(),
+                detail: "a coverage request takes no step and no gain".to_string(),
+            });
+        }
         Ok(())
     }
+}
+
+/// The buffer a [`TileReader::read`] fills, in the sample type it asks for.
+#[derive(Debug)]
+pub enum ReadBuf<'a> {
+    U16(&'a mut [u16]),
+    /// `f32` samples on the 16-bit scale.
+    F32(&'a mut [f32]),
+}
+
+impl<'a> From<&'a mut [u16]> for ReadBuf<'a> {
+    fn from(out: &'a mut [u16]) -> Self {
+        ReadBuf::U16(out)
+    }
+}
+
+impl<'a> From<&'a mut [f32]> for ReadBuf<'a> {
+    fn from(out: &'a mut [f32]) -> Self {
+        ReadBuf::F32(out)
+    }
+}
+
+/// One tile-shaped pixel source, so an [`AlignAlgorithm`] reaches real pixels
+/// with no frame buffer and no device.
+///
+/// Callers use [`Self::read`] with a [`ReadReq`]. Implementations supply
+/// [`Self::read_plain`] (and, if natively `f32`, [`Self::read_plain_f32`]).
+///
+/// `out.len()` must equal exactly `rect.width * rect.height *
+/// samples_per_pixel` (at step 1; the sampled pixels otherwise); a rect that
+/// does not fit fully inside the frame is an error, **never clamped** -- a
+/// caller that wants a clamped rect clamps it at its own call site.
+pub trait TileReader: Send + Sync {
+    /// Reads what `req` names into `out`, one sample per channel of every
+    /// sampled pixel. The mask is `Some` only for a coverage request with
+    /// pixels that have no source (they read as zero): row-major, one entry
+    /// per pixel of `rect`.
+    ///
+    /// The provided body is [`derived_read`]. A reader overrides this for the
+    /// requests it has its own path for, such as a gain applied to linear
+    /// values where its samples are not linear light.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        derived_read(self, req, out)
+    }
+
+    /// Fills `out` with `rect` of `frame` in `u16` samples. Serves plain
+    /// requests to [`Self::read`]; callers use `read`.
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError>;
 
     /// The sample type this reader serves natively. A reader that serves
-    /// `f32` overrides the `f32` reads below; every other reader's `f32`
-    /// reads widen its `u16` ones.
+    /// `f32` overrides [`Self::read_plain_f32`]; every other reader's
+    /// `f32` reads widen its `u16` ones.
     fn sample_format(&self) -> SampleFormat {
         SampleFormat::U16
     }
 
-    /// [`Self::read_tile_into`] in `f32` samples on the 16-bit scale, which a
-    /// native `f32` reader serves without clipping to 65535.
-    fn read_tile_f32_into(
+    /// [`Self::read_plain`] in `f32` samples on the 16-bit scale, which a
+    /// native `f32` reader serves without clipping to 65535. Serves plain
+    /// requests to [`Self::read`]; callers use `read`.
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
-        widened(out, |scratch| self.read_tile_into(frame, rect, scratch))
-    }
-
-    /// [`Self::read_tile_coverage_into`] in `f32` samples. A native `f32`
-    /// reader without a coverage mask of its own reports full coverage.
-    fn read_tile_coverage_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        if self.sample_format() == SampleFormat::F32 {
-            return self.read_tile_f32_into(frame, rect, out).map(|()| None);
-        }
-        widened(out, |scratch| {
-            self.read_tile_coverage_into(frame, rect, scratch)
-        })
-    }
-
-    /// [`Self::read_tile_gained_into`] in `f32` samples.
-    fn read_tile_gained_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        widened(out, |scratch| {
-            self.read_tile_gained_into(frame, rect, gain, scratch)
-        })
+        widened(out, |scratch| self.read_plain(frame, rect, scratch))
     }
 
     /// The mean of each channel of `frame` in linear light, for a reader
@@ -423,7 +446,7 @@ pub trait TileReader: Send + Sync {
         Ok(None)
     }
 
-    /// The heap bytes one [`Self::read_tile_into`] of a `width x height` rect
+    /// The heap bytes one [`Self::read_plain`] of a `width x height` rect
     /// allocates besides `out`: decode buffers, warp sources and the like.
     /// Memory the reader keeps resident between reads (a decoded-segment
     /// cache) is not scratch. Readers that allocate nothing keep the default.
@@ -431,7 +454,7 @@ pub trait TileReader: Send + Sync {
         0
     }
 
-    /// The file-backed bytes one frame's [`Self::read_tile_into`] of a
+    /// The file-backed bytes one frame's [`Self::read_plain`] of a
     /// `width x height` rect keeps in the page cache: pages of a scratch file
     /// the reader reads, which [`Self::read_scratch_bytes`] does not count.
     /// The scheduler sizes its admission bands from it: neighbouring tiles
@@ -441,71 +464,66 @@ pub trait TileReader: Send + Sync {
     fn read_page_cache_bytes(&self, _width: u32, _height: u32) -> u64 {
         0
     }
+}
 
-    /// Every `step`-th row and column of `rect`, as [`read_tile_step_into`].
-    /// A reader that can drop unsampled columns while it converts overrides
-    /// this; the default reads each sampled row whole.
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        read_tile_step_into(self, frame, rect, step, samples_per_pixel, out)
+/// Serves `req` from `reader`'s simpler reads: a coverage request from the
+/// plain one (full coverage), a gain by scaling the encoded `u16` samples, a
+/// step by one whole-row read per sampled row, and `f32` coverage and gain by
+/// widening the `u16` result unless the reader is natively `f32` (coverage).
+/// A reader that overrides [`TileReader::read`] passes the requests it has no
+/// path of its own for to this.
+pub fn derived_read<R: TileReader + ?Sized>(
+    reader: &R,
+    req: ReadReq,
+    out: ReadBuf<'_>,
+) -> Result<Option<Vec<bool>>, AlgorithmError> {
+    req.check()?;
+    let ReadReq {
+        frame,
+        rect,
+        step,
+        samples_per_pixel: spp,
+        gain,
+        coverage,
+    } = req;
+    if step.get() > 1 {
+        let row = |rect| ReadReq {
+            rect,
+            step: NonZeroU32::MIN,
+            ..req
+        };
+        match out {
+            ReadBuf::U16(out) => read_step_rows(rect, step, spp, out, |r, buf| {
+                reader.read(row(r), ReadBuf::U16(buf)).map(drop)
+            }),
+            ReadBuf::F32(out) => read_step_rows(rect, step, spp, out, |r, buf| {
+                reader.read(row(r), ReadBuf::F32(buf)).map(drop)
+            }),
+        }?;
+        return Ok(None);
     }
-
-    /// [`Self::read_tile_step_into`] in `f32` samples, as
-    /// [`Self::read_tile_f32_into`] reads them.
-    fn read_tile_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        read_tile_step_f32_into(self, frame, rect, step, samples_per_pixel, out)
-    }
-
-    /// [`Self::read_tile_step_into`] with the Q16 `gain` applied as
-    /// [`Self::read_tile_gained_into`] does.
-    fn read_tile_gained_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        if step.get() == 1 {
-            return self.read_tile_gained_into(frame, rect, gain, out);
+    let plain = ReadReq::plain(frame, rect);
+    match (out, gain) {
+        (ReadBuf::U16(out), Some(gain)) => {
+            reader.read(plain, ReadBuf::U16(out))?;
+            crate::equalize::apply_gain(out, gain);
         }
-        read_step_rows(rect, step, samples_per_pixel, out, |row, buf| {
-            self.read_tile_gained_into(frame, row, gain, buf)
-        })
-    }
-
-    /// [`Self::read_tile_gained_step_into`] in `f32` samples, as
-    /// [`Self::read_tile_gained_f32_into`] reads them.
-    fn read_tile_gained_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        if step.get() == 1 {
-            return self.read_tile_gained_f32_into(frame, rect, gain, out);
+        (ReadBuf::U16(out), None) if coverage => {
+            reader.read(plain, ReadBuf::U16(out))?;
         }
-        read_step_rows(rect, step, samples_per_pixel, out, |row, buf| {
-            self.read_tile_gained_f32_into(frame, row, gain, buf)
-        })
+        (ReadBuf::U16(out), None) => reader.read_plain(frame, rect, out)?,
+        (ReadBuf::F32(out), Some(_)) => {
+            widened(out, |scratch| reader.read(req, ReadBuf::U16(scratch)))?;
+        }
+        (ReadBuf::F32(out), None) if coverage => {
+            if reader.sample_format() == SampleFormat::U16 {
+                return widened(out, |scratch| reader.read(req, ReadBuf::U16(scratch)));
+            }
+            reader.read(plain, ReadBuf::F32(out))?;
+        }
+        (ReadBuf::F32(out), None) => reader.read_plain_f32(frame, rect, out)?,
     }
+    Ok(None)
 }
 
 /// Fills `out` with what `read` writes into a `u16` scratch of the same
@@ -520,46 +538,6 @@ pub(crate) fn widened<T>(
         *wide = f32::from(*narrow);
     }
     Ok(result)
-}
-
-/// Reads every `step`-th row and column of `rect` from `frame` through
-/// `reader`, same output contract as
-/// [`crate::io::TiffStack::read_tile_step_into`]: `out.len()` must equal
-/// `rect.width.div_ceil(step) * rect.height.div_ceil(step) *
-/// samples_per_pixel`. One 1-row read per sampled row, keeping every
-/// `step`-th column: `step` more reads, not `step^2`.
-pub fn read_tile_step_into<R: TileReader + ?Sized>(
-    reader: &R,
-    frame: usize,
-    rect: Rect,
-    step: NonZeroU32,
-    samples_per_pixel: u32,
-    out: &mut [u16],
-) -> Result<(), AlgorithmError> {
-    if step.get() == 1 {
-        return reader.read_tile_into(frame, rect, out);
-    }
-    read_step_rows(rect, step, samples_per_pixel, out, |row, buf| {
-        reader.read_tile_into(frame, row, buf)
-    })
-}
-
-/// [`read_tile_step_into`] in `f32` samples, through
-/// [`TileReader::read_tile_f32_into`].
-pub fn read_tile_step_f32_into<R: TileReader + ?Sized>(
-    reader: &R,
-    frame: usize,
-    rect: Rect,
-    step: NonZeroU32,
-    samples_per_pixel: u32,
-    out: &mut [f32],
-) -> Result<(), AlgorithmError> {
-    if step.get() == 1 {
-        return reader.read_tile_f32_into(frame, rect, out);
-    }
-    read_step_rows(rect, step, samples_per_pixel, out, |row, buf| {
-        reader.read_tile_f32_into(frame, row, buf)
-    })
 }
 
 /// Fills `out` with every `step`-th column of every `step`-th row of `rect`,
@@ -578,7 +556,7 @@ fn read_step_rows<T: Copy + Default>(
     let expected = out_width as usize * out_height as usize * spp;
     if out.len() != expected {
         return Err(AlgorithmError::Failed {
-            algorithm: "read_tile_step_into".to_string(),
+            algorithm: "read".to_string(),
             detail: format!(
                 "buffer size mismatch: expected {expected} samples, got {}",
                 out.len()
@@ -588,12 +566,7 @@ fn read_step_rows<T: Copy + Default>(
 
     let mut row_buf = vec![T::default(); rect.width as usize * spp];
     for out_row in 0..out_height {
-        let row_rect = Rect {
-            x: rect.x,
-            y: rect.y + out_row * step,
-            width: rect.width,
-            height: 1,
-        };
+        let row_rect = Rect::new(rect.x, rect.y + out_row * step, rect.width, 1);
         read_row(row_rect, &mut row_buf)?;
         let dest_start = (out_row * out_width) as usize * spp;
         for out_col in 0..out_width {
@@ -692,32 +665,18 @@ impl<'a> AlignContext<'a> {
         self.reference
     }
 
-    /// Reads `rect` from `frame` into `out`, through the reader this
-    /// context was built with. Same contract as [`TileReader::read_tile_into`]:
-    /// `out.len()` must equal `rect.width * rect.height * samples_per_pixel`
-    /// exactly, and an out-of-bounds rect is an error, never clamped.
-    pub fn read_tile_into(
+    /// [`TileReader::read`] on the reader this context was built with.
+    pub fn read(
         &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.reader.read_tile_into(frame, rect, out)
+        req: ReadReq,
+        out: ReadBuf<'_>,
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.reader.read(req, out)
     }
 
     /// The sample type the context's reader serves natively.
     pub fn sample_format(&self) -> SampleFormat {
         self.reader.sample_format()
-    }
-
-    /// [`Self::read_tile_into`] in `f32` samples on the 16-bit scale.
-    pub fn read_tile_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.reader.read_tile_f32_into(frame, rect, out)
     }
 }
 
@@ -825,16 +784,9 @@ pub trait StackAlgorithm: Send + Sync + 'static {
 
 /// How one [`AlignAlgorithm::align_frame`] call ended.
 ///
-/// `#[non_exhaustive]`: a divergence reason is inherently
-/// algorithm-specific -- `crate::align::DivergenceReason::LemmaOneRegion` is
-/// named after one paper's Lemma 1, and a second aligner will name its own
-/// failure modes after its own mathematics. That accumulation is
-/// deliberate and is exactly what `#[non_exhaustive]` on both this type and
-/// `DivergenceReason` is for; it is not a sign that the vocabulary needs
-/// generalizing away. A reader adding a second aligner should read the
-/// existing variant names as evidence of the pattern to follow, not as a
-/// defect to fix.
-#[non_exhaustive]
+/// Divergence reasons are deliberately algorithm-specific: each aligner names
+/// its failure modes after its own mathematics, as
+/// `crate::align::DivergenceReason::LemmaOneRegion` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "status", content = "reason", rename_all = "kebab-case")]
 pub enum AlignStatus {
@@ -919,40 +871,31 @@ pub trait AlignAlgorithm: Send + Sync + 'static {
 }
 
 impl TileReader for crate::io::TiffStack {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        // Fully-qualified: the inherent `TiffStack::read_tile_into` and this
-        // trait method share a name, and the inherent one wins at every
-        // direct call site -- a plain `self.read_tile_into(...)` here would
-        // recurse into this very impl instead of reaching the inherent
-        // method.
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         crate::io::TiffStack::read_tile_into(self, frame, rect, out)
             .map_err(crate::io::FrameError::from)
             .map_err(AlgorithmError::from)
     }
 
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        crate::io::TiffStack::read_tile_step_into(self, frame, rect, step, out)
-            .map_err(crate::io::FrameError::from)
-            .map_err(AlgorithmError::from)
+    /// A stepped `u16` read skips the unsampled columns while it converts;
+    /// every other request is [`derived_read`]'s.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        match out {
+            ReadBuf::U16(out) if req.step.get() > 1 && req.gain.is_none() && !req.coverage => {
+                crate::io::TiffStack::read_tile_step_into(self, req.frame, req.rect, req.step, out)
+                    .map_err(crate::io::FrameError::from)
+                    .map_err(AlgorithmError::from)
+                    .map(|()| None)
+            }
+            out => derived_read(self, req, out),
+        }
     }
 
     fn sample_format(&self) -> SampleFormat {
         crate::io::TiffStack::sample_format(self)
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
@@ -966,13 +909,13 @@ impl TileReader for crate::io::TiffStack {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::{Arc, LazyLock};
 
     use super::*;
     use crate::align::Transform;
     use crate::io::{FrameError, TiffError};
     use crate::params::{EnumVariant, ParamKind, ParamValue, Provenance};
+    use crate::test_algorithms::MemStack;
 
     #[test]
     fn a_stalled_status_serialises_as_its_kebab_name() {
@@ -987,12 +930,7 @@ mod tests {
     }
 
     fn sample_tiles(frame_count: usize, width: u32, height: u32) -> (Rect, Vec<Tile>) {
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let rect = Rect::new(0, 0, width, height);
         let spp = 3;
         let tiles = (0..frame_count)
             .map(|f| Tile {
@@ -1169,67 +1107,6 @@ mod tests {
         }
     }
 
-    /// A test-only, in-memory [`TileReader`]: one flat sample buffer per
-    /// frame, chunky row-major, honouring the same exact-length and
-    /// in-bounds contracts as [`crate::io::TiffStack::read_tile_into`].
-    struct VecReader {
-        frames: Vec<Vec<u16>>,
-        width: u32,
-        height: u32,
-        spp: u32,
-    }
-
-    impl TileReader for VecReader {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            let in_bounds = rect.width > 0
-                && rect.height > 0
-                && rect
-                    .x
-                    .checked_add(rect.width)
-                    .is_some_and(|xw| xw <= self.width)
-                && rect
-                    .y
-                    .checked_add(rect.height)
-                    .is_some_and(|yh| yh <= self.height);
-            if !in_bounds {
-                return Err(AlgorithmError::Frame(FrameError::Tiff(
-                    TiffError::OutOfBounds {
-                        path: PathBuf::from("<memory>"),
-                        requested: rect,
-                        frame: (self.width, self.height),
-                    },
-                )));
-            }
-
-            let expected_len = rect.width as usize * rect.height as usize * self.spp as usize;
-            if out.len() != expected_len {
-                return Err(AlgorithmError::Frame(FrameError::Tiff(
-                    TiffError::BufferSize {
-                        expected: expected_len,
-                        got: out.len(),
-                    },
-                )));
-            }
-
-            let frame_samples = &self.frames[frame];
-            let stride = self.width as usize * self.spp as usize;
-            let row_len = rect.width as usize * self.spp as usize;
-            let mut out_off = 0;
-            for r in rect.y..(rect.y + rect.height) {
-                let row_start = r as usize * stride + rect.x as usize * self.spp as usize;
-                out[out_off..out_off + row_len]
-                    .copy_from_slice(&frame_samples[row_start..row_start + row_len]);
-                out_off += row_len;
-            }
-            Ok(())
-        }
-    }
-
     #[test]
     fn dummy_stack_algorithm_implements_the_trait() {
         let algo = DummyStack::new();
@@ -1246,12 +1123,7 @@ mod tests {
 
     #[test]
     fn dummy_align_algorithm_implements_the_trait() {
-        let reader = VecReader {
-            frames: vec![vec![0u16; 4 * 4 * 3]; 3],
-            width: 4,
-            height: 4,
-            spp: 3,
-        };
+        let reader = MemStack::new(4, 4, 3, vec![vec![0u16; 4 * 4 * 3]; 3]);
         let stack_ctx = StackContext::new(3, 4, 4, 3);
         let ctx = AlignContext::new(stack_ctx, 1, &reader);
         let algo = DummyAlign;
@@ -1367,12 +1239,7 @@ mod tests {
 
     #[test]
     fn an_empty_context_has_no_samples_per_pixel() {
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 2,
-            height: 2,
-        };
+        let rect = Rect::new(0, 0, 2, 2);
         let empty = TileCtx::new(rect, &[]);
         let err = empty
             .samples_per_pixel()
@@ -1394,7 +1261,7 @@ mod tests {
     struct MaskedReader;
 
     impl TileReader for MaskedReader {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -1406,16 +1273,21 @@ mod tests {
             Ok(())
         }
 
-        fn read_tile_coverage_into(
+        fn read(
             &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
+            req: ReadReq,
+            out: ReadBuf<'_>,
         ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-            self.read_tile_into(frame, rect, out)?;
-            Ok((frame == 1).then(|| {
-                let mut mask = vec![true; rect.width as usize * rect.height as usize];
-                mask[rect.width as usize + 2] = false;
+            let ReadBuf::U16(out) = out else {
+                return derived_read(self, req, out);
+            };
+            if !req.coverage || req.step.get() > 1 || req.gain.is_some() {
+                return derived_read(self, req, ReadBuf::U16(out));
+            }
+            self.read(ReadReq::plain(req.frame, req.rect), ReadBuf::U16(out))?;
+            Ok((req.frame == 1).then(|| {
+                let mut mask = vec![true; req.rect.width as usize * req.rect.height as usize];
+                mask[req.rect.width as usize + 2] = false;
                 mask
             }))
         }
@@ -1423,19 +1295,16 @@ mod tests {
 
     #[test]
     fn on_demand_visits_every_frame_in_order_with_its_coverage() {
-        let rect = Rect {
-            x: 3,
-            y: 5,
-            width: 37,
-            height: 23,
-        };
+        let rect = Rect::new(3, 5, 37, 23);
         let frame_count = 4;
         let len = (rect.width * rect.height) as usize;
 
         let tiles: Vec<Tile> = (0..frame_count)
             .map(|f| {
                 let mut samples = vec![0u16; len];
-                MaskedReader.read_tile_into(f, rect, &mut samples).unwrap();
+                MaskedReader
+                    .read(ReadReq::plain(f, rect), ReadBuf::U16(&mut samples))
+                    .unwrap();
                 Tile {
                     rect,
                     samples_per_pixel: 1,
@@ -1446,18 +1315,15 @@ mod tests {
         let coverage: Vec<Option<Vec<bool>>> = (0..frame_count)
             .map(|f| {
                 MaskedReader
-                    .read_tile_coverage_into(f, rect, &mut vec![0u16; len])
+                    .read(
+                        ReadReq::plain(f, rect).covered(),
+                        ReadBuf::U16(&mut vec![0u16; len]),
+                    )
                     .unwrap()
             })
             .collect();
         let resident = TileCtx::new(rect, &tiles).with_coverage(&coverage);
-        let on_demand = TileCtx::on_demand(
-            rect,
-            frame_count,
-            1,
-            &MaskedReader,
-            &crate::tile::NoopPreprocess,
-        );
+        let on_demand = TileCtx::on_demand(rect, frame_count, 1, &MaskedReader);
         assert_eq!(on_demand.frame_count(), frame_count);
         assert_eq!(on_demand.samples_per_pixel().unwrap(), 1);
 
@@ -1492,13 +1358,8 @@ mod tests {
 
     #[test]
     fn a_visitor_error_stops_the_pass() {
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 3,
-        };
-        let ctx = TileCtx::on_demand(rect, 5, 1, &MaskedReader, &crate::tile::NoopPreprocess);
+        let rect = Rect::new(0, 0, 4, 3);
+        let ctx = TileCtx::on_demand(rect, 5, 1, &MaskedReader);
         let mut visited = 0;
         let err = ctx
             .for_each_frame(|f, _, _| {
@@ -1519,12 +1380,7 @@ mod tests {
 
     #[test]
     fn work_method_reports_failure() {
-        let reader = VecReader {
-            frames: vec![vec![0u16; 4 * 4 * 3]],
-            width: 4,
-            height: 4,
-            spp: 3,
-        };
+        let reader = MemStack::new(4, 4, 3, vec![vec![0u16; 4 * 4 * 3]]);
         let stack_ctx = StackContext::new(1, 4, 4, 3);
         let ctx = AlignContext::new(stack_ctx, 0, &reader);
 
@@ -1540,14 +1396,11 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
 
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
+        let rect = Rect::new(0, 0, 4, 4);
         let mut too_small = vec![0u16; 1];
-        let read_err = reader.read_tile_into(0, rect, &mut too_small).unwrap_err();
+        let read_err = reader
+            .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut too_small))
+            .unwrap_err();
         let expected_source = TiffError::BufferSize {
             expected: 4 * 4 * 3,
             got: 1,
@@ -1595,30 +1448,23 @@ mod tests {
     #[test]
     fn align_context_reads_tiles() {
         let samples: Vec<u16> = (0..(4 * 4 * 3)).map(|i| i as u16).collect();
-        let reader = VecReader {
-            frames: vec![samples],
-            width: 4,
-            height: 4,
-            spp: 3,
-        };
+        let reader = MemStack::new(4, 4, 3, vec![samples]);
         let stack_ctx = StackContext::new(1, 4, 4, 3);
         let ctx = AlignContext::new(stack_ctx, 0, &reader);
 
-        let rect = Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 2,
-        };
+        let rect = Rect::new(1, 1, 2, 2);
         let mut out = vec![0u16; 2 * 2 * 3];
-        ctx.read_tile_into(0, rect, &mut out).unwrap();
+        ctx.read(ReadReq::plain(0, rect), ReadBuf::U16(&mut out))
+            .unwrap();
 
         let mut direct = vec![0u16; 2 * 2 * 3];
-        reader.read_tile_into(0, rect, &mut direct).unwrap();
+        reader
+            .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut direct))
+            .unwrap();
         assert_eq!(out, direct);
 
         let mut wrong = vec![0u16; 3];
-        match ctx.read_tile_into(0, rect, &mut wrong) {
+        match ctx.read(ReadReq::plain(0, rect), ReadBuf::U16(&mut wrong)) {
             Err(AlgorithmError::Frame(FrameError::Tiff(TiffError::BufferSize { .. }))) => {}
             other => panic!("expected BufferSize error, got {other:?}"),
         }

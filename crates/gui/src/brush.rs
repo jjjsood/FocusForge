@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A freehand stroke in progress: the raw image-space trace a drag delivers,
 //! whose rounded, de-duplicated points are both what each live tick blends and
@@ -333,9 +333,7 @@ impl RunningDistance {
         whole: &Op,
         info: ZMapInfo,
     ) -> Result<u64, RetouchError> {
-        let Op::BrushStroke { path, radius, .. } = whole else {
-            return Err(RetouchError::Unsupported);
-        };
+        let Op::BrushStroke { path, radius, .. } = whole;
         if self.stroke != Some(id) {
             self.clear();
             self.stroke = Some(id);
@@ -369,12 +367,12 @@ impl RunningDistance {
             for ty in tiles_of(a.y.min(b.y), a.y.max(b.y), info.height()) {
                 for tx in tiles_of(a.x.min(b.x), a.x.max(b.x), info.width()) {
                     let (rect, d16) = self.tiles.entry((tx, ty)).or_insert_with(|| {
-                        let rect = Rect {
-                            x: tx * RESIDENT_TILE_SIZE,
-                            y: ty * RESIDENT_TILE_SIZE,
-                            width: RESIDENT_TILE_SIZE.min(info.width() - tx * RESIDENT_TILE_SIZE),
-                            height: RESIDENT_TILE_SIZE.min(info.height() - ty * RESIDENT_TILE_SIZE),
-                        };
+                        let rect = Rect::new(
+                            tx * RESIDENT_TILE_SIZE,
+                            ty * RESIDENT_TILE_SIZE,
+                            RESIDENT_TILE_SIZE.min(info.width() - tx * RESIDENT_TILE_SIZE),
+                            RESIDENT_TILE_SIZE.min(info.height() - ty * RESIDENT_TILE_SIZE),
+                        );
                         (
                             rect,
                             vec![u32::MAX; rect.width as usize * rect.height as usize],
@@ -779,9 +777,7 @@ mod tests {
     }
 
     fn path_of(op: Op) -> Vec<Point> {
-        let Op::BrushStroke { path, .. } = op else {
-            unreachable!("a live stroke builds brush strokes")
-        };
+        let Op::BrushStroke { path, .. } = op;
         path
     }
 
@@ -993,12 +989,7 @@ mod tests {
             running.fold(3, &op_of(len), info).unwrap();
         }
         let whole = op_of(path.len());
-        let map = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let map = Rect::new(0, 0, width, height);
         let mut once = vec![u32::MAX; width as usize * height as usize];
         blend::fold_distance(&whole, info, 0..path.len() - 1, map, &mut once).unwrap();
         // `u64::MAX` for a tile never allocated, `u32::MAX` inside one: both

@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Suite for the Lightroom plug-in, run against the stub modules of lr_stubs.lua.
 -- Usage: lua5.1 plugin_suite.lua <focusforge-cli> <scratch dir>
 -- Runs from the repository root; exits 1 when a group has a failing case.

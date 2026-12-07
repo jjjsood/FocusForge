@@ -1,0 +1,71 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH focusforge-cli-capture-search 1  "search 0.3.0" 
+.SH NAME
+focusforge\-cli\-capture\-search \- Find the capture range from the sharpness of a coarse sweep
+.SH SYNOPSIS
+\fBfocusforge\-cli capture search\fR [\fB\-\-backend\fR] [\fB\-\-simulator\-frames\fR] [\fB\-\-profile\fR] [\fB\-\-confirm\-driver\fR] [\fB\-\-profile\-dir\fR] [\fB\-\-set\fR] [\fB\-v \fR]... [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-from\fR> <\fB\-\-to\fR> <\fB\-\-step\fR> <\fB\-o\fR|\fB\-\-out\fR> 
+.SH DESCRIPTION
+Find the capture range from the sharpness of a coarse sweep.
+.PP
+Sweeps `\-\-from` to `\-\-to` in coarse `\-\-step`s, shooting at each position, and prints each position\*(Aqs count of subject cells whose sharpness peaks there, then the range for `capture run`. No subject, or a subject running past the span, proposes no range and exits 1. Each sweep goes into its own `search\-<date\-time>` subfolder of the output folder, printed as `output: <path>`, with its frames and log; they are not part of any capture. Shoot the capture into another folder. Ctrl\-C stops the rail and exits 130.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<NAME>\fR
+The capture backend; beats the profile\*(Aqs
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+wemacro
+.IP \(bu 2
+grbl
+.IP \(bu 2
+process
+.RE
+.TP
+\fB\-\-simulator\-frames\fR \fI<DIR>\fR
+Source frames of the simulator backend, sorted by name; beats the profile\*(Aqs `frames` setting
+.TP
+\fB\-\-profile\fR \fI<NAME>\fR
+A saved hardware profile
+.TP
+\fB\-\-confirm\-driver\fR
+Run the external driver a `process` profile names without asking, and remember it by path and content
+.TP
+\fB\-\-profile\-dir\fR \fI<DIR>\fR
+The folder of profiles; default: `capture\-profiles` in the per\-user configuration folder
+.TP
+\fB\-\-from\fR \fI<MM>\fR
+First rail position of the sweep in millimetres
+.TP
+\fB\-\-to\fR \fI<MM>\fR
+Last rail position of the sweep in millimetres
+.TP
+\fB\-\-step\fR \fI<MM>\fR
+Distance between two sweep positions in millimetres
+.TP
+\fB\-o\fR, \fB\-\-out\fR \fI<DIR>\fR
+The output folder: each sweep makes its own `search\-<date\-time>` subfolder here for the frames and `capture\-log.ndjson`
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Set a parameter: `\-\-set key=value`, repeatable. A repeated key is last\-wins
+.TP
+\fB\-v\fR
+Increase log detail (repeatable)
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Log errors only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH EXTRA
+Parameters (\-\-set KEY=VALUE):
+  settle_s       Wait before shot (s) (default 1, 0 to 60)
+  prerun_mm      Backlash prerun (mm) (default 0.5, 0 to 20)
+  post_shot_s    Wait after shot (s) (default 1, 0 to 60)
+  frame_timeout_s Max wait for frame (s) (default 30, 0.1 to 3600)
+.SH VERSION
+v0.3.0

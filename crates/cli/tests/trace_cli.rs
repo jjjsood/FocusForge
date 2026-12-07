@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Chrome-trace output of a `trace` build: what `FOCUSFORGE_TRACE_FILE`
 //! writes for a real `stack` run, and what an output path that cannot be

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The display kernel: a 16-to-8-bit reduction with ordered dither and no
 //! tone curve (`tonemap.wgsl`, the WGSL twin of
@@ -17,7 +17,8 @@ use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 
 use crate::pack::packed_len;
 use crate::pipeline::{
-    Pipeline, build_pipeline, run_pass_2d, storage_entry, storage_texture_entry, uniform_entry,
+    Pipeline, build_pipeline, entry, grid_groups, record_dispatch, storage_entry,
+    storage_texture_entry, submit, uniform_entry, words_to_bytes,
 };
 use crate::transfer::{create_staging_buffer, create_storage_buffer, write_samples, write_with};
 
@@ -89,8 +90,8 @@ impl DisplayTexture {
 }
 
 /// The kernel's uniform: 28 bytes, far under
-/// `max_uniform_buffer_binding_size = 16 KiB`. Explicit `to_le_bytes`: its
-/// fields are `u32`s of mixed meaning, with no sample slice to view as bytes.
+/// `max_uniform_buffer_binding_size = 16 KiB`. Its fields are `u32`s of mixed
+/// meaning, with no sample slice to view as bytes.
 struct Params {
     width: u32,
     height: u32,
@@ -103,16 +104,16 @@ struct Params {
 }
 
 impl Params {
-    fn to_bytes(&self) -> [u8; 28] {
-        let mut bytes = [0u8; 28];
-        bytes[0..4].copy_from_slice(&self.width.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.height.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.samples_per_pixel.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.index_scale.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.alpha.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.origin_x.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.origin_y.to_le_bytes());
-        bytes
+    fn to_bytes(&self) -> Vec<u8> {
+        words_to_bytes(&[
+            self.width,
+            self.height,
+            self.samples_per_pixel,
+            self.index_scale,
+            self.alpha,
+            self.origin_x,
+            self.origin_y,
+        ])
     }
 }
 
@@ -421,28 +422,28 @@ impl DisplayRenderer {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        run_pass_2d(
+        let _scope = measurement_scope("gpu_cpu_submit_2d");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("focusforge-gpu-display-tonemap"),
+        });
+        let recorded = record_dispatch(
             device,
-            queue,
+            &mut encoder,
             &self.pipeline,
             &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.source.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
+                entry(0, self.source.buffer()),
+                entry(1, &self.params_buffer),
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
             ],
-            rect.width,
-            rect.height,
+            grid_groups((rect.width, rect.height)),
             "focusforge-gpu-display-tonemap",
         );
+        if recorded {
+            submit(queue, encoder);
+        }
     }
 
     /// Blends each pixel's colour in `colors` over `composite` at `alpha` (`0`
@@ -519,40 +520,32 @@ impl DisplayRenderer {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        run_pass_2d(
+        let _scope = measurement_scope("gpu_cpu_submit_2d");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("focusforge-gpu-display-overlay"),
+        });
+        let recorded = record_dispatch(
             device,
-            queue,
+            &mut encoder,
             &self.overlay_pipeline,
             &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.overlay_composite.buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.overlay_params.as_entire_binding(),
-                },
+                entry(0, self.overlay_composite.buffer()),
+                entry(1, &self.overlay_params),
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.overlay_colors.buffer().as_entire_binding(),
-                },
+                entry(3, self.overlay_colors.buffer()),
             ],
-            rect.width,
-            rect.height,
+            grid_groups((rect.width, rect.height)),
             "focusforge-gpu-display-overlay",
         );
+        if recorded {
+            submit(queue, encoder);
+        }
     }
 }
 
 fn full_rect(target: &DisplayTexture) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width: target.width(),
-        height: target.height(),
-    }
+    Rect::new(0, 0, target.width(), target.height())
 }

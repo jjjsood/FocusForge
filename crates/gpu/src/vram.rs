@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The real allocate-and-back-off probe over a live `wgpu::Device`, the
 //! reservation `crate::budget::probe_budget` drives. Feature-gated

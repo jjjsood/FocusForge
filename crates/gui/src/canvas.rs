@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Canvas state as plain Rust: no `use slint::` and no `use wgpu::`
 //! anywhere in this file. The `AppController` methods this state backs
@@ -17,14 +17,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use focusforge_core::TiffError;
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::align::{Transform, WarpingReader};
 use focusforge_core::display::alpha_from_opacity;
 use focusforge_core::equalize::GainReader;
 use focusforge_core::io::raw::HighlightClip;
 use focusforge_core::io::{
     FrameError, FrameReader, JPEG_EXTENSIONS, JpegStack, RAW_EXTENSIONS, RawError, RawPrecision,
-    TiffStack, has_extension, open_frame_set_at,
+    TiffStack, has_extension, open_frame_set_with,
 };
 use focusforge_core::project::Op;
 use focusforge_core::retouch::{needs_mode_conditions, overlay_colors};
@@ -102,6 +102,7 @@ pub enum CanvasError {
     },
 }
 
+#[cfg(feature = "test-hooks")]
 /// Refuses any format name other than [`DISPLAY_FORMAT`], by name, rather
 /// than leaving that to `slint::Image::try_from`'s
 /// `TextureImportError::InvalidFormat`.
@@ -115,6 +116,7 @@ pub fn validate_display_format(name: &str) -> Result<(), CanvasError> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 /// Refuses a composite/Z-Map size mismatch by name -- one viewport over
 /// two panes is enforced, not assumed.
 pub fn check_pane_dimensions(composite: (u32, u32), zmap: (u32, u32)) -> Result<(), CanvasError> {
@@ -157,12 +159,7 @@ pub fn neighbour_order(index: usize, len: usize, forward: bool) -> Vec<usize> {
 /// caches the whole frame, and re-reads `index` after each so the shown frame
 /// stays the most recently used. Stops once `stop` says so.
 fn warm(reader: &dyn FrameReader, index: usize, order: &[usize], stop: impl Fn() -> bool) {
-    let one = Rect {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
+    let one = Rect::new(0, 0, 1, 1);
     let mut sample = [0u16; 3];
     for &frame in order {
         if stop() {
@@ -171,7 +168,7 @@ fn warm(reader: &dyn FrameReader, index: usize, order: &[usize], stop: impl Fn()
         for read in [frame, index] {
             let spp = reader.frame(read).samples_per_pixel as usize;
             if reader
-                .read_tile_into(read, one, &mut sample[..spp])
+                .read(ReadReq::plain(read, one), ReadBuf::U16(&mut sample[..spp]))
                 .is_err()
             {
                 break;
@@ -309,10 +306,10 @@ impl FrameSource {
             None => {
                 let single = {
                     let _scope = measurement_scope("gui_frame_open_header");
-                    open_frame_set_at(
+                    open_frame_set_with(
                         std::slice::from_ref(&path.to_path_buf()),
                         budget,
-                        self.precision,
+                        Some(self.precision),
                     )?
                 };
                 let single: Arc<dyn FrameReader> = Arc::from(single.reader);
@@ -399,12 +396,14 @@ impl FrameSource {
         self.open.as_ref().and_then(|open| open.view)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// The frames behind the open handle: one for a single frame, the list's
     /// length for a JPEG stack or a shared reader.
     pub fn stack_len(&self) -> Option<usize> {
         self.open.as_ref().map(|open| open.reader.len())
     }
 
+    #[cfg(feature = "test-hooks")]
     /// The indices of the JPEG stack's decoded frames, ascending; `None` when
     /// the open frame is not read through a stack.
     pub fn resident_frames(&self) -> Option<Vec<usize>> {
@@ -533,10 +532,12 @@ fn read_warped(
 ) -> Result<(), AlgorithmError> {
     let samples_per_pixel = reader.frame(index).samples_per_pixel;
     let Some(view) = view else {
-        return reader.read_tile_step_into(index, rect, step, samples_per_pixel, out);
+        let req = ReadReq::plain(index, rect).stepped(step, samples_per_pixel);
+        return reader.read(req, out.into()).map(drop);
     };
     through_view(reader, index, view, rect, |warped, shifted| {
-        warped.read_tile_step_into(index, shifted, step, samples_per_pixel, out)
+        let req = ReadReq::plain(index, shifted).stepped(step, samples_per_pixel);
+        warped.read(req, out.into()).map(drop)
     })
 }
 
@@ -549,12 +550,14 @@ fn read_warped_f32(
     step: NonZeroU32,
     out: &mut [f32],
 ) -> Result<(), AlgorithmError> {
+    let samples_per_pixel = reader.frame(index).samples_per_pixel;
     let Some(view) = view else {
-        let samples_per_pixel = reader.frame(index).samples_per_pixel;
-        return reader.read_tile_step_f32_into(index, rect, step, samples_per_pixel, out);
+        let req = ReadReq::plain(index, rect).stepped(step, samples_per_pixel);
+        return reader.read(req, out.into()).map(drop);
     };
     through_view(reader, index, view, rect, |warped, shifted| {
-        warped.read_tile_step_f32_into(index, shifted, step, out)
+        let req = ReadReq::plain(index, shifted).stepped(step, samples_per_pixel);
+        warped.read(req, out.into()).map(drop)
     })
 }
 
@@ -897,12 +900,7 @@ impl PaneJob {
             Some(patch) => std::borrow::Cow::Borrowed(&patch.rects),
             None => {
                 let (x, y, width, height) = self.draw.src;
-                std::borrow::Cow::Owned(vec![Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                }])
+                std::borrow::Cow::Owned(vec![Rect::new(x, y, width, height)])
             }
         }
     }
@@ -1455,12 +1453,7 @@ fn bounding_rect(rects: impl Iterator<Item = Rect>) -> Vec<Rect> {
             )
         },
     );
-    vec![Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }]
+    vec![Rect::new(x0, y0, x1 - x0, y1 - y0)]
 }
 
 /// `job` with the live patches at the front of `queue` that chain onto it
@@ -1491,12 +1484,7 @@ fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
     if x1 <= x0 || y1 <= y0 {
         None
     } else {
-        Some(Rect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        })
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
 }
 
@@ -1602,12 +1590,12 @@ impl ResidentTiles {
         let mut out = Vec::new();
         for ty in region.y / ts..=y1 {
             for tx in region.x / ts..=x1 {
-                let rect = Rect {
-                    x: tx * ts,
-                    y: ty * ts,
-                    width: ts.min(self.width.saturating_sub(tx * ts)),
-                    height: ts.min(self.height.saturating_sub(ty * ts)),
-                };
+                let rect = Rect::new(
+                    tx * ts,
+                    ty * ts,
+                    ts.min(self.width.saturating_sub(tx * ts)),
+                    ts.min(self.height.saturating_sub(ty * ts)),
+                );
                 out.push(((tx, ty), rect));
             }
         }
@@ -1659,6 +1647,7 @@ impl ResidentTiles {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether every tile this cache holds is the very allocation `other`
     /// holds under the same key, not a copy of it.
     pub fn shares_tiles_with(&self, other: &Self) -> bool {
@@ -2198,14 +2187,16 @@ mod tests {
     }
 
     impl TileReader for Recorder {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
             self.seen.lock().unwrap().push(Seen::Read);
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), out.into())
+                .map(drop)
         }
     }
 
@@ -2233,12 +2224,7 @@ mod tests {
     #[test]
     fn a_frame_advises_the_frames_ahead_of_the_step() {
         let (_dir, list) = jpeg_list();
-        let rect = Rect {
-            x: 2,
-            y: 3,
-            width: 8,
-            height: 8,
-        };
+        let rect = Rect::new(2, 3, 8, 8);
         let advised = |index: usize, back: bool, view: Option<FrameView>| {
             let mut frame = FrameSource::default();
             frame.set_stack(&list);
@@ -2304,20 +2290,7 @@ mod tests {
     #[test]
     fn a_rested_view_advises_the_frames_beside_it_once_per_rect() {
         let (_dir, list) = jpeg_list();
-        let (first, second) = (
-            Rect {
-                x: 2,
-                y: 3,
-                width: 8,
-                height: 8,
-            },
-            Rect {
-                x: 4,
-                y: 3,
-                width: 6,
-                height: 8,
-            },
-        );
+        let (first, second) = (Rect::new(2, 3, 8, 8), Rect::new(4, 3, 6, 8));
         let mut frame = FrameSource::default();
         frame.set_stack(&list);
         frame
@@ -2403,12 +2376,7 @@ mod tests {
                 .expect("the job reads");
             reader
         };
-        let rect = |y, height| Rect {
-            x: 3,
-            y,
-            width: 8,
-            height,
-        };
+        let rect = |y, height| Rect::new(3, y, 8, height);
 
         let exact = job(false, None);
         assert_eq!(exact.reads.load(Ordering::SeqCst), 4, "four bands");

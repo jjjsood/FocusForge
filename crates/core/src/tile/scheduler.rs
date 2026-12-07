@@ -1,23 +1,21 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The out-of-core tile scheduler: walks a [`TilePlan`] in parallel with a
 //! **scheduler-owned** rayon thread pool (never the global default, which is
 //! sized from the machine and from `RAYON_NUM_THREADS`), and hands every tile
 //! to a [`TileConsumer`] as an on-demand [`TileCtx`]: frame `f`'s matching
-//! tile is read through a [`TileReader`] when the consumer reaches it, passed
-//! through the [`FramePreprocess`] hook, and overwritten by
-//! the next frame. A tile therefore holds one frame-tile and one coverage
-//! mask, never one per frame.
+//! tile is read through a [`TileReader`] when the consumer reaches it and
+//! overwritten by the next frame. A tile therefore holds one frame-tile and
+//! one coverage mask, never one per frame.
 //!
 //! # A consumer that supplies its own pixels
 //!
 //! A [`TileConsumer`] answering [`TileConsumer::supplies_own_pixels`] `true`
 //! (a GPU-backed consumer, for instance) is handed an empty context and reads
 //! nothing here -- it pulls its own, possibly footprint-grown, source rects
-//! instead of the scheduler's own destination read rect. Two consequences
-//! follow: [`TileRunReport::frame_tiles_read`] is `0` on that path, because
-//! the scheduler genuinely read no frame-tile; and the [`FramePreprocess`]
-//! hook is never called for that tile.
+//! instead of the scheduler's own destination read rect.
+//! [`TileRunReport::frame_tiles_read`] is `0` on that path, because the
+//! scheduler genuinely read no frame-tile.
 //!
 //! # Memory budget: an admission gate, not the thread count
 //!
@@ -59,7 +57,7 @@
 //! available), the stated
 //! [`DEFAULT_MAX_BYTES_IN_FLIGHT`] constant when the host probe degrades
 //! (`Provenance::HostFallback`), or whatever a caller supplies explicitly
-//! (`Provenance::Explicit`, via [`TileSchedulerOptions::explicit_budget`]).
+//! (`Provenance::Explicit`, via `TileSchedulerOptions::explicit_budget`).
 //! A host-derived budget below one tile refuses the run outright
 //! (`TileError::HostMemoryTooSmall`); an explicit or flag-capped budget
 //! floors at 1 tile instead. During a run, the gate
@@ -75,6 +73,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rayon::prelude::*;
 
 use crate::algorithm::{TileCtx, TileReader};
+#[cfg(feature = "test-algorithms")]
 use crate::host::HostFacts;
 use crate::params::{Provenance, StackContext};
 use crate::tile::TileError;
@@ -82,7 +81,6 @@ use crate::tile::budget::{HostBudget, HostBudgetGate, HostSources};
 use crate::tile::consumer::{TileConsumer, TileJob};
 use crate::tile::control::{NoControl, TileControl};
 use crate::tile::plan::{DEFAULT_TILE_SIZE, PlannedTile, TilePlan, TileSupport};
-use crate::tile::preprocess::FramePreprocess;
 use crate::tile::scratch::ScratchDir;
 use crate::timing::measurement_scope;
 
@@ -174,6 +172,7 @@ impl TileSchedulerOptions {
     /// A caller-stated budget in bytes: never probes, never arms the
     /// runtime back-off, and floors at 1 tile rather than refusing.
     /// What every existing test site uses.
+    #[cfg(feature = "test-algorithms")]
     pub fn explicit_budget(scratch_base: impl Into<PathBuf>, max_bytes_in_flight: u64) -> Self {
         TileSchedulerOptions {
             tile_size: DEFAULT_TILE_SIZE,
@@ -189,6 +188,7 @@ impl TileSchedulerOptions {
     /// A fabricated [`HostFacts`] in place of a live probe -- the seam a
     /// test uses to substitute a large or a tiny host without touching the
     /// machine actually running the suite.
+    #[cfg(feature = "test-algorithms")]
     pub fn with_host_facts(scratch_base: impl Into<PathBuf>, facts: &HostFacts) -> Self {
         TileSchedulerOptions {
             tile_size: DEFAULT_TILE_SIZE,
@@ -357,10 +357,9 @@ pub struct ControlledRun {
 
 /// Internal short-circuit sentinel for
 /// [`TileScheduler::run_tiles_controlled`]'s `try_for_each_init`. Never a
-/// [`TileError`] variant -- `TileError` is `#[non_exhaustive]` and every one
-/// of its variants already means failure; a `Cancelled` variant there
-/// would make every existing `match` on `TileError` read a user's pause as a
-/// broken run.
+/// [`TileError`] variant -- every one of that type's variants already means
+/// failure; a `Cancelled` variant there would make every existing `match` on
+/// `TileError` read a user's pause as a broken run.
 ///
 /// `Failed` carries no payload: `TileError` is not `Clone` (it wraps
 /// `std::io::Error` and `rayon::ThreadPoolBuildError`, neither of which is),
@@ -465,10 +464,10 @@ pub struct TileScheduler<'a> {
 
 impl<'a> TileScheduler<'a> {
     /// `samples_per_pixel` is a separate argument, not a `StackContext`
-    /// field: `StackContext` is `#[non_exhaustive]` with a three-argument
-    /// `new`, and `TileReader` exposes no geometry of its own. A value that
-    /// disagrees with the reader surfaces on the first tile as that
-    /// reader's own error, wrapped in [`TileError::Consumer`].
+    /// field: `StackContext::new` takes three arguments, and `TileReader`
+    /// exposes no geometry of its own. A value that disagrees with the reader
+    /// surfaces on the first tile as that reader's own error, wrapped in
+    /// [`TileError::Consumer`].
     pub fn new(
         reader: &'a dyn TileReader,
         stack: StackContext,
@@ -559,6 +558,7 @@ impl<'a> TileScheduler<'a> {
 
     /// The rayon pool's own thread count -- `available_parallelism()`,
     /// independent of the memory budget.
+    #[cfg(feature = "test-algorithms")]
     pub fn pool_threads(&self) -> usize {
         self.pool_threads
     }
@@ -575,40 +575,20 @@ impl<'a> TileScheduler<'a> {
         self.gate.limit()
     }
 
-    /// Run every tile of this scheduler's plan.
-    pub fn run(
-        &self,
-        preprocess: &dyn FramePreprocess,
-        consumer: &dyn TileConsumer,
-    ) -> Result<TileRunReport, TileError> {
-        self.run_tiles(self.plan.tiles(), preprocess, consumer)
-    }
-
-    /// Run exactly `tiles` (a subset of, or all of, `self.plan().tiles()`).
-    /// The subset entry point the ignored reference-stack test uses to
-    /// schedule a bounded number of tiles without materializing a frame,
-    /// and a resume path can reuse to restart a partially-completed
-    /// run.
-    pub fn run_tiles(
-        &self,
-        tiles: &[PlannedTile],
-        preprocess: &dyn FramePreprocess,
-        consumer: &dyn TileConsumer,
-    ) -> Result<TileRunReport, TileError> {
-        self.run_tiles_controlled(tiles, preprocess, consumer, &NoControl)
+    /// Runs every tile of this scheduler's plan.
+    pub fn run(&self, consumer: &dyn TileConsumer) -> Result<TileRunReport, TileError> {
+        self.run_tiles_controlled(self.plan.tiles(), consumer, &NoControl)
             .map(|controlled| controlled.report)
     }
 
-    /// The controlled entry point [`run`](Self::run) and
-    /// [`run_tiles`](Self::run_tiles) delegate to with [`NoControl`], and
-    /// `core::job::Job::run` drives directly: the per-tile loop, with a
-    /// control check as the very first statement of the per-tile closure
-    /// (before `live.fetch_add`, so a skipped unit never counts as in
-    /// flight and never perturbs `peak_in_flight`), and
+    /// Runs exactly `tiles` (a subset of, or all of, `self.plan().tiles()`):
+    /// the per-tile loop, with a control check as the very first statement of
+    /// the per-tile closure (before `live.fetch_add`, so a skipped unit never
+    /// counts as in flight and never perturbs `peak_in_flight`), and
     /// per-index completion bookkeeping so a caller can resume from exactly
-    /// the tiles this call did not finish. This is what makes
-    /// "byte-identical with and without the engine" fall out of the shape
-    /// rather than needing a second code path.
+    /// the tiles this call did not finish. [`run`](Self::run) delegates here
+    /// with [`NoControl`] and `core::job::Job::run` with its own control, so
+    /// output is byte-identical with and without the engine.
     ///
     /// A consumer answering [`TileConsumer::supplies_own_pixels`] `true`
     /// short-circuits the host read loop: it is handed a
@@ -635,7 +615,6 @@ impl<'a> TileScheduler<'a> {
     pub fn run_tiles_controlled(
         &self,
         tiles: &[PlannedTile],
-        preprocess: &dyn FramePreprocess,
         consumer: &dyn TileConsumer,
         control: &dyn TileControl,
     ) -> Result<ControlledRun, TileError> {
@@ -736,8 +715,7 @@ impl<'a> TileScheduler<'a> {
                                 });
                         }
 
-                        let ctx =
-                            TileCtx::on_demand(read_rect, frame_count, spp, reader, preprocess);
+                        let ctx = TileCtx::on_demand(read_rect, frame_count, spp, reader);
                         let job = TileJob::new(planned, ctx, &scratch_path);
                         let _consume = measurement_scope("fusion_consume");
                         let consumed = consumer.consume(&job);

@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Export service: renders the selection as FocusForge input, whatever preset is saved.
 
 local LrView = import 'LrView'

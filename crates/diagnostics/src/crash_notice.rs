@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Which crashes the user has not been told about yet. One crash is one
 //! file stem in the crash directory: a minidump and its metadata share a

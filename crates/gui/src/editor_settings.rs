@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The `[editor]` table in `settings.toml`: one sub-table of saved values
 //! per editor function that has settings.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A suffixed, human-readable byte-size parser: the one syntax of the
 //! `--max-host-memory` and `--max-vram` flags and of the size strings in the

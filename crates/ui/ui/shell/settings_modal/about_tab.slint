@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The About section's content: the build's version, the licence, the update
 // controls, the licence notice and the source location.
@@ -14,36 +14,9 @@ import { FFSettingsActionRow } from "../../components/ff_settings_action_row.sli
 import { FFSettingsRow } from "../../components/ff_settings_row.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFToggle } from "../../components/ff_toggle.slint";
-
-export struct AboutState {
-    version: string,
-    source: string,
-}
-
-export struct UpdateControlsState {
-    check-on-start: bool,
-    check-enabled: bool,
-    checking: bool,
-    status: string,
-    // "none" | "success" | "warning" | "failure".
-    status-tone: string,
-    // The newer version's line; empty without one.
-    result-text: string,
-    skip-enabled: bool,
-    // The failed check's line; empty without one.
-    failure: string,
-    // The write error of the last save; empty without one.
-    save-error: string,
-}
+import { Shell } from "../../shell_state.slint";
 
 export component FFAboutTab inherits Rectangle {
-    in property <AboutState> about;
-    in property <UpdateControlsState> update-controls;
-    callback check-on-start-toggled(bool);
-    callback check-now-requested();
-    callback skip-requested();
-    callback page-requested();
-
     scroller := Flickable {
         width: 100%;
         height: 100%;
@@ -61,11 +34,11 @@ export component FFAboutTab inherits Rectangle {
 
                 FFSettingsRow {
                     label: "Version";
-                    FFRowText { text: root.about.version; }
+                    FFRowText { text: Shell.about.version; }
                 }
                 FFSettingsRow {
                     label: "License";
-                    FFRowText { text: "GPL-3.0"; }
+                    FFRowText { text: "GPL-3.0-only"; }
                 }
             }
 
@@ -79,21 +52,21 @@ export component FFAboutTab inherits Rectangle {
 
                     FFToggle {
                         name: "Check for updates at start";
-                        on: root.update-controls.check-on-start;
-                        toggled => { root.check-on-start-toggled(!root.update-controls.check-on-start); }
+                        on: Shell.update-controls.check-on-start;
+                        toggled => { Shell.update-check-on-start-toggled(!Shell.update-controls.check-on-start); }
                     }
                 }
 
                 FFSettingsActionRow {
                     button-text: "Check now";
-                    enabled: root.update-controls.check-enabled;
-                    busy: root.update-controls.checking;
-                    status-text: root.update-controls.status;
-                    status-tone: root.update-controls.status-tone;
-                    clicked => { root.check-now-requested(); }
+                    enabled: Shell.update-controls.check-enabled;
+                    busy: Shell.update-controls.checking;
+                    status-text: Shell.update-controls.status;
+                    status-tone: Shell.update-controls.status-tone;
+                    clicked => { Shell.update-check-now-requested(); }
                 }
 
-                if root.update-controls.result-text != "": Rectangle {
+                if Shell.update-controls.result-text != "": Rectangle {
                     height: 2 * ShellGeometry.settings-row-height - Theme.space-2;
 
                     FFRowText {
@@ -101,7 +74,7 @@ export component FFAboutTab inherits Rectangle {
                         y: 0px;
                         width: parent.width - self.x;
                         height: ShellGeometry.settings-row-height - Theme.space-1;
-                        text: root.update-controls.result-text;
+                        text: Shell.update-controls.result-text;
                     }
                     FFLinkText {
                         x: ShellGeometry.settings-label-width;
@@ -109,7 +82,7 @@ export component FFAboutTab inherits Rectangle {
                         width: self.preferred-width;
                         height: self.preferred-height;
                         text: "Open download page";
-                        activated => { root.page-requested(); }
+                        activated => { Shell.update-page-requested(); }
                     }
                     FFButton {
                         x: parent.width - self.width;
@@ -117,35 +90,35 @@ export component FFAboutTab inherits Rectangle {
                         width: ShellGeometry.settings-action-button-width;
                         compact: true;
                         text: "Skip this version";
-                        enabled: root.update-controls.skip-enabled;
-                        clicked => { root.skip-requested(); }
+                        enabled: Shell.update-controls.skip-enabled;
+                        clicked => { Shell.update-skip-requested(); }
                     }
                 }
 
-                if root.update-controls.failure != "": Rectangle {
+                if Shell.update-controls.failure != "": Rectangle {
                     height: ShellGeometry.settings-row-height;
 
                     FFErrorRow {
                         x: ShellGeometry.settings-label-width;
                         y: (parent.height - self.height) / 2;
                         width: parent.width - self.x;
-                        message: root.update-controls.failure;
+                        message: Shell.update-controls.failure;
                         show-icon: true;
                         wrap-message: true;
                     }
                 }
 
-                if root.update-controls.save-error != "": VerticalLayout {
+                if Shell.update-controls.save-error != "": VerticalLayout {
                     spacing: Theme.space-2;
                     padding-top: Theme.space-2;
 
                     FFErrorRow {
-                        message: root.update-controls.save-error;
+                        message: Shell.update-controls.save-error;
                         show-icon: true;
                         wrap-message: true;
                     }
                     FFRowText {
-                        text: "The change is active for this session.";
+                        text: "Applies until you quit.";
                         vertical-alignment: top;
                     }
                 }
@@ -159,6 +132,10 @@ export component FFAboutTab inherits Rectangle {
 
                     FFRowText { text: "Copyright © 2026 Johannes Sood"; wrap: word-wrap; }
                     FFRowText {
+                        text: "Additional terms under GPLv3 section 7 apply; see the NOTICE file.";
+                        wrap: word-wrap;
+                    }
+                    FFRowText {
                         text: "FocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.";
                         wrap: word-wrap;
                     }
@@ -169,7 +146,7 @@ export component FFAboutTab inherits Rectangle {
                     FFSettingsRow {
                         label: "Source";
                         divider: false;
-                        FFRowText { text: root.about.source; accent: true; }
+                        FFRowText { text: Shell.about.source; accent: true; }
                     }
                 }
             }

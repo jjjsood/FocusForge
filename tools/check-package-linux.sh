@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
 product_root=${FOCUSFORGE_PRODUCT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
@@ -25,6 +25,10 @@ validate_symbols() {
     shipping="$tree/bin/$name"
     native=$(find "$symbols/native" -maxdepth 1 -name "$name.debug" -type f -print -quit)
     test -n "$native"
+    if readelf -d "$shipping" | grep -Fq 'libdbus-1'; then
+      echo "$name links the system libdbus: $shipping" >&2
+      return 1
+    fi
     readelf -S "$shipping" | grep -F '.gnu_debuglink'
     readelf --string-dump=.gnu_debuglink "$shipping" | grep -F "$(basename "$native")"
     python3 - "$shipping" "$native" <<'PY'
@@ -50,7 +54,10 @@ for index in range(count):
         break
 else: raise SystemExit("missing GNU debuglink")
 PY
-    ! readelf -S "$shipping" | grep -Fq '.debug_info'
+    if readelf -S "$shipping" | grep -Fq '.debug_info'; then
+      echo "$name still carries .debug_info: $shipping" >&2
+      return 1
+    fi
     validate_main_address "$name" "$shipping" "$native"
     identities+=(--identity "$name=$shipping,$shipping,$native")
   done
@@ -91,6 +98,7 @@ validate_cli() {
   env -i PATH=/usr/bin:/bin HOME=/tmp "$cli" --help >/dev/null
   local printed want
   printed=$(env -i PATH=/usr/bin:/bin HOME=/tmp "$cli" --version)
+  printed=${printed%%$'\n'*} # legal notices follow the version line
   want=$(cat "$expected/VERSION")
   test "$printed" = "$want" -o "$printed" = "$want (release)"
 }

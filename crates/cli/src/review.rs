@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli review`: one record per result found (or expected) under
 //! a directory of projects, or a batch run's output directory.
@@ -71,9 +71,8 @@ pub fn run(dir: &Path, json: bool) -> ExitCode {
 
     let document = ReviewDocument { results: records };
     if json {
-        match serde_json::to_string_pretty(&document) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&document) {
+            return crate::fail(message);
         }
     } else {
         println!("{}", render(&label, &document));

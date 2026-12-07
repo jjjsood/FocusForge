@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The left icon bar: the step calculator and Analytics buttons at the top, and
 // the notification bell with its unread count above Settings, stacked up from
@@ -8,19 +8,10 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFNavRail } from "../components/ff_nav_rail.slint";
+import { Shell } from "../shell_state.slint";
 
 export component FFIconBar inherits Rectangle {
-    in property <int> unread: 0;
-    // The bell is filled while the center is open.
-    in property <bool> center-open: false;
-    // The calculator button is drawn selected while its overlay is open.
-    in property <bool> calculator-open: false;
-    // The Analytics button is drawn selected while its overlay is open.
-    in property <bool> analytics-open: false;
-    callback calculator-activated();
-    callback analytics-activated();
     callback bell-activated();
-    callback settings-requested();
 
     width: ShellGeometry.icon-bar-width;
 
@@ -31,11 +22,11 @@ export component FFIconBar inherits Rectangle {
         raised: true;
 
         bell := FFIconButton {
-            icon: root.center-open ? @image-url("../../../../assets/icons/bell-filled.svg")
+            icon: Shell.notification-center-open ? @image-url("../../../../assets/icons/bell-filled.svg")
                 : @image-url("../../../../assets/icons/bell.svg");
             focusable: true;
-            filled: root.center-open;
-            badge: root.unread;
+            filled: Shell.notification-center-open;
+            badge: Shell.notifications-unread;
             accessible-label: "Notifications";
             triggered => { root.bell-activated(); }
         }
@@ -43,7 +34,7 @@ export component FFIconBar inherits Rectangle {
             icon: @image-url("../../../../assets/icons/settings.svg");
             focusable: true;
             accessible-label: "Settings";
-            triggered => { root.settings-requested(); }
+            triggered => { Shell.settings-open-requested(); }
         }
     }
 
@@ -53,17 +44,17 @@ export component FFIconBar inherits Rectangle {
         y: Theme.space-2;
         icon: @image-url("../../../../assets/icons/calculator.svg");
         focusable: true;
-        current: root.calculator-open;
+        current: Shell.calculator-open;
         accessible-label: "Step calculator";
-        triggered => { root.calculator-activated(); }
+        triggered => { Shell.calculator-toggled(); }
     }
     FFIconButton {
         x: Theme.space-2;
         y: Theme.space-2 + ShellGeometry.icon-bar-slot-height;
         icon: @image-url("../../../../assets/icons/chart-bar.svg");
         focusable: true;
-        current: root.analytics-open;
+        current: Shell.analytics-open;
         accessible-label: "Analytics";
-        triggered => { root.analytics-activated(); }
+        triggered => { Shell.analytics-toggled(); }
     }
 }

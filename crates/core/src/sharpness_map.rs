@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //! Sharpness maps on one scale for a whole stack: the depth map's focus score
 //! of a pixel divided by [`stack_sharpness_scale`]. Equal values mean equal
 //! sharpness in every frame and in a composite. Everything runs tile by tile
@@ -17,7 +17,9 @@ use crate::sharp_areas::{
     SCORE_RADIUS, SharpAreasError, eligible_backend, for_units_across_tiles,
     for_units_across_tiles_on_workers, frame_workers, score_tile, score_tile_on,
 };
-use crate::tile::{PlannedTile, Rect, TileControl, TilePlan};
+#[cfg(feature = "test-algorithms")]
+use crate::tile::PlannedTile;
+use crate::tile::{Rect, TileControl, TilePlan};
 
 /// The share of pixels whose peak focus score lies at or below the scale.
 pub const SHARPNESS_PERCENTILE: f64 = 0.99;
@@ -159,7 +161,7 @@ pub fn stack_sharpness_scale(
 /// each frame-tile's focus scores over its interior, row-major, in no fixed
 /// order, before they are folded into the peaks. Dividing a score by the
 /// returned scale with [`sharpness_value`] gives the value
-/// [`sharpness_maps`] writes on the CPU. A `write` error stops the pass and is
+/// `sharpness_maps` writes on the CPU. A `write` error stops the pass and is
 /// returned.
 pub fn stack_sharpness_scale_with_scores<E: From<SharpAreasError>>(
     reader: &dyn TileReader,
@@ -546,12 +548,12 @@ fn exact_peaks(
                     return Err(SharpAreasError::Stopped);
                 }
                 let (x0, y0) = (x.saturating_sub(reach) & !1, y.saturating_sub(reach) & !1);
-                let read = Rect {
-                    x: x0,
-                    y: y0,
-                    width: (x + reach + 1).min(width) - x0,
-                    height: (y + reach + 1).min(height) - y0,
-                };
+                let read = Rect::new(
+                    x0,
+                    y0,
+                    (x + reach + 1).min(width) - x0,
+                    (y + reach + 1).min(height) - y0,
+                );
                 let index = ((y - y0) * read.width + (x - x0)) as usize;
                 let mut peak = 0.0f32;
                 for frame in 0..frames {
@@ -569,6 +571,7 @@ fn exact_peaks(
 ///
 /// A composite image is mapped by calling this on a reader of the composite
 /// (frame 0) with the frames' scale.
+#[cfg(feature = "test-algorithms")]
 pub fn sharpness_map_tile(
     reader: &dyn TileReader,
     frame: usize,
@@ -614,6 +617,7 @@ fn interior_map(scores: &[f32], read: Rect, interior: Rect, scale: f32) -> Vec<f
 /// fixed order, on the calling thread. `control` stops the run with
 /// [`SharpAreasError::Stopped`]; a `write` error stops it and is returned.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "test-algorithms")]
 pub fn sharpness_maps<E: From<SharpAreasError>>(
     reader: &dyn TileReader,
     frames: usize,
@@ -643,7 +647,7 @@ pub fn sharpness_maps<E: From<SharpAreasError>>(
     )
 }
 
-/// [`sharpness_maps`] with `write(frame, interior, map)` called on the worker
+/// `sharpness_maps` with `write(frame, interior, map)` called on the worker
 /// that computed the map tile, inside its admission permit, so writes to
 /// different frames proceed in parallel. A `write` error stops the run before
 /// another frame-tile is read and is returned.
@@ -677,7 +681,7 @@ pub fn sharpness_maps_on_workers<E: From<SharpAreasError> + Send>(
     )
 }
 
-/// Whether [`sharpness_maps`] scores `frames` frames of `extent` on the CPU
+/// Whether `sharpness_maps` scores `frames` frames of `extent` on the CPU
 /// with `backend`, which is when the backend is absent or the run is below its
 /// [`SharpnessBackend::min_pixel_frames`].
 pub fn maps_score_on_cpu(
@@ -695,37 +699,41 @@ mod tests {
 
     use super::*;
     use crate::algorithm::{AlgorithmError, TileReader};
+    use crate::algorithm::{ReadBuf, ReadReq};
     use crate::fuse::laplacian::score_plane;
     use crate::fuse::sharpness::DETAIL_REACH;
     use crate::fuse::sharpness::detail_plane;
     use crate::job::JobControl;
     use crate::sharp_areas::double;
     use crate::sharp_areas::{SCORE_RADIUS, SharpAreasError};
+    use crate::test_algorithms::MemStack;
     use crate::tile::{NoControl, Rect, TileControl};
 
+    /// A [`MemStack`] that counts its reads.
     struct Stack {
-        width: u32,
-        height: u32,
-        spp: u32,
-        frames: Vec<Vec<u16>>,
+        mem: MemStack<u16>,
         reads: AtomicUsize,
     }
 
+    impl std::ops::Deref for Stack {
+        type Target = MemStack<u16>;
+
+        fn deref(&self) -> &MemStack<u16> {
+            &self.mem
+        }
+    }
+
     impl TileReader for Stack {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            let row_len = rect.width as usize * self.spp as usize;
-            for (row, chunk) in out.chunks_exact_mut(row_len).enumerate() {
-                let start = ((rect.y as usize + row) * self.width as usize + rect.x as usize)
-                    * self.spp as usize;
-                chunk.copy_from_slice(&self.frames[frame][start..start + row_len]);
-            }
-            Ok(())
+            self.mem
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
     }
 
@@ -752,10 +760,7 @@ mod tests {
 
     fn stack(w: u32, h: u32, spp: u32, frames: Vec<Vec<u16>>) -> Stack {
         Stack {
-            width: w,
-            height: h,
-            spp,
-            frames,
+            mem: MemStack::new(w, h, spp, frames),
             reads: AtomicUsize::new(0),
         }
     }

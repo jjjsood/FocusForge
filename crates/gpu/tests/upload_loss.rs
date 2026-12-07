@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own binary because it destroys the shared device
 //! (`SharedDevice::force_loss`); see `readback_loss.rs`.
@@ -38,12 +38,7 @@ fn upload_loss_is_an_error_of_the_tile() {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let transforms = non_identity_transforms(stack.len());
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: width / 2,
-        height: height / 2,
-    };
+    let rect = Rect::new(0, 0, width / 2, height / 2);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if focusforge_core::gpu::in_device_call() {

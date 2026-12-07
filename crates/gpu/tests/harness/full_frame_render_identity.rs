@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Full-frame identity of the unsaved render, the live GPU blend and the saved
 //! state reopened from disk, per fusion method, unedited and with strokes; the
@@ -154,12 +154,7 @@ fn render_live(held: &HeldCheckpoint, ops: &[Op], blender: &Blender, out: &Path)
         let rows = LIVE_TILE.min(height - y);
         let mut band = vec![0u16; width as usize * rows as usize * spp];
         for x in (0..width).step_by(LIVE_TILE as usize) {
-            let tile = Rect {
-                x,
-                y,
-                width: LIVE_TILE.min(width - x),
-                height: rows,
-            };
+            let tile = Rect::new(x, y, LIVE_TILE.min(width - x), rows);
             let mut samples = vec![0u16; tile.width as usize * tile.height as usize * spp];
             base.read_tile_into(0, tile, &mut samples)
                 .expect("the held composite must read");
@@ -203,12 +198,7 @@ fn assert_identical(method: &str, state: &str, a: (&str, &Path), b: (&str, &Path
     let mut left = Vec::new();
     let mut right = Vec::new();
     for y in (0..height).step_by(COMPARE_ROWS as usize) {
-        let rect = Rect {
-            x: 0,
-            y,
-            width,
-            height: COMPARE_ROWS.min(height - y),
-        };
+        let rect = Rect::new(0, y, width, COMPARE_ROWS.min(height - y));
         let len = rect.width as usize * rect.height as usize * spp;
         left.resize(len, 0);
         right.resize(len, 0);
@@ -261,9 +251,7 @@ fn every_render_path_agrees_on_the_reference_stack() {
         let ops = strokes(held.width, held.height);
         let band_rows = RENDER_BAND_BYTES / (held.width as usize * 3 * 2);
         for op in &ops {
-            let Op::BrushStroke { path, .. } = op else {
-                unreachable!("strokes builds brush strokes");
-            };
+            let Op::BrushStroke { path, .. } = op;
             let span = |axis: fn(&Point) -> i32| {
                 path.iter().map(axis).max().unwrap() - path.iter().map(axis).min().unwrap()
             };

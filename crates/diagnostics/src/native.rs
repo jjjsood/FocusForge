@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Native-crash capture: a segfault, a stack overflow or an abort fires no
 //! panic hook, so the binary re-spawns itself as a monitor process and

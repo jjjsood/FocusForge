@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // The brush mask in the kernels' 32-bit integers, shared by the blend and the
 // preview kernels. It declares no binding: the ramp arrives as arguments.

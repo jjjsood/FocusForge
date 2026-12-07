@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // The GPU twin of `pack::unpack_samples` and `pack::pack_samples_into`: `widen`
 // turns packed `u16` pairs into one `u32` a sample, `narrow` packs one `u32` a

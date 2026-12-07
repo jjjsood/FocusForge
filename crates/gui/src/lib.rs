@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Slint windows and their bindings come from the UI crates, re-exported
-//! here: `AppWindow`, plus `Theme`, `TypeRole` and `ThemeProbe`, which the
-//! integration tests reach, from `focusforge-ui`; `ComparisonWindow` as
+//! here: `AppWindow` and its `Shell` global, plus `Theme`, `TypeRole` and
+//! `ThemeProbe`, which the integration tests reach, from `focusforge-ui`;
+//! `ComparisonWindow` as
 //! `comparison`; and, with the `theme-sheet` feature, `ThemeSheet` as
 //! `theme_sheet`. Each crate generates its own `Theme` and `StageTile`.
 
@@ -89,6 +90,9 @@ pub mod diagnostics;
 /// `crate::controller`'s mirrored geometry.
 pub mod settings_panel;
 
+/// Offset, viewport and scrollbar drag shared by every scrollable pane.
+pub mod scroll;
+
 /// The wgpu half of the canvas: texture creation and
 /// `slint::Image::try_from`, the only module in the crate naming `wgpu` or
 /// `slint::wgpu_30`. `pub` so `src/main.rs` can drive it
@@ -152,3 +156,9 @@ pub mod analytics;
 
 /// The step calculator's state and views.
 pub mod calculator;
+
+/// The Live stack tab's state.
+pub mod live_stack;
+
+/// The Live stack tab's capture rig and its worker.
+pub mod rig;

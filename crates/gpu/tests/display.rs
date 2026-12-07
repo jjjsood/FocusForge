@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The two device-free assertions about the display surface: the format and
 //! usage `slint::Image::try_from(wgpu::Texture)` checks. No device is

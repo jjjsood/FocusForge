@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `manifest.json`: the one entry every reader of a project opens first.
 //!
 //! Two format commitments live in this file's field set -- the blob `kind`
 //! and `hash_algorithm` naming the hash rather than leaving it implied --
-//! each with its own test in `crates/core/tests/project_format.rs`.
+//! each with its own test in `crates/core/tests/it/project_format.rs`.
 //!
 //! **Open refuses, it does not default.** A manifest missing a required
 //! field fails deserialization.
@@ -29,6 +29,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::blob::FileStamp;
+use super::capture_log::PositionProvenance;
 use super::checkpoint::{BrushMode, History, Op, StrokeSource};
 use crate::align::Registration;
 use crate::io::RawPrecision;
@@ -174,11 +175,9 @@ pub struct BlobRecord {
     pub compressed_len: u64,
 }
 
-/// What a blob contains. `#[non_exhaustive]` so a future variant can be
-/// added without breaking existing matches.
+/// What a blob contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
 pub enum BlobKind {
     /// Little-endian `u16` samples.
     Full,
@@ -212,6 +211,29 @@ pub struct SourceRef {
     /// `[device, inode]` when the hash was taken; `None` where the platform
     /// has no stable file id.
     pub file_id: Option<[u64; 2]>,
+    /// Where the rail stood when this frame was shot; `None` for a frame
+    /// without a capture log entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<SourceCapture>,
+}
+
+/// A frame's physical position from the capture log. Metadata only: it never
+/// enters the stack fingerprint or any plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCapture {
+    /// Rail position in nanometres.
+    pub position_nm: i64,
+    pub provenance: PositionProvenance,
+    /// A second axis (for example a turntable angle) when the run logged one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_axis: Option<SecondAxisValue>,
+}
+
+/// An integer position on a second axis, with the unit it is counted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondAxisValue {
+    pub value: i64,
+    pub unit: String,
 }
 
 impl SourceRef {

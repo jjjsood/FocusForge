@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Create and verify pinned native plus Breakpad symbol archives."""
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import shutil
 import stat
 import subprocess
 import tarfile
-import sys
 import tempfile
 import uuid
 import zipfile
@@ -26,11 +25,13 @@ try:
 except ModuleNotFoundError:
     tomllib = None
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from download import download  # noqa: E402
-
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "packaging/symbol-tools.toml"
+
+
+def fetch(url: str, path: Path) -> None:
+    subprocess.run(["curl", "--fail", "--location", "--proto", "=https", "--retry", "8", "--retry-all-errors",
+                    "--silent", "--show-error", "-o", str(path), url], check=True)
 
 
 def digest(path: Path) -> str:
@@ -123,7 +124,7 @@ def verified_release_manifest(data: dict, tool: str, target: str, item: dict, di
     pinned = data[tool]
     manifest = directory / f"{tool}-{pinned['version']}-manifest.json"
     if not manifest.is_file() or digest(manifest) != pinned["manifest_sha256"]:
-        manifest.write_bytes(download(pinned["manifest_url"]))
+        fetch(pinned["manifest_url"], manifest)
         if digest(manifest) != pinned["manifest_sha256"]:
             manifest.unlink()
             raise ValueError(f"{tool} release manifest checksum mismatch")
@@ -144,7 +145,7 @@ def install(data: dict, tool: str, target: str, directory: Path) -> Path:
     verified_release_manifest(data, tool, target, item, directory)
     archive = directory / Path(item["url"]).name
     if not archive.is_file() or digest(archive) != item["sha256"]:
-        archive.write_bytes(download(item["url"]))
+        fetch(item["url"], archive)
         if digest(archive) != item["sha256"]:
             archive.unlink()
             raise ValueError(f"{tool} archive checksum mismatch")

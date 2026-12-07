@@ -2,7 +2,7 @@
 
 Synthetic focus stack generator with a known Z-Map and, with `--warp`, a
 known misregistration. The `--warp` path is used by `tools/synth-align.sh`
-and `crates/cli/tests/synthetic_ground_truth.rs`.
+and `crates/cli/tests/it/synthetic_ground_truth.rs`.
 
 It renders a focus stack from a known depth map, so the true Z-Map is exact rather
 than inferred, runs `focusforge-cli stack` over it at several `levels`, and scores
@@ -38,7 +38,7 @@ seeded per-frame similarity misregistration, verifies the resampler's warp
 direction with two checks (an impulse test and a recovered-sign check), and
 drives `focusforge-cli align --json` twice (`mode=rotation-scale` strict,
 `mode=translation` lax), writing `<out>/measurement.json` -- the artefact
-`crates/cli/tests/synthetic_ground_truth.rs` asserts against.
+`crates/cli/tests/it/synthetic_ground_truth.rs` asserts against.
 
 ```
 python3 spikes/synthetic-ground-truth/synth_stack.py --self-check

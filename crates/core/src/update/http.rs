@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The HTTPS release source.
 
@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig};
-
-use super::ReleaseSource;
 
 /// The endpoint answering with the newest final release.
 pub const RELEASE_URL: &str = "https://api.github.com/repos/jjjsood/FocusForge/releases/latest";
@@ -50,20 +48,18 @@ impl HttpReleaseSource {
             url: url.into(),
         }
     }
-}
 
-impl Default for HttpReleaseSource {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ReleaseSource for HttpReleaseSource {
-    fn fetch(&self) -> Result<String, String> {
+    /// The answer body, or a printable message describing why it could not be
+    /// obtained.
+    pub fn fetch(&self) -> Result<String, String> {
         let mut response = match self.client.get(&self.url).call() {
             Ok(response) => response,
             Err(ureq::Error::StatusCode(status)) => {
                 return Err(format!("unexpected HTTP status {status}"));
+            }
+            // The OS words this in the user's language; name the cause in English too.
+            Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return Err(format!("connection refused: {e}"));
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -79,6 +75,12 @@ impl ReleaseSource for HttpReleaseSource {
             .limit(MAX_BODY + 1)
             .read_to_string()
             .map_err(|e| e.to_string())
+    }
+}
+
+impl Default for HttpReleaseSource {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

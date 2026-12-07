@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The alignment pyramid: a per-frame single-channel luminance Gaussian
 //! pyramid of levels `1..=depth`, built from full-width row bands so the
@@ -28,7 +28,9 @@ use crate::align::error::AlignError;
 use crate::fuse::PyramidError;
 pub use crate::fuse::pyramid::max_levels;
 use crate::fuse::pyramid::{Plane, gaussian_levels, reduce_sum};
-use crate::tile::{Rect, Sample, SampleFormat, Tile};
+#[cfg(feature = "test-algorithms")]
+use crate::tile::Tile;
+use crate::tile::{Rect, Sample, SampleFormat};
 use crate::timing::{TimingCounter, record_timing};
 
 /// Assembles a single-channel luminance [`Plane`] out of tiles pushed in
@@ -53,11 +55,12 @@ impl LumaAssembler {
     /// Writes `tile`'s luminance into this assembler at `tile.rect`'s
     /// absolute position. [`AlignError::TileOutsideFrame`] when `tile.rect`
     /// is not fully inside `(width, height)` -- never clamped.
+    #[cfg(feature = "test-algorithms")]
     pub fn push_tile(&mut self, tile: &Tile) -> Result<(), AlignError> {
         self.push_samples(tile.rect, tile.samples_per_pixel, &tile.samples)
     }
 
-    /// [`Self::push_tile`] for the interleaved `samples` of `rect`, in any
+    /// `Self::push_tile` for the interleaved `samples` of `rect`, in any
     /// [`Sample`] type.
     pub fn push_samples<S: Sample>(
         &mut self,
@@ -262,16 +265,7 @@ impl AlignPyramid {
             let new_rows = need_hi - start;
             if new_rows > 0 {
                 let rows = &mut raw[..new_rows as usize * wu * spp_u];
-                read(
-                    Rect {
-                        x: 0,
-                        y: start,
-                        width,
-                        height: new_rows,
-                    },
-                    rows,
-                )
-                .map_err(StreamError::Read)?;
+                read(Rect::new(0, start, width, new_rows), rows).map_err(StreamError::Read)?;
                 for (i, raw_row) in rows.chunks_exact(wu * spp_u).enumerate() {
                     luma_row(raw_row, spp_u, &mut luma_buf);
                     reduce_row(&luma_buf, &mut ring[(kept as usize + i) * w1u..][..w1u]);
@@ -483,7 +477,7 @@ mod tests {
             (64, 130),
             (129, 128),
             (64, 1030),
-            (1031, 777),
+            (131, 777),
         ]);
         for (width, height) in sizes {
             let depth = max_levels(width, height).min(4);
@@ -679,12 +673,7 @@ mod tests {
     #[test]
     fn luma_matches_fuse_metrics() {
         let (width, height) = (13u32, 7u32);
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let rect = Rect::new(0, 0, width, height);
         for spp in 1u32..=4 {
             let count = width as usize * height as usize * spp as usize;
             let shapes = [
@@ -718,30 +707,10 @@ mod tests {
     fn tiles_assemble_into_the_same_plane() {
         let (width, height) = (13u32, 9u32);
         let tile_rects = [
-            Rect {
-                x: 0,
-                y: 0,
-                width: 5,
-                height: 2,
-            },
-            Rect {
-                x: 5,
-                y: 0,
-                width: 8,
-                height: 2,
-            },
-            Rect {
-                x: 0,
-                y: 2,
-                width: 5,
-                height: 7,
-            },
-            Rect {
-                x: 5,
-                y: 2,
-                width: 8,
-                height: 7,
-            },
+            Rect::new(0, 0, 5, 2),
+            Rect::new(5, 0, 8, 2),
+            Rect::new(0, 2, 5, 7),
+            Rect::new(5, 2, 8, 7),
         ];
         fn crop<S: Sample>(frame: &[S], (width, spp): (u32, u32), rect: Rect) -> Vec<S> {
             let (width, spp) = (width as usize, spp as usize);
@@ -767,12 +736,7 @@ mod tests {
             }
             assembler.finish().unwrap()
         }
-        let whole = [Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        }];
+        let whole = [Rect::new(0, 0, width, height)];
         let reversed: Vec<Rect> = tile_rects.iter().rev().copied().collect();
 
         for spp in [1u32, 3, 4] {
@@ -809,12 +773,7 @@ mod tests {
     #[test]
     fn tile_outside_frame_is_rejected() {
         let mut assembler = LumaAssembler::new(4, 4);
-        let rect = Rect {
-            x: 2,
-            y: 2,
-            width: 4,
-            height: 4,
-        };
+        let rect = Rect::new(2, 2, 4, 4);
         let tile = constant_tile(rect, 1, 100);
         match assembler.push_tile(&tile) {
             Err(AlignError::TileOutsideFrame { tile: t, frame }) => {

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The Live stack dock's info panel under the rig header: position and the planned run.
+
+import { Theme } from "../../theme.slint";
+import { FFReadout } from "../../components/ff_readout.slint";
+import { FFBadge } from "../../components/ff_badge.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+import { Shell } from "../../shell_state.slint";
+
+export component FFLiveInfoPanel inherits Rectangle {
+    property <length> frames-width: 56px;
+    property <length> duration-width: 84px;
+
+    VerticalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        padding-top: Theme.space-3;
+        padding-bottom: Theme.space-3;
+        spacing: Theme.space-3;
+
+        HorizontalLayout {
+            FFReadout {
+                label: "Position";
+                value: Shell.live-info.position;
+                large: true;
+                tone: Shell.live-info.connected ? "primary" : "disabled";
+            }
+            VerticalLayout {
+                alignment: end;
+                padding-bottom: Theme.space-1 / 2;
+                if Shell.live-info.chip != "": FFBadge { chip: true; disabled: !Shell.live-info.connected; text: Shell.live-info.chip; }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-2;
+
+            if Shell.live-info.plan-error == "": FFReadout {
+                width: root.frames-width;
+                label: "Frames";
+                value: Shell.live-info.frames;
+            }
+            if Shell.live-info.plan-error == "": FFReadout {
+                width: root.duration-width;
+                label: "Duration";
+                value: Shell.live-info.duration;
+            }
+            if Shell.live-info.plan-error != "": FFReadout {
+                width: root.frames-width + Theme.space-2 + root.duration-width;
+                label: "Planned run";
+                value: Shell.live-info.plan-error;
+                tone: "warning";
+            }
+            FFReadout {
+                label: "Depth range";
+                value: Shell.live-info.depth-range;
+            }
+        }
+    }
+    FFDivider {
+        y: parent.height - self.height;
+    }
+}

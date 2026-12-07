@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A test-only stacking algorithm, registered through the same production
 //! path real algorithms use, so `crate::registry` is exercised end to end
@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 
 use crate::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileOutput};
 use crate::params::{EnumVariant, ParamDesc, ParamKind, ParamValue, ParamValues};
-use crate::registry::StackRegistration;
 use crate::tile::{Sample, SampleFormat, Tile};
 
 static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
@@ -129,5 +128,3 @@ fn first_frame<S: Sample>(ctx: &TileCtx<'_>) -> Result<Vec<u16>, AlgorithmError>
     })?;
     Ok(first.expect("a context with a frame 0 visits it"))
 }
-
-inventory::submit! { StackRegistration::new(&DummyStack) }

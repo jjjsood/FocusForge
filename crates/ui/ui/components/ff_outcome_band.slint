@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A result set apart from the rows above it: a band tinted in its status
+// colour with a status glyph, a bold label and the value in that colour.
+
+import { Theme } from "../theme.slint";
+
+export component FFOutcomeBand inherits Rectangle {
+    // "success" | "warning" | "failure".
+    in property <string> tone: "success";
+    in property <string> label;
+    in property <string> value;
+
+    private property <color> tint: root.tone == "success" ? Theme.status-success
+        : root.tone == "warning" ? Theme.status-warning : Theme.status-failure;
+
+    height: 32px;
+    border-radius: Theme.radius-md;
+    background: root.tint.with-alpha(0.12);
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.4);
+
+    HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        spacing: Theme.space-2;
+        alignment: start;
+
+        Image {
+            width: Theme.icon-sm;
+            height: Theme.icon-sm;
+            y: (parent.height - self.height) / 2;
+            source: root.tone == "success" ? @image-url("../../../../assets/icons/check.svg")
+                : root.tone == "warning" ? @image-url("../../../../assets/icons/circle-alert.svg")
+                : @image-url("../../../../assets/icons/circle-x.svg");
+            colorize: root.tint;
+        }
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: Theme.text-value-strong.size;
+            font-weight: Theme.text-value-strong.weight;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.value;
+            color: root.tint;
+            font-size: Theme.text-value-strong.size;
+            font-weight: Theme.text-value-strong.weight;
+            vertical-alignment: center;
+        }
+    }
+}

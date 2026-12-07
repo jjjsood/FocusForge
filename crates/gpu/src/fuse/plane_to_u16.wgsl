@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of `Plane::to_u16_into`: `floor(clamp(v, 0.0, 65535.0) +
-// 0.5)`, never WGSL's `round` (the same reason `harness_gain.wgsl`'s
-// `apply_gain` gives). One invocation per packed output word (two `u16`
-// samples).
+// 0.5)`, never WGSL's `round`: `round` is ties-to-even and Rust's
+// `f32::round` is ties-away-from-zero, which disagree by 1 LSB on an exact
+// tie, while `floor(x + 0.5)` is the same expression in both languages.
+// One invocation per packed output word (two `u16` samples).
 
 struct Params {
     word_count: u32,
@@ -15,11 +16,6 @@ struct Params {
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
-
-fn to_u16(v: f32) -> u32 {
-    let scaled = clamp(v, 0.0, 65535.0);
-    return u32(floor(scaled + 0.5));
-}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {

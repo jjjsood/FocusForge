@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // An uppercase list heading over a 1 px rule: a settings section with its
 // `DEFAULT` badge, or (`compact`) a day boundary in the checkpoint list.
@@ -22,7 +22,8 @@ export component FFSectionHeading inherits Rectangle {
     // keeps `inset`.
     in property <length> inset-end: root.inset;
     // A settings section's heading: the bare label on a transparent ground,
-    // no badge and no rule, `settings-heading-height` tall.
+    // no badge and no rule, `settings-heading-height` tall; `count`, when
+    // set, sits at the trailing edge on the label's baseline.
     in property <bool> flat: false;
     // The label in the secondary text colour instead of the muted one.
     in property <bool> strong: false;
@@ -93,6 +94,16 @@ export component FFSectionHeading inherits Rectangle {
         font-size: Theme.text-section.size;
         font-weight: Theme.text-section.weight;
         letter-spacing: Theme.text-section.letter-spacing;
+    }
+
+    // Body type sits 2 px above the section label so both share a baseline.
+    if root.flat && root.count != "": Text {
+        x: parent.width - self.width - root.inset-end;
+        y: Theme.text-section.size - Theme.text-body.size;
+        text: root.count;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
     }
 
     if !root.compact && !root.flat && !root.group && root.provenance == "default": badge := Rectangle {

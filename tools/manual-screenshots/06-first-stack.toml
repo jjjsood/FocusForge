@@ -19,7 +19,7 @@ args  = ["--open", "fixtures/open-two-stacks"]
 steps = [
   ["wait-id", "AppWindow::grouping-question", "90"],
   ["wait-text", "This folder holds 2 stacks of 3 frames each.", "30"],
-  ["wait-id", "FFGroupingQuestion::many-button", "10"],
+  ["wait-text", "Open as 2 projects", "10"],
   ["pause", "500"],
 ]
 out   = "assets/manual/first-stack/grouping-question.png"

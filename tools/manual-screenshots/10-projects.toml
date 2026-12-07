@@ -21,8 +21,8 @@ out   = "assets/manual/projects/overview.png"
 name  = "projects-two-stacks"
 args  = ["--open", "fixtures/open-two-stacks"]
 steps = [
-  ["wait-id", "FFGroupingQuestion::many-button", "120"],
-  ["click-id", "FFGroupingQuestion::many-button"],
+  ["wait-text", "Open as 2 projects", "120"],
+  ["click-label", "Open as 2 projects", "AppWindow::grouping-question"],
   ["wait-text", "3 frames · 0 excluded", "60"],
   ["click-id", "FFTabStrip::projects-button"],
   ["wait-text", "2 open", "30"],

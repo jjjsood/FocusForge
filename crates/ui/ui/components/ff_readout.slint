@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A small uppercase label over the value it names.
+
+import { Theme } from "../theme.slint";
+
+export component FFReadout inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    // The value in display type instead of the strong value type.
+    in property <bool> large: false;
+    // "primary" | "disabled" | "warning" (body weight after the alert triangle).
+    in property <string> tone: "primary";
+
+    property <color> ink: root.tone == "disabled" ? Theme.text-disabled
+        : root.tone == "warning" ? Theme.status-warning : Theme.text-primary;
+
+    VerticalLayout {
+        spacing: Theme.space-1;
+
+        Text {
+            text: root.label.to-uppercase();
+            color: Theme.text-muted;
+            font-size: Theme.text-section.size;
+            font-weight: Theme.text-section.weight;
+            letter-spacing: Theme.text-section.letter-spacing;
+        }
+        HorizontalLayout {
+            spacing: Theme.space-1;
+
+            if root.tone == "warning": VerticalLayout {
+                alignment: center;
+                Image {
+                    width: Theme.icon-sm;
+                    height: Theme.icon-sm;
+                    source: @image-url("../../../../assets/icons/triangle-alert.svg");
+                    colorize: root.ink;
+                }
+            }
+            Text {
+                text: root.value;
+                color: root.ink;
+                font-size: root.large ? Theme.text-display.size : Theme.text-value-strong.size;
+                font-weight: root.tone == "warning" ? Theme.text-body.weight
+                    : root.large ? Theme.text-display.weight : Theme.text-value-strong.weight;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

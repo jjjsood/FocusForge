@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // One ECC iteration's sampling and masked reductions; the CPU twin is
 // `focusforge_core::align::CpuMomentSession`. A region pixel (i, j) maps to the
@@ -45,15 +45,6 @@ const WG: u32 = 256u;
 @group(0) @binding(5) var<uniform> p: Params;
 
 var<workgroup> sh: array<f32, 2560>;
-
-fn catmull_rom_weights(t: f32) -> array<f32, 4> {
-    return array<f32, 4>(
-        t * (t * (-0.5 * t + 1.0) - 0.5),
-        t * t * (1.5 * t - 2.5) + 1.0,
-        t * (t * (-1.5 * t + 2.0) + 0.5),
-        t * t * (0.5 * t - 0.5),
-    );
-}
 
 struct Loc {
     ok: bool,

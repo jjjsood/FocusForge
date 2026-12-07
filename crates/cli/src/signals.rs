@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `install`: wires SIGINT (cancel, two-stage) and, on Unix, SIGUSR1 (pause
 //! toggle) into a pair of plain `Arc<AtomicBool>` flags a caller polls --

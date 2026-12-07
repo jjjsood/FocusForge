@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Parity between `crates/gpu`'s `f32` paths and their `crates/core` twins on
 //! `f32` input that reaches above 65535 and below 0. The tolerance is an
@@ -6,13 +6,15 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use focusforge_core::algorithm::{AlgorithmError, StackAlgorithm, TileCtx, TileOutput, TileReader};
+use focusforge_core::algorithm::{
+    AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileOutput, TileReader,
+};
 use focusforge_core::align::warp::warp_tile_samples;
 use focusforge_core::align::{CpuMomentSession, Transform, WarpingReader};
 use focusforge_core::fuse::laplacian::Laplacian;
 use focusforge_core::gpu::{EccRetain, EccSessionRequest, TileBackend};
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::tile::{NoopPreprocess, Rect, SampleFormat};
+use focusforge_core::tile::{Rect, SampleFormat};
 use focusforge_gpu::budget::device_bytes_per_tile;
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::{GpuBackend, gpu_backend};
@@ -62,7 +64,7 @@ impl FrameF32 {
 }
 
 impl TileReader for FrameF32 {
-    fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
         unreachable!("the f32 paths read f32")
     }
 
@@ -70,12 +72,7 @@ impl TileReader for FrameF32 {
         SampleFormat::F32
     }
 
-    fn read_tile_f32_into(
-        &self,
-        _: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain_f32(&self, _: usize, rect: Rect, out: &mut [f32]) -> Result<(), AlgorithmError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         for row in 0..rect.height as usize {
             let from = (rect.y as usize + row) * self.width as usize + rect.x as usize;
@@ -124,18 +121,8 @@ fn parity_f32_warp_identity_is_exact() {
         let (w, h) = reader.stack.dimensions();
         let spp = reader.stack.header(0).samples_per_pixel;
         for dst in [
-            Rect {
-                x: 200,
-                y: 200,
-                width: 96,
-                height: 96,
-            },
-            Rect {
-                x: w - 96,
-                y: h - 96,
-                width: 96,
-                height: 96,
-            },
+            Rect::new(200, 200, 96, 96),
+            Rect::new(w - 96, h - 96, 96, 96),
         ] {
             let gpu = assert_warp_matches_cpu(
                 &reader,
@@ -147,7 +134,9 @@ fn parity_f32_warp_identity_is_exact() {
                 &format!("identity offset {offset} {dst:?}"),
             );
             let mut direct = vec![0f32; gpu.len()];
-            reader.read_tile_f32_into(0, dst, &mut direct).unwrap();
+            reader
+                .read(ReadReq::plain(0, dst), ReadBuf::F32(&mut direct))
+                .unwrap();
             assert_eq!(gpu, direct, "identity warp is the reader's samples");
         }
     }
@@ -162,12 +151,7 @@ fn parity_f32_warp_similarity_within_one_lsb() {
         let reader = MantisF32::open(offset);
         let (w, h) = reader.stack.dimensions();
         let spp = reader.stack.header(0).samples_per_pixel;
-        let dst = Rect {
-            x: 128,
-            y: 128,
-            width: 200,
-            height: 200,
-        };
+        let dst = Rect::new(128, 128, 200, 200);
         let gpu = assert_warp_matches_cpu(
             &reader,
             (w, h),
@@ -195,12 +179,7 @@ fn parity_f32_warp_edge_crossing_source_within_one_lsb() {
         let reader = MantisF32::open(offset);
         let (w, h) = reader.stack.dimensions();
         let spp = reader.stack.header(0).samples_per_pixel;
-        let dst = Rect {
-            x: 400,
-            y: 200,
-            width: 96,
-            height: 32,
-        };
+        let dst = Rect::new(400, 200, 96, 32);
         assert_warp_matches_cpu(
             &reader,
             (w, h),
@@ -225,12 +204,7 @@ fn parity_f32_warp_out_of_footprint_is_zero_and_uncovered() {
         let pipelines = WarpPipelines::new();
 
         // Pixels the edge-crossing warp leaves uncovered read 0.0, not the offset.
-        let dst = Rect {
-            x: 400,
-            y: 200,
-            width: 96,
-            height: 32,
-        };
+        let dst = Rect::new(400, 200, 96, 32);
         let t = Transform::translation(50.0, 0.0);
         let (gpu, covered) =
             warp_tile_f32_gpu(shared, &pipelines, &reader, 0, (w, h), spp, dst, &t).unwrap();
@@ -244,12 +218,7 @@ fn parity_f32_warp_out_of_footprint_is_zero_and_uncovered() {
 
         // A destination that pulls entirely from outside the frame reads nothing.
         let frame = FrameF32::new(64, 64, |x, y| x as f32 + y as f32 + offset);
-        let far = Rect {
-            x: 0,
-            y: 0,
-            width: 8,
-            height: 8,
-        };
+        let far = Rect::new(0, 0, 8, 8);
         let (samples, covered) = warp_tile_f32_gpu(
             shared,
             &pipelines,
@@ -276,20 +245,7 @@ fn parity_f32_warp_projective_within_one_lsb() {
     let t = Transform::projective([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
     for offset in OFFSETS {
         let frame = FrameF32::new(64, 64, |x, y| ((x * 200) ^ y) as f32 + offset);
-        for dst in [
-            Rect {
-                x: 20,
-                y: 20,
-                width: 4,
-                height: 4,
-            },
-            Rect {
-                x: 8,
-                y: 8,
-                width: 40,
-                height: 40,
-            },
-        ] {
+        for dst in [Rect::new(20, 20, 4, 4), Rect::new(8, 8, 40, 40)] {
             assert_warp_matches_cpu(
                 &frame,
                 (64, 64),
@@ -319,12 +275,7 @@ fn parity_f32_warp_far_origin_within_one_lsb() {
             &frame,
             (origin + 32 + 16, 1),
             1,
-            Rect {
-                x: 8192,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
+            Rect::new(8192, 0, 1, 1),
             &Transform::translation(0.00045, 0.0),
             1.0,
             &format!("far origin offset {offset}"),
@@ -339,7 +290,9 @@ fn parity_f32_plane_round_trip_is_exact() {
     };
     let round_trip = |reader: &dyn TileReader, rect: Rect, spp: u32, what: &str| {
         let mut expected = vec![0f32; rect.width as usize * rect.height as usize * spp as usize];
-        reader.read_tile_f32_into(0, rect, &mut expected).unwrap();
+        reader
+            .read(ReadReq::plain(0, rect), ReadBuf::F32(&mut expected))
+            .unwrap();
         let mut host = vec![0f32; expected.len()];
         let buffer = upload_frame_f32(shared, reader, 0, rect, &mut host).unwrap();
         let got = download_f32(shared.device(), shared.queue(), &buffer, expected.len()).unwrap();
@@ -352,21 +305,11 @@ fn parity_f32_plane_round_trip_is_exact() {
         // 3 samples per pixel, 33 x 17 x 3 = 1683 samples (odd).
         let mantis = MantisF32::open(offset);
         let spp = mantis.stack.header(0).samples_per_pixel;
-        let rect = Rect {
-            x: 100,
-            y: 60,
-            width: 33,
-            height: 17,
-        };
+        let rect = Rect::new(100, 60, 33, 17);
         round_trip(&mantis, rect, spp, &format!("mantis offset {offset}"));
         // 1 sample per pixel, 31 x 13 = 403 samples (odd).
         let frame = FrameF32::new(64, 32, |x, y| (x * 977 + y * 31) as f32 + offset);
-        let rect = Rect {
-            x: 5,
-            y: 3,
-            width: 31,
-            height: 13,
-        };
+        let rect = Rect::new(5, 3, 31, 13);
         round_trip(&frame, rect, 1, &format!("single channel offset {offset}"));
     }
 }
@@ -376,14 +319,10 @@ fn parity_f32_plane_round_trip_is_exact() {
 struct ClippedAtRead<'a>(&'a MantisF32);
 
 impl TileReader for ClippedAtRead<'_> {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         let mut wide = vec![0f32; out.len()];
-        self.0.read_tile_f32_into(frame, rect, &mut wide)?;
+        self.0
+            .read(ReadReq::plain(frame, rect), ReadBuf::F32(&mut wide))?;
         for (o, v) in out.iter_mut().zip(wide) {
             *o = v.clamp(0.0, 65_535.0).round() as u16;
         }
@@ -409,7 +348,7 @@ fn fuse_both(
     let (w, h) = reader.stack.dimensions();
     let spp = reader.stack.header(0).samples_per_pixel;
     let warping = WarpingReader::new(reader, (w, h), spp, transforms.to_vec());
-    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping, &NoopPreprocess);
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
     let cpu = Laplacian
         .fuse(&ctx, &laplacian_config(FUSE_LEVELS))
         .expect("cpu f32 fuse");
@@ -434,7 +373,9 @@ fn warped_frames(
     (0..frame_count)
         .map(|f| {
             let mut samples = vec![0f32; rect.width as usize * rect.height as usize * spp as usize];
-            warping.read_tile_f32_into(f, rect, &mut samples).unwrap();
+            warping
+                .read(ReadReq::plain(f, rect), ReadBuf::F32(&mut samples))
+                .unwrap();
             samples
         })
         .collect()
@@ -449,19 +390,14 @@ fn parity_f32_fuse_keeps_headroom() {
     let (w, h) = reader.stack.dimensions();
     let spp = reader.stack.header(0).samples_per_pixel;
     // The tile sits on the frame corner so the similarity warp leaves pixels uncovered.
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 168,
-    };
+    let rect = Rect::new(0, 0, 200, 168);
     let transforms = [
         Transform::identity(),
         Transform::similarity(1.0, 0.02, -6.0, -4.0),
         Transform::identity(),
     ];
     let warping = WarpingReader::new(&reader, (w, h), spp, transforms.to_vec());
-    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping, &NoopPreprocess);
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
     let cpu = Laplacian
         .fuse_f32(&ctx, &laplacian_config(FUSE_LEVELS))
         .expect("cpu f32 fuse");
@@ -472,7 +408,10 @@ fn parity_f32_fuse_keeps_headroom() {
 
     let mut scratch = vec![0f32; rect.width as usize * rect.height as usize * spp as usize];
     let coverage = warping
-        .read_tile_coverage_f32_into(1, rect, &mut scratch)
+        .read(
+            ReadReq::plain(1, rect).covered(),
+            ReadBuf::F32(&mut scratch),
+        )
         .unwrap()
         .expect("the warped frame reports coverage");
     assert!(
@@ -506,12 +445,7 @@ fn parity_f32_fuse_matches_cpu_outside_near_ties() {
     let reader = MantisF32::open(30_000.0);
     let spp = reader.stack.header(0).samples_per_pixel;
     // The tile sits on the frame corner so the similarity warp leaves pixels uncovered.
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 168,
-    };
+    let rect = Rect::new(0, 0, 200, 168);
     let transforms = [
         Transform::identity(),
         Transform::similarity(1.0, 0.02, -6.0, -4.0),
@@ -521,7 +455,10 @@ fn parity_f32_fuse_matches_cpu_outside_near_ties() {
     let warped = WarpingReader::new(&reader, reader.stack.dimensions(), spp, transforms.to_vec());
     let mut scratch = vec![0f32; frames[1].len()];
     let coverage = warped
-        .read_tile_coverage_f32_into(1, rect, &mut scratch)
+        .read(
+            ReadReq::plain(1, rect).covered(),
+            ReadBuf::F32(&mut scratch),
+        )
         .unwrap()
         .expect("the warped frame reports coverage");
     assert!(
@@ -541,12 +478,7 @@ fn parity_f32_fuse_clips_once_at_the_quantize() {
     let reader = MantisF32::open(30_000.0);
     let (w, h) = reader.stack.dimensions();
     let spp = reader.stack.header(0).samples_per_pixel;
-    let rect = Rect {
-        x: 100,
-        y: 100,
-        width: 200,
-        height: 168,
-    };
+    let rect = Rect::new(100, 100, 200, 168);
     let transforms = [
         Transform::identity(),
         Transform::similarity(1.005, 0.0075, 0.4, -0.25),
@@ -601,12 +533,7 @@ impl EccInputs {
     fn new(columns: usize, offset: f32) -> Self {
         let (rw, rh) = (37u32, 23u32);
         let window = (rw + 2 * ECC_PAD, rh + 2 * ECC_PAD);
-        let region = Rect {
-            x: ECC_ORIGIN.0 + ECC_PAD,
-            y: ECC_ORIGIN.1 + ECC_PAD,
-            width: rw,
-            height: rh,
-        };
+        let region = Rect::new(ECC_ORIGIN.0 + ECC_PAD, ECC_ORIGIN.1 + ECC_PAD, rw, rh);
         let moving = (0..window.1)
             .flat_map(|j| (0..window.0).map(move |i| (i, j)))
             .map(|(i, j)| {
@@ -720,12 +647,7 @@ fn parity_f32_budget_tile_runs_at_its_model_bytes() {
     let reader = MantisF32::open(30_000.0);
     let (w, h) = reader.stack.dimensions();
     let spp = reader.stack.header(0).samples_per_pixel;
-    let rect = Rect {
-        x: 0,
-        y: 0,
-        width: 256,
-        height: 256,
-    };
+    let rect = Rect::new(0, 0, 256, 256);
     let transforms = [
         Transform::identity(),
         Transform::similarity(1.005, 0.0075, 0.4, -0.25),

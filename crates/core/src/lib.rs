@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! FocusForge's algorithm crate: every operation `focusforge-cli` and,
 //! later, the GUI drive, exercisable without a GPU device or a window.
@@ -40,3 +40,4 @@ pub mod zmap;
 pub mod test_algorithms;
 
 pub use io::TiffError;
+pub use pool::panic_payload;

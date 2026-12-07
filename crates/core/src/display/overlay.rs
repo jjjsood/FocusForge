@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The overlay blend: one colour per pixel, from
 //! [`overlay_colors`](crate::retouch::overlay_colors), blended over the
@@ -72,12 +72,7 @@ fn opacity_endpoints_are_exact() {
     }
     let table = overlay_table(5, None);
     let info = crate::zmap::ZMapInfo::new(width, height, 5).unwrap();
-    let rect = crate::tile::Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let rect = crate::tile::Rect::new(0, 0, width, height);
     let mut colors = vec![[0u8; 3]; n];
     overlay_colors(
         &[],

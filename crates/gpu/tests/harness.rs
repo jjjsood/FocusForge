@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! One test binary, one device: every GPU test is a module of this binary,
 //! so all of them share the single process-wide device. Gated behind
@@ -21,8 +21,6 @@ mod ecc_step_series;
 mod errors;
 #[path = "harness/full_frame_render_identity.rs"]
 mod full_frame_render_identity;
-#[path = "harness/parity.rs"]
-mod parity;
 #[path = "harness/parity_blend.rs"]
 mod parity_blend;
 #[path = "harness/parity_f32.rs"]

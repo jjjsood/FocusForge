@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! 16-bit uncompressed TIFF writer: `II`, `RowsPerStrip = 1`, the fixture's
 //! 12-entry tag set, mirroring
@@ -98,8 +98,8 @@ const STRIP_BUDGET_BYTES: u64 = 1 << 20;
 /// [`Self::finish`] writes the IFD only once every strip is written, and
 /// patches its offset into the header's `IfdOffset` word. Callers hand this
 /// writer raw bytes already in the target bit depth; it never converts.
-pub struct StripWriter<W: Write + Seek> {
-    sink: W,
+pub struct StripWriter {
+    sink: File,
     path: PathBuf,
     width: u32,
     height: u32,
@@ -127,7 +127,7 @@ pub struct StripWriter<W: Write + Seek> {
     metadata: MetadataTags,
 }
 
-impl StripWriter<File> {
+impl StripWriter {
     /// Create `path`, write its header, and return a writer ready for
     /// [`Self::write_rows`].
     pub fn create(path: &Path, spec: StripSpec) -> Result<Self, TiffError> {
@@ -135,17 +135,13 @@ impl StripWriter<File> {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut writer = Self::new(file, spec)?;
-        writer.path = path.to_path_buf();
-        Ok(writer)
+        Self::new(file, path, spec)
     }
-}
 
-impl<W: Write + Seek> StripWriter<W> {
     /// Write the 8-byte classic-TIFF header (`II`, 42, a placeholder IFD
     /// offset) and nothing else -- every strip offset is unknown until the
     /// last strip has been written.
-    pub fn new(mut sink: W, spec: StripSpec) -> Result<Self, TiffError> {
+    fn new(mut sink: File, path: &Path, spec: StripSpec) -> Result<Self, TiffError> {
         let StripSpec {
             width,
             height,
@@ -155,7 +151,7 @@ impl<W: Write + Seek> StripWriter<W> {
             description,
             metadata,
         } = spec;
-        let path = PathBuf::new();
+        let path = path.to_path_buf();
         let description = description.unwrap_or_else(default_description);
 
         let mut header = [0u8; 8];
@@ -241,12 +237,7 @@ impl<W: Write + Seek> StripWriter<W> {
         if self.next_row + n_rows > self.height {
             return Err(TiffError::OutOfBounds {
                 path: self.path.clone(),
-                requested: Rect {
-                    x: 0,
-                    y: self.next_row,
-                    width: self.width,
-                    height: n_rows,
-                },
+                requested: Rect::new(0, self.next_row, self.width, n_rows),
                 frame: (self.width, self.height),
             });
         }
@@ -335,10 +326,7 @@ impl<W: Write + Seek> StripWriter<W> {
     /// `ImageDescription` among its tags) and patch its offset into bytes
     /// 4..8 of the header. Refuses an image whose rows were never fully
     /// covered, the same way [`TiffWriter::finish`] does.
-    pub fn finish(mut self) -> Result<W, TiffError>
-    where
-        W: 'static,
-    {
+    pub fn finish(mut self) -> Result<(), TiffError> {
         self.refuse_after_failure()?;
         if self.next_row != self.height {
             return Err(TiffError::IncompleteFrame {
@@ -481,17 +469,10 @@ impl<W: Write + Seek> StripWriter<W> {
                 path: self.path.clone(),
                 source,
             })?;
-        self.sink.flush().map_err(|source| TiffError::Io {
+        self.sink.sync_all().map_err(|source| TiffError::Io {
             path: self.path.clone(),
             source,
-        })?;
-        if let Some(file) = (&mut self.sink as &mut dyn std::any::Any).downcast_mut::<File>() {
-            file.sync_all().map_err(|source| TiffError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        }
-        Ok(self.sink)
+        })
     }
 }
 
@@ -705,14 +686,14 @@ const MAP_BAND_BYTES: u64 = 4 << 20;
 
 /// Random-access TIFF writer for 16-bit unsigned or 32-bit float samples.
 /// Never holds a whole frame in memory.
-pub struct TiffWriter<W: Write + Seek> {
-    sink: W,
+pub struct TiffWriter {
+    sink: File,
     path: PathBuf,
     width: u32,
     height: u32,
     samples_per_pixel: u32,
-    /// What the file holds: [`write_tile`](TiffWriter::write_tile) writes
-    /// `U16`, [`write_tile_f32`](TiffWriter::write_tile_f32) writes `F32`.
+    /// The sample type the file holds, and the only one
+    /// [`write_tile`](TiffWriter::write_tile) accepts.
     format: SampleFormat,
     pixel_start: u64,
     row_bytes: u64,
@@ -722,20 +703,16 @@ pub struct TiffWriter<W: Write + Seek> {
     row_buf: Vec<u8>,
 }
 
-impl TiffWriter<File> {
-    /// Create `path`, write its header and offset tables, and return a
-    /// writer ready for [`write_tile`](TiffWriter::write_tile).
+impl TiffWriter {
+    /// Create `path` for 16-bit samples, write its header and offset tables,
+    /// and return a writer ready for [`write_tile`](TiffWriter::write_tile).
     pub fn create(path: &Path, spec: TiffSpec) -> Result<Self, TiffError> {
         Self::create_as(path, spec, SampleFormat::U16)
     }
 
-    /// [`Self::create`] for a 32-bit float file, written with
-    /// [`write_tile_f32`](TiffWriter::write_tile_f32).
-    pub fn create_f32(path: &Path, spec: TiffSpec) -> Result<Self, TiffError> {
-        Self::create_as(path, spec, SampleFormat::F32)
-    }
-
-    fn create_as(path: &Path, spec: TiffSpec, format: SampleFormat) -> Result<Self, TiffError> {
+    /// [`Self::create`] for a file of `format` samples: 16-bit unsigned
+    /// integers or 32-bit floats.
+    pub fn create_as(path: &Path, spec: TiffSpec, format: SampleFormat) -> Result<Self, TiffError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -746,9 +723,7 @@ impl TiffWriter<File> {
                 path: path.to_path_buf(),
                 source,
             })?;
-        let mut writer = Self::new_as(file, spec, format)?;
-        writer.path = path.to_path_buf();
-        Ok(writer)
+        Self::new(file, path, spec, format)
     }
 
     /// Reopens `path` -- an existing file this writer (or an interrupted
@@ -768,12 +743,9 @@ impl TiffWriter<File> {
         Self::reopen_as(path, spec, SampleFormat::U16)
     }
 
-    /// [`Self::reopen`] for a file [`Self::create_f32`] created.
-    pub fn reopen_f32(path: &Path, spec: TiffSpec) -> Result<Self, TiffError> {
-        Self::reopen_as(path, spec, SampleFormat::F32)
-    }
-
-    fn reopen_as(path: &Path, spec: TiffSpec, format: SampleFormat) -> Result<Self, TiffError> {
+    /// [`Self::reopen`] for a file [`Self::create_as`] created with `format`
+    /// (16-bit unsigned or 32-bit float samples).
+    pub fn reopen_as(path: &Path, spec: TiffSpec, format: SampleFormat) -> Result<Self, TiffError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -870,16 +842,15 @@ fn spec_description(spec: &TiffSpec) -> String {
     spec.description.clone().unwrap_or_else(default_description)
 }
 
-/// Shared by [`TiffWriter::<File>::reopen`]: validates `spec` against an
+/// Shared by [`TiffWriter::reopen_as`]: validates `spec` against an
 /// already-parsed header, refusing anything that is not the file `create`
 /// would itself have produced -- byte order, compression, `RowsPerStrip`,
 /// dimensions, sample type, description, and an arithmetic strip-offset table
 /// (`pixel_start + s * row_bytes`, taken from `strip_offsets[0]` and
 /// `header.row_bytes()` rather than recomputed, so a layout the parse
 /// accepted is the layout the writer uses). Returns `(pixel_start,
-/// row_bytes)` for the caller to build a [`TiffWriter`] from. Factored out
-/// as a free function (not tied to `W`) so a unit test can drive it over a
-/// header parsed from a `Cursor<Vec<u8>>`, with no real file.
+/// row_bytes)` for the caller to build a [`TiffWriter`] from. A free function
+/// so a unit test can drive it over a parsed header it has altered.
 fn validate_reopen(
     path: &Path,
     header: &TiffHeader,
@@ -1011,24 +982,23 @@ pub(crate) fn file_len(
     pixel_start.checked_add(pixels)
 }
 
-impl<W: Write + Seek> TiffWriter<W> {
+impl TiffWriter {
     /// Build the header and both strip-offset tables now: 12 IFD entries
     /// in tag order, header -> IFD -> out-of-line values ->
-    /// pixels, every out-of-line value word-aligned. `path` in any error
-    /// this writer reports is empty unless the writer was created via
-    /// [`TiffWriter::<File>::create`].
-    pub fn new(sink: W, spec: TiffSpec) -> Result<Self, TiffError> {
-        Self::new_as(sink, spec, SampleFormat::U16)
-    }
-
-    fn new_as(mut sink: W, spec: TiffSpec, format: SampleFormat) -> Result<Self, TiffError> {
+    /// pixels, every out-of-line value word-aligned.
+    fn new(
+        mut sink: File,
+        path: &Path,
+        spec: TiffSpec,
+        format: SampleFormat,
+    ) -> Result<Self, TiffError> {
         let TiffSpec {
             width,
             height,
             samples_per_pixel: spp,
             description,
         } = spec;
-        let path = PathBuf::new();
+        let path = path.to_path_buf();
 
         let description = description.unwrap_or_else(default_description);
         let mut description_bytes = description.into_bytes();
@@ -1136,33 +1106,13 @@ impl<W: Write + Seek> TiffWriter<W> {
     }
 
     /// Write `samples` (chunky, `rect.width * rect.height * samples_per_pixel`
-    /// `u16`s) into `rect` of the frame. A rect not fully inside the frame,
+    /// of them) into `rect` of the frame. A rect not fully inside the frame,
     /// or zero-sized, is `OutOfBounds`; a wrong-length buffer is
-    /// `BufferSize`; a writer created for float samples refuses with
+    /// `BufferSize`; samples of another type than the file holds are
     /// `SampleType`. The rect is encoded into one reused buffer and written
     /// with one positioned write per row, or one for the whole rect when it
-    /// spans the frame's width; a sink that is not a `File` seeks and writes
-    /// per row instead.
-    pub fn write_tile(&mut self, rect: Rect, samples: &[u16]) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
-        self.write_samples(rect, samples)
-    }
-
-    /// [`Self::write_tile`] for `f32` samples, on a writer created with
-    /// [`Self::create_f32`] or [`Self::reopen_f32`].
-    pub fn write_tile_f32(&mut self, rect: Rect, samples: &[f32]) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
-        self.write_samples(rect, samples)
-    }
-
-    fn write_samples<S: Sample>(&mut self, rect: Rect, samples: &[S]) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
+    /// spans the frame's width.
+    pub fn write_tile<S: Sample>(&mut self, rect: Rect, samples: &[S]) -> Result<(), TiffError> {
         self.check_rect(rect, S::FORMAT)?;
         let expected_len =
             rect.width as usize * rect.height as usize * self.samples_per_pixel as usize;
@@ -1221,10 +1171,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         rect: Rect,
         format: SampleFormat,
         bytes: &[u8],
-    ) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
+    ) -> Result<(), TiffError> {
         self.check_rect(rect, format)?;
         let sample_bytes = format.bytes();
         let row_len = rect.width as usize * self.samples_per_pixel as usize * sample_bytes as usize;
@@ -1258,28 +1205,17 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
-    /// One run of bytes at `offset`: a positioned write on a `File`, a seek
-    /// plus a write on any other sink.
-    fn write_run(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
-        let written = match (&self.sink as &dyn std::any::Any).downcast_ref::<File>() {
-            Some(file) => write_all_at(file, bytes, offset),
-            None => self
-                .sink
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| self.sink.write_all(bytes)),
-        };
-        written.map_err(|source| TiffError::Io {
+    /// One positioned write of `bytes` at `offset`.
+    fn write_run(&self, offset: u64, bytes: &[u8]) -> Result<(), TiffError> {
+        write_all_at(&self.sink, bytes, offset).map_err(|source| TiffError::Io {
             path: self.path.clone(),
             source,
         })
     }
 
     /// Marks `rect`'s rows as already covered, without writing any bytes --
-    /// what a [`TiffWriter::<File>::reopen`]ed writer's coverage tracker is
-    /// reseeded with, for whatever rows [`TiffWriter::<File>::holds_rows`]
+    /// what a [`TiffWriter::reopen`]ed writer's coverage tracker is
+    /// reseeded with, for whatever rows [`TiffWriter::holds_rows`]
     /// confirms the file already durably holds, before `finish()` can accept
     /// a resumed file. `pub(crate)`, never `pub`: a public "mark this
     /// covered" would be a way to make `finish()` accept a file with a hole
@@ -1315,38 +1251,23 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
-    /// Checks coverage (see `IncompleteFrame`) and flushes the sink,
-    /// without syncing it to disk. For a staged plane that the same
+    /// Checks coverage (see `IncompleteFrame`) without syncing the file to
+    /// disk. For a staged plane that the same
     /// process reads back from the page cache and then deletes; resume
     /// re-checks a reopened file's length through `holds_rows`. Every
     /// durable output finishes through [`TiffWriter::finish`].
-    pub(crate) fn finish_unsynced(mut self) -> Result<(), TiffError> {
+    pub(crate) fn finish_unsynced(self) -> Result<(), TiffError> {
+        self.check_coverage()
+    }
+
+    /// Checks coverage (see `IncompleteFrame`), then `sync_all()`s the file
+    /// so the finished output survives a power cut.
+    pub fn finish(self) -> Result<(), TiffError> {
         self.check_coverage()?;
-        self.sink.flush().map_err(|source| TiffError::Io {
+        self.sink.sync_all().map_err(|source| TiffError::Io {
             path: self.path.clone(),
             source,
         })
-    }
-
-    /// Checks coverage (see `IncompleteFrame`), then `sync_all()`s a
-    /// `File` sink so the finished output survives a power cut, and
-    /// flushes.
-    pub fn finish(mut self) -> Result<(), TiffError>
-    where
-        W: 'static,
-    {
-        self.check_coverage()?;
-        if let Some(file) = (&mut self.sink as &mut dyn std::any::Any).downcast_mut::<File>() {
-            file.sync_all().map_err(|source| TiffError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        }
-        self.sink.flush().map_err(|source| TiffError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        Ok(())
     }
 }
 
@@ -1469,8 +1390,6 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
     use crate::io::tiff::header::TiffHeader;
 
@@ -1483,9 +1402,20 @@ mod tests {
         }
     }
 
-    fn parse_cursor(cursor: &Cursor<Vec<u8>>) -> TiffHeader {
-        let bytes: &[u8] = cursor.get_ref();
-        TiffHeader::parse(Path::new("test.tif"), &bytes).expect("written bytes must parse")
+    /// A writer over a file in its own scratch directory, which lives as long
+    /// as the returned guard.
+    fn scratch_writer(spec: TiffSpec, format: SampleFormat) -> (tempfile::TempDir, TiffWriter) {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = TiffWriter::create_as(&dir.path().join("test.tif"), spec, format).unwrap();
+        (dir, writer)
+    }
+
+    fn file_bytes(writer: &TiffWriter) -> Vec<u8> {
+        std::fs::read(&writer.path).unwrap()
+    }
+
+    fn parse_written(writer: &TiffWriter) -> TiffHeader {
+        TiffHeader::open(&writer.path).expect("written bytes must parse")
     }
 
     #[test]
@@ -1495,8 +1425,7 @@ mod tests {
                 for spp in [1u32, 3, 4] {
                     for format in [SampleFormat::U16, SampleFormat::F32] {
                         for description in ["", "abc", "FocusForge 1.2.3 align=x"] {
-                            let mut writer = TiffWriter::new_as(
-                                Cursor::new(Vec::new()),
+                            let (_dir, mut writer) = scratch_writer(
                                 TiffSpec {
                                     width,
                                     height,
@@ -1504,24 +1433,18 @@ mod tests {
                                     description: Some(description.to_string()),
                                 },
                                 format,
-                            )
-                            .unwrap();
-                            let rect = Rect {
-                                x: 0,
-                                y: 0,
-                                width,
-                                height,
-                            };
+                            );
+                            let rect = Rect::new(0, 0, width, height);
                             let samples = (width * height * spp) as usize;
                             match format {
                                 SampleFormat::U16 => {
                                     writer.write_tile(rect, &vec![7u16; samples]).unwrap();
                                 }
                                 SampleFormat::F32 => {
-                                    writer.write_tile_f32(rect, &vec![0.5f32; samples]).unwrap();
+                                    writer.write_tile(rect, &vec![0.5f32; samples]).unwrap();
                                 }
                             }
-                            let written = writer.sink.get_ref().len() as u64;
+                            let written = file_bytes(&writer).len() as u64;
                             assert_eq!(
                                 file_len(width, height, spp, format, description.len() + 1),
                                 Some(written),
@@ -1536,8 +1459,8 @@ mod tests {
 
     #[test]
     fn layout_has_the_twelve_tag_fixture_set_in_order() {
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 3)).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 3), SampleFormat::U16);
+        let header = parse_written(&writer);
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 4);
         assert_eq!(header.byte_order, super::super::header::ByteOrder::Little);
@@ -1554,8 +1477,8 @@ mod tests {
 
     #[test]
     fn spp_one_uses_inline_bits_per_sample_and_sample_format() {
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let header = parse_written(&writer);
         assert_eq!(&*header.bits_per_sample, &[16]);
         assert_eq!(&*header.sample_format, &[1]);
         assert_eq!(header.photometric, 1);
@@ -1563,13 +1486,8 @@ mod tests {
 
     #[test]
     fn write_tile_rejects_out_of_bounds_rect() {
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let rect = Rect {
-            x: 2,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
+        let (_dir, mut writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let rect = Rect::new(2, 0, 4, 4);
         match writer.write_tile(rect, &[0u16; 16]) {
             Err(TiffError::OutOfBounds { .. }) => {}
             other => panic!("expected OutOfBounds, got {other:?}"),
@@ -1578,14 +1496,9 @@ mod tests {
 
     #[test]
     fn write_tile_rejects_zero_sized_rect() {
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 4,
-        };
-        match writer.write_tile(rect, &[]) {
+        let (_dir, mut writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let rect = Rect::new(0, 0, 0, 4);
+        match writer.write_tile(rect, &[] as &[u16]) {
             Err(TiffError::OutOfBounds { .. }) => {}
             other => panic!("expected OutOfBounds, got {other:?}"),
         }
@@ -1593,13 +1506,8 @@ mod tests {
 
     #[test]
     fn write_tile_rejects_wrong_length_buffer() {
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
+        let (_dir, mut writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let rect = Rect::new(0, 0, 4, 4);
         match writer.write_tile(rect, &[0u16; 3]) {
             Err(TiffError::BufferSize {
                 expected: 16,
@@ -1611,15 +1519,10 @@ mod tests {
 
     #[test]
     fn finish_refuses_an_incomplete_frame() {
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
+        let (_dir, mut writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
         // Write every row but the last.
         for y in 0..3u32 {
-            let rect = Rect {
-                x: 0,
-                y,
-                width: 4,
-                height: 1,
-            };
+            let rect = Rect::new(0, y, 4, 1);
             writer.write_tile(rect, &[1u16; 4]).unwrap();
         }
         match writer.finish() {
@@ -1630,20 +1533,15 @@ mod tests {
 
     #[test]
     fn tiles_in_reverse_raster_order_still_complete() {
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
+        let (_dir, mut writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
         let row_of = |y: u32| -> [u16; 4] { std::array::from_fn(|x| (y * 100 + x as u32) as u16) };
         for y in (0..4u32).rev() {
-            let rect = Rect {
-                x: 0,
-                y,
-                width: 4,
-                height: 1,
-            };
+            let rect = Rect::new(0, y, 4, 1);
             writer.write_tile(rect, &row_of(y)).unwrap();
         }
         let pixel_start = writer.pixel_start as usize;
         let row_bytes = writer.row_bytes as usize;
-        let bytes = writer.sink.get_ref().clone();
+        let bytes = file_bytes(&writer);
         writer.finish().expect("fully covered frame must finish");
 
         for y in 0..4u32 {
@@ -1681,10 +1579,10 @@ mod tests {
             }
         }
 
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(512, 512, 3)).unwrap();
-        let bytes: &[u8] = writer.sink.get_ref();
+        let (_dir, writer) = scratch_writer(spec(512, 512, 3), SampleFormat::U16);
+        let bytes = file_bytes(&writer);
         let source = CountingSource {
-            bytes,
+            bytes: &bytes,
             read: std::cell::Cell::new(0),
         };
         let header = TiffHeader::parse(Path::new("test.tif"), &source).expect("must parse");
@@ -1697,32 +1595,20 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_via_cursor_matches_written_samples() {
+    fn round_trip_via_file_matches_written_samples() {
         let width = 4;
         let height = 4;
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(width, height, 1)).unwrap();
+        let (_dir, mut writer) = scratch_writer(spec(width, height, 1), SampleFormat::U16);
         let mut expected = Vec::new();
         for y in 0..height {
             let row: Vec<u16> = (0..width).map(|x| (y * width + x) as u16).collect();
             expected.extend_from_slice(&row);
-            writer
-                .write_tile(
-                    Rect {
-                        x: 0,
-                        y,
-                        width,
-                        height: 1,
-                    },
-                    &row,
-                )
-                .unwrap();
+            writer.write_tile(Rect::new(0, y, width, 1), &row).unwrap();
         }
-        // Capture layout and pixel bytes before `finish` consumes the writer;
-        // there is no reopened stack here (no file on disk), so the pixel
-        // bytes are decoded straight out of the in-memory sink instead.
+        // Capture layout and pixel bytes before `finish` consumes the writer.
         let pixel_start = writer.pixel_start as usize;
         let row_bytes = writer.row_bytes as usize;
-        let bytes = writer.sink.get_ref().clone();
+        let bytes = file_bytes(&writer);
         writer.finish().unwrap();
 
         let mut actual = Vec::with_capacity(expected.len());
@@ -1739,15 +1625,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_writer_in_a_missing_directory_fails_with_io_naming_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent").join("out.tif");
+        let strip = StripSpec {
+            width: 4,
+            height: 4,
+            samples_per_pixel: 1,
+            bits_per_sample: 16,
+            compression: StripCompression::None,
+            description: None,
+            metadata: MetadataTags::default(),
+        };
+        let tiled = TiffWriter::create(&path, spec(4, 4, 1)).map(drop);
+        let stripped = StripWriter::create(&path, strip).map(drop);
+        for refused in [tiled, stripped] {
+            match refused {
+                Err(TiffError::Io { path: named, .. }) => assert_eq!(named, path),
+                other => panic!("expected Io naming {path:?}, got {other:?}"),
+            }
+        }
+    }
+
     // --- reopen ------------------------------------------------------------
 
-    /// The `validate_reopen` logic exercised over a `Cursor<Vec<u8>>`'s
-    /// parsed header -- no real file, so the mismatch checks are pinned
-    /// without filesystem I/O.
+    /// `validate_reopen` over the parsed header of a freshly created file.
     #[test]
     fn validate_reopen_accepts_the_header_it_would_itself_produce() {
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let header = parse_written(&writer);
         let (pixel_start, row_bytes) = validate_reopen(
             Path::new("test.tif"),
             &header,
@@ -1761,8 +1668,8 @@ mod tests {
 
     #[test]
     fn validate_reopen_refuses_a_mismatched_width() {
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let header = parse_written(&writer);
         match validate_reopen(
             Path::new("test.tif"),
             &header,
@@ -1776,8 +1683,8 @@ mod tests {
 
     #[test]
     fn validate_reopen_refuses_a_mismatched_description() {
-        let writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let header = parse_written(&writer);
         let mut mismatched = spec(4, 4, 1);
         mismatched.description = Some("something else".to_string());
         match validate_reopen(
@@ -1799,11 +1706,8 @@ mod tests {
         // A header whose RowsPerStrip is not 1 (e.g. a real stack frame's
         // multi-row strips) must never be accepted for reopen -- this
         // writer's whole layout assumes one strip per row.
-        let mut header = parse_cursor(
-            &TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1))
-                .unwrap()
-                .sink,
-        );
+        let (_dir, writer) = scratch_writer(spec(4, 4, 1), SampleFormat::U16);
+        let mut header = parse_written(&writer);
         header.rows_per_strip = 2;
         match validate_reopen(
             Path::new("test.tif"),
@@ -1833,15 +1737,7 @@ mod tests {
             let mut writer = TiffWriter::create(&path, spec(4, 4, 1)).unwrap();
             for y in 0..2u32 {
                 writer
-                    .write_tile(
-                        Rect {
-                            x: 0,
-                            y,
-                            width: 4,
-                            height: 1,
-                        },
-                        &[9u16; 4],
-                    )
+                    .write_tile(Rect::new(0, y, 4, 1), &[9u16; 4])
                     .unwrap();
             }
             // Dropped here, unfinished -- the coverage tracker (in-memory)
@@ -1850,36 +1746,13 @@ mod tests {
 
         // Reopen: coverage starts empty again, so it must be reseeded for
         // the rows already on disk before `finish()` can succeed.
-        let mut reopened = TiffWriter::<File>::reopen(&path, spec(4, 4, 1)).unwrap();
-        assert!(reopened.holds_rows(Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 2,
-        }));
-        assert!(!reopened.holds_rows(Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        }));
-        reopened.seed_coverage(Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 2,
-        });
+        let mut reopened = TiffWriter::reopen(&path, spec(4, 4, 1)).unwrap();
+        assert!(reopened.holds_rows(Rect::new(0, 0, 4, 2)));
+        assert!(!reopened.holds_rows(Rect::new(0, 0, 4, 4)));
+        reopened.seed_coverage(Rect::new(0, 0, 4, 2));
         for y in 2..4u32 {
             reopened
-                .write_tile(
-                    Rect {
-                        x: 0,
-                        y,
-                        width: 4,
-                        height: 1,
-                    },
-                    &[9u16; 4],
-                )
+                .write_tile(Rect::new(0, y, 4, 1), &[9u16; 4])
                 .unwrap();
         }
         reopened
@@ -1903,9 +1776,8 @@ mod tests {
 
     #[test]
     fn f32_layout_declares_32_bit_float_samples() {
-        let writer =
-            TiffWriter::new_as(Cursor::new(Vec::new()), spec(4, 4, 3), SampleFormat::F32).unwrap();
-        let header = parse_cursor(&writer.sink);
+        let (_dir, writer) = scratch_writer(spec(4, 4, 3), SampleFormat::F32);
+        let header = parse_written(&writer);
         assert_eq!(&*header.bits_per_sample, &[32, 32, 32]);
         assert_eq!(&*header.sample_format, &[3, 3, 3]);
         assert_eq!(header.row_bytes(), 4 * 3 * 4);
@@ -1917,21 +1789,16 @@ mod tests {
             std::env::temp_dir().join(format!("ff-tiff-writer-f32-holds-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("holds.tif");
-        let rows = |height| Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height,
-        };
         {
-            let mut writer = TiffWriter::create_f32(&path, spec(4, 4, 3)).unwrap();
+            let mut writer =
+                TiffWriter::create_as(&path, spec(4, 4, 3), SampleFormat::F32).unwrap();
             writer
-                .write_tile_f32(rows(2), &[1.5f32; 4 * 2 * 3])
+                .write_tile(Rect::new(0, 0, 4, 2), &[1.5f32; 4 * 2 * 3])
                 .unwrap();
         }
-        let reopened = TiffWriter::reopen_f32(&path, spec(4, 4, 3)).unwrap();
-        assert!(reopened.holds_rows(rows(2)));
-        assert!(!reopened.holds_rows(rows(3)));
+        let reopened = TiffWriter::reopen_as(&path, spec(4, 4, 3), SampleFormat::F32).unwrap();
+        assert!(reopened.holds_rows(Rect::new(0, 0, 4, 2)));
+        assert!(!reopened.holds_rows(Rect::new(0, 0, 4, 3)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1946,36 +1813,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         TiffWriter::create(&path, spec(4, 4, 1)).unwrap();
 
-        match TiffWriter::<File>::reopen(&path, spec(8, 8, 1)) {
+        match TiffWriter::reopen(&path, spec(8, 8, 1)) {
             Err(TiffError::ReopenMismatch { field: "width", .. }) => {}
             Ok(_) => panic!("expected ReopenMismatch on width, got Ok"),
             Err(other) => panic!("expected ReopenMismatch on width, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn finish_refuses_an_incomplete_frame_stays_green_after_reopen_additions() {
-        // `reopen`, `seed_coverage` and `holds_rows` are additive and do
-        // not change `finish`'s existing refusal.
-        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), spec(4, 4, 1)).unwrap();
-        for y in 0..3u32 {
-            writer
-                .write_tile(
-                    Rect {
-                        x: 0,
-                        y,
-                        width: 4,
-                        height: 1,
-                    },
-                    &[1u16; 4],
-                )
-                .unwrap();
-        }
-        match writer.finish() {
-            Err(TiffError::IncompleteFrame { row, .. }) => assert_eq!(row, 3),
-            other => panic!("expected IncompleteFrame naming row 3, got {other:?}"),
-        }
     }
 
     // --- encode_window -----------------------------------------------------
@@ -1984,18 +1827,8 @@ mod tests {
     fn encode_window_extracts_the_interior_window_of_a_u16_plane() {
         // A 6x6 source at (2,3) and a 2x2 window at (5,6): a nonzero offset
         // on both axes, one sample per pixel.
-        let src_rect = Rect {
-            x: 2,
-            y: 3,
-            width: 6,
-            height: 6,
-        };
-        let window = Rect {
-            x: 5,
-            y: 6,
-            width: 2,
-            height: 2,
-        };
+        let src_rect = Rect::new(2, 3, 6, 6);
+        let window = Rect::new(5, 6, 2, 2);
         let src: Vec<u16> = (0..36).collect();
         let mut out = vec![0xAA; 3];
         encode_window(&src, src_rect, 1, window, &mut out).unwrap();
@@ -2005,18 +1838,8 @@ mod tests {
 
     #[test]
     fn encode_window_encodes_three_f32_samples_a_pixel_little_endian() {
-        let src_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 3,
-            height: 2,
-        };
-        let window = Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 1,
-        };
+        let src_rect = Rect::new(0, 0, 3, 2);
+        let window = Rect::new(1, 1, 2, 1);
         let src: Vec<f32> = (0..18).map(|i| i as f32).collect();
         let mut out = Vec::new();
         encode_window(&src, src_rect, 3, window, &mut out).unwrap();
@@ -2026,18 +1849,8 @@ mod tests {
 
     #[test]
     fn encode_window_refuses_a_window_outside_the_source() {
-        let src_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 2,
-            height: 2,
-        };
-        let window = Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 1,
-        };
+        let src_rect = Rect::new(0, 0, 2, 2);
+        let window = Rect::new(1, 1, 2, 1);
         let mut out = Vec::new();
         match encode_window(&[0u16; 4], src_rect, 1, window, &mut out) {
             Err(TileError::CropOutOfBounds { rect, tile }) => {
@@ -2055,19 +1868,14 @@ mod tests {
         let x = if full { 0 } else { x % width };
         let w = if full { width } else { 1 + w % (width - x) };
         let y = y % height;
-        Rect {
-            x,
-            y,
-            width: w,
-            height: 1 + h % (height - y),
-        }
+        Rect::new(x, y, w, 1 + h % (height - y))
     }
 
     /// Writes every rect, with samples `rect_index * 1000 + sample_index`,
-    /// through `write_tile` / `write_tile_f32`, and mirrors them into
+    /// through `write_tile`, and mirrors them into
     /// `model`: one last-written sample per frame sample.
-    fn write_rects<W: Write + Seek + 'static>(
-        writer: &mut TiffWriter<W>,
+    fn write_rects(
+        writer: &mut TiffWriter,
         rects: &[Rect],
         f32_samples: bool,
         spp: u32,
@@ -2078,7 +1886,7 @@ mod tests {
             let count = (rect.width * rect.height * spp) as usize;
             let samples: Vec<f32> = (0..count).map(|i| (index * 1000 + i) as f32).collect();
             if f32_samples {
-                writer.write_tile_f32(rect, &samples).unwrap();
+                writer.write_tile(rect, &samples).unwrap();
             } else {
                 let narrow: Vec<u16> = samples.iter().map(|&s| s as u16).collect();
                 writer.write_tile(rect, &narrow).unwrap();
@@ -2095,10 +1903,9 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(96))]
 
-        /// A `File` sink and a `Cursor` sink given the same rects end with the
-        /// same bytes, and the pixel region is the last write of every sample.
+        /// The pixel region holds the last write of every sample.
         #[test]
-        fn tiff_writer_positioned_writes_match_seek_writes(
+        fn tiff_writer_positioned_writes_keep_the_last_write_of_every_sample(
             width in 1u32..9,
             height in 1u32..7,
             three in proptest::bool::ANY,
@@ -2115,26 +1922,13 @@ mod tests {
 
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("positioned.tif");
-            let mut file_writer = if f32_samples {
-                TiffWriter::create_f32(&path, spec(width, height, spp)).unwrap()
-            } else {
-                TiffWriter::create(&path, spec(width, height, spp)).unwrap()
-            };
+            let mut file_writer =
+                TiffWriter::create_as(&path, spec(width, height, spp), format).unwrap();
             write_rects(&mut file_writer, &rects, f32_samples, spp, width, &mut model);
-            let mut cursor_writer =
-                TiffWriter::new_as(Cursor::new(Vec::new()), spec(width, height, spp), format)
-                    .unwrap();
-            let mut ignored = model.clone();
-            write_rects(&mut cursor_writer, &rects, f32_samples, spp, width, &mut ignored);
-
             let pixel_start = file_writer.pixel_start as usize;
             let row_bytes = file_writer.row_bytes as usize;
             let mut from_file = std::fs::read(&path).unwrap();
-            let mut from_cursor = cursor_writer.sink.get_ref().clone();
-            let total = pixel_start + height as usize * row_bytes;
-            from_file.resize(total, 0);
-            from_cursor.resize(total, 0);
-            proptest::prop_assert_eq!(&from_file, &from_cursor);
+            from_file.resize(pixel_start + height as usize * row_bytes, 0);
 
             let bytes_per_sample = format.bytes() as usize;
             let mut expected = vec![0u8; height as usize * row_bytes];
@@ -2157,30 +1951,10 @@ mod tests {
     #[test]
     fn tiff_writer_positioned_write_error_leaves_coverage_unchanged() {
         // (rect, writes that cover every other sample of the 4x4 frame)
-        let frame_wide = Rect {
-            x: 0,
-            y: 1,
-            width: 4,
-            height: 2,
-        };
-        let narrow = Rect {
-            x: 1,
-            y: 1,
-            width: 2,
-            height: 2,
-        };
-        let rows = |y, height| Rect {
-            x: 0,
-            y,
-            width: 4,
-            height,
-        };
-        let columns = |x| Rect {
-            x,
-            y: 1,
-            width: 1,
-            height: 2,
-        };
+        let frame_wide = Rect::new(0, 1, 4, 2);
+        let narrow = Rect::new(1, 1, 2, 2);
+        let rows = |y, height| Rect::new(0, y, 4, height);
+        let columns = |x| Rect::new(x, 1, 1, 2);
         let cases = [
             (frame_wide, vec![rows(0, 1), rows(3, 1)], 1u32),
             (
@@ -2212,20 +1986,15 @@ mod tests {
 
     /// The samples of a 7x5 file as three tiles written out of order: a
     /// full-width strip, a narrow right block and a left block.
-    fn write_three_tiles(writer: &mut TiffWriter<File>, map: impl Fn(f32) -> f32) {
+    fn write_three_tiles(writer: &mut TiffWriter, map: impl Fn(f32) -> f32) {
         let tiles = [(0, 3, 7, 2), (3, 0, 4, 3), (0, 0, 3, 3)];
         for (x, y, width, height) in tiles {
-            let rect = Rect {
-                x,
-                y,
-                width,
-                height,
-            };
+            let rect = Rect::new(x, y, width, height);
             let samples: Vec<f32> = (y..y + height)
                 .flat_map(|row| (x..x + width).map(move |col| (row * 10 + col) as f32 + 0.25))
                 .map(&map)
                 .collect();
-            writer.write_tile_f32(rect, &samples).unwrap();
+            writer.write_tile(rect, &samples).unwrap();
         }
     }
 
@@ -2234,7 +2003,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = |v: f32| v / 3.0 - 1.0;
         let direct = dir.path().join("direct.tif");
-        let mut writer = TiffWriter::create_f32(&direct, spec(7, 5, 1)).unwrap();
+        let mut writer = TiffWriter::create_as(&direct, spec(7, 5, 1), SampleFormat::F32).unwrap();
         write_three_tiles(&mut writer, f);
         writer.finish().unwrap();
         let want = std::fs::read(&direct).unwrap();
@@ -2242,7 +2011,8 @@ mod tests {
         let row_bytes = 7 * 4;
         for band_bytes in [row_bytes, 2 * row_bytes + 1, 1 << 20] {
             let path = dir.path().join(format!("mapped-{band_bytes}.tif"));
-            let mut writer = TiffWriter::create_f32(&path, spec(7, 5, 1)).unwrap();
+            let mut writer =
+                TiffWriter::create_as(&path, spec(7, 5, 1), SampleFormat::F32).unwrap();
             write_three_tiles(&mut writer, |v| v);
             writer.map_f32_in_bands(band_bytes, f).unwrap();
             writer.finish().unwrap();
@@ -2259,12 +2029,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("u16.tif");
         let mut writer = TiffWriter::create(&path, spec(4, 2, 1)).unwrap();
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 2,
-        };
+        let rect = Rect::new(0, 0, 4, 2);
         writer.write_tile(rect, &[1u16; 8]).unwrap();
         assert!(matches!(
             writer.map_f32_in_place(|v| v),
@@ -2272,8 +2037,8 @@ mod tests {
         ));
 
         let path = dir.path().join("short.tif");
-        let mut writer = TiffWriter::create_f32(&path, spec(4, 2, 1)).unwrap();
-        writer.write_tile_f32(rect, &[1.0f32; 8]).unwrap();
+        let mut writer = TiffWriter::create_as(&path, spec(4, 2, 1), SampleFormat::F32).unwrap();
+        writer.write_tile(rect, &[1.0f32; 8]).unwrap();
         writer.sink.set_len(writer.pixel_start + 8).unwrap();
         assert!(matches!(
             writer.map_f32_in_place(|v| v),
@@ -2284,8 +2049,6 @@ mod tests {
 
 #[cfg(test)]
 mod strip_writer_tests {
-    use std::io::Cursor;
-
     use super::*;
     use crate::io::tiff::header::TiffHeader;
     use crate::io::tiff::segment::TiffSegmentDecoder;
@@ -2318,14 +2081,25 @@ mod strip_writer_tests {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 
+    /// A writer over a file in its own scratch directory, which lives as long
+    /// as the returned guard.
+    fn scratch_writer(spec: StripSpec) -> (tempfile::TempDir, StripWriter) {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = StripWriter::create(&dir.path().join("strips.tif"), spec).unwrap();
+        (dir, writer)
+    }
+
+    /// Finishes `writer` and returns the file it wrote.
+    fn finished_bytes(writer: StripWriter) -> Vec<u8> {
+        let path = writer.path.clone();
+        writer.finish().unwrap();
+        std::fs::read(path).unwrap()
+    }
+
     /// Feeds `bytes` to `writer` in row counts of 3, 1, 5 rows repeating --
     /// never a multiple of any `rows_per_strip` this test's small images
     /// pick.
-    fn write_in_uneven_chunks<W: Write + Seek>(
-        writer: &mut StripWriter<W>,
-        bytes: &[u8],
-        row_bytes: usize,
-    ) {
+    fn write_in_uneven_chunks(writer: &mut StripWriter, bytes: &[u8], row_bytes: usize) {
         let pattern = [3usize, 1, 5];
         let mut offset = 0;
         let mut i = 0;
@@ -2362,14 +2136,10 @@ mod strip_writer_tests {
                 let bytes = bytes_16(&samples);
                 let row_bytes = width as usize * spp as usize * 2;
 
-                let mut writer = StripWriter::new(
-                    Cursor::new(Vec::new()),
-                    strip_spec(width, height, spp, 16, compression),
-                )
-                .unwrap();
+                let (_dir, mut writer) =
+                    scratch_writer(strip_spec(width, height, spp, 16, compression));
                 write_in_uneven_chunks(&mut writer, &bytes, row_bytes);
-                let sink = writer.finish().unwrap();
-                let written = sink.into_inner();
+                let written = finished_bytes(writer);
 
                 let (header, decoded) = decode_16(&written);
                 assert_eq!(header.compression, compression.tag());
@@ -2386,14 +2156,11 @@ mod strip_writer_tests {
         let spp = 1;
         let samples = gradient_16(width, height, spp);
         let bytes = bytes_16(&samples);
-        let mut writer = StripWriter::new(
-            Cursor::new(Vec::new()),
-            strip_spec(width, height, spp, 16, StripCompression::None),
-        )
-        .unwrap();
+        let (_dir, mut writer) =
+            scratch_writer(strip_spec(width, height, spp, 16, StripCompression::None));
         writer.write_rows(&bytes).unwrap();
-        let sink = writer.finish().unwrap();
-        let (_, decoded) = decode_16(&sink.into_inner());
+        let written = finished_bytes(writer);
+        let (_, decoded) = decode_16(&written);
         assert_eq!(decoded, samples);
     }
 
@@ -2409,14 +2176,11 @@ mod strip_writer_tests {
         let row_bytes = width as usize * spp as usize * 2;
 
         for compression in [StripCompression::None, StripCompression::Deflate] {
-            let mut writer = StripWriter::new(
-                Cursor::new(Vec::new()),
-                strip_spec(width, height, spp, 16, compression),
-            )
-            .unwrap();
+            let (_dir, mut writer) =
+                scratch_writer(strip_spec(width, height, spp, 16, compression));
             write_in_uneven_chunks(&mut writer, &bytes, row_bytes);
-            let sink = writer.finish().unwrap();
-            let (header, decoded) = decode_16(&sink.into_inner());
+            let written = finished_bytes(writer);
+            let (header, decoded) = decode_16(&written);
             assert!(
                 header.strip_offsets.len() > 1,
                 "this image must span more than one strip"
@@ -2434,11 +2198,8 @@ mod strip_writer_tests {
     fn finish_refuses_an_incomplete_image() {
         let width = 4;
         let height = 4;
-        let mut writer = StripWriter::new(
-            Cursor::new(Vec::new()),
-            strip_spec(width, height, 1, 16, StripCompression::None),
-        )
-        .unwrap();
+        let (_dir, mut writer) =
+            scratch_writer(strip_spec(width, height, 1, 16, StripCompression::None));
         writer
             .write_rows(&bytes_16(&gradient_16(width, 2, 1)))
             .unwrap();
@@ -2463,14 +2224,9 @@ mod strip_writer_tests {
                 .collect();
             let row_bytes = width as usize * spp as usize;
 
-            let mut writer = StripWriter::new(
-                Cursor::new(Vec::new()),
-                strip_spec(width, height, spp, 8, compression),
-            )
-            .unwrap();
+            let (_dir, mut writer) = scratch_writer(strip_spec(width, height, spp, 8, compression));
             write_in_uneven_chunks(&mut writer, &bytes, row_bytes);
-            let sink = writer.finish().unwrap();
-            let written = sink.into_inner();
+            let written = finished_bytes(writer);
             let written: &[u8] = &written;
 
             let header = TiffHeader::parse(Path::new("test.tif"), &written).expect("must parse");
@@ -2500,14 +2256,10 @@ mod strip_writer_tests {
                 let bytes: Vec<u8> = (0..(row_bytes * height as usize))
                     .map(|i| (i * 7 % 256) as u8)
                     .collect();
-                let mut writer = StripWriter::new(
-                    Cursor::new(Vec::new()),
-                    strip_spec(width, height, spp, bits, compression),
-                )
-                .unwrap();
+                let (_dir, mut writer) =
+                    scratch_writer(strip_spec(width, height, spp, bits, compression));
                 write_in_uneven_chunks(&mut writer, &bytes, row_bytes);
-                let sink = writer.finish().unwrap();
-                let written = sink.into_inner();
+                let written = finished_bytes(writer);
                 let ifd_offset = u32::from_le_bytes(written[4..8].try_into().unwrap());
                 assert!(
                     ifd_offset.is_multiple_of(2),
@@ -2551,10 +2303,9 @@ mod strip_writer_tests {
         let mut spec = strip_spec(width, height, spp, 16, StripCompression::None);
         spec.metadata = metadata.clone();
 
-        let mut writer = StripWriter::new(Cursor::new(Vec::new()), spec).unwrap();
+        let (_dir, mut writer) = scratch_writer(spec);
         writer.write_rows(&bytes).unwrap();
-        let sink = writer.finish().unwrap();
-        let written = sink.into_inner();
+        let written = finished_bytes(writer);
 
         let (header, decoded) = decode_16(&written);
         assert_eq!(decoded, samples, "pixels must survive metadata being added");
@@ -2581,14 +2332,10 @@ mod strip_writer_tests {
         let samples = gradient_16(width, height, spp);
         let bytes = bytes_16(&samples);
 
-        let mut writer = StripWriter::new(
-            Cursor::new(Vec::new()),
-            strip_spec(width, height, spp, 16, StripCompression::None),
-        )
-        .unwrap();
+        let (_dir, mut writer) =
+            scratch_writer(strip_spec(width, height, spp, 16, StripCompression::None));
         writer.write_rows(&bytes).unwrap();
-        let sink = writer.finish().unwrap();
-        let written = sink.into_inner();
+        let written = finished_bytes(writer);
 
         let written_slice: &[u8] = &written;
         let header = TiffHeader::parse(Path::new("test.tif"), &written_slice).expect("must parse");
@@ -2610,11 +2357,11 @@ mod strip_writer_tests {
             count: 1,
             value: shorts(&[34892]),
         });
-        let mut writer = StripWriter::new(Cursor::new(Vec::new()), spec).unwrap();
+        let (_dir, mut writer) = scratch_writer(spec);
         writer
             .write_rows(&bytes_16(&gradient_16(width, height, spp)))
             .unwrap();
-        let written = writer.finish().unwrap().into_inner();
+        let written = finished_bytes(writer);
 
         let ifd0 = u32::from_le_bytes(written[4..8].try_into().unwrap()) as usize;
         let count = u16::from_le_bytes(written[ifd0..ifd0 + 2].try_into().unwrap()) as usize;
@@ -2692,15 +2439,12 @@ mod strip_writer_tests {
                             let width = 13;
                             let raw = gradient_bytes(bits, width, height, spp);
                             let row_bytes = width as usize * spp as usize * (bits as usize / 8);
-                            let mut writer = StripWriter::new(
-                                Cursor::new(Vec::new()),
-                                strip_spec(width, height, spp, bits, compression),
-                            )
-                            .unwrap();
+                            let (_dir, mut writer) =
+                                scratch_writer(strip_spec(width, height, spp, bits, compression));
                             writer.rows_per_strip = rows_per_strip;
                             writer.batch_strips = batch;
                             write_in_uneven_chunks(&mut writer, &raw, row_bytes);
-                            let written = writer.finish().unwrap().into_inner();
+                            let written = finished_bytes(writer);
 
                             let case = format!(
                                 "{compression:?} spp {spp} bits {bits} batch {batch} height {height}"
@@ -2744,72 +2488,40 @@ mod strip_writer_tests {
         }
     }
 
-    /// Fails its `fail_at`-th write call (the header is the first).
-    struct FailingSink {
-        inner: Cursor<Vec<u8>>,
-        writes: usize,
-        fail_at: usize,
-    }
-
-    impl Write for FailingSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.writes += 1;
-            if self.writes == self.fail_at {
-                return Err(std::io::Error::other("disk full"));
-            }
-            self.inner.write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
-        }
-    }
-
-    impl Seek for FailingSink {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(pos)
-        }
-    }
-
     #[test]
-    fn strip_writer_write_error_mid_batch_fails_export() {
+    fn strip_writer_write_error_mid_image_fails_export() {
         let (width, height, spp) = (13u32, 25u32, 3u32);
         let raw = gradient_bytes(16, width, height, spp);
         let row_bytes = width as usize * spp as usize * 2;
-        // 7 strips in batches of 3: writes 2..=4 are the first batch, 5..=7 the second,
-        // 8 the lone strip `finish` flushes.
-        for fail_at in 2..=8usize {
-            let mut writer = StripWriter::new(
-                FailingSink {
-                    inner: Cursor::new(Vec::new()),
-                    writes: 0,
-                    fail_at,
-                },
-                strip_spec(width, height, spp, 16, StripCompression::Deflate),
-            )
-            .unwrap();
+        // 7 strips in batches of 3: the file turns read-only before the first
+        // batch, before the second, or before the lone strip `finish` flushes.
+        for rows_before in [0usize, 12, 24] {
+            let spec = strip_spec(width, height, spp, 16, StripCompression::Deflate);
+            let (_dir, mut writer) = scratch_writer(spec);
             writer.rows_per_strip = 4;
             writer.batch_strips = 3;
-            let fed = writer.write_rows(&raw);
-            if fail_at < 8 {
+            let (head, tail) = raw.split_at(rows_before * row_bytes);
+            writer.write_rows(head).unwrap();
+            writer.sink = File::open(&writer.path).unwrap();
+            let fed = writer.write_rows(tail);
+            if rows_before < 24 {
                 assert!(
                     matches!(fed, Err(TiffError::Io { .. })),
-                    "write {fail_at}: write_rows returned {fed:?}"
+                    "row {rows_before}: write_rows returned {fed:?}"
                 );
-                let refused = writer.write_rows(&raw[..row_bytes]);
-                match refused {
+                match writer.write_rows(&raw[..row_bytes]) {
                     Err(TiffError::Io { source, .. }) => assert!(
                         source.to_string().contains("earlier write"),
-                        "write {fail_at}: {source}"
+                        "row {rows_before}: {source}"
                     ),
-                    other => panic!("write {fail_at}: a later write_rows got {other:?}"),
+                    other => panic!("row {rows_before}: a later write_rows got {other:?}"),
                 }
             } else {
                 fed.expect("the last batch is only flushed by finish");
             }
             assert!(
                 matches!(writer.finish(), Err(TiffError::Io { .. })),
-                "write {fail_at}: finish must fail"
+                "row {rows_before}: finish must fail"
             );
         }
     }

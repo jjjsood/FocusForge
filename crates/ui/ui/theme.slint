@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The design language as code.
 
@@ -152,6 +152,11 @@ export global Theme {
     // An easing cannot be a property, so every `animate` using motion-fast
     // pairs it with ease-out.
     out property <duration> motion-fast: reduce-motion ? 0ms : 150ms;
+    // A menu or popover unfolding and folding back, on ease-out too; short
+    // enough not to be waited on.
+    out property <duration> motion-menu: reduce-motion ? 0ms : 90ms;
+    // A button's click animation, from the press until it has faded out.
+    out property <duration> motion-press: reduce-motion ? 0ms : 250ms;
     // A slower fade for a notice that must be readable while it moves, not
     // just acknowledged -- the toast's own appear/disappear.
     out property <duration> motion-slow: reduce-motion ? 0ms : 400ms;
