@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A bounded cache of whole decoded frames for readers whose format has no
 //! random access: a frame is decoded once and tiles are cut from it.
@@ -312,6 +312,7 @@ impl<F: CachedFrame> FrameCache<F> {
     }
 
     /// The indices of the retained frames, ascending.
+    #[cfg(feature = "test-algorithms")]
     pub(crate) fn resident(&self) -> Vec<usize> {
         let state = self.state.lock().expect("cache mutex is not poisoned");
         let mut indices: Vec<usize> = state.frames.iter().map(|r| r.index).collect();

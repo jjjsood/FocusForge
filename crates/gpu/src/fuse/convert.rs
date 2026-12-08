@@ -1,18 +1,18 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `u16` <-> `f32` plane conversion: the GPU twins of `Plane::from_u16` and
 //! `Plane::to_u16_into`. Both kernels operate one packed word (two `u16`
 //! samples) per invocation, so both take `word_count` (the dispatch size)
 //! and `sample_count` (the odd-tail guard) as their only shape parameters.
 
-use crate::fuse::{FusionPipelines, TileBatch, run_pass, upload_params};
+use focusforge_core::timing::measurement_scope;
+
+use crate::fuse::{FusionPipelines, TileBatch, upload_params};
+use crate::pipeline::{entry, linear_groups, record_dispatch, submit, words_to_bytes};
 use crate::transfer::create_storage_buffer;
 
-fn params(word_count: u32, sample_count: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&word_count.to_le_bytes());
-    bytes[4..8].copy_from_slice(&sample_count.to_le_bytes());
-    bytes
+fn params(word_count: u32, sample_count: u32) -> Vec<u8> {
+    words_to_bytes(&[word_count, sample_count, 0, 0])
 }
 
 /// Records the unpacking of `packed` (a packed-`u32` buffer of `word_count`
@@ -32,20 +32,7 @@ pub fn plane_from_u16(
     );
     let pipeline = pipelines.plane_from_u16(batch.device());
     let params_buffer = batch.params(&params(word_count, sample_count));
-    let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: packed.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: dst.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
-    ];
+    let entries = [entry(0, packed), entry(1, &dst), entry(2, &params_buffer)];
     batch.record(
         pipeline,
         &entries,
@@ -73,27 +60,22 @@ pub fn plane_to_u16(
     );
     let pipeline = pipelines.plane_to_u16(device);
     let params_buffer = upload_params(device, queue, &params(word_count, sample_count));
-    let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: src.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: dst.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
-    ];
-    run_pass(
-        device,
-        queue,
-        pipeline,
-        &entries,
-        word_count,
-        "focusforge-gpu-fuse-plane-to-u16-pass",
-    );
+    let entries = [entry(0, src), entry(1, &dst), entry(2, &params_buffer)];
+    let label = "focusforge-gpu-fuse-plane-to-u16-pass";
+    {
+        let _scope = measurement_scope("gpu_cpu_submit");
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        if record_dispatch(
+            device,
+            &mut encoder,
+            pipeline,
+            &entries,
+            linear_groups(word_count),
+            label,
+        ) {
+            submit(queue, encoder);
+        }
+    }
     dst
 }

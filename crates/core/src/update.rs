@@ -1,22 +1,16 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Decides whether a newer final release than the running one exists.
 //!
-//! The release answer arrives through [`ReleaseSource`]; the check itself does
-//! no network I/O. [`HttpReleaseSource`] is the HTTPS source.
+//! The release answer arrives through the `fetch` closure given to [`check`];
+//! the check itself does no network I/O. [`HttpReleaseSource::fetch`] is the
+//! HTTPS source.
 
 mod http;
 
 use semver::Version;
 
 pub use http::{HttpReleaseSource, RELEASE_URL};
-
-/// Supplies the body of the latest-release answer (one GitHub release object).
-pub trait ReleaseSource {
-    /// The answer body, or a printable message describing why it could not be
-    /// obtained.
-    fn fetch(&self) -> Result<String, String>;
-}
 
 /// Outcome of one update check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,12 +48,18 @@ pub fn parse_version(tag: &str) -> Result<Version, semver::Error> {
     Version::parse(tag.strip_prefix('v').unwrap_or(tag))
 }
 
-/// Compares the latest release from `source` with the `running` version.
+/// Compares the latest release with the `running` version.
 ///
+/// `fetch` gives the body of the latest-release answer (one GitHub release
+/// object), or a printable message describing why it could not be obtained.
 /// `skipped`, when it parses, suppresses the release with that version
 /// (compared by precedence). `running` must be a valid version.
-pub fn check(source: &dyn ReleaseSource, running: &str, skipped: Option<&str>) -> UpdateCheck {
-    check_inner(source, running, skipped).unwrap_or_else(UpdateCheck::Failed)
+pub fn check(
+    fetch: impl FnOnce() -> Result<String, String>,
+    running: &str,
+    skipped: Option<&str>,
+) -> UpdateCheck {
+    check_inner(fetch, running, skipped).unwrap_or_else(UpdateCheck::Failed)
 }
 
 #[derive(serde::Deserialize)]
@@ -71,11 +71,11 @@ struct Release {
 }
 
 fn check_inner(
-    source: &dyn ReleaseSource,
+    fetch: impl FnOnce() -> Result<String, String>,
     running: &str,
     skipped: Option<&str>,
 ) -> Result<UpdateCheck, CheckFailure> {
-    let body = source.fetch().map_err(CheckFailure::Source)?;
+    let body = fetch().map_err(CheckFailure::Source)?;
     let release: Release =
         serde_json::from_str(&body).map_err(|e| CheckFailure::Unreadable(e.to_string()))?;
     if release.draft || release.prerelease {
@@ -113,14 +113,6 @@ fn check_inner(
 mod tests {
     use super::*;
 
-    struct Canned(Result<String, String>);
-
-    impl ReleaseSource for Canned {
-        fn fetch(&self) -> Result<String, String> {
-            self.0.clone()
-        }
-    }
-
     fn release(tag: &str, prerelease: bool, draft: bool) -> String {
         format!(
             r#"{{"tag_name":"{tag}","html_url":"https://github.com/o/r/releases/tag/{tag}","prerelease":{prerelease},"draft":{draft},"id":1}}"#
@@ -128,7 +120,7 @@ mod tests {
     }
 
     fn run(body: &str, running: &str, skipped: Option<&str>) -> UpdateCheck {
-        check(&Canned(Ok(body.to_owned())), running, skipped)
+        check(|| Ok(body.to_owned()), running, skipped)
     }
 
     fn newer(version: &str, tag: &str) -> UpdateCheck {
@@ -208,7 +200,7 @@ mod tests {
 
     #[test]
     fn unreadable_answers_fail_with_a_reason() {
-        let source_error = check(&Canned(Err("timed out".into())), "0.1.0", None);
+        let source_error = check(|| Err("timed out".into()), "0.1.0", None);
         assert_eq!(
             source_error,
             UpdateCheck::Failed(CheckFailure::Source("timed out".into()))

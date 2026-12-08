@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
-//! Failures the [`super`] registry can report: a lookup that names an id
-//! nothing registered, or in the wrong family, and a collision between two
-//! registrations that share an id.
+//! Failures the [`super`] registry can report: a lookup that names an id no
+//! algorithm has, or one of the other family, and a default that no single
+//! algorithm settles.
 //!
 //! Modelled on `crate::params::error`: every variant names the offending
 //! value, and the unknown-id case names what *was* allowed, not only what
@@ -10,8 +10,7 @@
 
 use thiserror::Error;
 
-/// Which of the two algorithm families a registration or a lookup belongs
-/// to.
+/// Which of the two algorithm families an algorithm or a lookup belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Stack,
@@ -28,21 +27,9 @@ impl std::fmt::Display for Family {
     }
 }
 
-/// Two registrations claimed the same id, across either family.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error(
-    "duplicate algorithm id {id:?}: registered as a {first} algorithm and again as a {second} algorithm"
-)]
-pub struct DuplicateId {
-    pub id: String,
-    pub first: Family,
-    pub second: Family,
-}
-
 /// A lookup by id failed: either nothing registered that id, or it exists
 /// but in the other family than the one the caller asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
 pub enum LookupError {
     /// No registered algorithm, in either family, uses this id.
     #[error("unknown algorithm {id:?}, known algorithms: {}", known.join(", "))]

@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! `pyramidal-ecc` (the [`AlignAlgorithm`]) and [`align_stack`] (the
+//! whole-stack driver), exercised against `fixtures/mantis-512` and
+//! synthetic in-memory readers.
+//!
+//! Ground-truth pairs warp frame 3 (`03.tif`, the sharpest fixture frame) by
+//! a known [`Transform`] and register it against its own unwarped self --
+//! the only configuration where the "known" transform is actually known.
+
+use crate::common;
+use common::align::{
+    Drift, FramesReader, XorShift32, blurred_scene, corner_error, default_region,
+    drifting_focus_stack, frame_3_tile, open_fixture, resolved_defaults, shifted_frame_3,
+    similarity_about, two_frame_reader, value_noise,
+};
+
+use focusforge_core::algorithm::{
+    AlgorithmError, AlignAlgorithm, AlignContext, AlignStatus, TileReader,
+};
+use focusforge_core::align::warp::warp_from_tile;
+use focusforge_core::align::{
+    DivergenceReason, EccLevelRecord, EccStatus, FailurePolicy, PyramidalEcc, StackAlignment,
+    Transform, align_stack,
+};
+use focusforge_core::io::TiffStack;
+use focusforge_core::params::{ParamValue, ParamValues, StackContext};
+use focusforge_core::tile::Rect;
+
+/// A reader that must never be asked for a pixel -- proves a rejection
+/// happened before any registration ran.
+struct PanicReader;
+
+impl TileReader for PanicReader {
+    fn read_plain(
+        &self,
+        _frame: usize,
+        _rect: Rect,
+        _out: &mut [u16],
+    ) -> Result<(), AlgorithmError> {
+        panic!("no pixel should be read once the schema has rejected the parameters")
+    }
+}
+
+fn cfg_with(mode: &str, pyramid_depth: i64, max_iterations: i64) -> ParamValues {
+    let mut cfg = ParamValues::new();
+    cfg.insert("mode".to_string(), ParamValue::Enum(mode.to_string()));
+    cfg.insert(
+        "max-iterations".to_string(),
+        ParamValue::Int(max_iterations),
+    );
+    cfg.insert("epsilon-px".to_string(), ParamValue::Float(1e-4));
+    cfg.insert("pyramid-depth".to_string(), ParamValue::Int(pyramid_depth));
+    cfg.insert(
+        "reference-policy".to_string(),
+        ParamValue::Enum("anchor".to_string()),
+    );
+    cfg.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum("first".to_string()),
+    );
+    cfg
+}
+
+/// Measured 2026-10-05: corner error `3.10e-5` px through the four-level
+/// driven path (`pyramid-depth = 3`), larger than the single-level
+/// `9.24e-7` px measurement on the same data and quantity
+/// (`crates/core/tests/it/ecc_solver.rs`) because the driven path enters
+/// level 0 already near the optimum and stops further out than a solve
+/// iterated in from identity. About 3x under the pinned `1e-4` px.
+const TRANSLATION_TOLERANCE_PX: f64 = 1e-4;
+
+/// Measured 2026-10-05 the same way,
+/// `recovers_known_rotation_scale_through_the_driver`: corner error
+/// `5.51e-4` px, about 1.8x under the single-level test's pinned `1e-3` px.
+/// The figure includes the smoothing pass before the final level-0 solve.
+const ROTATION_SCALE_TOLERANCE_PX: f64 = 1e-3;
+
+/// Measured with `cargo test -p focusforge-core --test it
+/// align_algorithm::an_80px_shift_with_a_clean_border_converges_through_the_pyramid --
+/// --nocapture`, driven path (`pyramid-depth = 3`, `max-iterations = 100`)
+/// recovering an 80px translation over an edge-repeated border: corner error
+/// `8.2e-5` px. Pinned at ~12x the measured figure.
+const LARGE_TRANSLATION_TOLERANCE_PX: f64 = 1e-3;
+
+#[test]
+fn recovers_known_translation_through_the_driver() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let rect = Rect::new(0, 0, width, height);
+    let w_true = Transform::translation(6.5, -4.25);
+    let warped = warp_from_tile(&tile, (width, height), rect, &w_true)
+        .expect("translation stays well inside the frame");
+
+    let reader = two_frame_reader(width, height, spp, warped.tile.samples, tile.samples);
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+    let cfg = cfg_with("translation", 3, 50);
+
+    let outcome = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg)
+        .expect("valid solver inputs");
+    assert_eq!(
+        outcome.status,
+        AlignStatus::Converged,
+        "outcome: {outcome:?}"
+    );
+    let error = corner_error(&outcome.transform, &w_true, default_region());
+    eprintln!("recovers_known_translation_through_the_driver: corner error = {error} px");
+    assert!(
+        error < TRANSLATION_TOLERANCE_PX,
+        "corner error {error} px exceeds {TRANSLATION_TOLERANCE_PX} px"
+    );
+}
+
+#[test]
+fn recovers_known_rotation_scale_through_the_driver() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let rect = Rect::new(0, 0, width, height);
+    let region = default_region();
+    let (cx, cy) = (
+        (region.x + region.width / 2) as f64,
+        (region.y + region.height / 2) as f64,
+    );
+    let w_true = similarity_about(1.002, 2.0f64.to_radians(), cx, cy);
+    let warped = warp_from_tile(&tile, (width, height), rect, &w_true)
+        .expect("rotation+scale stays well inside the frame");
+
+    let reader = two_frame_reader(width, height, spp, warped.tile.samples, tile.samples);
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+    let cfg = cfg_with("rotation-scale", 3, 50);
+
+    let outcome = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg)
+        .expect("valid solver inputs");
+    assert_eq!(
+        outcome.status,
+        AlignStatus::Converged,
+        "outcome: {outcome:?}"
+    );
+    let error = corner_error(&outcome.transform, &w_true, region);
+    eprintln!("recovers_known_rotation_scale_through_the_driver: corner error = {error} px");
+    assert!(
+        error < ROTATION_SCALE_TOLERANCE_PX,
+        "corner error {error} px exceeds {ROTATION_SCALE_TOLERANCE_PX} px"
+    );
+}
+
+#[test]
+fn translation_mode_returns_pure_translation() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let rect = Rect::new(0, 0, width, height);
+    let w_true = Transform::translation(20.0, -15.0);
+    let warped = warp_from_tile(&tile, (width, height), rect, &w_true)
+        .expect("translation stays well inside the frame");
+
+    let reader = two_frame_reader(width, height, spp, warped.tile.samples, tile.samples);
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+    let cfg = cfg_with("translation", 3, 50);
+
+    let outcome = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg)
+        .expect("valid solver inputs");
+    let m = outcome.transform.m;
+    assert_eq!(
+        m[0][0], 1.0,
+        "translation mode must never move scale/rotation: {m:?}"
+    );
+    assert_eq!(m[1][1], 1.0, "{m:?}");
+    assert_eq!(m[0][1], 0.0, "{m:?}");
+    assert_eq!(m[1][0], 0.0, "{m:?}");
+    assert_eq!(m[2], [0.0, 0.0, 1.0], "{m:?}");
+}
+
+#[test]
+fn rotation_scale_mode_returns_a_similarity() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let rect = Rect::new(0, 0, width, height);
+    let region = default_region();
+    let (cx, cy) = (
+        (region.x + region.width / 2) as f64,
+        (region.y + region.height / 2) as f64,
+    );
+    let w_true = similarity_about(1.002, 2.0f64.to_radians(), cx, cy);
+    let warped = warp_from_tile(&tile, (width, height), rect, &w_true)
+        .expect("rotation+scale stays well inside the frame");
+
+    let reader = two_frame_reader(width, height, spp, warped.tile.samples, tile.samples);
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+    let cfg = cfg_with("rotation-scale", 3, 50);
+
+    let outcome = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg)
+        .expect("valid solver inputs");
+    let m = outcome.transform.m;
+    // 1e-12: the same tolerance `transform.rs`'s own similarity-shape check
+    // uses -- composing several per-level similarity matrices accumulates
+    // float error in the bottom-right entry (measured: `0.9999999999999997`),
+    // so this is a rounding tolerance, not a structural one.
+    assert!((m[2][0] - 0.0).abs() < 1e-12, "{m:?}");
+    assert!((m[2][1] - 0.0).abs() < 1e-12, "{m:?}");
+    assert!((m[2][2] - 1.0).abs() < 1e-12, "{m:?}");
+    assert!((m[0][0] - m[1][1]).abs() < 1e-12, "{m:?}");
+    assert!((m[0][1] + m[1][0]).abs() < 1e-12, "{m:?}");
+}
+
+#[test]
+fn an_80px_shift_with_a_clean_border_converges_through_the_pyramid() {
+    let (warped_samples, tile, width, height, spp) = shifted_frame_3(80.0);
+    let w_true = Transform::translation(80.0, 0.0);
+
+    // The warp zero-fills columns 432..512. A zero step edge inside the solve
+    // region bleeds through the level-0 smoothing, whereas real frames are
+    // edge-repeated at the frame boundary, so column 431 is repeated instead.
+    let (w, s) = (width as usize, spp as usize);
+    let mut filled = warped_samples;
+    for row in filled.chunks_exact_mut(w * s) {
+        let (content, border) = row.split_at_mut(432 * s);
+        let edge = &content[431 * s..];
+        for px in border.chunks_exact_mut(s) {
+            px.copy_from_slice(edge);
+        }
+    }
+
+    let reader = two_frame_reader(width, height, spp, filled, tile.samples.clone());
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+
+    let driven = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg_with("translation", 3, 100))
+        .expect("valid solver inputs");
+    assert_eq!(driven.status, AlignStatus::Converged, "outcome: {driven:?}");
+    let error = corner_error(&driven.transform, &w_true, default_region());
+    eprintln!(
+        "an_80px_shift_with_a_clean_border_converges_through_the_pyramid: corner error = {error} px"
+    );
+    assert!(
+        error < LARGE_TRANSLATION_TOLERANCE_PX,
+        "corner error {error} px exceeds {LARGE_TRANSLATION_TOLERANCE_PX} px"
+    );
+}
+
+#[test]
+fn outcome_distinguishes_converged_from_capped() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let rect = Rect::new(0, 0, width, height);
+    let w_true = Transform::translation(6.5, -4.25);
+    let warped = warp_from_tile(&tile, (width, height), rect, &w_true)
+        .expect("translation stays well inside the frame");
+
+    let reader = two_frame_reader(
+        width,
+        height,
+        spp,
+        warped.tile.samples.clone(),
+        tile.samples.clone(),
+    );
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+
+    let converged = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg_with("translation", 3, 50))
+        .expect("valid solver inputs");
+    assert_eq!(converged.status, AlignStatus::Converged, "{converged:?}");
+
+    let capped = PyramidalEcc
+        .align_frame(&ctx, 1, &cfg_with("translation", 3, 1))
+        .expect("valid solver inputs");
+    assert_ne!(
+        capped.status,
+        AlignStatus::Converged,
+        "one iteration per level must not be enough to converge: {capped:?}"
+    );
+
+    for outcome in [&converged, &capped] {
+        assert!(
+            outcome.residual.is_finite() && (-1.0..=1.0).contains(&outcome.residual),
+            "residual {} is out of [-1, 1]",
+            outcome.residual
+        );
+    }
+    assert_ne!(converged.status, capped.status);
+}
+
+#[test]
+fn rejects_out_of_range_parameters() {
+    let stack_ctx = StackContext::new(2, 512, 512, 3);
+    let reader = PanicReader;
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+
+    let mut bad_iterations = cfg_with("translation", 3, 50);
+    bad_iterations.insert("max-iterations".to_string(), ParamValue::Int(0));
+    match PyramidalEcc.align_frame(&ctx, 1, &bad_iterations) {
+        Err(AlgorithmError::Params(_)) => {}
+        other => panic!("expected AlgorithmError::Params for max-iterations=0, got {other:?}"),
+    }
+
+    let mut bad_epsilon = cfg_with("translation", 3, 50);
+    bad_epsilon.insert("epsilon-px".to_string(), ParamValue::Float(-1.0));
+    match PyramidalEcc.align_frame(&ctx, 1, &bad_epsilon) {
+        Err(AlgorithmError::Params(_)) => {}
+        other => panic!("expected AlgorithmError::Params for epsilon-px=-1.0, got {other:?}"),
+    }
+}
+
+/// Opens `fixtures/mantis-512` with its `StackContext` and fully resolved
+/// [`PyramidalEcc`] defaults under the anchor policy -- the setup both
+/// whole-fixture tests below share, and the one their pinned statuses hold for.
+fn fixture_with_defaults() -> (TiffStack, StackContext, ParamValues) {
+    let stack = open_fixture();
+    let (width, height) = stack.dimensions();
+    let stack_ctx = StackContext::new(
+        stack.len(),
+        width,
+        height,
+        stack.header(0).samples_per_pixel,
+    );
+    let mut cfg = resolved_defaults(&stack_ctx);
+    cfg.insert(
+        "reference-policy".to_string(),
+        ParamValue::Enum("anchor".to_string()),
+    );
+    (stack, stack_ctx, cfg)
+}
+
+/// Every non-reference fixture frame, traced level by level at fully
+/// resolved defaults. Prints one row per [`EccLevelRecord`], plus a diverged
+/// level's last few [`EccIteration`] rows. Frames 00, 01 and 07 diverge on this
+/// 512x512 crop -- content the crop does not carry enough of, not a solver
+/// defect. Frame 06 solves with an 11% zoom the off-centre check rejects; every
+/// other frame converges.
+#[test]
+fn each_divergence_reports_its_pyramid_level() {
+    let (stack, stack_ctx, cfg) = fixture_with_defaults();
+    let reference = 3usize;
+    assert_eq!(reference, (stack.len() - 1) / 2, "middle of 8 frames is 3");
+    let ctx = AlignContext::new(stack_ctx, reference, &stack);
+    let Some(&ParamValue::Float(epsilon)) = cfg.get("epsilon-px") else {
+        panic!("the resolved defaults carry a float epsilon-px");
+    };
+    let expected = [
+        AlignStatus::Diverged(DivergenceReason::LemmaOneRegion),
+        AlignStatus::Diverged(DivergenceReason::TooFewValidSamples),
+        AlignStatus::Converged,
+        AlignStatus::Converged,
+        AlignStatus::Converged,
+        AlignStatus::Converged,
+        AlignStatus::Diverged(DivergenceReason::ValidationFailed),
+        AlignStatus::Diverged(DivergenceReason::CorrelationDecreased),
+    ];
+    assert_eq!(expected.len(), stack.len());
+
+    for (frame, want) in expected.iter().enumerate() {
+        if frame == reference {
+            continue;
+        }
+        let mut levels: Vec<EccLevelRecord> = Vec::new();
+        let outcome = PyramidalEcc
+            .align_frame_traced(&ctx, frame, &cfg, &mut levels)
+            .expect("fixture frames register");
+        eprintln!(
+            "each_divergence_reports_its_pyramid_level: frame={frame} status={:?} \
+             iterations={} residual={}",
+            outcome.status, outcome.iterations, outcome.residual
+        );
+        assert_eq!(
+            outcome.status, *want,
+            "status table: frame {frame}: {outcome:?}"
+        );
+        for rec in &levels {
+            eprintln!(
+                "  level={} status={:?} iterations={} correlation={:.6} \
+                 valid_fraction={:.6} final_step={:?}",
+                rec.level,
+                rec.result.status,
+                rec.result.iterations,
+                rec.result.correlation,
+                rec.result.valid_fraction,
+                rec.result.final_step
+            );
+            // Coarse levels stop at 100x the configured epsilon.
+            let threshold = if rec.level > 0 {
+                epsilon * 100.0
+            } else {
+                epsilon
+            };
+            match rec.result.status {
+                EccStatus::HitCap | EccStatus::Stalled => assert!(
+                    rec.result
+                        .final_step
+                        .expect("a capped level always reports a step")
+                        >= threshold,
+                    "frame {frame} level {}: capped but final_step < {threshold}: {rec:?}",
+                    rec.level
+                ),
+                EccStatus::Converged => assert!(
+                    rec.result
+                        .final_step
+                        .expect("Converged always reports a step")
+                        < threshold,
+                    "frame {frame} level {}: Converged but final_step >= {threshold}: {rec:?}",
+                    rec.level
+                ),
+                EccStatus::Diverged(_) => {}
+            }
+            if matches!(rec.result.status, EccStatus::Diverged(_)) {
+                let tail = rec.trace.len().min(5);
+                for it in &rec.trace[rec.trace.len() - tail..] {
+                    eprintln!(
+                        "    iteration correlation={:.6} valid_fraction={:.6} step={:.6}",
+                        it.correlation, it.valid_fraction, it.step
+                    );
+                }
+            }
+        }
+
+        let last = levels
+            .last()
+            .expect("at least the coarsest level is always solved");
+        if matches!(
+            outcome.status,
+            AlignStatus::Diverged(DivergenceReason::ValidationFailed | DivergenceReason::WeakMatch)
+        ) {
+            assert!(
+                matches!(
+                    AlignStatus::from(last.result.status),
+                    AlignStatus::Converged | AlignStatus::HitCap | AlignStatus::Stalled
+                ),
+                "frame {frame}: only a solve that finished can fail the off-centre check: {levels:?}"
+            );
+        } else {
+            let severity = |s: AlignStatus| match s {
+                AlignStatus::Converged => 0,
+                AlignStatus::HitCap => 1,
+                AlignStatus::Stalled => 2,
+                _ => 3,
+            };
+            // A middle level's `correlation-decreased` divergence hands its
+            // fit on and counts as `Stalled`.
+            let depth = levels[0].level;
+            let worst = levels
+                .iter()
+                .map(|rec| match rec.result.status {
+                    EccStatus::Diverged(DivergenceReason::CorrelationDecreased)
+                        if rec.level > 0 && rec.level < depth =>
+                    {
+                        AlignStatus::Stalled
+                    }
+                    status => AlignStatus::from(status),
+                })
+                .max_by_key(|&s| severity(s))
+                .expect("at least the coarsest level is always solved");
+            assert_eq!(
+                worst, outcome.status,
+                "frame {frame}: the reported status must be the worst level status"
+            );
+        }
+        if matches!(last.result.status, EccStatus::Diverged(_)) {
+            assert!(
+                levels.iter().all(|rec| rec.level >= last.level),
+                "frame {frame}: a level finer than the one that diverged must not follow it: \
+                 {levels:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pyramid_depth_beyond_the_resolution_is_a_named_error() {
+    let (tile, width, height, spp) = frame_3_tile();
+    let reader = two_frame_reader(
+        width,
+        height,
+        spp,
+        tile.samples.clone(),
+        tile.samples.clone(),
+    );
+    let stack_ctx = StackContext::new(2, width, height, spp);
+    let ctx = AlignContext::new(stack_ctx, 0, &reader);
+
+    // max_levels(512, 512) == 7, so 9 is beyond the resolution.
+    let cfg = cfg_with("translation", 9, 50);
+    match PyramidalEcc.align_frame(&ctx, 1, &cfg) {
+        Err(AlgorithmError::Failed { algorithm, detail }) => {
+            assert_eq!(algorithm, "pyramidal-ecc");
+            assert!(
+                detail.contains("exceeds the maximum"),
+                "detail must carry PyramidError::LevelsTooDeep's own message: {detail}"
+            );
+        }
+        other => panic!("expected AlgorithmError::Failed, got {other:?}"),
+    }
+}
+
+/// Texture only in a frame ring, a flat grey where the solve region sits: the
+/// level-0 solve has nothing to register on and reports it, in both modes. The
+/// off-centre check never recovers the pair, because it never re-solves.
+#[test]
+fn an_empty_centre_reports_a_singular_hessian_at_level_0() {
+    let (width, height) = (256u32, 256u32);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut frame = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let ring = x < 24 || x >= width - 24 || y < 24 || y >= height - 24;
+            frame.push(if ring { (state >> 48) as u16 } else { 30_000 });
+        }
+    }
+    let reader = two_frame_reader(width, height, 1, frame.clone(), frame);
+    let ctx = AlignContext::new(StackContext::new(2, width, height, 1), 0, &reader);
+
+    for mode in ["translation", "rotation-scale"] {
+        let outcome = PyramidalEcc
+            .align_frame(&ctx, 1, &cfg_with(mode, 0, 20))
+            .expect("a flat centre is an outcome, not an error");
+        assert_eq!(
+            outcome.status,
+            AlignStatus::Diverged(DivergenceReason::SingularHessian),
+            "{mode}"
+        );
+    }
+}
+
+/// Crossed sinusoid gratings (periods 14 and 18 px) have no unique match once
+/// a shift passes half a period, so each frame must end `Diverged` or inside
+/// its budget of the known motion; a wrong `Converged` fit is the failure.
+#[test]
+fn a_periodic_scene_never_reports_a_wrong_converged_fit() {
+    let (width, height) = (640u32, 480u32);
+    let (cx, cy) = (width as f64 / 2.0, height as f64 / 2.0);
+    let scene = |x: f64, y: f64| {
+        let grating = |p: f64, period: f64| (std::f64::consts::TAU * p / period).sin();
+        0.5 + 0.25 * grating(x, 14.0) + 0.25 * grating(y, 18.0)
+    };
+    // Frame k holds the scene moved by `truth(k)`: it maps frame 0's
+    // coordinates onto frame k's.
+    let truth = |k: usize| {
+        let k = k as f64;
+        Transform::translation(3.5 * k, -2.6 * k).compose(&similarity_about(
+            1.0,
+            (0.3 * k).to_radians(),
+            cx,
+            cy,
+        ))
+    };
+
+    let mut rng = XorShift32(0xBEEF_0042);
+    let frames: Vec<Vec<u16>> = (0..5)
+        .map(|k| {
+            let inverse = truth(k).inverse().expect("a similarity is invertible");
+            let mut samples = Vec::with_capacity((width * height) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let (sx, sy) = inverse
+                        .map_point(x as f64, y as f64)
+                        .expect("a similarity maps every pixel");
+                    let noise = (rng.next() % 601) as f64 - 300.0;
+                    samples.push((scene(sx, sy) * 65_535.0 + noise).clamp(0.0, 65_535.0) as u16);
+                }
+            }
+            samples
+        })
+        .collect();
+    let reader = FramesReader {
+        width,
+        height,
+        spp: 1,
+        frames,
+    };
+
+    let result = align_stack(
+        &PyramidalEcc,
+        StackContext::new(5, width, height, 1),
+        &reader,
+        &cfg_with("rotation-scale", 3, 400),
+        FailurePolicy::Strict,
+    )
+    .expect("a periodic stack is an outcome, not an error");
+
+    assert_eq!(result.reference, 0);
+    for frame in result.frames.iter().skip(1) {
+        let error = corner_error(
+            &frame.transform,
+            &truth(frame.frame),
+            Rect::new(0, 0, width, height),
+        );
+        eprintln!(
+            "a_periodic_scene_never_reports_a_wrong_converged_fit: frame {} status={:?} error={error} px",
+            frame.frame, frame.status
+        );
+        let budget = 0.04 + 0.03 * frame.frame as f64;
+        assert!(
+            matches!(frame.status, AlignStatus::Diverged(_)) || error <= budget,
+            "frame {} reports {:?} at {error} px against a {budget} px budget",
+            frame.frame,
+            frame.status
+        );
+    }
+}
+
+fn textured_scene(x: f64, y: f64) -> f64 {
+    blurred_scene(x, y, 0.0)
+}
+
+/// One-sample frames of `scene`: frame 0 is the scene as is, frame 1 shows it
+/// moved by `warps[warp_at(x, y)]` at each frame-1 pixel. Per-pixel noise of
+/// about 0.5 % of full scale keeps the frames from being exact resamplings.
+fn warped_pair(
+    (width, height): (u32, u32),
+    scene: impl Fn(f64, f64) -> f64,
+    warps: &[Transform],
+    warp_at: impl Fn(u32, u32) -> usize,
+) -> FramesReader {
+    let inverses: Vec<Transform> = warps
+        .iter()
+        .map(|w| w.inverse().expect("a similarity is invertible"))
+        .collect();
+    let mut rng = XorShift32(0x5EED_0001);
+    let mut sample = |value: f64| {
+        let noise = f64::from(rng.next() % 321) - 160.0;
+        (value * 65_535.0 + noise).clamp(0.0, 65_535.0) as u16
+    };
+    let mut reference = Vec::with_capacity((width * height) as usize);
+    let mut moved = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            reference.push(sample(0.5 + 0.4 * scene(f64::from(x), f64::from(y))));
+            let (sx, sy) = inverses[warp_at(x, y)]
+                .map_point(f64::from(x), f64::from(y))
+                .expect("a similarity maps every pixel");
+            moved.push(sample(0.5 + 0.4 * scene(sx, sy)));
+        }
+    }
+    two_frame_reader(width, height, 1, reference, moved)
+}
+
+const REGION_FRAME: (u32, u32) = (2400, 1320);
+
+/// The level-0 solve region of [`REGION_FRAME`] under a 2^20-px sample budget.
+const BUDGET_REGION: Rect = Rect::new(510, 280, 1380, 759);
+
+/// The box inside [`BUDGET_REGION`] and clear of every off-centre patch whose
+/// content follows its own motion.
+const CENTRE_BOX: Rect = Rect::new(700, 450, 1000, 420);
+
+fn in_box(x: u32, y: u32) -> bool {
+    (CENTRE_BOX.x..CENTRE_BOX.x + CENTRE_BOX.width).contains(&x)
+        && (CENTRE_BOX.y..CENTRE_BOX.y + CENTRE_BOX.height).contains(&y)
+}
+
+/// `1` well inside `rect`, `0` outside it, fading over 30 px at its edge.
+fn rect_mask(rect: Rect, x: f64, y: f64) -> f64 {
+    let axis = |p: f64, lo: u32, len: u32| {
+        ((p - f64::from(lo)).min(f64::from(lo + len) - p) / 30.0).clamp(0.0, 1.0)
+    };
+    axis(x, rect.x, rect.width) * axis(y, rect.y, rect.height)
+}
+
+/// Share of its amplitude the scene keeps inside [`BUDGET_REGION`], and the
+/// amplitude of the texture over [`CENTRE_BOX`].
+const FAINT_SHARE: f64 = 0.12;
+const BOX_CONTRAST: f64 = 0.3;
+
+/// A scene that is faint inside [`BUDGET_REGION`] except for a contrasty
+/// texture over [`CENTRE_BOX`]: a solve over the budget region sees almost
+/// only the box, a solve over the 75 % footprint mostly the content around it.
+fn scene_with_contrasty_box(x: f64, y: f64) -> f64 {
+    let faint = 1.0 - (1.0 - FAINT_SHARE) * rect_mask(BUDGET_REGION, x, y);
+    let box_texture = (value_noise(x, y, 28.0, 101) + value_noise(x, y, 60.0, 102)) / 2.0;
+    faint * textured_scene(x, y) + rect_mask(CENTRE_BOX, x, y) * BOX_CONTRAST * box_texture
+}
+
+/// Aligns frame 1 of a two-frame `reader` against frame 0 at resolved
+/// defaults under the strict policy.
+fn strict_pair_alignment(reader: &FramesReader) -> StackAlignment {
+    let stack_ctx = StackContext::new(2, reader.width, reader.height, 1);
+    let mut cfg = resolved_defaults(&stack_ctx);
+    cfg.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum("first".to_string()),
+    );
+    align_stack(
+        &PyramidalEcc,
+        stack_ctx,
+        reader,
+        &cfg,
+        FailurePolicy::Strict,
+    )
+    .expect("the run completes")
+}
+
+/// The motion most of [`REGION_FRAME`] follows, and the one its centre box
+/// follows.
+fn region_warps() -> (Transform, Transform) {
+    let (cx, cy) = (
+        f64::from(REGION_FRAME.0) / 2.0,
+        f64::from(REGION_FRAME.1) / 2.0,
+    );
+    let outer = Transform::translation(9.0, -6.0).compose(&similarity_about(
+        1.004,
+        0.3f64.to_radians(),
+        cx,
+        cy,
+    ));
+    let inner = Transform::translation(-3.0, 4.0).compose(&outer);
+    (outer, inner)
+}
+
+/// The distance, in level-0 pixels, between the level-0 fit and the level-1
+/// fit lifted to level 0, at each of the eight off-centre patch centres.
+fn level0_moves_from_level1(levels: &[EccLevelRecord], (width, height): (u32, u32)) -> Vec<f64> {
+    let fit = |level: u32| {
+        let record = levels
+            .iter()
+            .find(|r| r.level == level)
+            .expect("the level was solved");
+        let up = Transform::similarity(2.0, 0.0, 0.0, 0.0);
+        let down = Transform::similarity(0.5, 0.0, 0.0, 0.0);
+        let mut at_level0 = record.result.transform;
+        for _ in 0..level {
+            at_level0 = up.compose(&at_level0).compose(&down);
+        }
+        at_level0
+    };
+    let (level0, level1) = (fit(0), fit(1));
+    let mut moves = Vec::new();
+    for (row, fy) in [0.2, 0.5, 0.8].iter().enumerate() {
+        for (col, fx) in [0.2, 0.5, 0.8].iter().enumerate() {
+            if (row, col) == (1, 1) {
+                continue;
+            }
+            let (x, y) = (f64::from(width) * fx, f64::from(height) * fy);
+            let a = level0.map_point(x, y).expect("level-0 fit stays in domain");
+            let b = level1.map_point(x, y).expect("level-1 fit stays in domain");
+            moves.push(((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt());
+        }
+    }
+    moves
+}
+
+/// The 75 % footprint of [`REGION_FRAME`]: the level-0 solve region once its
+/// budget holds it whole, and what level 1 solves over.
+const FOOTPRINT: Rect = Rect::new(300, 165, 1800, 990);
+
+/// Measured with `-- --nocapture`: a corner error of `0.316` px over
+/// [`FOOTPRINT`]. Pinned at about twice that.
+const REGION_FIT_TOLERANCE_PX: f64 = 0.6;
+
+/// Measured: level 0 moves the level-1 fit by `0.025` px at the eight patch
+/// centres. Pinned at four times that; a level 0 over a 2^20-px region moves it
+/// 1.6 to 1.8 px here and the frame fails the off-centre check.
+const LEVEL0_MOVE_TOLERANCE_PX: f64 = 0.1;
+
+#[test]
+fn level0_keeps_the_level1_fit_when_the_centre_disagrees() {
+    let (outer, inner) = region_warps();
+    let reader = warped_pair(
+        REGION_FRAME,
+        scene_with_contrasty_box,
+        &[outer, inner],
+        |x, y| usize::from(in_box(x, y)),
+    );
+
+    let result = strict_pair_alignment(&reader);
+    let frame = &result.frames[1];
+    assert_eq!(
+        frame.status,
+        AlignStatus::Converged,
+        "the frame must register: {frame:?}"
+    );
+    let error = corner_error(&frame.transform, &outer, FOOTPRINT);
+    eprintln!("level0_keeps: corner error = {error} px");
+    assert!(
+        error < REGION_FIT_TOLERANCE_PX,
+        "corner error {error} px exceeds {REGION_FIT_TOLERANCE_PX} px"
+    );
+
+    let stack_ctx = StackContext::new(2, REGION_FRAME.0, REGION_FRAME.1, 1);
+    let mut cfg = resolved_defaults(&stack_ctx);
+    cfg.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum("first".to_string()),
+    );
+    let mut levels = Vec::new();
+    PyramidalEcc
+        .align_frame_traced(
+            &AlignContext::new(stack_ctx, 0, &reader),
+            1,
+            &cfg,
+            &mut levels,
+        )
+        .expect("valid solver inputs");
+    let worst = level0_moves_from_level1(&levels, REGION_FRAME)
+        .into_iter()
+        .fold(0.0, f64::max);
+    eprintln!("level0_keeps: level 0 moves the level-1 fit by {worst} px");
+    assert!(
+        worst < LEVEL0_MOVE_TOLERANCE_PX,
+        "level 0 moved the level-1 fit by {worst} px, over {LEVEL0_MOVE_TOLERANCE_PX} px"
+    );
+}
+
+#[test]
+fn contradictory_outer_content_still_fails_the_off_centre_check() {
+    let reader = warped_pair(
+        REGION_FRAME,
+        scene_with_contrasty_box,
+        &[
+            Transform::translation(6.0, 0.0),
+            Transform::translation(-6.0, 0.0),
+            Transform::identity(),
+        ],
+        |x, y| {
+            if in_box(x, y) {
+                2
+            } else {
+                usize::from(x >= REGION_FRAME.0 / 2)
+            }
+        },
+    );
+
+    let result = strict_pair_alignment(&reader);
+    let frame = &result.frames[1];
+    eprintln!("contradictory_outer_content: {frame:?}");
+    assert_eq!(
+        frame.status,
+        AlignStatus::Diverged(DivergenceReason::ValidationFailed),
+        "no single similarity holds at the off-centre patches: {frame:?}"
+    );
+}
+
+/// Measured with `-- --nocapture`: the anchor policy leaves 11 of the 30
+/// frames diverged (0 to 4 and 25 to 30), the chain policy registers all 30
+/// and its corner error against the planted warp grows by about 0.28 px per
+/// hop, to 4.2 px at the last frame. The budget is about twice that.
+fn drifting_stack_budget_px(hops: usize) -> f64 {
+    0.1 + 0.55 * hops as f64
+}
+
+#[test]
+fn default_policy_registers_a_drifting_focus_stack_strictly() {
+    let size = (640u32, 480u32);
+    let count = 31usize;
+    let drift = Drift {
+        shift: (1.5, -1.0),
+        scale: 0.002,
+    };
+    let (reader, truth) = drifting_focus_stack(size, count, &drift, 15.0);
+    let stack_ctx = StackContext::new(count, size.0, size.1, 1);
+
+    let result = align_stack(
+        &PyramidalEcc,
+        stack_ctx,
+        &reader,
+        &resolved_defaults(&stack_ctx),
+        FailurePolicy::Strict,
+    )
+    .expect("the run completes");
+
+    let failed: Vec<_> = result.failed().map(|f| (f.frame, f.status)).collect();
+    assert!(
+        failed.is_empty(),
+        "frames that did not register: {failed:?}"
+    );
+    assert_eq!(result.reference, 15);
+    for frame in &result.frames {
+        let error = corner_error(
+            &frame.transform,
+            &truth[frame.frame],
+            Rect::new(0, 0, size.0, size.1),
+        );
+        let budget = drifting_stack_budget_px(frame.frame.abs_diff(result.reference));
+        eprintln!(
+            "default_policy_registers_a_drifting_focus_stack_strictly: frame {} error = {error} px",
+            frame.frame
+        );
+        assert!(
+            error < budget,
+            "frame {} is {error} px from its planted warp, over {budget} px",
+            frame.frame
+        );
+    }
+}

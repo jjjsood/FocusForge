@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Additive `ImageDescription` tokens the aligned `stack` path carries on
 //! the composite: which align algorithm ran, the anchor frame, its mode,
@@ -63,12 +63,7 @@ mod tests {
 
     #[test]
     fn format_round_trips_every_token() {
-        let rect = Rect {
-            x: 31,
-            y: 40,
-            width: 422,
-            height: 424,
-        };
+        let rect = Rect::new(31, 40, 422, 424);
         let s =
             format_composite_description("pyramidal-ecc", 3, "rotation-scale", Some((rect, true)));
 
@@ -93,12 +88,7 @@ mod tests {
 
     #[test]
     fn cropped_false_is_distinguishable_from_omitted() {
-        let rect = Rect {
-            x: 2,
-            y: 2,
-            width: 10,
-            height: 10,
-        };
+        let rect = Rect::new(2, 2, 10, 10);
         let s =
             format_composite_description("pyramidal-ecc", 0, "translation", Some((rect, false)));
         assert_eq!(tokens(&s)["cropped"], "false");
@@ -106,12 +96,7 @@ mod tests {
 
     #[test]
     fn composite_string_is_still_refused_as_a_zmap() {
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
+        let rect = Rect::new(0, 0, 10, 10);
         let s =
             format_composite_description("pyramidal-ecc", 0, "translation", Some((rect, false)));
         let err = crate::zmap::parse_description(std::path::Path::new("x.tif"), Some(&s))

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The look space RAW frames are fused in: one fixed, invertible map from
 //! camera-linear RGB to display-referred RGB, taken from the reference
@@ -27,7 +27,7 @@ pub struct LookTransform {
     balance: [f64; 3],
     to_srgb: Matrix,
     from_srgb: Matrix,
-    /// `to_srgb` with the white balance folded in, for [`Self::forward_f32`].
+    /// `to_srgb` with the white balance folded in, for `Self::forward_f32`.
     balanced_to_srgb: [[f32; 3]; 3],
 }
 
@@ -108,6 +108,7 @@ impl LookTransform {
     /// and the input's largest magnitude, plus a quarter of a 16-bit step (the
     /// bound of `encode_f32`): the per-pixel form for reads.
     #[inline]
+    #[cfg(feature = "test-algorithms")]
     pub fn forward_f32(&self, rgb: [f32; 3]) -> [f32; 3] {
         self.balanced_to_srgb.map(|row| {
             let linear = row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2];
@@ -115,7 +116,7 @@ impl LookTransform {
         })
     }
 
-    /// [`Self::forward_f32`] before the transfer curve: white balance and
+    /// `Self::forward_f32` before the transfer curve: white balance and
     /// colour matrix in linear sRGB. Same operations, same order.
     #[inline]
     pub(super) fn linear_f32(&self, rgb: [f32; 3]) -> [f32; 3] {
@@ -298,11 +299,12 @@ static CHORDS: LazyLock<Box<[[f32; 2]]>> = LazyLock::new(|| {
 /// which a chord table stands in for between the knee and 1.0. NaN and
 /// infinity pass through, and values above 1.0 take the exact curve.
 #[inline]
+#[cfg(feature = "test-algorithms")]
 fn encode_f32(x: f32) -> f32 {
     encode_with(&CHORDS, x)
 }
 
-/// Replaces each of `values` with its [`encode_f32`] times `white`, reading
+/// Replaces each of `values` with its `encode_f32` times `white`, reading
 /// the chord table once for the whole slice.
 pub(super) fn encode_scaled(values: &mut [f32], white: f32) {
     let chords: &[[f32; 2]] = &CHORDS;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`FusionConsumer`]: the [`TileConsumer`] that drives *any* registered
 //! [`StackAlgorithm`] through the tile scheduler and writes both of its
@@ -6,7 +6,6 @@
 //! the golden tests, the CLI and every fusion algorithm all need exactly
 //! this, and a copy living in a test file would be rewritten twice.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,7 +15,7 @@ use crate::display::preview::{PreviewMosaic, heat16};
 use crate::fuse::error::algorithm_error;
 use crate::io::raw::HighlightClip;
 use crate::io::tiff::writer::encode_window;
-use crate::io::{TiffError, TiffSpec, TiffWriter};
+use crate::io::{TiffSpec, TiffWriter};
 use crate::params::ParamValues;
 use crate::tile::{Rect, Sample, SampleFormat, TileConsumer, TileJob, TilePlan};
 use crate::zmap::{ZMapInfo, ZMapWriter, validate_tile};
@@ -30,13 +29,13 @@ use crate::zmap::{ZMapInfo, ZMapWriter, validate_tile};
 ///
 /// The algorithm itself still computes both outputs for *every* tile: the
 /// algorithm never writes only one -- only the Z-Map *file* is skipped when
-/// [`Self::create`] is given `None`.
+/// [`Self::create_as`] is given `None`.
 ///
 /// **Every real run now passes `Some`**, because a stacking run writes a
 /// project and a project carries its own Z-Map: the map is the document, so
 /// a run that produced no map would produce nothing worth keeping. `None`
 /// survives as the shape a caller that genuinely wants the composite alone
-/// can still ask for -- the library oracle in `crates/cli/tests/stack_cli.rs`
+/// can still ask for -- the library oracle in `crates/cli/tests/it/stack_cli.rs`
 /// is one -- and it costs one 89.6 MB plane per reference-scale run against
 /// a 268 MB composite when it is not used.
 ///
@@ -46,8 +45,8 @@ use crate::zmap::{ZMapInfo, ZMapWriter, validate_tile};
 pub struct FusionConsumer {
     algorithm: &'static dyn StackAlgorithm,
     values: ParamValues,
-    composite: Mutex<Option<TiffWriter<File>>>,
-    zmap: Mutex<Option<ZMapWriter<File>>>,
+    composite: Mutex<Option<TiffWriter>>,
+    zmap: Mutex<Option<ZMapWriter>>,
     /// The Z-Map's frame count when a Z-Map is written: the bound its indices
     /// are validated against before the Z-Map lock is taken.
     zmap_frames: Option<u32>,
@@ -74,8 +73,8 @@ pub struct FusionConsumer {
     heat: Option<(Arc<PreviewMosaic>, f64)>,
 }
 
-/// The frame extent and count [`FusionConsumer::create`] needs to size both
-/// output files -- bundled so `create` stays under clippy's argument-count
+/// The frame extent and count [`FusionConsumer::create_as`] needs to size both
+/// output files -- bundled so `create_as` stays under clippy's argument-count
 /// lint rather than growing a ninth positional parameter.
 ///
 /// `crop: None` and `description: None` produce both outputs at the full
@@ -93,26 +92,17 @@ pub struct FusionGeometry {
 
 impl FusionGeometry {
     /// The rect both output files are declared at: the crop when there is
-    /// one, otherwise the whole frame -- the one computation `create`,
-    /// `reopen` and `resume` each need before doing anything else.
+    /// one, otherwise the whole frame -- the one computation `create_as`,
+    /// `reopen_as` and `resume_as` each need before doing anything else.
     fn out_rect(&self) -> Rect {
-        self.crop.unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        })
+        self.crop
+            .unwrap_or(Rect::new(0, 0, self.width, self.height))
     }
 }
 
 impl FusionConsumer {
-    /// Creates the composite output file, and the Z-Map output file when
-    /// `zmap_path` is `Some`, writing every created file's header now, ready
-    /// for [`TileConsumer::consume`] calls. `zmap_path: None` means no Z-Map
-    /// file is written for this run at all -- never a scratch path created
-    /// and deleted, since that would still pay the write cost. `values`
-    /// must already be fully resolved (`crate::params::resolve` plus
-    /// `crate::params::resolved_values` run by the caller).
+    /// [`Self::create_as`] with a `u16` composite.
+    #[cfg(feature = "test-algorithms")]
     pub fn create(
         algorithm: &'static dyn StackAlgorithm,
         values: ParamValues,
@@ -130,8 +120,10 @@ impl FusionConsumer {
         )
     }
 
-    /// [`Self::create`] with the composite in `format`: `F32` writes a float
-    /// TIFF from [`StackAlgorithm::fuse_f32`], nothing clamped.
+    /// Creates the composite file, and the Z-Map file when `zmap_path` is
+    /// `Some`, writing their headers now. `F32` writes a float TIFF from
+    /// [`StackAlgorithm::fuse_f32`], nothing clamped. `values` must be fully
+    /// resolved (`crate::params::resolve`, then `resolved_values`).
     pub fn create_as(
         algorithm: &'static dyn StackAlgorithm,
         values: ParamValues,
@@ -154,10 +146,7 @@ impl FusionConsumer {
             samples_per_pixel,
             description,
         };
-        let composite = match format {
-            SampleFormat::U16 => TiffWriter::create(composite_path, spec)?,
-            SampleFormat::F32 => TiffWriter::create_f32(composite_path, spec)?,
-        };
+        let composite = TiffWriter::create_as(composite_path, spec, format)?;
         let zmap = match zmap_path {
             Some(zmap_path) => {
                 let zmap_info = ZMapInfo::new(out_rect.width, out_rect.height, frame_count)
@@ -183,11 +172,11 @@ impl FusionConsumer {
         })
     }
 
-    /// Reopens both output files a previous, interrupted [`Self::create`]
-    /// run already wrote to -- never truncates, mirrors `create` in every
-    /// argument except the trailing `covered` rects, which reseed both
-    /// writers' in-memory coverage trackers so a later `finish()` accepts
-    /// the file once the remaining tiles are written.
+    /// Reopens both output files a previous, interrupted [`Self::create_as`]
+    /// run already wrote to in `format` -- never truncates, mirrors
+    /// `create_as` in every argument except `covered`, whose rects reseed both
+    /// writers' in-memory coverage trackers so a later `finish()` accepts the
+    /// file once the remaining tiles are written.
     ///
     /// `covered` must be exactly the **output-file-coordinate** rects
     /// `written_rect` produced for every unit a resume is keeping as
@@ -195,26 +184,6 @@ impl FusionConsumer {
     /// at, via that one shared function, so a resumed run cannot end up
     /// with a stripe of zeros at a crop edge that a fresh run would not
     /// have had.
-    pub fn reopen(
-        algorithm: &'static dyn StackAlgorithm,
-        values: ParamValues,
-        composite_path: &Path,
-        zmap_path: Option<&Path>,
-        geometry: FusionGeometry,
-        covered: &[Rect],
-    ) -> Result<Self, AlgorithmError> {
-        Self::reopen_as(
-            algorithm,
-            values,
-            composite_path,
-            zmap_path,
-            geometry,
-            covered,
-            SampleFormat::U16,
-        )
-    }
-
-    /// [`Self::reopen`] for a composite [`Self::create_as`] made in `format`.
     pub fn reopen_as(
         algorithm: &'static dyn StackAlgorithm,
         values: ParamValues,
@@ -238,7 +207,7 @@ impl FusionConsumer {
             samples_per_pixel,
             description,
         };
-        let mut composite = reopen_writer(composite_path, spec, format)?;
+        let mut composite = TiffWriter::reopen_as(composite_path, spec, format)?;
         for &rect in covered {
             composite.seed_coverage(rect);
         }
@@ -270,21 +239,8 @@ impl FusionConsumer {
         })
     }
 
-    /// The resume composition: reopens both output files, filtering
-    /// `completed` (a ledger's recorded-complete unit indices) through the
-    /// composite file's own length -- a recorded unit whose rows the file
-    /// cannot hold is dropped back into the set that must be recomputed,
-    /// never trusted as done (`crate::io::TiffWriter::holds_rows`;
-    /// `crates/core/src/job/ledger.rs`'s own module docs, "The ordering
-    /// rule"). `TiffWriter::holds_rows` and `seed_coverage` are
-    /// `pub(crate)`, so this composition -- the only place both a resume's
-    /// length check and its coverage reseed happen together -- has to live
-    /// inside this crate; this method is the public surface a resume drives
-    /// instead.
-    ///
-    /// Returns the built consumer plus the unit indices that genuinely
-    /// survived the check -- the set [`crate::job::Job::resuming`] must be
-    /// built from, never `completed` itself.
+    /// [`Self::resume_as`] for a `u16` composite.
+    #[cfg(feature = "test-algorithms")]
     pub fn resume(
         plan: &TilePlan,
         completed: &[usize],
@@ -306,9 +262,12 @@ impl FusionConsumer {
         )
     }
 
-    /// [`Self::resume`] for a composite [`Self::create_as`] made in `format`;
-    /// a recorded unit is kept only when the file holds its rows at that
-    /// format's sample width.
+    /// Reopens both output files of a composite [`Self::create_as`] made in
+    /// `format`. A unit in `completed` (a ledger's recorded indices) is kept
+    /// only when the composite file holds its rows; any other is recomputed.
+    ///
+    /// Returns the consumer and the surviving indices, which
+    /// [`crate::job::Job::with_control`] must be built from, never `completed`.
     #[allow(clippy::too_many_arguments)]
     pub fn resume_as(
         plan: &TilePlan,
@@ -322,7 +281,7 @@ impl FusionConsumer {
     ) -> Result<(Self, Vec<usize>), AlgorithmError> {
         let crop = geometry.crop;
         let out_rect = geometry.out_rect();
-        let probe = reopen_writer(
+        let probe = TiffWriter::reopen_as(
             composite_path,
             TiffSpec {
                 width: out_rect.width,
@@ -393,29 +352,7 @@ impl FusionConsumer {
     /// `self.algorithm.fuse` itself) can still reuse this exact tail --
     /// touches only [`TileJob::interior`]/[`TileJob::read_rect`], never
     /// [`TileJob::ctx`], which is what makes that reuse possible.
-    pub fn write_output(
-        &self,
-        job: &TileJob<'_>,
-        output: &TileOutput,
-    ) -> Result<(), AlgorithmError> {
-        self.write_output_as(job, output)
-    }
-
-    /// [`Self::write_output`] for an `f32` output, into a float composite.
-    pub fn write_output_f32(
-        &self,
-        job: &TileJob<'_>,
-        output: &TileOutput<f32>,
-    ) -> Result<(), AlgorithmError> {
-        self.write_output_as(job, output)
-    }
-
-    /// The composite's sample format.
-    pub fn format(&self) -> SampleFormat {
-        self.format
-    }
-
-    fn write_output_as<S: Sample>(
+    pub fn write_output<S: Sample>(
         &self,
         job: &TileJob<'_>,
         output: &TileOutput<S>,
@@ -439,6 +376,11 @@ impl FusionConsumer {
         let written = self.write_planes(job, output, target, &mut buffer);
         self.buffers.lock().unwrap().push(buffer);
         written
+    }
+
+    /// The composite's sample format.
+    pub fn format(&self) -> SampleFormat {
+        self.format
     }
 
     /// Encodes `target`'s window of the composite and the Z-Map into `buffer`
@@ -546,17 +488,6 @@ impl FusionConsumer {
     }
 }
 
-fn reopen_writer(
-    path: &Path,
-    spec: TiffSpec,
-    format: SampleFormat,
-) -> Result<TiffWriter<File>, TiffError> {
-    match format {
-        SampleFormat::U16 => TiffWriter::reopen(path, spec),
-        SampleFormat::F32 => TiffWriter::reopen_f32(path, spec),
-    }
-}
-
 /// The heat of the per-pixel window `interior` (in absolute frame
 /// coordinates) of a read-rect-sized sharpness plane.
 fn heat_window(sharpness: &Sharpness, read_rect: Rect, interior: Rect, max_score: f64) -> Vec<u16> {
@@ -580,12 +511,7 @@ fn heat_window(sharpness: &Sharpness, read_rect: Rect, interior: Rect, max_score
 /// subtraction never underflows.
 fn translate_for_crop(rect: Rect, crop: Option<Rect>) -> Rect {
     match crop {
-        Some(crop) => Rect {
-            x: rect.x - crop.x,
-            y: rect.y - crop.y,
-            width: rect.width,
-            height: rect.height,
-        },
+        Some(crop) => Rect::new(rect.x - crop.x, rect.y - crop.y, rect.width, rect.height),
         None => rect,
     }
 }
@@ -593,7 +519,7 @@ fn translate_for_crop(rect: Rect, crop: Option<Rect>) -> Rect {
 /// The rectangle one tile's `interior` is actually written at in the output
 /// files, given an optional crop -- [`Rect::intersect`] then
 /// [`translate_for_crop`], factored out of [`FusionConsumer::consume`] so a
-/// resume's [`FusionConsumer::reopen`] seeds coverage with **exactly** the
+/// resume's [`FusionConsumer::reopen_as`] seeds coverage with **exactly** the
 /// same arithmetic `consume` used to write it in the first place. `None`
 /// when `interior` lies wholly outside `crop` -- that tile wrote nothing,
 /// so there is nothing to seed.
@@ -614,7 +540,7 @@ impl TileConsumer for FusionConsumer {
             }
             SampleFormat::F32 => {
                 let output = self.algorithm.fuse_f32(job.ctx(), &self.values)?;
-                self.write_output_f32(job, &output)
+                self.write_output(job, &output)
             }
         }
     }
@@ -636,56 +562,26 @@ mod tests {
 
     #[test]
     fn written_rect_matches_intersect_then_translate_with_no_crop() {
-        let interior = Rect {
-            x: 10,
-            y: 20,
-            width: 5,
-            height: 6,
-        };
+        let interior = Rect::new(10, 20, 5, 6);
         assert_eq!(written_rect(interior, None), Some(interior));
     }
 
     #[test]
     fn written_rect_clips_and_translates_against_a_crop() {
-        let interior = Rect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
-        let crop = Rect {
-            x: 5,
-            y: 5,
-            width: 10,
-            height: 10,
-        };
+        let interior = Rect::new(0, 0, 10, 10);
+        let crop = Rect::new(5, 5, 10, 10);
         // Overlap in absolute coordinates is [5,10) -- a 5x5 rect --
         // translated by -(5,5) to output-file coordinates.
         assert_eq!(
             written_rect(interior, Some(crop)),
-            Some(Rect {
-                x: 0,
-                y: 0,
-                width: 5,
-                height: 5,
-            })
+            Some(Rect::new(0, 0, 5, 5))
         );
     }
 
     #[test]
     fn written_rect_is_none_when_wholly_outside_the_crop() {
-        let interior = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
-        let crop = Rect {
-            x: 100,
-            y: 100,
-            width: 10,
-            height: 10,
-        };
+        let interior = Rect::new(0, 0, 4, 4);
+        let crop = Rect::new(100, 100, 10, 10);
         assert_eq!(written_rect(interior, Some(crop)), None);
     }
 }

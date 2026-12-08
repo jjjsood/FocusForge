@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Throwaway probe: what darktable's Lua API can carry for a FocusForge hand-off.
 -- Loaded from the luarc run.sh writes into a scratch config directory. Every
 -- observation is appended to $HOST_PROBE_DIR/probe.log as

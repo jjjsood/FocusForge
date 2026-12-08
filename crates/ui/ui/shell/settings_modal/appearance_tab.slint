@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The source-presentation choice, with cancellable keyboard navigation.
 
@@ -11,31 +11,22 @@ import { FFScrollbar } from "../../components/ff_scrollbar.slint";
 import { FFSettingsRow } from "../../components/ff_settings_row.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFToggle } from "../../components/ff_toggle.slint";
+import { Shell } from "../../shell_state.slint";
 
 export component FFAppearanceTab inherits Rectangle {
-    in property <string> presentation: "image-list";
-    in property <bool> menu-open: false;
-    in property <bool> menu-focused: false;
-    in property <bool> menu-disabled: false;
-    in property <string> save-error: "";
-    in property <bool> sharpness-heatmap: true;
-    in property <bool> reduce-motion: false;
-    callback presentation-selected(string);
-    callback sharpness-heatmap-toggled(bool);
-    callback reduce-motion-toggled(bool);
-    callback menu-toggled();
+    property <bool> menu-open: Shell.appearance-menu-open;
 
-    property <int> pending-index: root.presentation == "list" ? 0
-        : root.presentation == "large" ? 2 : 1;
+    property <int> pending-index: Shell.appearance-presentation == "list" ? 0
+        : Shell.appearance-presentation == "large" ? 2 : 1;
     changed menu-open => {
-        if root.menu-open {
-            root.pending-index = root.presentation == "list" ? 0
-                : root.presentation == "large" ? 2 : 1;
+        if Shell.appearance-menu-open {
+            root.pending-index = Shell.appearance-presentation == "list" ? 0
+                : Shell.appearance-presentation == "large" ? 2 : 1;
         }
     }
 
-    property <string> presentation-label: root.presentation == "list" ? "List"
-        : root.presentation == "large" ? "Large previews" : "Image list";
+    property <string> presentation-label: Shell.appearance-presentation == "list" ? "Compact"
+        : Shell.appearance-presentation == "large" ? "Large previews" : "With thumbnails";
 
     scroller := Flickable {
         width: 100%;
@@ -50,80 +41,49 @@ export component FFAppearanceTab inherits Rectangle {
             alignment: start;
 
             FFSettingsSection {
-                heading: "SOURCE IMAGES";
+                heading: "IMAGE LIST";
+                // An open list draws over the rows and notes below.
+                z: Shell.appearance-menu-open || presentation-menu.list-drawn ? 1 : 0;
 
                 FFSettingsRow {
-                    label: "Presentation";
+                    label: "Show images as";
                     align-end: true;
 
-                    FFMenu {
-                        name: "Presentation";
+                    presentation-menu := FFMenu {
+                        name: "Show images as";
                         width: ShellGeometry.settings-field-width;
                         label: root.presentation-label;
-                        choices: ["List", "Image list", "Large previews"];
+                        choices: ["Compact", "With thumbnails", "Large previews"];
                         choice-ids: ["list", "image-list", "large"];
                         show-choice-ids: false;
-                        selected: root.presentation;
-                        open: root.menu-open;
-                        focused: root.menu-focused;
+                        selected: Shell.appearance-presentation;
+                        open: Shell.appearance-menu-open;
+                        focused: Shell.appearance-menu-focused;
                         focused-index: root.pending-index;
-                        disabled: root.menu-disabled;
-                        toggled => { root.menu-toggled(); }
-                        option-selected(choice) => { root.presentation-selected(choice); }
+                        disabled: Shell.appearance-menu-disabled;
+                        toggled => { Shell.appearance-menu-toggled(); }
+                        option-selected(choice) => { Shell.appearance-presentation-selected(choice); }
                         previous-requested => {
-                            if root.menu-open { root.pending-index = max(0, root.pending-index - 1); }
-                            else { root.menu-toggled(); }
+                            if Shell.appearance-menu-open { root.pending-index = max(0, root.pending-index - 1); }
+                            else { Shell.appearance-menu-toggled(); }
                         }
                         next-requested => {
-                            if root.menu-open { root.pending-index = min(2, root.pending-index + 1); }
-                            else { root.menu-toggled(); }
+                            if Shell.appearance-menu-open { root.pending-index = min(2, root.pending-index + 1); }
+                            else { Shell.appearance-menu-toggled(); }
                         }
                         accepted => {
-                            if root.menu-open {
-                                root.presentation-selected(root.pending-index == 0 ? "list"
+                            if Shell.appearance-menu-open {
+                                Shell.appearance-presentation-selected(root.pending-index == 0 ? "list"
                                     : root.pending-index == 2 ? "large" : "image-list");
-                            } else { root.menu-toggled(); }
+                            } else { Shell.appearance-menu-toggled(); }
                         }
-                        dismissed => { if root.menu-open { root.menu-toggled(); } }
+                        dismissed => { if Shell.appearance-menu-open { Shell.appearance-menu-toggled(); } }
                     }
-                }
-            }
-
-            FFRowText {
-                text: "Previews show original source images.";
-                vertical-alignment: top;
-            }
-
-            VerticalLayout {
-                padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
-                spacing: Theme.space-2;
-
-                FFSettingsSection {
-                    heading: "FUSE PREVIEW";
-
-                    FFSettingsRow {
-                        label: "Sharpness heatmap";
-                        align-end: true;
-                        divider: false;
-
-                        FFToggle {
-                            name: "Sharpness heatmap";
-                            on: root.sharpness-heatmap;
-                            toggled => { root.sharpness-heatmap-toggled(!root.sharpness-heatmap); }
-                        }
-                    }
-                }
-
-                FFRowText {
-                    text: "Shows where each frame is sharp while fusing.";
-                    hint: true;
-                    vertical-alignment: top;
                 }
             }
 
             VerticalLayout {
                 padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
-                spacing: Theme.space-2;
 
                 FFSettingsSection {
                     heading: "MOTION";
@@ -135,30 +95,24 @@ export component FFAppearanceTab inherits Rectangle {
 
                         FFToggle {
                             name: "Reduce motion";
-                            on: root.reduce-motion;
-                            toggled => { root.reduce-motion-toggled(!root.reduce-motion); }
+                            on: Shell.appearance-reduce-motion;
+                            toggled => { Shell.appearance-reduce-motion-toggled(!Shell.appearance-reduce-motion); }
                         }
                     }
                 }
-
-                FFRowText {
-                    text: "Makes transitions instant.";
-                    hint: true;
-                    vertical-alignment: top;
-                }
             }
 
-            if root.save-error != "": VerticalLayout {
+            if Shell.appearance-save-error != "": VerticalLayout {
                 spacing: Theme.space-2;
                 padding-top: Theme.space-2;
 
                 FFErrorRow {
-                    message: root.save-error;
+                    message: Shell.appearance-save-error;
                     show-icon: true;
                     wrap-message: true;
                 }
                 FFRowText {
-                    text: "The selected view is active for this session.";
+                    text: "Applies until you quit.";
                     vertical-alignment: top;
                 }
             }

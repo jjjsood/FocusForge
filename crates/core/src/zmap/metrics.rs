@@ -1,32 +1,26 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Z-Map spread measures `focusforge-cli review` reports: how many
 //! source frames are actually used, and how spatially coherent the
 //! selection is.
 //!
-//! [`all_eight_identical_fraction`] is the whole-buffer definition; the
-//! measured number is pinned by a test in
-//! `crates/core/tests/laplacian_fusion.rs`. [`SpreadScan`] is the
-//! streaming form `review` needs: a 44.8 MP Z-Map never fits as one buffer,
-//! so it is scored band by band with a one-row carry, and
+//! [`ZMapSpread::coherence`] holds the definition; the measured number is
+//! pinned by a test in `crates/core/tests/it/laplacian_fusion.rs`.
+//! [`SpreadScan`] is the streaming form `review` needs: a 44.8 MP Z-Map never
+//! fits as one buffer, so it is scored band by band with a one-row carry, and
 //! [`streaming and whole-buffer agree bit for bit`](crate) is asserted in
-//! `crates/core/tests/review_metrics.rs`.
+//! `crates/core/tests/it/review_metrics.rs`.
 //!
 //! The **majority-agreement** coherence measure (`spatial_coherence_fraction`
-//! in `crates/core/tests/laplacian_fusion.rs`) is not part of this module:
+//! in `crates/core/tests/it/laplacian_fusion.rs`) is not part of this module:
 //! it passes a map that is, by the all-8-identical measure, noise, so
 //! `review` never reports it.
 
 use super::NO_SOURCE;
 use crate::tile::Rect;
 
-/// The fraction of pixels whose **entire** (present) 8-neighbourhood shares
-/// the pixel's own winner -- the discriminating coherence measure: a random
-/// 8-way map scores ~12.5% here. Border convention: an out-of-range neighbour is
-/// skipped, never counted as a mismatch, so an edge or corner pixel needs
-/// only its *present* neighbours to agree, never all 8 -- a different
-/// border rule shifts this fraction by ~0.1 points, so the convention is
-/// pinned here.
+/// [`ZMapSpread::coherence`] of one whole buffer.
+#[cfg(feature = "test-algorithms")]
 pub fn all_eight_identical_fraction(indices: &[u16], width: u32, height: u32) -> f64 {
     let mut identical = 0usize;
     let total = (width * height) as usize;
@@ -65,14 +59,16 @@ pub struct ZMapSpread {
     /// How many distinct source indices were seen. [`NO_SOURCE`] is never
     /// counted (it means "no single source", not a source of its own).
     pub distinct_sources: u32,
-    /// The all-8-identical fraction, [`all_eight_identical_fraction`]'s
-    /// definition, computed identically whether the plane arrived as one
-    /// buffer or as many bands.
+    /// The fraction of pixels whose **entire** (present) 8-neighbourhood
+    /// shares the pixel's own winner; a random 8-way map scores ~12.5%.
+    /// Border convention: an out-of-range neighbour is skipped, never counted
+    /// as a mismatch. A different border rule shifts this fraction by ~0.1
+    /// points. Identical however the plane is split into bands.
     pub coherence: f64,
     pub pixels: u64,
 }
 
-/// The streaming form of [`all_eight_identical_fraction`] plus the
+/// The streaming scan for [`ZMapSpread::coherence`] plus the
 /// distinct-source count, fed one full-width band at a time in top-to-bottom
 /// order -- the shape [`crate::project::Project::read_plane_into`] hands
 /// out.
@@ -82,8 +78,7 @@ pub struct ZMapSpread {
 /// -- never a `HashSet` over 44.8 M entries), and a **one-row carry**: a
 /// row's 8-neighbourhood spans the band boundary above and below, so a row
 /// is scored only once the row after it has arrived, and the very last row
-/// is scored at [`Self::finish`] from its present neighbours -- the same
-/// border rule the whole-buffer form uses.
+/// is scored at [`Self::finish`] from its present neighbours.
 pub struct SpreadScan {
     width: u32,
     height: u32,
@@ -168,7 +163,7 @@ impl SpreadScan {
 }
 
 /// Scores one row against its (possibly absent) neighbour rows, using
-/// exactly [`all_eight_identical_fraction`]'s border convention: an absent
+/// exactly [`ZMapSpread::coherence`]'s border convention: an absent
 /// row (`prev`/`next` is `None`, the top/bottom edge) or an out-of-range
 /// column is skipped, never counted as a mismatch.
 fn score_row(width: usize, prev: Option<&[u16]>, row: &[u16], next: Option<&[u16]>) -> u64 {
@@ -225,15 +220,7 @@ mod tests {
         let expected = all_eight_identical_fraction(&indices, w, h);
 
         let mut scan = SpreadScan::new(w, h);
-        scan.push_band(
-            &indices,
-            Rect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-        );
+        scan.push_band(&indices, Rect::new(0, 0, w, h));
         let spread = scan.finish();
         assert_eq!(spread.coherence, expected);
         assert_eq!(spread.pixels, (w * h) as u64);

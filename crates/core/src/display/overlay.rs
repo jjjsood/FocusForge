@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The overlay blend: one colour per pixel, from
 //! [`overlay_colors`](crate::retouch::overlay_colors), blended over the
@@ -16,13 +16,22 @@ pub fn alpha_from_opacity(opacity: f32) -> u8 {
     (opacity * 255.0).round() as u8
 }
 
-/// Blends each pixel's overlay colour in `colors` over `composite` at
-/// `alpha`, in `tonemap_cpu`'s RGBA8 buffer-local-coordinate shape.
-/// `composite.len()` must be `width * height * 3`, `colors.len()` and
-/// `out.len() / 4` must be `width * height`.
+/// The focus-peaking weight of a sharpness value: `s` clamped to `0..=1`,
+/// cubed, so that blurred areas stay clear.
+pub fn peaking_weight(s: f32) -> u8 {
+    (s.clamp(0.0, 1.0).powi(3) * 255.0).round() as u8
+}
+
+/// Blends each pixel's overlay colour in `colors` over `composite`, in
+/// `tonemap_cpu`'s RGBA8 buffer-local-coordinate shape. A pixel's alpha is
+/// `alpha` scaled by its entry in `weights` (`255` keeps `alpha`); an empty
+/// `weights` is `255` everywhere. `composite.len()` must be
+/// `width * height * 3`, `colors.len()` and `out.len() / 4` must be
+/// `width * height`, and so must `weights.len()` unless empty.
 pub fn overlay_cpu(
     composite: &[u16],
     colors: &[[u8; 3]],
+    weights: &[u8],
     width: u32,
     height: u32,
     alpha: u8,
@@ -30,6 +39,7 @@ pub fn overlay_cpu(
 ) {
     debug_assert_eq!(composite.len(), width as usize * height as usize * 3);
     debug_assert_eq!(colors.len(), width as usize * height as usize);
+    debug_assert!(weights.is_empty() || weights.len() == colors.len());
     debug_assert_eq!(out.len(), width as usize * height as usize * 4);
     let alpha = u32::from(alpha);
     out.par_chunks_exact_mut(4)
@@ -39,6 +49,8 @@ pub fn overlay_cpu(
             let y = (i as u32) / width;
             let base_index = i * 3;
             let over = colors[i];
+            let weight = weights.get(i).copied().map_or(255, u32::from);
+            let alpha = (alpha * weight + 127) / 255;
             for c in 0..3 {
                 let base = u32::from(reduce16to8(composite[base_index + c], x, y));
                 let blended = (base * (255 - alpha) + u32::from(over[c]) * alpha + 127) / 255;
@@ -72,12 +84,7 @@ fn opacity_endpoints_are_exact() {
     }
     let table = overlay_table(5, None);
     let info = crate::zmap::ZMapInfo::new(width, height, 5).unwrap();
-    let rect = crate::tile::Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let rect = crate::tile::Rect::new(0, 0, width, height);
     let mut colors = vec![[0u8; 3]; n];
     overlay_colors(
         &[],
@@ -98,6 +105,7 @@ fn opacity_endpoints_are_exact() {
     overlay_cpu(
         &composite,
         &colors,
+        &[],
         width,
         height,
         alpha_from_opacity(0.0),
@@ -113,6 +121,7 @@ fn opacity_endpoints_are_exact() {
     overlay_cpu(
         &composite,
         &colors,
+        &[],
         width,
         height,
         alpha_from_opacity(1.0),
@@ -123,6 +132,55 @@ fn opacity_endpoints_are_exact() {
         assert_eq!(&actual[i * 4..i * 4 + 3], &expected[..], "pixel {i}");
         assert_eq!(actual[i * 4 + 3], 255);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_texel_weight_scales_the_blend_alpha() {
+    use crate::display::tonemap_cpu;
+
+    let (width, height) = (37u32, 23u32);
+    let n = width as usize * height as usize;
+    let composite: Vec<u16> = (0..n * 3).map(|i| (i as u16).wrapping_mul(773)).collect();
+    let colors: Vec<[u8; 3]> = (0..n)
+        .map(|i| [(i % 251) as u8, (i % 241) as u8, 200])
+        .collect();
+    let weights: Vec<u8> = (0..n).map(|i| (i * 37 % 256) as u8).collect();
+    assert!(weights.contains(&0) && weights.contains(&255));
+
+    let mut base = vec![0u8; n * 4];
+    tonemap_cpu(&composite, width, height, 3, 0, &mut base);
+    for alpha in [0u8, 1, 166, 255] {
+        let blend = |weights: &[u8]| {
+            let mut out = vec![0u8; n * 4];
+            overlay_cpu(&composite, &colors, weights, width, height, alpha, &mut out);
+            out
+        };
+        let plain = blend(&[]);
+        assert_eq!(plain, blend(&vec![255; n]), "alpha {alpha}");
+        let weighted = blend(&weights);
+        for i in 0..n {
+            for c in 0..3 {
+                let under = u32::from(base[i * 4 + c]);
+                let over = u32::from(colors[i][c]);
+                let a = u32::from(alpha);
+                let unweighted = (under * (255 - a) + over * a + 127) / 255;
+                assert_eq!(u32::from(plain[i * 4 + c]), unweighted, "pixel {i}");
+                let a = (u32::from(alpha) * u32::from(weights[i]) + 127) / 255;
+                let expected = (under * (255 - a) + over * a + 127) / 255;
+                assert_eq!(u32::from(weighted[i * 4 + c]), expected, "pixel {i}");
+                if weights[i] == 0 {
+                    assert_eq!(weighted[i * 4 + c], base[i * 4 + c], "pixel {i}");
+                }
+            }
+        }
+    }
+
+    assert_eq!(peaking_weight(0.0), 0);
+    assert_eq!(peaking_weight(-1.0), 0);
+    assert_eq!(peaking_weight(0.5), 32);
+    assert_eq!(peaking_weight(1.0), 255);
+    assert_eq!(peaking_weight(3.0), 255);
 }
 
 #[cfg(test)]

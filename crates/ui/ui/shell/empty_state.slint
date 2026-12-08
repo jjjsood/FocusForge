@@ -1,16 +1,15 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The empty state: the wordmark above one raised card with the title, copy,
-// "Open…" button and drop caption; opaque, covers the canvas region.
+// "Open…" and "Take live stack" buttons and drop caption; opaque, covers the
+// canvas region.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFButton } from "../components/ff_button.slint";
+import { Shell } from "../shell_state.slint";
 
 export component FFEmptyState inherits Rectangle {
-    in property <bool> drop-unavailable: false;
-    callback open-requested();
-
     background: Theme.surface-base;
 
     VerticalLayout {
@@ -56,7 +55,7 @@ export component FFEmptyState inherits Rectangle {
                         }
 
                         empty-body := Text {
-                            text: "Choose the frames of one stack, or drop a folder: each stack it holds becomes its own project, in its own tab.";
+                            text: "Open the frames of a stack, or drop a folder.";
                             color: Theme.text-muted;
                             font-size: Theme.text-body.size;
                             font-weight: Theme.text-body.weight;
@@ -69,17 +68,26 @@ export component FFEmptyState inherits Rectangle {
 
                         HorizontalLayout {
                             alignment: start;
+                            spacing: Theme.space-3;
 
                             open := FFButton {
                                 width: 168px;
                                 kind: "primary";
                                 text: "Open…";
-                                clicked => { root.open-requested(); }
+                                clicked => { Shell.open-requested(); }
+                            }
+
+                            live-stack := FFButton {
+                                width: 168px;
+                                has-icon: true;
+                                icon-source: @image-url("../../../../assets/icons/camera.svg");
+                                text: "Take live stack";
+                                clicked => { Shell.live-stack-requested(); }
                             }
                         }
 
                         drop-caption := Text {
-                            text: root.drop-unavailable ? "Dropping is unavailable on native Wayland" : "Drop a folder or stack";
+                            text: Shell.drop-unavailable ? "Drag and drop doesn't work here. Use Open." : "Drop a folder or stack";
                             color: Theme.text-disabled;
                             font-size: Theme.text-body.size;
                             font-weight: Theme.text-body.weight;

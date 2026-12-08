@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A line of status text in body type; `tone` picks its colour. Width, height
 // and overflow are the caller's.
@@ -6,12 +6,15 @@
 import { Theme } from "../theme.slint";
 
 export component FFStatusText inherits Text {
-    // "none" | "success" | "warning" | "failure".
+    // "none" | "secondary" | "accent" | "success" | "warning" | "failure" | "disabled".
     in property <string> tone: "none";
 
-    color: root.tone == "success" ? Theme.status-success
+    color: root.tone == "secondary" ? Theme.text-secondary
+        : root.tone == "accent" ? Theme.accent-default
+        : root.tone == "success" ? Theme.status-success
         : root.tone == "warning" ? Theme.status-warning
         : root.tone == "failure" ? Theme.status-failure
+        : root.tone == "disabled" ? Theme.text-disabled
         : Theme.text-muted;
     font-size: Theme.text-body.size;
     font-weight: Theme.text-body.weight;

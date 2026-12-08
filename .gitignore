@@ -6,6 +6,8 @@ crates/*/.scratch/
 /spikes/*/__pycache__
 /tools/__pycache__
 /tools/lib/__pycache__
+/python/**/__pycache__
+/.pytest_cache/
 *.code-workspace
 /.locks/
 /book/

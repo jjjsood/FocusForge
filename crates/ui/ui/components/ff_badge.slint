@@ -1,22 +1,38 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// A small pill naming a checkpoint's role in its row: BASE, FUSION, UNSAVED.
+// A small pill naming a checkpoint's role in its row: BASE, FUSION, UNSAVED. With
+// `step-state` it is the round numbered badge of a column.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 
 export component FFBadge inherits Rectangle {
     in property <string> text: "";
+    // A status chip beside a read-out: taller, body-sized muted text.
+    in property <bool> chip: false;
+    // A chip with nothing to report: its text in `Theme.text-disabled`.
+    in property <bool> disabled: false;
+    // "filled", "missing" (a required value is empty) or "waiting": draws the
+    // badge round and sized to its number. Empty keeps the pill.
+    in property <string> step-state: "";
 
-    width: label.preferred-width + 2 * Theme.space-2;
-    height: ShellGeometry.badge-height;
-    border-radius: Theme.radius-sm;
-    background: Theme.surface-overlay;
+    property <bool> round: root.step-state != "";
+    property <color> step-ink: root.step-state == "filled" ? Theme.accent-default
+        : root.step-state == "missing" ? Theme.status-warning : Theme.text-disabled;
+
+    width: root.round ? ShellGeometry.badge-height : label.preferred-width + 2 * Theme.space-2;
+    height: root.chip ? ShellGeometry.pane-label-height : ShellGeometry.badge-height;
+    border-radius: root.round ? Theme.radius-full : Theme.radius-sm;
+    border-width: root.step-state == "missing" ? 1px : 0px;
+    border-color: Theme.status-warning;
+    background: root.step-state == "filled" ? Theme.accent-subtle : Theme.surface-overlay;
 
     label := Text {
         text: root.text;
-        color: Theme.text-secondary;
-        font-size: Theme.text-section.size;
+        color: root.round ? root.step-ink
+            : root.disabled ? Theme.text-disabled
+            : root.chip ? Theme.text-muted : Theme.text-secondary;
+        font-size: root.chip ? Theme.text-body.size : Theme.text-section.size;
         font-weight: Theme.text-body.weight;
         horizontal-alignment: center;
         vertical-alignment: center;

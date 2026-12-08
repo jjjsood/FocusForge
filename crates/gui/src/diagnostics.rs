@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The diagnostics panel's own state, as plain Rust -- no `use slint::`
 //! anywhere in this module, the same seam every other view type in this
@@ -11,7 +11,7 @@ use std::cell::RefCell;
 
 /// The one re-export of `focusforge_core::timing` outside this module --
 /// every other GUI file reaches it through `crate::diagnostics`, never
-/// `focusforge_core` directly (`crates/gui/tests/shell.rs`'s
+/// `focusforge_core` directly (`crates/gui/tests/it/shell.rs`'s
 /// `checkpoint_panel_touches_no_storage`).
 pub(crate) use focusforge_core::timing::{
     EditSpanFields, MeasurementScope, TimingCounter, measurement_scope,
@@ -89,8 +89,6 @@ pub struct DiagnosticsView {
     pub manifest_scroll_offset: f32,
     /// The manifest list's total content height for its current row count.
     pub manifest_content_height: f32,
-    /// The destination field's current horizontal scroll offset.
-    pub destination_scroll_offset: f32,
 }
 
 /// One manifest row's fixed height and the gap between rows, in the units
@@ -107,11 +105,6 @@ pub fn manifest_content_height(entry_count: usize, has_note: bool) -> f32 {
         return 0.0;
     }
     rows as f32 * MANIFEST_ROW_HEIGHT + (rows - 1) as f32 * MANIFEST_ROW_SPACING
-}
-
-/// Clamps a scroll offset to `[0, max(content_height - viewport_height, 0)]`.
-pub fn clamp_manifest_scroll(offset: f32, content_height: f32, viewport_height: f32) -> f32 {
-    offset.clamp(0.0, (content_height - viewport_height).max(0.0))
 }
 
 /// Renders a byte count the way the panel's value column does: whole bytes

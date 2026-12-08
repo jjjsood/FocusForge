@@ -25,6 +25,9 @@ _focusforge__cli() {
             focusforge__cli,cache)
                 cmd="focusforge__cli__subcmd__cache"
                 ;;
+            focusforge__cli,capture)
+                cmd="focusforge__cli__subcmd__capture"
+                ;;
             focusforge__cli,check-update)
                 cmd="focusforge__cli__subcmd__check__subcmd__update"
                 ;;
@@ -76,6 +79,108 @@ _focusforge__cli() {
             focusforge__cli__subcmd__cache__subcmd__help,help)
                 cmd="focusforge__cli__subcmd__cache__subcmd__help__subcmd__help"
                 ;;
+            focusforge__cli__subcmd__capture,devices)
+                cmd="focusforge__cli__subcmd__capture__subcmd__devices"
+                ;;
+            focusforge__cli__subcmd__capture,help)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help"
+                ;;
+            focusforge__cli__subcmd__capture,jog)
+                cmd="focusforge__cli__subcmd__capture__subcmd__jog"
+                ;;
+            focusforge__cli__subcmd__capture,plan)
+                cmd="focusforge__cli__subcmd__capture__subcmd__plan"
+                ;;
+            focusforge__cli__subcmd__capture,profile)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile"
+                ;;
+            focusforge__cli__subcmd__capture,run)
+                cmd="focusforge__cli__subcmd__capture__subcmd__run"
+                ;;
+            focusforge__cli__subcmd__capture,search)
+                cmd="focusforge__cli__subcmd__capture__subcmd__search"
+                ;;
+            focusforge__cli__subcmd__capture,status)
+                cmd="focusforge__cli__subcmd__capture__subcmd__status"
+                ;;
+            focusforge__cli__subcmd__capture,test)
+                cmd="focusforge__cli__subcmd__capture__subcmd__test"
+                ;;
+            focusforge__cli__subcmd__capture,watch)
+                cmd="focusforge__cli__subcmd__capture__subcmd__watch"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,devices)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__devices"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,help)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__help"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,jog)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__jog"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,plan)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__plan"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,profile)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,run)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__run"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,search)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__search"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,status)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__status"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,test)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__test"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help,watch)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__watch"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile,list)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__list"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile,remove)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__remove"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile,save)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__save"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile,show)
+                cmd="focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__show"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile,help)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile,list)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__list"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile,remove)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__remove"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile,save)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__save"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile,show)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__show"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help,help)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__help"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help,list)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__list"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help,remove)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__remove"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help,save)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__save"
+                ;;
+            focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help,show)
+                cmd="focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__show"
+                ;;
             focusforge__cli__subcmd__help,algorithms)
                 cmd="focusforge__cli__subcmd__help__subcmd__algorithms"
                 ;;
@@ -84,6 +189,9 @@ _focusforge__cli() {
                 ;;
             focusforge__cli__subcmd__help,cache)
                 cmd="focusforge__cli__subcmd__help__subcmd__cache"
+                ;;
+            focusforge__cli__subcmd__help,capture)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture"
                 ;;
             focusforge__cli__subcmd__help,check-update)
                 cmd="focusforge__cli__subcmd__help__subcmd__check__subcmd__update"
@@ -127,6 +235,45 @@ _focusforge__cli() {
             focusforge__cli__subcmd__help__subcmd__cache,clear)
                 cmd="focusforge__cli__subcmd__help__subcmd__cache__subcmd__clear"
                 ;;
+            focusforge__cli__subcmd__help__subcmd__capture,devices)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__devices"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,jog)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__jog"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,plan)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__plan"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,profile)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,run)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__run"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,search)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__search"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,status)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__status"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,test)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__test"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture,watch)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__watch"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile,list)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__list"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile,remove)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__remove"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile,save)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__save"
+                ;;
+            focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile,show)
+                cmd="focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__show"
+                ;;
             focusforge__cli__subcmd__help__subcmd__history,compact)
                 cmd="focusforge__cli__subcmd__help__subcmd__history__subcmd__compact"
                 ;;
@@ -167,7 +314,7 @@ _focusforge__cli() {
 
     case "${cmd}" in
         focusforge__cli)
-            opts="-v -q -h -V --quiet --help --version info algorithms step-plan sharp-areas hot-pixels sharpness-map stack export retouch history align review cache diagnostics check-update help"
+            opts="-v -q -h -V --quiet --help --version info algorithms step-plan sharp-areas hot-pixels sharpness-map stack export retouch history align review cache diagnostics capture check-update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -314,6 +461,720 @@ _focusforge__cli() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        focusforge__cli__subcmd__capture)
+            opts="-v -q -h --quiet --help plan watch run search status devices test jog profile help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__devices)
+            opts="-v -q -h --transport --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --transport)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help)
+            opts="plan watch run search status devices test jog profile help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__devices)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__jog)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile)
+            opts="save list show remove"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__save)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__profile__subcmd__show)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__run)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__search)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__test)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__help__subcmd__watch)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__jog)
+            opts="-v -q -h --backend --simulator-frames --profile --confirm-driver --profile-dir --by --fine --set --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -W "wemacro grbl process" -- "${cur}"))
+                    return 0
+                    ;;
+                --simulator-frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --by)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__plan)
+            opts="-v -q -h --set --json --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile)
+            opts="-v -q -h --quiet --help save list show remove help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help)
+            opts="save list show remove help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__save)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__help__subcmd__show)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__list)
+            opts="-v -q -h --profile-dir --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__remove)
+            opts="-v -q -h --profile-dir --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__save)
+            opts="-v -q -h --backend --backend-set --trigger --trigger-set --frames --frames-set --set --profile-dir --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --backend-set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --trigger)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --trigger-set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --frames-set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__profile__subcmd__show)
+            opts="-v -q -h --profile-dir --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__run)
+            opts="-o -v -q -h --backend --simulator-frames --profile --confirm-driver --profile-dir --start --end --step --out --set --resume --json --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -W "wemacro grbl process" -- "${cur}"))
+                    return 0
+                    ;;
+                --simulator-frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --start)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --end)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --step)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --out)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__search)
+            opts="-o -v -q -h --backend --simulator-frames --profile --confirm-driver --profile-dir --from --to --step --out --set --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -W "wemacro grbl process" -- "${cur}"))
+                    return 0
+                    ;;
+                --simulator-frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --from)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --to)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --step)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --out)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__status)
+            opts="-o -v -q -h --out --json --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --out)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__test)
+            opts="-o -v -q -h --backend --simulator-frames --profile --confirm-driver --profile-dir --out --set --json --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -W "wemacro grbl process" -- "${cur}"))
+                    return 0
+                    ;;
+                --simulator-frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --profile-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --out)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__capture__subcmd__watch)
+            opts="-o -v -q -h --set --align --cpu --frames --idle-timeout --settle-timeout --output --zmap --json --quiet --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --set)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --frames)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --idle-timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --settle-timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --zmap)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         focusforge__cli__subcmd__check__subcmd__update)
             opts="-v -q -h --json --quiet --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -433,7 +1294,7 @@ _focusforge__cli() {
             return 0
             ;;
         focusforge__cli__subcmd__help)
-            opts="info algorithms step-plan sharp-areas hot-pixels sharpness-map stack export retouch history align review cache diagnostics check-update help"
+            opts="info algorithms step-plan sharp-areas hot-pixels sharpness-map stack export retouch history align review cache diagnostics capture check-update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -489,6 +1350,202 @@ _focusforge__cli() {
             return 0
             ;;
         focusforge__cli__subcmd__help__subcmd__cache__subcmd__clear)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture)
+            opts="plan watch run search status devices test jog profile"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__devices)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__jog)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__plan)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile)
+            opts="save list show remove"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__save)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__profile__subcmd__show)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__run)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__search)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__test)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        focusforge__cli__subcmd__help__subcmd__capture__subcmd__watch)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
 param([string]$OutputDirectory = 'target/distrib/native/windows')
 

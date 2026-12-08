@@ -17,9 +17,9 @@ The window then shows one project named "frame-1-3" with 3 frames. A fuse takes 
 4. Click the second frame row (`FFImageRow::area` 1).
    Expect: the left pane label (`FFCanvas::pane-left`) reads "frame-2.dng"; the dock list shows 3 rows.
 5. Click **Brush settings** (`AppWindow::editor-toolbar`), the chevron of the Brush chip.
-   Expect: a flyout titled "Brush" opens with the rows Size reading "64", Softness reading "30%", Opacity reading "100%", Mode and Preview.
+   Expect: a flyout titled "Brush" opens with the rows Size reading "64px", Softness reading "30%", Opacity reading "100%", Mode and Preview.
 6. Drag the Size slider thumb to window point 248,142 (`FFSlider::drag-area` 1; the flyout's Size track runs from x 156 to x 256 at y 142, so this is 92 % of the track).
-   Expect: the text beside the Size slider reads "2359" (the logarithmic scale over 1 to 4634, the result's shorter side); the text beside the Softness slider still reads "30%".
+   Expect: the text beside the Size slider reads "2359px" (the logarithmic scale over 1 to 4634, the result's shorter side); the text beside the Softness slider still reads "30%".
 7. Click **Brush settings** (`AppWindow::editor-toolbar`) again.
    Expect: the flyout is gone; the Brush chip is still shown.
 8. Drag across the Composite pane from its centre to window point 830,370, across the pale disc (`FFCanvas::pane-right`).
@@ -35,9 +35,9 @@ The window then shows one project named "frame-1-3" with 3 frames. A fuse takes 
     Expect: Must not: a third row appears in the CHECKPOINTS list; it still shows 2 rows.
 ## Export a 16-bit TIFF
 13. Click **Export image** (`FFCheckpointPanel::checkpoint-export`).
-    Expect: a dialog titled "Export image" opens with the line "Exporting the unsaved retouch checkpoint held in this tab.", the context line "frame-1-3 · retouch checkpoint on Details" followed by a date and time, **TIFF** highlighted and "Bit depth" reading "16-bit".
+    Expect: a dialog titled "Export image" opens with the context line "Retouch checkpoint on Details · " followed by a date and time, **TIFF** highlighted and "Bit depth" reading "16-bit".
 14. Click **Cancel** (`AppWindow::export-dialog`).
-    Expect: Must not: a heading "Writing image…" or a file chooser is shown; the "Export image" dialog is gone and the CHECKPOINTS list shows 2 rows.
+    Expect: Must not: a heading "Exporting…" or a file chooser is shown; the "Export image" dialog is gone and the CHECKPOINTS list shows 2 rows.
 15. Click **Export image** (`FFCheckpointPanel::checkpoint-export`).
     Expect: the dialog "Export image" opens with "Bit depth" reading "16-bit".
 16. Click **Export** (`AppWindow::export-dialog`).

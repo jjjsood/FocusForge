@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The blend kernel against `focusforge_core::retouch::blend::apply`, over
 //! `fixtures/mantis-512`. Integer throughout on both sides, so the expected
@@ -20,12 +20,7 @@ const OUT_FRAME: usize = 1;
 const SRC_FRAME: usize = 6;
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
+    Rect::new(x, y, width, height)
 }
 
 fn pt(x: i32, y: i32) -> Point {
@@ -127,9 +122,7 @@ fn parity_case(
 
     let (worst, at) = worst_delta(&gpu, &cpu);
     let changed = cpu.iter().zip(&base).filter(|(c, b)| c != b).count();
-    let Op::BrushStroke { opacity, .. } = op else {
-        unreachable!("parity cases are brush strokes")
-    };
+    let Op::BrushStroke { opacity, .. } = op;
     let q = u64::from(blend::opacity_q16(*opacity));
     let mut untouched = 0;
     for y in region.y..region.y + region.height {

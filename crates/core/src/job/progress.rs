@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`JobProgress`], the plain snapshot [`super::JobControl::progress`]
 //! returns by value.

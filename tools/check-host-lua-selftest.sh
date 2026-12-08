@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Selftest for tools/check-host-lua.sh: runs copies of the gate against synthetic
 # integrations/ trees with logging shims for the Lua interpreters, so no real Lua or
 # CLI is needed. Proves that FOCUSFORGE_WITHOUT_LIGHTROOM=1 and an absent
-# integrations/lightroom/ skip exactly the Lightroom checks and the darktable checks
-# run in every mode.
+# integrations/lightroom/ skip exactly the Lightroom checks, the comparison of the
+# Lightroom core copy with the darktable copy included, and that the darktable checks
+# and the `require` ban on every core copy run in every mode.
 #
 # Usage: tools/check-host-lua-selftest.sh
 set -uo pipefail
@@ -33,9 +34,8 @@ make_root() {  # make_root <root> -- full synthetic tree, copied gate, shim PATH
   cp "$GATE" "$root/tools/check-host-lua.sh"
   printf '#!/bin/sh\nexit 0\n' >"$root/target/debug/focusforge-cli"
   chmod +x "$root/target/debug/focusforge-cli"
-  printf 'local M = {}\nreturn M\n' >"$root/integrations/shared/focusforge_handoff.lua"
-  cp "$root/integrations/shared/focusforge_handoff.lua" "$root/$LR/"
-  cp "$root/integrations/shared/focusforge_handoff.lua" "$root/$DT/"
+  printf 'local M = {}\nreturn M\n' >"$root/$DT/focusforge_handoff.lua"
+  cp "$root/$DT/focusforge_handoff.lua" "$root/$LR/"
   echo 'print("handoff suite")' >"$root/integrations/shared/test/handoff_suite.lua"
   echo 'print("plugin suite")' >"$root/integrations/lightroom/test/plugin_suite.lua"
   echo 'local x = 1' >"$root/$LR/Plugin.lua"
@@ -130,16 +130,37 @@ check "no Lightroom folder skips without the variable" 0 "$d" - \
 check "no Lightroom folder skips with the variable" 0 "$d" 1 \
   'out:SKIP: Lightroom plug-in checks' 'out:OK: host Lua core'
 
-d="$WORK/nofolder-dt"; make_root "$d"
-rm -rf "$d/integrations/lightroom"
-echo 'local changed = true' >"$d/$DT/focusforge_handoff.lua"
-check "no Lightroom folder still checks the darktable core copy" 1 "$d" - \
-  "out:FAIL: host Lua core -- $DT/focusforge_handoff.lua differs"
+# --- the core copies --------------------------------------------------------
+d="$WORK/differs"; make_root "$d"
+echo 'local changed = true' >"$d/$LR/focusforge_handoff.lua"
+check "a differing Lightroom core copy fails without the variable" 1 "$d" - \
+  "out:FAIL: host Lua core -- $LR/focusforge_handoff.lua differs from $DT/focusforge_handoff.lua"
+check "a differing Lightroom core copy passes with the variable" 0 "$d" 1 \
+  'out:SKIP: Lightroom plug-in checks' 'out:OK: host Lua core'
 
-d="$WORK/switch-dt"; make_root "$d"
-echo 'local changed = true' >"$d/$DT/focusforge_handoff.lua"
-check "variable 1 still checks the darktable core copy" 1 "$d" 1 \
-  "out:FAIL: host Lua core -- $DT/focusforge_handoff.lua differs"
+d="$WORK/require-dt"; make_root "$d"
+echo 'local x = require("x")' >>"$d/$DT/focusforge_handoff.lua"
+for v in - 1; do
+  check "require in the darktable core copy fails (variable $v)" 1 "$d" "$v" \
+    'out:outside the Lua 5.1/5.4 subset' "out:$DT/focusforge_handoff.lua:"
+done
+rm -rf "$d/integrations/lightroom"
+check "require in the darktable core copy fails with no Lightroom folder" 1 "$d" - \
+  'out:outside the Lua 5.1/5.4 subset' "out:$DT/focusforge_handoff.lua:"
+
+d="$WORK/require-lr"; make_root "$d"
+echo 'local x = require("x")' >>"$d/$LR/focusforge_handoff.lua"
+for v in - 1; do
+  check "require in the Lightroom core copy fails (variable $v)" 1 "$d" "$v" \
+    'out:outside the Lua 5.1/5.4 subset' "out:$LR/focusforge_handoff.lua:"
+done
+
+d="$WORK/require-host"; make_root "$d"
+echo 'local dt = require("darktable")' >"$d/$DT/focusforge.lua"
+for v in - 1; do
+  check "require outside the core copies is allowed (variable $v)" 0 "$d" "$v" \
+    'out:OK: host Lua core'
+done
 
 # --- a missing interpreter --------------------------------------------------
 d="$WORK/no51"; make_root "$d"

@@ -1,14 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`WarpingReader`]: the [`TileReader`] decorator that warps each read by
-//! a per-frame transform without touching the scheduler. Not a
-//! [`crate::tile::FramePreprocess`] impl: that hook is unused here.
+//! a per-frame transform without touching the scheduler.
 
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader, derived_read};
 use crate::align::warp::{warp_lattice_samples, warp_tile_samples_into};
 use crate::align::{SourceFootprint, Transform};
 use crate::equalize::{Equalization, UNIT_GAIN};
@@ -66,6 +65,7 @@ impl Registration {
 
     /// The composite's extent: the crop's size, or `frame` when there is no
     /// crop.
+    #[cfg(feature = "test-algorithms")]
     pub fn extent(&self, frame: (u32, u32)) -> (u32, u32) {
         self.crop.map(|r| (r.width, r.height)).unwrap_or(frame)
     }
@@ -125,7 +125,9 @@ impl<'a> WarpingReader<'a> {
 }
 
 impl WarpingReader<'_> {
-    /// [`TileReader::read_tile_coverage_into`] in sample type `S`.
+    /// A coverage [`TileReader::read`] in sample type `S`: `None` for an
+    /// identity transform and for a warp that covered every pixel of `rect`,
+    /// otherwise the mask the warp produced.
     fn read_coverage<S: Sample>(
         &self,
         frame: usize,
@@ -139,12 +141,12 @@ impl WarpingReader<'_> {
         // the Catmull-Rom kernel is exactly `[0, 1, 0, 0]` at `t == 0`
         // (`crate::align::warp`'s module docs) -- proved by
         // `warping_reader_identity_matches_a_direct_read`
-        // (`crates/core/tests/warp.rs`), not merely asserted here. This is
+        // (`crates/core/tests/it/warp.rs`), not merely asserted here. This is
         // what keeps a `--no-align` run, and every reference-frame read
         // during an aligned one, bit-identical to a direct `TiffStack`
         // read.
         if *t == Transform::identity() {
-            return S::read_tile(self.inner, frame, rect, out).map(|()| None);
+            return self.inner.read(ReadReq::plain(frame, rect), S::buf(out));
         }
 
         let covered = warp_tile_samples_into(
@@ -164,21 +166,20 @@ impl WarpingReader<'_> {
         Ok(covered)
     }
 
-    /// [`TileReader::read_tile_step_into`] in `f32` samples.
-    pub fn read_tile_step_f32_into(
+    /// An ungained [`TileReader::read`] in sample type `S`.
+    fn read_warped<S: Sample>(
         &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        if step.get() == 1 {
-            return self.read_tile_f32_into(frame, rect, out);
+        req: ReadReq,
+        out: &mut [S],
+    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        if req.step.get() == 1 {
+            let mask = self.read_coverage(req.frame, req.rect, out)?;
+            return Ok(mask.filter(|_| req.coverage));
         }
-        self.read_step(frame, rect, step, out, |out| {
-            self.inner
-                .read_tile_step_f32_into(frame, rect, step, self.samples_per_pixel, out)
-        })
+        self.read_step(req.frame, req.rect, req.step, out, |out| {
+            self.inner.read(req, S::buf(out)).map(drop)
+        })?;
+        Ok(None)
     }
 
     /// A stepped read in sample type `S`: `identity` serves a unit transform
@@ -226,12 +227,12 @@ impl WarpingReader<'_> {
     /// The `width x height` rect centred in the frame, clamped to it.
     fn centred(&self, width: u32, height: u32) -> Rect {
         let (width, height) = (width.min(self.frame.0), height.min(self.frame.1));
-        Rect {
-            x: (self.frame.0 - width) / 2,
-            y: (self.frame.1 - height) / 2,
+        Rect::new(
+            (self.frame.0 - width) / 2,
+            (self.frame.1 - height) / 2,
             width,
             height,
-        }
+        )
     }
 
     /// The inner read rect of every non-identity transform whose source
@@ -285,16 +286,11 @@ impl TileReader for WarpingReader<'_> {
             )
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.read_coverage(frame, rect, out).map(drop)
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
@@ -303,56 +299,29 @@ impl TileReader for WarpingReader<'_> {
         self.read_coverage(frame, rect, out).map(drop)
     }
 
-    /// Reads the sampled lattice's source footprint once per band of rows and
-    /// warps only the lattice points, instead of one full-width warped row
-    /// per sampled row; the identity transform is the inner reader's own
-    /// stepped read.
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        if step.get() == 1 {
-            return self.read_tile_into(frame, rect, out);
+    /// A stepped read takes the sampled lattice's source footprint once per
+    /// band of rows and warps only the lattice points, instead of one
+    /// full-width warped row per sampled row; under the identity transform it
+    /// is the inner reader's own stepped read. Gained requests are
+    /// [`derived_read`]'s.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        req.check()?;
+        if req.gain.is_some() {
+            return derived_read(self, req, out);
         }
-        self.read_step(frame, rect, step, out, |out| {
-            self.inner
-                .read_tile_step_into(frame, rect, step, samples_per_pixel, out)
-        })
-    }
-
-    fn read_tile_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        _samples_per_pixel: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        WarpingReader::read_tile_step_f32_into(self, frame, rect, step, out)
-    }
-
-    /// `None` for an identity transform and for a warp that covered every
-    /// pixel of `rect`; otherwise the mask `warp_tile_samples_into` produced.
-    fn read_tile_coverage_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        self.read_coverage(frame, rect, out)
-    }
-
-    fn read_tile_coverage_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        self.read_coverage(frame, rect, out)
+        match out {
+            ReadBuf::U16(out) => self.read_warped(req, out),
+            ReadBuf::F32(out) => {
+                let samples_per_pixel = self.samples_per_pixel;
+                self.read_warped(
+                    ReadReq {
+                        samples_per_pixel,
+                        ..req
+                    },
+                    out,
+                )
+            }
+        }
     }
 }
 
@@ -368,14 +337,14 @@ mod tests {
             SampleFormat::F32
         }
 
-        fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
             Err(AlgorithmError::Failed {
                 algorithm: "edge".to_string(),
                 detail: "serves f32 only".to_string(),
             })
         }
 
-        fn read_tile_f32_into(
+        fn read_plain_f32(
             &self,
             _: usize,
             rect: Rect,
@@ -392,7 +361,7 @@ mod tests {
     struct Plain;
 
     impl TileReader for Plain {
-        fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
             Ok(())
         }
     }
@@ -402,19 +371,16 @@ mod tests {
         let shifted = Transform::similarity(1.0, 0.0, 0.5, 0.0);
         let reader = WarpingReader::new(&Edge, (13, 9), 1, vec![Transform::identity(), shifted]);
         assert_eq!(reader.sample_format(), SampleFormat::F32);
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 13,
-            height: 9,
-        };
+        let rect = Rect::new(0, 0, 13, 9);
         let mut straight = vec![0.0f32; 13 * 9];
-        reader.read_tile_f32_into(0, rect, &mut straight).unwrap();
+        reader
+            .read(ReadReq::plain(0, rect), ReadBuf::F32(&mut straight))
+            .unwrap();
         assert_eq!(straight[5], 0.0);
         assert_eq!(straight[6], 100_000.0);
         let mut warped = vec![0.0f32; 13 * 9];
         let coverage = reader
-            .read_tile_coverage_f32_into(1, rect, &mut warped)
+            .read(ReadReq::plain(1, rect).covered(), ReadBuf::F32(&mut warped))
             .unwrap()
             .expect("the last column is past the frame");
         assert!((warped[6] - 106_250.0).abs() < 1.0, "{}", warped[6]);

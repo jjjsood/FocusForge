@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// A row's own caption line above its control.
+// A row's own caption line above its control; `required` adds a dot after the caption.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -8,15 +8,32 @@ import { ShellGeometry } from "../geometry.slint";
 export component FFRowLabel inherits VerticalLayout {
     in property <string> label-text: "";
     in property <bool> disabled: false;
+    in property <bool> required: false;
     spacing: 0px;
 
-    Text {
-        text: root.label-text;
-        height: ShellGeometry.param-label-height;
-        color: root.disabled ? Theme.text-disabled : Theme.text-secondary;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
-        vertical-alignment: center;
+    HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space-1;
+
+        Text {
+            text: root.label-text;
+            height: ShellGeometry.param-label-height;
+            color: root.disabled ? Theme.text-disabled : Theme.text-secondary;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-description: root.required ? "required" : "";
+        }
+        if root.required: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Theme.space-1 * 1.5;
+                height: self.width;
+                border-radius: Theme.radius-full;
+                background: root.disabled ? Theme.text-disabled : Theme.accent-default;
+            }
+        }
     }
 
     @children

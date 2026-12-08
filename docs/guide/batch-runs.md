@@ -191,7 +191,11 @@ or a failed save ("Save failed"), a notice from a run such as
 "Brightness not fully matched" for each frame whose brightness could not be fully
 matched, "3 frames unaligned" when you keep a result with frames that could not
 be aligned, "Some images were skipped" when an opened folder held something
-else, and the crash notice described below. Notifications last for the
+else, "Frame not aligned in the live preview" the first time a capture's live
+preview cannot line up a frame (the Live stack tab marks each such frame in its
+list), "Live alignment continues on the CPU" when the graphics card stops
+responding during a capture's live alignment, and the crash notice described
+below. Notifications last for the
 session; closing the window clears them.
 
 ### The bell and its number

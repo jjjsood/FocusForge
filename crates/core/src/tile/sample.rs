@@ -1,12 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The two sample types a stack's pixels travel as: `u16`, and `f32` on the
 //! 16-bit scale (`65535.0` is white) with no range limit.
 
 use std::borrow::Cow;
 
-use crate::algorithm::{AlgorithmError, TileReader};
-use crate::tile::{FramePreprocess, Rect, Tile};
+use crate::algorithm::ReadBuf;
 
 /// What a reader serves natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,30 +38,12 @@ pub trait Sample: Copy + Default + Send + Sync + 'static {
     /// `size_of::<Self>()` long.
     fn to_le(self, out: &mut [u8]);
 
-    /// [`TileReader::read_tile_into`] in this sample type.
-    fn read_tile(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<(), AlgorithmError>;
+    /// The sample stored in the first `size_of::<Self>()` bytes of `bytes`,
+    /// little-endian.
+    fn from_le(bytes: &[u8]) -> Self;
 
-    /// [`TileReader::read_tile_coverage_into`] in this sample type.
-    fn read_tile_coverage(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError>;
-
-    /// Runs `preprocess` over `samples` of `rect` and hands the buffer back.
-    fn preprocess(
-        preprocess: &dyn FramePreprocess,
-        frame: usize,
-        rect: Rect,
-        samples_per_pixel: u32,
-        samples: Vec<Self>,
-    ) -> Result<Vec<Self>, AlgorithmError>;
+    /// `out` as the buffer of a read in this sample type.
+    fn buf(out: &mut [Self]) -> ReadBuf<'_>;
 
     /// `samples` of a `u16` tile in this sample type.
     fn from_u16(samples: &[u16]) -> Cow<'_, [Self]>;
@@ -83,38 +64,12 @@ impl Sample for u16 {
         out.copy_from_slice(&self.to_le_bytes());
     }
 
-    fn read_tile(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<(), AlgorithmError> {
-        reader.read_tile_into(frame, rect, out)
+    fn from_le(bytes: &[u8]) -> Self {
+        u16::from_le_bytes([bytes[0], bytes[1]])
     }
 
-    fn read_tile_coverage(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        reader.read_tile_coverage_into(frame, rect, out)
-    }
-
-    fn preprocess(
-        preprocess: &dyn FramePreprocess,
-        frame: usize,
-        rect: Rect,
-        samples_per_pixel: u32,
-        samples: Vec<Self>,
-    ) -> Result<Vec<Self>, AlgorithmError> {
-        let mut tile = Tile {
-            rect,
-            samples_per_pixel,
-            samples,
-        };
-        preprocess.preprocess(frame, &mut tile)?;
-        Ok(tile.samples)
+    fn buf(out: &mut [Self]) -> ReadBuf<'_> {
+        ReadBuf::U16(out)
     }
 
     fn from_u16(samples: &[u16]) -> Cow<'_, [Self]> {
@@ -137,33 +92,12 @@ impl Sample for f32 {
         out.copy_from_slice(&self.to_le_bytes());
     }
 
-    fn read_tile(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<(), AlgorithmError> {
-        reader.read_tile_f32_into(frame, rect, out)
+    fn from_le(bytes: &[u8]) -> Self {
+        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
-    fn read_tile_coverage(
-        reader: &dyn TileReader,
-        frame: usize,
-        rect: Rect,
-        out: &mut [Self],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        reader.read_tile_coverage_f32_into(frame, rect, out)
-    }
-
-    fn preprocess(
-        preprocess: &dyn FramePreprocess,
-        frame: usize,
-        rect: Rect,
-        samples_per_pixel: u32,
-        mut samples: Vec<Self>,
-    ) -> Result<Vec<Self>, AlgorithmError> {
-        preprocess.preprocess_f32(frame, rect, samples_per_pixel, &mut samples)?;
-        Ok(samples)
+    fn buf(out: &mut [Self]) -> ReadBuf<'_> {
+        ReadBuf::F32(out)
     }
 
     fn from_u16(samples: &[u16]) -> Cow<'_, [Self]> {

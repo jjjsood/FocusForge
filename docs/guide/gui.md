@@ -111,14 +111,10 @@ the "Not fused yet" card: "Preparing frames" while frames are developed and
 aligned, "Alignment reused" when the cached alignment serves, the aligned
 frame as alignment proceeds, a card named "Fusing" ("The result builds here
 tile by tile.") until the first tile is fused, and then the result growing
-tile by tile with its tile grid. A
-sharpness inset shows where each frame is sharp as the result grows; it fades
-out two seconds after the last tile, and the finished result crossfades in.
+tile by tile with its tile grid. The finished result then crossfades in.
 Pause keeps the view, **Cancel** returns the pane to "Not fused yet", and
 **Discard** removes the run's view along with its result. Each tab keeps its
-own view, and a Composite pane in its own window shows the same card. The
-inset is switched off under **Sharpness heatmap** in
-[Appearance](settings-window.md#appearance).
+own view, and a Composite pane in its own window shows the same card.
 
 ![The window during a fuse, with the Frame pane showing 00.tif and the Composite pane showing the card "Preparing frames"; the bottom bar reads Aligning, 1 of 8, with a progress bar.](../assets/manual/first-stack/fuse-running.png)
 

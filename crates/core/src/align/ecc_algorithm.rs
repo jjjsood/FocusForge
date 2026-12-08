@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `pyramidal-ecc`: the [`AlignAlgorithm`] driving [`crate::align::solve_level`]
 //! coarse-to-fine over an [`crate::align::AlignPyramid`] pair, in two modes
@@ -76,7 +76,9 @@
 
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::algorithm::{AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus};
+use crate::algorithm::{
+    AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus, ReadBuf, ReadReq,
+};
 use crate::align::ecc::{EccTemplate, solve_prepared, solve_prepared_on};
 use crate::align::feature_seed::{MAX_FEATURES, SEED_PROXY_LONG_SIDE};
 use crate::align::pyramid::StreamError;
@@ -87,7 +89,6 @@ use crate::align::{
 };
 use crate::fuse::pyramid::{KERNEL, Plane};
 use crate::params::{EnumVariant, ParamDesc, ParamKind, ParamValue, ParamValues, StackContext};
-use crate::registry::AlignRegistration;
 use crate::tile::plan::MAX_LEVELS;
 use crate::tile::{Rect, Sample, SampleFormat};
 use crate::timing::{TimingCounter, measurement_scope, record_level_iterations, record_timing};
@@ -234,7 +235,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![
         ParamDesc {
             id: "mode".to_string(),
-            label: "Mode".to_string(),
+            label: "Corrects".to_string(),
             help: "Translation only follows a camera that shifts between \
                    shots, while Rotation + Scale also follows the slight turn \
                    and change of size that refocusing causes (focus \
@@ -244,11 +245,11 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 variants: vec![
                     EnumVariant {
                         id: "translation".to_string(),
-                        label: "Translation only".to_string(),
+                        label: "Shift only".to_string(),
                     },
                     EnumVariant {
                         id: "rotation-scale".to_string(),
-                        label: "Rotation + Scale".to_string(),
+                        label: "Shift, rotation and scale".to_string(),
                     },
                 ],
             },
@@ -260,7 +261,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "max-iterations".to_string(),
-            label: "Max Iterations".to_string(),
+            label: "Max iterations".to_string(),
             help: "The most correction steps alignment spends on each pyramid \
                    level of a frame, after which it keeps the best match \
                    found so far instead of failing, so raising it only costs \
@@ -294,7 +295,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "pyramid-depth".to_string(),
-            label: "Pyramid Depth".to_string(),
+            label: "Pyramid depth".to_string(),
             help: "How many reduced copies of each frame alignment works \
                    through before the full-size pass, where automatic picks \
                    the deepest that keeps the smallest copy at least 64 px \
@@ -313,7 +314,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "reference-policy".to_string(),
-            label: "Reference Policy".to_string(),
+            label: "Align each frame to".to_string(),
             help: "Whether every frame registers against one anchor frame, \
                    or chains hop-by-hop through its neighbours toward the \
                    reference."
@@ -322,11 +323,11 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 variants: vec![
                     EnumVariant {
                         id: "anchor".to_string(),
-                        label: "Anchor".to_string(),
+                        label: "The reference frame".to_string(),
                     },
                     EnumVariant {
                         id: "chain".to_string(),
-                        label: "Chain".to_string(),
+                        label: "Its neighbour".to_string(),
                     },
                 ],
             },
@@ -338,7 +339,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         },
         ParamDesc {
             id: "reference-frame".to_string(),
-            label: "Reference Frame".to_string(),
+            label: "Reference frame".to_string(),
             help: "Which frame the stack registers against: the first, the \
                    middle, or the last."
                 .to_string(),
@@ -391,12 +392,7 @@ fn patch_grid(width: u32, height: u32) -> Vec<Rect> {
             if !fits {
                 return Vec::new();
             }
-            grid.push(Rect {
-                x: x as u32,
-                y: y as u32,
-                width: side as u32,
-                height: side as u32,
-            });
+            grid.push(Rect::new(x as u32, y as u32, side as u32, side as u32));
         }
     }
     grid
@@ -523,12 +519,7 @@ impl PyramidalEcc {
         let w = shrunk_w.min(valid_x_hi.saturating_sub(x));
         let h = shrunk_h.min(valid_y_hi.saturating_sub(y));
 
-        Rect {
-            x,
-            y,
-            width: w,
-            height: h,
-        }
+        Rect::new(x, y, w, h)
     }
 
     /// Streams `frame` in from `ctx` in full-width row bands of at most
@@ -546,10 +537,12 @@ impl PyramidalEcc {
         let band_rows = AlignPyramid::BAND_ROWS;
         let streamed = match ctx.sample_format() {
             SampleFormat::U16 => AlignPyramid::stream(extent, depth, band_rows, |rect, out| {
-                ctx.read_tile_into(frame, rect, out)
+                ctx.read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                    .map(drop)
             }),
             SampleFormat::F32 => AlignPyramid::stream(extent, depth, band_rows, |rect, out| {
-                ctx.read_tile_f32_into(frame, rect, out)
+                ctx.read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                    .map(drop)
             }),
         };
         streamed.map_err(|e| match e {
@@ -562,6 +555,7 @@ impl PyramidalEcc {
     /// actually solved. The reference frame short-circuits (see `run`'s own
     /// early return) and records nothing. Diagnostic surface: additive, and
     /// never on the path [`AlignAlgorithm::align_frame`] takes.
+    #[cfg(feature = "test-algorithms")]
     pub fn align_frame_traced(
         &self,
         ctx: &AlignContext<'_>,
@@ -586,7 +580,7 @@ impl PyramidalEcc {
     }
 
     /// The coarse-to-fine loop shared by [`AlignAlgorithm::align_frame`] and
-    /// [`PyramidalEcc::align_frame_traced`]. `levels` is `None` on the
+    /// `PyramidalEcc::align_frame_traced`. `levels` is `None` on the
     /// shipped path, so it allocates no trace; `Some` records the per-iteration
     /// trace and one [`EccLevelRecord`] per level solved.
     fn run(
@@ -1024,16 +1018,7 @@ fn detect_level(
     let whole;
     let plane = if level == 0 {
         let stack = ctx.stack();
-        whole = read_luma_window(
-            ctx,
-            frame,
-            Rect {
-                x: 0,
-                y: 0,
-                width: stack.width,
-                height: stack.height,
-            },
-        )?;
+        whole = read_luma_window(ctx, frame, Rect::new(0, 0, stack.width, stack.height))?;
         &whole
     } else {
         pyramid.level(level as usize)
@@ -1053,12 +1038,7 @@ fn grown_clamped(rect: Rect, by: u32, (width, height): (u32, u32)) -> Rect {
     let y0 = rect.y.saturating_sub(by);
     let x1 = (rect.x + rect.width + by).min(width);
     let y1 = (rect.y + rect.height + by).min(height);
-    Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {
@@ -1071,12 +1051,12 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 fn bounding_union(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
-    Rect {
-        x: x0,
-        y: y0,
-        width: (a.x + a.width).max(b.x + b.width) - x0,
-        height: (a.y + a.height).max(b.y + b.height) - y0,
-    }
+    Rect::new(
+        x0,
+        y0,
+        (a.x + a.width).max(b.x + b.width) - x0,
+        (a.y + a.height).max(b.y + b.height) - y0,
+    )
 }
 
 /// The frame-clamped source rect `t` samples when it warps `dst`, or `None`
@@ -1100,12 +1080,7 @@ fn level0_window(fp: Option<Rect>, region: Rect, margin: u32, frame: (u32, u32))
             frame,
         ))
     })
-    .unwrap_or(Rect {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-    })
+    .unwrap_or(Rect::new(0, 0, 1, 1))
 }
 
 /// Whether level 0 is smoothed on a `frame`-sized stack solved over `region`:
@@ -1289,12 +1264,14 @@ fn read_luma_window(
     rect: Rect,
 ) -> Result<Plane, AlgorithmError> {
     match ctx.sample_format() {
-        SampleFormat::U16 => {
-            luma_window::<u16>(ctx, rect, |out| ctx.read_tile_into(frame, rect, out))
-        }
-        SampleFormat::F32 => {
-            luma_window::<f32>(ctx, rect, |out| ctx.read_tile_f32_into(frame, rect, out))
-        }
+        SampleFormat::U16 => luma_window::<u16>(ctx, rect, |out| {
+            ctx.read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
+        }),
+        SampleFormat::F32 => luma_window::<f32>(ctx, rect, |out| {
+            ctx.read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                .map(drop)
+        }),
     }
 }
 
@@ -1312,12 +1289,7 @@ fn luma_window<S: Sample>(
     record_timing(TimingCounter::AllocationOperations, 1);
     read(&mut samples)?;
     let mut assembler = LumaAssembler::new(rect.width, rect.height);
-    let local = Rect {
-        x: 0,
-        y: 0,
-        width: rect.width,
-        height: rect.height,
-    };
+    let local = Rect::new(0, 0, rect.width, rect.height);
     assembler
         .push_samples(local, spp, &samples)
         .map_err(wrap_error)?;
@@ -1765,7 +1737,7 @@ impl ChainFrames {
     }
 }
 
-/// One pyramid level of one [`PyramidalEcc::align_frame_traced`] call.
+/// One pyramid level of one `PyramidalEcc::align_frame_traced` call.
 #[derive(Debug, Clone)]
 pub struct EccLevelRecord {
     /// The pyramid level, coarse-to-fine as the loop visits it: `depth` down
@@ -1825,8 +1797,6 @@ impl AlignAlgorithm for PyramidalEcc {
     }
 }
 
-inventory::submit! { AlignRegistration::new(&PyramidalEcc) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1836,6 +1806,7 @@ mod tests {
     use crate::align::pyramid::max_levels;
     use crate::align::{AlignDriverOptions, FailurePolicy, align_stack_with};
     use crate::gpu::{AlignBackend, ECC_MOMENTS, EccMomentSession, EccSessionRequest};
+    use crate::test_algorithms::MemStack;
     use crate::tile::plan::DEFAULT_TILE_SIZE;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1924,15 +1895,7 @@ mod tests {
     #[test]
     fn solve_region_is_the_centred_three_quarters_at_512px() {
         let region = PyramidalEcc::solve_region(512, 512, 0);
-        assert_eq!(
-            region,
-            Rect {
-                x: 64,
-                y: 64,
-                width: 384,
-                height: 384,
-            }
-        );
+        assert_eq!(region, Rect::new(64, 64, 384, 384));
     }
 
     #[test]
@@ -2020,26 +1983,7 @@ mod tests {
     }
 
     /// Frames in memory, one `u16` sample per pixel.
-    struct MemReader {
-        width: u32,
-        frames: Vec<Vec<u16>>,
-    }
-
-    impl TileReader for MemReader {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            for row in 0..rect.height as usize {
-                let src = (rect.y as usize + row) * self.width as usize + rect.x as usize;
-                out[row * rect.width as usize..][..rect.width as usize]
-                    .copy_from_slice(&self.frames[frame][src..src + rect.width as usize]);
-            }
-            Ok(())
-        }
-    }
+    type MemReader = MemStack<u16>;
 
     /// [`MemReader`]'s frames served as `f32` only: its `u16` read fails.
     struct WideReader(MemReader);
@@ -2049,25 +1993,22 @@ mod tests {
             SampleFormat::F32
         }
 
-        fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
             Err(AlgorithmError::Failed {
                 algorithm: "wide".to_string(),
                 detail: "serves f32 only".to_string(),
             })
         }
 
-        fn read_tile_f32_into(
+        fn read_plain_f32(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [f32],
         ) -> Result<(), AlgorithmError> {
-            let mut narrow = vec![0u16; out.len()];
-            self.0.read_tile_into(frame, rect, &mut narrow)?;
-            for (wide, narrow) in out.iter_mut().zip(narrow) {
-                *wide = f32::from(narrow);
-            }
-            Ok(())
+            self.0
+                .read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                .map(drop)
         }
     }
 
@@ -2141,14 +2082,16 @@ mod tests {
 
     fn reader(width: u32, height: u32, shifts: &[(f64, f64)], blur_last: bool) -> MemReader {
         let n = shifts.len();
-        MemReader {
+        MemStack::new(
             width,
-            frames: shifts
+            height,
+            1,
+            shifts
                 .iter()
                 .enumerate()
                 .map(|(i, &shift)| render(width, height, shift, blur_last && i == n - 1))
                 .collect(),
-        }
+        )
     }
 
     fn test_params(max_iterations: u32) -> EccParams {
@@ -2161,12 +2104,7 @@ mod tests {
 
     fn whole_plane(ctx: &AlignContext<'_>, frame: usize) -> Plane {
         let stack = ctx.stack();
-        let all = Rect {
-            x: 0,
-            y: 0,
-            width: stack.width,
-            height: stack.height,
-        };
+        let all = Rect::new(0, 0, stack.width, stack.height);
         read_luma_window(ctx, frame, all).unwrap()
     }
 
@@ -2310,18 +2248,8 @@ mod tests {
         let mem = reader(W, H, &[(0.0, 0.0), (3.0, 2.0)], false);
         let ctx = AlignContext::new(StackContext::new(2, W, H, 1), 0, &mem);
         let whole = smoothed(&whole_plane(&ctx, 1));
-        let inside = Rect {
-            x: 200,
-            y: 120,
-            width: 300,
-            height: 200,
-        };
-        let at_the_corner = Rect {
-            x: W - 90,
-            y: H - 60,
-            width: 90,
-            height: 60,
-        };
+        let inside = Rect::new(200, 120, 300, 200);
+        let at_the_corner = Rect::new(W - 90, H - 60, 90, 60);
         for rect in [inside, at_the_corner] {
             let read = read_level0_luma(&ctx, 1, rect, true).unwrap();
             for row in 0..rect.height {
@@ -2617,9 +2545,11 @@ mod tests {
     /// Frames of the blob scene, each moved by its shift: feature-rich, unlike
     /// the smooth sinusoid scene, whose near-periodic detail matches wrongly.
     fn blob_reader(shifts: &[(f64, f64)]) -> MemReader {
-        MemReader {
-            width: W,
-            frames: shifts
+        MemStack::new(
+            W,
+            H,
+            1,
+            shifts
                 .iter()
                 .map(|&(sx, sy)| {
                     blob_scene(W, H, &Transform::translation(sx, sy), 1.0)
@@ -2628,7 +2558,7 @@ mod tests {
                         .collect()
                 })
                 .collect(),
-        }
+        )
     }
 
     /// Frame `frame` of `mem` registered at `depth` in `mode` against frame
@@ -2747,10 +2677,7 @@ mod tests {
             }
             out
         };
-        MemReader {
-            width: W,
-            frames: vec![frame((0.0, 0.0), 1), frame(shift, 2)],
-        }
+        MemStack::new(W, H, 1, vec![frame((0.0, 0.0), 1), frame(shift, 2)])
     }
 
     /// Pixel-scale ripples the defocused scene adds to [`RIPPLES`]: the detail
@@ -2798,10 +2725,7 @@ mod tests {
             }
             out
         };
-        MemReader {
-            width: W,
-            frames: vec![frame(1.0, None), frame(3.0, Some(&back))],
-        }
+        MemStack::new(W, H, 1, vec![frame(1.0, None), frame(3.0, Some(&back))])
     }
 
     /// The largest distance between where `fit` and `truth` send the corners
@@ -3518,7 +3442,7 @@ mod tests {
             }
         }
 
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -3534,14 +3458,14 @@ mod tests {
             Ok(())
         }
 
-        fn read_tile_f32_into(
+        fn read_plain_f32(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [f32],
         ) -> Result<(), AlgorithmError> {
             let mut narrow = vec![0u16; out.len()];
-            self.read_tile_into(frame, rect, &mut narrow)?;
+            self.read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut narrow))?;
             for (wide, narrow) in out.iter_mut().zip(narrow) {
                 *wide = f32::from(narrow);
             }
@@ -3557,12 +3481,7 @@ mod tests {
             interior.x + interior.width - w,
             interior.y + interior.height - h,
         );
-        let at = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
+        let at = |x, y, width, height| Rect::new(x, y, width, height);
         vec![
             at(interior.x, interior.y, w, interior.height),
             at(right, interior.y, w, interior.height),
@@ -3578,24 +3497,9 @@ mod tests {
         // 400,300 leaves the cached rect's edges away from the frame's; 20,20
         // puts the frame's edges inside the cached rect; 3,3 reads unsmoothed.
         let regions = [
-            Rect {
-                x: 400,
-                y: 300,
-                width: 100,
-                height: 80,
-            },
-            Rect {
-                x: 20,
-                y: 20,
-                width: 100,
-                height: 80,
-            },
-            Rect {
-                x: 3,
-                y: 3,
-                width: 100,
-                height: 80,
-            },
+            Rect::new(400, 300, 100, 80),
+            Rect::new(20, 20, 100, 80),
+            Rect::new(3, 3, 100, 80),
         ];
         for (spp, wide) in [(1, false), (1, true), (3, false), (3, true)] {
             let mem = InterleavedReader::new(W, H, spp, wide, 1);
@@ -3623,24 +3527,14 @@ mod tests {
     fn cached_level0_window_falls_back_to_a_fresh_read() {
         let mem = InterleavedReader::new(W, H, 1, false, 1);
         let ctx = AlignContext::new(StackContext::new(1, W, H, 1), 0, &mem);
-        let region = Rect {
-            x: 400,
-            y: 300,
-            width: 100,
-            height: 80,
-        };
+        let region = Rect::new(400, 300, 100, 80);
         let cache = Level0Cache::read(&ctx, 0, region).unwrap();
 
         let no_footprint = level0_window(None, region, LEVEL0_WINDOW_MARGIN_PX, (W, H));
         assert_eq!((no_footprint.x, no_footprint.y), (0, 0));
         // Three pixels past the interior's left edge: inside the cached rect,
         // but within the smoothing reach of its edge.
-        let crossing = Rect {
-            x: cache.interior.x - 3,
-            y: cache.interior.y + 10,
-            width: 50,
-            height: 50,
-        };
+        let crossing = Rect::new(cache.interior.x - 3, cache.interior.y + 10, 50, 50);
         assert!(contains(cache.rect, crossing));
         for window in [no_footprint, crossing] {
             assert!(cache.crop(window).unwrap().is_none(), "{window:?}");
@@ -3663,7 +3557,7 @@ mod tests {
     }
 
     impl TileReader for FailingReader {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -3676,7 +3570,9 @@ mod tests {
                     detail: "frame refused".to_string(),
                 });
             }
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
     }
 

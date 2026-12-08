@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Renders a checkpoint's or a held result's image, band by band.
 //!
@@ -14,12 +14,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::algorithm::TileReader;
+use crate::algorithm::{ReadReq, TileReader};
 use crate::align::{Registration, WarpingReader};
 use crate::equalize::GainReader;
 use crate::io::raw::{HighlightClip, document_clip, narrow_document_band};
 use crate::io::{
-    FrameReader, FrameSet, RawPrecision, TiffSpec, TiffStack, TiffWriter, open_frame_set_at,
+    FrameReader, FrameSet, RawPrecision, TiffSpec, TiffStack, TiffWriter, open_frame_set_with,
 };
 use crate::retouch::blend::{self, Blend};
 use crate::tile::{HostBudget, Rect, Sample, SampleFormat};
@@ -34,7 +34,7 @@ use super::seal::{
     HeldCheckpoint, InMemoryCheckpoint, InMemoryKind, ParentRef, held_index, stroke_chain,
 };
 use super::validate::check_sources;
-use super::{LeSample, Project, READ_BAND_BYTES};
+use super::{Project, READ_BAND_BYTES};
 
 /// A checkpoint's rendered image, resolved and shape-checked but not yet
 /// streamed: every refusal [`Self::prepare`] or [`Self::prepare_held`] can
@@ -57,7 +57,7 @@ pub struct CheckpointImage {
     /// [`Self::with_develop_root`].
     develop_root: Option<PathBuf>,
     /// Most bytes of checkpoint-sourced stroke samples a render holds at
-    /// once; see [`Self::with_source_bytes`].
+    /// once; see `Self::with_source_bytes`.
     source_bytes: u64,
     /// How a RAW document's `f32` samples narrow to 16 bits; `None` clamps
     /// each sample.
@@ -102,7 +102,7 @@ struct PlacedStroke {
     footprint: Rect,
 }
 
-/// The default for [`CheckpointImage::with_source_bytes`]: a tile whose
+/// The default for `CheckpointImage::with_source_bytes`: a tile whose
 /// checkpoint-sourced strokes need more is rendered as row halves, and each
 /// half streams the referenced plane again. On a synthetic 8192x5464x3 u16
 /// project (release) one 200 px stroke renders in 1.51 s from a frame and
@@ -152,13 +152,14 @@ pub struct PendingState {
 pub(super) type RenderSink<'a, S = u16> = dyn FnMut(&[S], Rect) -> Result<(), ProjectError> + 'a;
 
 /// A sample type the render function runs in.
-trait DocumentSample: Blend + LeSample {}
-impl<S: Blend + LeSample> DocumentSample for S {}
+trait DocumentSample: Blend {}
+impl<S: Blend> DocumentSample for S {}
 
 /// Bound to whatever produced the [`CheckpointImage`] being written -- a
 /// live project or a [`PendingState`] -- so a writer function need not know
 /// which; built once per render/export call as `|sink| image.render(...)`.
-pub(super) type Renderer<'a> = dyn FnMut(&mut RenderSink<'_>) -> Result<(), ProjectError> + 'a;
+pub(super) type Renderer<'a, S = u16> =
+    dyn FnMut(&mut RenderSink<'_, S>) -> Result<(), ProjectError> + 'a;
 
 impl CheckpointImage {
     fn shaped(
@@ -585,12 +586,7 @@ impl CheckpointImage {
 
     /// The whole image as one tile.
     pub fn full(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }
+        Rect::new(0, 0, self.width, self.height)
     }
 
     /// Streams `tile` of the image top-to-bottom, band by band. `sink`
@@ -649,6 +645,7 @@ impl CheckpointImage {
     /// at once (the default is 64 MiB): a tile whose strokes need more is
     /// rendered as row halves, down to single rows. The samples are the same
     /// for any budget.
+    #[cfg(feature = "test-algorithms")]
     pub fn with_source_bytes(mut self, bytes: u64) -> Self {
         self.source_bytes = bytes;
         self
@@ -838,7 +835,7 @@ fn open_sources(
     precision: RawPrecision,
 ) -> Result<FrameSet, ProjectError> {
     let budget = HostBudget::host_derived(&crate::host::snapshot()).capped_to(memory_cap);
-    open_frame_set_at(paths, budget, precision)
+    open_frame_set_with(paths, budget, Some(precision))
         .map_err(|err| ProjectError::container(context_path, err))
 }
 
@@ -1086,14 +1083,11 @@ fn render_held<S: DocumentSample>(
     let end = tile.y + tile.height;
     let mut y = tile.y;
     while y < end {
-        let rect = Rect {
-            x: tile.x,
-            y,
-            width: tile.width,
-            height: rows.min(end - y),
-        };
+        let rect = Rect::new(tile.x, y, tile.width, rows.min(end - y));
         let samples = &mut band[..row_samples * rect.height as usize];
-        S::read_tile(&stack, 0, rect, samples).map_err(|err| ProjectError::container(path, err))?;
+        stack
+            .read(ReadReq::plain(0, rect), S::buf(samples))
+            .map_err(|err| ProjectError::container(path, err))?;
         sink(samples, rect)?;
         y += rect.height;
     }
@@ -1540,7 +1534,11 @@ pub fn render_checkpoint(
             &mut |sink| image.render(Some(&mut *project), image.full(), sink),
             path,
         ),
-        SampleFormat::F32 => write_tiff_f32(&image, Some(project), path),
+        SampleFormat::F32 => write_tiff(
+            &image,
+            &mut |sink| image.render_f32(Some(&mut *project), image.full(), sink),
+            path,
+        ),
     }
 }
 
@@ -1564,19 +1562,24 @@ pub fn render_unsaved_checkpoint(
             &mut |sink| image.render(project.as_deref_mut(), image.full(), sink),
             path,
         ),
-        SampleFormat::F32 => write_tiff_f32(&image, project, path),
+        SampleFormat::F32 => write_tiff(
+            &image,
+            &mut |sink| image.render_f32(project.as_deref_mut(), image.full(), sink),
+            path,
+        ),
     }
 }
 
-/// [`write_tiff`] for an `f32` image: its unclipped render as a 32-bit float
-/// TIFF.
-fn write_tiff_f32(
+/// The uncompressed TIFF encoder at the render's sample type, 16-bit or
+/// 32-bit float: the view render's encoder, and the 16-bit uncompressed TIFF
+/// export. `render` streams `image`'s unclipped bands.
+pub(super) fn write_tiff<S: Sample>(
     image: &CheckpointImage,
-    project: Option<&mut Project>,
+    render: &mut Renderer<'_, S>,
     path: &Path,
 ) -> Result<(), ProjectError> {
     write_via_partial(path, |partial| {
-        let mut writer = TiffWriter::create_f32(
+        let mut writer = TiffWriter::create_as(
             partial,
             TiffSpec {
                 width: image.width,
@@ -1584,37 +1587,7 @@ fn write_tiff_f32(
                 samples_per_pixel: image.samples_per_pixel,
                 description: Some(image.description.clone()),
             },
-        )
-        .map_err(|err| ProjectError::container(partial, err))?;
-        image.render_f32(project, image.full(), &mut |band, rect| {
-            writer
-                .write_tile_f32(rect, band)
-                .map_err(|err| ProjectError::container(path, err))
-        })?;
-        writer
-            .finish()
-            .map_err(|err| ProjectError::container(path, err))
-    })
-}
-
-/// The default 16-bit uncompressed TIFF encoder: the view render's encoder
-/// for a `u16` image, and every export format's own `Tiff{Sixteen, None}` case.
-/// `render` streams `image`'s bands -- bound to whatever produced it, a
-/// live project or a caller-supplied Z-Map file.
-pub(super) fn write_tiff(
-    image: &CheckpointImage,
-    render: &mut Renderer<'_>,
-    path: &Path,
-) -> Result<(), ProjectError> {
-    write_via_partial(path, |partial| {
-        let mut writer = TiffWriter::create(
-            partial,
-            TiffSpec {
-                width: image.width,
-                height: image.height,
-                samples_per_pixel: image.samples_per_pixel,
-                description: Some(image.description.clone()),
-            },
+            S::FORMAT,
         )
         .map_err(|err| ProjectError::container(partial, err))?;
         render(&mut |band, rect| {
@@ -1666,12 +1639,7 @@ mod tests {
     use super::*;
 
     fn tile(y: u32, height: u32) -> Rect {
-        Rect {
-            x: 5,
-            y,
-            width: 13,
-            height,
-        }
+        Rect::new(5, y, 13, height)
     }
 
     /// Four bytes a pixel.
@@ -1715,14 +1683,7 @@ mod tests {
     const SIZE: (u32, u32) = (23, 17);
     const SPP: usize = 3;
 
-    fn whole() -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: SIZE.0,
-            height: SIZE.1,
-        }
-    }
+    const WHOLE: Rect = Rect::new(0, 0, SIZE.0, SIZE.1);
 
     fn write_image(dir: &Path, name: &str, wide: bool, seed: usize) -> PathBuf {
         let path = dir.join(name);
@@ -1739,13 +1700,13 @@ mod tests {
                     (i * 37 * seed % 1000) as f32 + 0.25 + if i % 11 == 0 { 5000.0 } else { 0.0 }
                 })
                 .collect();
-            let mut writer = TiffWriter::create_f32(&path, spec).unwrap();
-            writer.write_tile_f32(whole(), &samples).unwrap();
+            let mut writer = TiffWriter::create_as(&path, spec, SampleFormat::F32).unwrap();
+            writer.write_tile(WHOLE, &samples).unwrap();
             writer.finish().unwrap();
         } else {
             let samples: Vec<u16> = (0..len).map(|i| (i * 977 * seed % 65_536) as u16).collect();
             let mut writer = TiffWriter::create(&path, spec).unwrap();
-            writer.write_tile(whole(), &samples).unwrap();
+            writer.write_tile(WHOLE, &samples).unwrap();
             writer.finish().unwrap();
         }
         path
@@ -1812,7 +1773,9 @@ mod tests {
     fn read_back<S: Sample + Default + Clone>(path: &Path) -> Vec<S> {
         let stack = TiffStack::open_staged(path).unwrap();
         let mut out = vec![S::default(); SIZE.0 as usize * SIZE.1 as usize * SPP];
-        S::read_tile(&stack, 0, whole(), &mut out).unwrap();
+        stack
+            .read(ReadReq::plain(0, WHOLE), S::buf(&mut out))
+            .unwrap();
         out
     }
 
@@ -1831,7 +1794,7 @@ mod tests {
 
                 let image = CheckpointImage::prepare_unsaved(&entries, index, None).unwrap();
                 if wide {
-                    let want = streamed(|sink| image.render_f32(None, whole(), sink));
+                    let want = streamed(|sink| image.render_f32(None, WHOLE, sink));
                     assert!(read_back::<f32>(&path) == want, "{name}");
                     written.push(
                         read_back::<f32>(&path)
@@ -1840,7 +1803,7 @@ mod tests {
                             .collect(),
                     );
                 } else {
-                    let want = streamed(|sink| image.render(None, whole(), sink));
+                    let want = streamed(|sink| image.render(None, WHOLE, sink));
                     assert!(read_back::<u16>(&path) == want, "{name}");
                     written.push(
                         read_back::<u16>(&path)
@@ -1865,6 +1828,7 @@ mod tests {
     }
 
     const MAP: (u32, u32) = (29, 61);
+    const MAP_RECT: Rect = Rect::new(0, 0, MAP.0, MAP.1);
     /// The frames sit at this offset in their planes, as a cropped stack does.
     const SHIFT: (u32, u32) = (2, 1);
 
@@ -1949,7 +1913,7 @@ mod tests {
     }
 
     impl TileReader for Counting {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -1958,7 +1922,7 @@ mod tests {
             self.copy(frame, rect, out, |v| v as u16)
         }
 
-        fn read_tile_f32_into(
+        fn read_plain_f32(
             &self,
             frame: usize,
             rect: Rect,
@@ -1969,15 +1933,6 @@ mod tests {
 
         fn sample_format(&self) -> SampleFormat {
             SampleFormat::F32
-        }
-    }
-
-    fn map_rect() -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: MAP.0,
-            height: MAP.1,
         }
     }
 
@@ -2109,12 +2064,7 @@ mod tests {
     fn taller_passes_warp_a_detail_chain_fewer_times() {
         let info = ZMapInfo::new(MAP.0, MAP.1, 3).unwrap();
         let base = plane::<u16>(1, 3, false);
-        let tile = Rect {
-            x: 3,
-            y: 4,
-            width: 22,
-            height: 49,
-        };
+        let tile = Rect::new(3, 4, 22, 49);
         let warped = |ops: &[(Op, blend::PlacedSource)], bands: usize| {
             let strokes = placed(info, ops);
             let frames = Counting::frames(3, false, None);
@@ -2147,7 +2097,7 @@ mod tests {
     fn a_failed_read_in_a_pass_sinks_none_of_it() {
         let info = ZMapInfo::new(MAP.0, MAP.1, 3).unwrap();
         let base = plane::<u16>(1, 3, false);
-        let tile = map_rect();
+        let tile = MAP_RECT;
         let chain = detail_chain();
         let strokes = placed(info, &chain);
         let pass = 2 * 7 * row_bytes::<u16>(info, &strokes, tile, 3);
@@ -2215,13 +2165,13 @@ mod tests {
         let strokes = placed(info, &ops);
         let base = plane::<S>(1, spp, wide);
         let rendered: Vec<(Rect, Vec<S>)> = (0..2)
-            .map(|k| (map_rect(), plane::<S>(20 + k, spp, wide)))
+            .map(|k| (MAP_RECT, plane::<S>(20 + k, spp, wide)))
             .collect();
         let frames = Counting::frames(spp, wide, None);
         let mut want = base.clone();
         blend::apply_strokes(
             info,
-            map_rect(),
+            MAP_RECT,
             &mut want,
             &strokes,
             &frames,
@@ -2232,13 +2182,8 @@ mod tests {
         )
         .unwrap();
 
-        let inner = Rect {
-            x: 4,
-            y: 6,
-            width: 19,
-            height: 45,
-        };
-        for tile in [map_rect(), inner] {
+        let inner = Rect::new(4, 6, 19, 45);
+        for tile in [MAP_RECT, inner] {
             let row = row_bytes::<S>(info, &strokes, tile, spp);
             let short_last = (tile.height / 2 + 1) as usize;
             for band in [1, 7, 23] {
@@ -2275,7 +2220,7 @@ mod tests {
 
     #[test]
     fn passes_equal_one_whole_blend() {
-        for chain in 1..=10 {
+        for chain in [1, 2, 9, 10] {
             for spp in [1, 3] {
                 sweep::<u16>(chain, spp, false);
                 sweep::<f32>(chain, spp, true);

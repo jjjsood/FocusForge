@@ -9,11 +9,10 @@ publish = false
 workspace = true
 
 [features]
-gpu = []
 test-algorithms = []
 
 # A dev-dependency on this very crate, the documented way to switch a
-# feature on for a package's own test targets: `crates/core/tests/grouping.rs`
+# feature on for a package's own test targets: `crates/core/tests/it/grouping.rs`
 # builds its capture-time trees with `io::test_frames`, which lives behind
 # `test-algorithms` (see that module for why it cannot be `#[cfg(test)]`).
 # Without this line every `cargo test -p focusforge-core --test grouping`
@@ -40,7 +39,6 @@ jiff = "1.0.0"
 flate2 = "1.1.10"
 fs4 = "1.1.0"
 half = "2.7.1"
-inventory = "0.3.24"
 jpeg-encoder = "0.7.1"
 memmap2 = "0.9.11"
 png = { version = "0.18.1", default-features = false }

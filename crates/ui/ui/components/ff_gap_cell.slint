@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The colour of one area of the picture that no frame rendered sharp: the
+// outline of a cell, or the dot that stands for the same area beside text.
+
+import { Theme } from "../theme.slint";
+
+// A cell or a label's anchor, in its pane's coordinates.
+export struct GapCellMark {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    color: color,
+}
+
+// A gap's number and words at one of its cells.
+export struct GapLabelMark {
+    anchor: GapCellMark,
+    // The chip's top edge.
+    top: length,
+    number: string,
+    text: string,
+}
+
+// The number and colour one gap carries wherever it is named.
+export struct GapTag {
+    number: string,
+    color: color,
+}
+
+export component FFGapCell inherits Rectangle {
+    in property <color> gap-color;
+    // A small filled dot instead of the outline.
+    in property <bool> dot: false;
+
+    property <length> dot-size: 8px;
+
+    // A cell takes its size from its user.
+    width: root.dot ? root.dot-size : 0px;
+    height: root.dot ? root.dot-size : 0px;
+    background: root.dot ? root.gap-color : transparent;
+    border-width: root.dot ? 0px : 1px;
+    border-color: root.gap-color;
+    border-radius: root.dot ? Theme.radius-full : 0px;
+}

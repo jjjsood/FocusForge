@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Packing a [`focusforge_core::tile::Tile`]'s `u16` samples two-per-`u32`
 //! for a GPU storage buffer, and back. Not feature-gated: no `wgpu` type

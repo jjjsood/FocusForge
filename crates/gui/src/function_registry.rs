@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The editor's functions as data: id, label, group, bound key and
 //! availability. Plain Rust, no `use slint::`.
@@ -10,10 +10,7 @@ use crate::input_map::{Action, InputTable, Trigger};
 use crate::settings_panel::{EnumVariant, ParamDesc, ParamKind, ParamValue};
 
 /// Why a function is unavailable while no finished stack is open.
-const NEEDS_FINISHED_STACK: &str = "Needs a finished stack";
-
-/// What an unavailable function asks the user to do.
-const FUSE_FIRST: &str = "Fuse the stack to get a result image, then retouch it here.";
+const NEEDS_FINISHED_STACK: &str = "Fuse the stack first";
 
 /// A stable function identity; its spelling round-trips through `Display`
 /// and `FromStr`.
@@ -131,9 +128,7 @@ pub const FUNCTIONS: [EditorFunction; 2] = [
         key_action: Some(Action::PickSourceUnderPointer),
         face: ChipFace::Icon("pipette"),
         value_setting: None,
-        how_to: Some(
-            "Use the gesture above on the result image to select the frame that pixel came from.",
-        ),
+        how_to: Some("Use the shortcut above on the result to pick the frame that spot came from."),
     },
 ];
 
@@ -147,10 +142,7 @@ pub struct EditorState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
     Available,
-    Unavailable {
-        reason: &'static str,
-        remedy: &'static str,
-    },
+    Unavailable { reason: &'static str },
 }
 
 impl EditorFunction {
@@ -166,14 +158,15 @@ impl EditorFunction {
         } else {
             Availability::Unavailable {
                 reason: NEEDS_FINISHED_STACK,
-                remedy: FUSE_FIRST,
             }
         }
     }
 
-    /// The suffix a setting's value carries on screen (`%`), empty for none.
+    /// The suffix a setting's value carries on screen (`px`, `%`), empty for
+    /// none.
     pub fn unit(&self, setting: &str) -> &'static str {
         match (self.id, setting) {
+            (FunctionId::Brush, "size") => "px",
             (FunctionId::Brush, "softness" | "opacity") => "%",
             _ => "",
         }
@@ -323,8 +316,7 @@ mod tests {
             assert_eq!(
                 f.availability(&EditorState { can_edit: false }),
                 Availability::Unavailable {
-                    reason: "Needs a finished stack",
-                    remedy: "Fuse the stack to get a result image, then retouch it here."
+                    reason: "Fuse the stack first"
                 },
                 "{}",
                 f.id
@@ -342,14 +334,12 @@ mod tests {
         assert_eq!(brush.how_to, None);
         assert_eq!(
             pipette.how_to,
-            Some(
-                "Use the gesture above on the result image to select the frame that pixel came from."
-            )
+            Some("Use the shortcut above on the result to pick the frame that spot came from.")
         );
         let units: Vec<_> = ["size", "softness", "opacity", "mode", "preview"]
             .map(|id| brush.unit(id))
             .to_vec();
-        assert_eq!(units, ["", "%", "%", "", ""]);
+        assert_eq!(units, ["px", "%", "%", "", ""]);
         for f in &FUNCTIONS {
             if let Some(v) = f.value_setting {
                 assert!(f.settings().iter().any(|d| d.id == v), "{}", f.id);

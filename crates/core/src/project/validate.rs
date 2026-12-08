@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The user-facing open: [`Project::open`] plus a source-content check, and
 //! the three states that check can produce -- ready, a blocking choice, or a
@@ -24,7 +24,7 @@ pub struct SourceCheck {
     pub changed: Vec<(usize, PathBuf)>,
     /// The full source list with every hash replaced by what was actually
     /// read, `Some` only when every source resolved -- what
-    /// [`PendingProject::recomputed_fingerprint`] is computed over.
+    /// [`FingerprintMismatch::recomputed_fingerprint`] is computed over.
     rehashed: Option<Vec<SourceRef>>,
 }
 
@@ -109,20 +109,6 @@ impl PendingProject {
     /// The changed frames' indices and the paths they were found at.
     pub fn changed(&self) -> &[(usize, PathBuf)] {
         &self.check.changed
-    }
-
-    /// The `stack_fingerprint` this project was written with.
-    pub fn recorded_fingerprint(&self) -> &str {
-        &self.project.manifest.stack_fingerprint
-    }
-
-    /// The fingerprint the sources actually hash to now, when every one of
-    /// them resolved.
-    pub fn recomputed_fingerprint(&self) -> Option<String> {
-        self.check
-            .rehashed
-            .as_ref()
-            .map(|sources| blob::stack_fingerprint(sources))
     }
 
     /// Accepts the mismatch and returns the project, its [`Project::validation`]

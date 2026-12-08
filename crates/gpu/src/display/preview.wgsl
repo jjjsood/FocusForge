@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // The brush-preview kernel: one invocation per output texel, the WGSL twin of
 // `focusforge_core::retouch::preview::brush_preview`. A texel holds the mode's

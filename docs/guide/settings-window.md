@@ -147,20 +147,20 @@ graphics card's maximum the same way once that is known.
 
 ## Appearance
 
-**Appearance** has three settings: **Presentation** under SOURCE IMAGES,
-**Sharpness heatmap**, and **Reduce motion** under MOTION. The tab scrolls
-when its content is taller than the window. **Presentation** chooses how the
+**Appearance** has two settings: **Show images as** under IMAGE LIST and
+**Reduce motion** under MOTION. The tab scrolls when its content is taller
+than the window. **Show images as** chooses how the
 [Images panel](images-panel.md) shows the frames of a stack:
 
 | Choice | Shows |
 | --- | --- |
-| **List** | one compact row per frame, names only |
-| **Image list** (default) | a small preview of each frame beside its name |
+| **Compact** | one compact row per frame, names only |
+| **With thumbnails** (default) | a small preview of each frame beside its name |
 | **Large previews** | a large preview of each frame |
 
-![The Appearance section with the Presentation menu open, offering List, Image list (checked) and Large previews; below it the Sharpness heatmap switch, turned on, and, under MOTION, the Reduce motion switch, turned off.](../assets/manual/settings-window/settings-appearance.png)
+![The Appearance section with the "Show images as" menu open, offering Compact, With thumbnails (checked) and Large previews; below it, under MOTION, the Reduce motion setting.](../assets/manual/settings-window/settings-appearance.png)
 
-*The Presentation menu, with the two other settings below it. The panel changes as soon as you pick a choice.*
+*The "Show images as" menu, with the other setting below it. The panel changes as soon as you pick a choice.*
 
 Click the menu and pick a choice, or use the Up and Down keys and Return;
 Esc closes the menu without changing anything. The previews always show your
@@ -169,15 +169,13 @@ version, and in the editor the frame rows can be looked at but not changed.
 What each presentation looks like is shown in
 [The Images panel](images-panel.md).
 
-**Sharpness heatmap** (on by default) shows the sharpness inset in the
-Composite pane while a run fuses; see [The window](gui.md). **Reduce motion**
-makes every transition instant: the projects overview, the step calculator,
-Analytics, the settings window and its sections, dialogs, pop-up messages, the mode switch and the Composite pane's
-crossfades.
+**Reduce motion** makes every transition instant: the projects overview, the
+step calculator, Analytics, the settings window and its sections, dialogs,
+pop-up messages, the mode switch and the Composite pane's crossfades.
 
 The choices are saved in the `[appearance]` table of the settings file and
 used at every start. If one cannot be saved, the section shows the reason and
-"The selected view is active for this session.": the new view stays until you
+"Applies until you quit.": the new view stays until you
 quit, and the next start uses the one saved before.
 
 ## Storage
@@ -285,17 +283,19 @@ folder path and user name, and never any image data) are in
 
 **About** shows which FocusForge you are running and under which terms.
 
-![The About section: under FOCUSFORGE the rows Version 0.2.1 and License GPL-3.0; under UPDATES the switch Check for updates at start, turned on, and the Check now button; under NOTICE the copyright line, the GNU General Public License paragraph, the no-warranty sentence and the row Source with github.com/jjjsood/FocusForge](../assets/manual/settings-window/settings-about.png)
+![The About section: under FOCUSFORGE the rows Version 0.2.1 and License GPL-3.0-only; under UPDATES the switch Check for updates at start, turned on, and the Check now button; under NOTICE the copyright line, the line "Additional terms under GPLv3 section 7 apply; see the NOTICE file.", the GNU General Public License paragraph, the no-warranty sentence and the row Source with github.com/jjjsood/FocusForge](../assets/manual/settings-window/settings-about.png)
 
 *About. The version number depends on the build you installed.*
 
 - **Version**: the version of this build. Quote it in a bug report.
-- **License**: GPL-3.0, the GNU General Public License, version 3.
+- **License**: GPL-3.0-only, the GNU General Public License, version 3 only.
 - UPDATES: see [Updates](#updates).
-- NOTICE: "Copyright © 2026 Johannes Sood", the statement that FocusForge is
-  free software you may redistribute and modify under the GNU General Public
-  License version 3, and that it comes with ABSOLUTELY NO WARRANTY. The full
-  licence text is in the `LICENSE` file that comes with FocusForge.
+- NOTICE: "Copyright © 2026 Johannes Sood", then
+  "Additional terms under GPLv3 section 7 apply; see the NOTICE file.",
+  then the statement that FocusForge is free software you may redistribute and
+  modify under the GNU General Public License version 3, and that it comes with
+  ABSOLUTELY NO WARRANTY. The full licence text is in the `LICENSE` file that
+  comes with FocusForge.
 - **Source**: where the source code lives, `github.com/jjjsood/FocusForge`.
 
 ### Updates
@@ -471,7 +471,7 @@ file is in TOML format, one table per topic:
 | Table | Holds | Changed by |
 | --- | --- | --- |
 | `[recent]` | the projects in the RECENT list of the Projects overview, up to five, each with its `path` | opening and saving projects |
-| `[appearance]` | `presentation = "list"`, `"image-list"` or `"large"`, `sharpness_heatmap = true` or `false`, `reduce_motion = true` or `false` | [Appearance](#appearance) |
+| `[appearance]` | `presentation = "list"`, `"image-list"` or `"large"`, `reduce_motion = true` or `false` | [Appearance](#appearance) |
 | `[input]` | the key and mouse bindings | editing by hand, see [Rebind a gesture](#rebind-a-gesture) |
 | `[export]` | the export dialog's last format and its settings | [Exporting an image](export.md) |
 | `[updates]` | `check_on_start = true` or `false`, and `skipped_version`, the release version you chose to skip | [Updates](#updates) |

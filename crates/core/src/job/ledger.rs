@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`ResumeStore`] and [`Ledger`]: the durable completion ledger under
 //! `<scratch_base>/resume/`, and the ordering rule that makes it crash-safe
@@ -7,7 +7,7 @@
 //! # The resume path, end to end
 //!
 //! This is the composed sequence a `--resume` run calls, and the
-//! sequence `crates/core/tests/job_resume.rs` exercises: compute a
+//! sequence `crates/core/tests/it/job_resume.rs` exercises: compute a
 //! [`JobRecord`] for the stack and parameters about to run, call
 //! [`ResumeStore::find`]. On [`Resumable::Mismatch`], stop and surface the
 //! typed error -- never mix old intermediates with new frames. On
@@ -16,11 +16,11 @@
 //! [`Resumable::Ledger`], filter [`Ledger::completed`] through
 //! `TiffWriter::holds_rows` (a recorded unit the output file
 //! cannot hold is dropped back into the recomputed set), reopen both output
-//! writers with [`crate::fuse::FusionConsumer::reopen`] seeded with the
-//! surviving units' rects, build the job with [`super::Job::resuming`] over
-//! the surviving indices, and -- when [`Ledger::alignment`] already holds a
-//! recorded [`crate::align::StackAlignment`] -- skip `align_stack` entirely
-//! and reuse it.
+//! writers with [`crate::fuse::FusionConsumer::reopen_as`] seeded with the
+//! surviving units' rects, build the job with [`super::Job::with_control`] over
+//! the surviving indices, and -- when `alignment.json` already holds a
+//! recorded [`crate::align::StackAlignment`] ([`read_alignment`]) -- skip
+//! `align_stack` entirely and reuse it.
 //!
 //! # The ordering rule
 //!
@@ -109,6 +109,8 @@ pub struct Ledger {
     dir: PathBuf,
     units_log: Mutex<File>,
     completed: Vec<usize>,
+    /// Read at open, so a damaged `alignment.json` refuses the ledger.
+    #[cfg_attr(not(feature = "test-algorithms"), expect(dead_code))]
     alignment: Option<StackAlignment>,
 }
 
@@ -138,6 +140,7 @@ impl Ledger {
     }
 
     /// This directory's path under `<scratch_base>/resume/`.
+    #[cfg(feature = "test-algorithms")]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -184,6 +187,7 @@ impl Ledger {
     /// The recorded [`StackAlignment`], if this ledger's run had already
     /// finished aligning -- `None` on a fresh (just-begun) ledger, or a
     /// ledger whose resumed run had not yet reached the fuse stage.
+    #[cfg(feature = "test-algorithms")]
     pub fn alignment(&self) -> Option<&StackAlignment> {
         self.alignment.as_ref()
     }

@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The host-memory twin of `crates/gpu/src/budget.rs`: how many frame-tile
 //! sets the tile scheduler keeps in flight at once, and the runtime back-off
 //! that shrinks that limit when this process's own memory footprint says the
-//! starting estimate was too optimistic. Same `Permit`-on-`Mutex`+`Condvar`
-//! shape as `VramBudget`/`Permit`, so the two budgets read as one pattern
+//! starting estimate was too optimistic. Same permit-on-`Mutex`+`Condvar`
+//! shape as `VramBudget`/`OwnedPermit`, so the two budgets read as one pattern
 //! one crate apart.
 //!
 //! Unlike the GPU side, the byte budget here is a pure **admission gate**,
@@ -37,7 +37,9 @@
 //! "pressure paused", and a limit that oscillates costs more in
 //! re-allocation churn than the recovered concurrency is worth.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "test-algorithms")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -102,8 +104,7 @@ pub const PRESSURE_CONFIRMATIONS: u32 = 2;
 
 /// A source of elapsed time, substitutable for tests. An integration test
 /// in `crates/core/tests/` cannot reach a `#[cfg(test)]` fake, so
-/// [`ManualClock`] is a shipped public test double, exactly as
-/// `crate::host::FixedFacts` is.
+/// `ManualClock` is a public test double behind `test-algorithms`.
 pub trait Clock: Send + Sync {
     fn elapsed_millis(&self) -> u64;
 }
@@ -133,11 +134,13 @@ impl Clock for MonotonicClock {
     }
 }
 
-/// A fake clock a test drives explicitly with [`ManualClock::advance`],
+/// A fake clock a test drives explicitly with `ManualClock::advance`,
 /// starting at zero.
+#[cfg(feature = "test-algorithms")]
 #[derive(Default)]
 pub struct ManualClock(AtomicU64);
 
+#[cfg(feature = "test-algorithms")]
 impl ManualClock {
     pub fn new() -> Self {
         ManualClock(AtomicU64::new(0))
@@ -148,6 +151,7 @@ impl ManualClock {
     }
 }
 
+#[cfg(feature = "test-algorithms")]
 impl Clock for ManualClock {
     fn elapsed_millis(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
@@ -341,11 +345,20 @@ fn back_off_now(
     grown > threshold && reserved_bytes > bytes_per_tile
 }
 
-/// How many tile columns' file-cache working sets fit the memory limit once
-/// [`HOST_FIXED_BYTES`] and the heap of `in_flight` tiles of `bytes_per_tile`
-/// are set aside, floored at 1. The limit is the cgroup's, else the host's
-/// available memory (a cgroup's free figure counts the cache itself). `None`
-/// without a working set or a real probe.
+/// The memory left for the file cache: the limit less [`HOST_FIXED_BYTES`] and
+/// the heap of `in_flight` tiles of `bytes_per_tile`. The limit is the
+/// cgroup's, else the host's available memory (a cgroup's free figure counts
+/// the cache itself).
+fn file_cache_bytes(facts: &HostFacts, in_flight: usize, bytes_per_tile: u64) -> u64 {
+    let limit = facts
+        .cgroup_limit()
+        .unwrap_or_else(|| facts.available_memory());
+    let heap = (in_flight as u64).saturating_mul(bytes_per_tile);
+    limit.saturating_sub(HOST_FIXED_BYTES).saturating_sub(heap)
+}
+
+/// How many tile columns' file-cache working sets fit [`file_cache_bytes`],
+/// floored at 1. `None` without a working set or a real probe.
 fn band_columns(
     facts: &HostFacts,
     in_flight: usize,
@@ -355,11 +368,7 @@ fn band_columns(
     if working_set_bytes == 0 || facts.origin() == FactsOrigin::Fallback {
         return None;
     }
-    let limit = facts
-        .cgroup_limit()
-        .unwrap_or_else(|| facts.available_memory());
-    let heap = (in_flight as u64).saturating_mul(bytes_per_tile);
-    let cache = limit.saturating_sub(HOST_FIXED_BYTES).saturating_sub(heap);
+    let cache = file_cache_bytes(facts, in_flight, bytes_per_tile);
     Some(
         usize::try_from(cache / working_set_bytes)
             .unwrap_or(usize::MAX)
@@ -403,7 +412,9 @@ pub struct HostBudgetGate {
     initial_limit: usize,
     initial_bound: InFlightBound,
     band_columns: Option<usize>,
+    file_cache_bytes: Option<u64>,
     bytes_per_tile: u64,
+    #[cfg(feature = "test-algorithms")]
     peak: AtomicUsize,
     sources: HostSources,
     arms_back_off: bool,
@@ -441,6 +452,10 @@ impl HostBudgetGate {
         let band_columns = facts.as_ref().and_then(|facts| {
             band_columns(facts, initial_limit, bytes_per_tile, working_set_bytes)
         });
+        let file_cache_bytes = facts
+            .as_ref()
+            .filter(|facts| facts.origin() != FactsOrigin::Fallback)
+            .map(|facts| file_cache_bytes(facts, initial_limit, bytes_per_tile));
         let (rss_at_start, available_at_start) = match facts {
             Some(facts) if arms_back_off => (facts.process_rss(), facts.usable_available()),
             _ => (None, 0),
@@ -454,7 +469,9 @@ impl HostBudgetGate {
             initial_limit,
             initial_bound,
             band_columns,
+            file_cache_bytes,
             bytes_per_tile,
+            #[cfg(feature = "test-algorithms")]
             peak: AtomicUsize::new(0),
             sources,
             arms_back_off,
@@ -492,6 +509,7 @@ impl HostBudgetGate {
             };
         }
         state.in_flight += 1;
+        #[cfg(feature = "test-algorithms")]
         self.peak.fetch_max(state.in_flight, Ordering::SeqCst);
         HostPermit { gate: self }
     }
@@ -519,12 +537,20 @@ impl HostBudgetGate {
         self.band_columns
     }
 
+    /// Whether the file cache can hold `bytes` at once. `false` when the host
+    /// facts were not read or are not real.
+    pub(crate) fn cache_holds(&self, bytes: u64) -> bool {
+        self.file_cache_bytes.is_some_and(|cache| bytes <= cache)
+    }
+
     /// The high-water mark of tiles admitted at once since construction.
+    #[cfg(feature = "test-algorithms")]
     pub fn peak_in_flight(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
     /// Whether the limit has ever shrunk below its initial value.
+    #[cfg(feature = "test-algorithms")]
     pub fn backed_off(&self) -> bool {
         self.limit() < self.initial_limit
     }
@@ -923,6 +949,29 @@ mod tests {
         assert_eq!(gate.initial_limit(), 4);
         // (100e9 - 1.563e9 - 4 x 1.0e8) / 3.0e8 = 326.8
         assert_eq!(gate.band_columns(), Some(326));
+    }
+
+    #[test]
+    fn cache_holds_what_the_limit_leaves_after_the_in_flight_tiles() {
+        let facts = host_facts(50_000_000_000, Some((4_000_000_000, 0)));
+        let gate = HostBudgetGate::new(
+            HostBudget::explicit(u64::MAX),
+            TILE,
+            WORKING_SET,
+            4,
+            sources_of(CountingProbe::new(facts)),
+        );
+        // 4.0e9 - 1.563e9 - 4 x 1.0e8
+        assert!(gate.cache_holds(2_037_000_000));
+        assert!(!gate.cache_holds(2_037_000_001));
+        let unprobed = HostBudgetGate::new(
+            HostBudget::explicit(u64::MAX),
+            TILE,
+            0,
+            4,
+            sources_of(CountingProbe::new(facts)),
+        );
+        assert!(!unprobed.cache_holds(1));
     }
 
     #[test]

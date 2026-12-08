@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`JobRecord`]: the input and run facts a resume must agree with.
 //! [`super::ledger::ResumeStore::begin`] writes it and
@@ -73,7 +73,7 @@ pub struct JobRecord {
 /// `raw_precision`, named in
 /// [`DRIVER_POLICY_FIELDS`]. A field added here without a matching addition
 /// to `DRIVER_POLICY_FIELDS` widens the cache key silently;
-/// `crates/core/tests/stage_cache.rs`'s
+/// `crates/core/tests/it/stage_cache.rs`'s
 /// `the_align_key_is_params_plus_the_named_driver_fields` is the test that
 /// catches it.
 ///

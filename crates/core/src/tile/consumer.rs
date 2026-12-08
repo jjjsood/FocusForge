@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The scheduler-owned consumer interface: `TileConsumer`, not
 //! `&dyn StackAlgorithm`.
@@ -70,8 +70,7 @@ impl<'a> TileJob<'a> {
 }
 
 /// The scheduler-owned sink a [`super::scheduler::TileScheduler`] calls
-/// once per tile, with every frame's tile for that rect already read and
-/// preprocessed.
+/// once per tile, with a context over every frame's tile for that rect.
 pub trait TileConsumer: Send + Sync {
     fn consume(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError>;
 

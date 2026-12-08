@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/check-all.sh [--static|--quick] [--verbose] [--tail N] [--log-dir DIR]
 #
 # Every gate this repository has, in one command, with a pass/fail summary at
@@ -15,7 +15,8 @@
 #                whole workspace, clippy only over the crates with a changed
 #                path, and none of the stages that only the full run needs:
 #                `build`, `check (no default features)`, `fixture e2e`,
-#                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`, `advisories`.
+#                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`,
+#                `capture backends`, `advisories`.
 #   --verbose    also stream every gate's output to the terminal. Unbounded:
 #                a caller with a fixed output budget will lose the summary.
 #   --tail N     lines of a failing gate's log to print inline (default 40,
@@ -30,17 +31,18 @@
 # tools/with-lock.sh is refused. Exit 3: lock refused, 4: wait timed out.
 # Clippy stays out of --static because it compiles; RUSTFLAGS is never set here.
 # Every cargo stage runs with CARGO_BUILD_JOBS=min(24, cores) unless the caller
-# sets it (tools/lib/cargo-jobs.sh holds the cap). A cold
-# `cargo build --workspace --all-targets` at 24 jobs peaks at 13.0 GB.
+# sets it. A cold `cargo build --workspace --all-targets` at 24 jobs peaks at
+# 13.0 GB.
 # `manual book` (mdBook build plus link check) runs only when mdbook is on PATH;
 # otherwise it prints a SKIP line.
 #
 # Changed paths are those since the merge base with develop (FF_GATE_BASE
 # overrides the branch), committed or not. With --quick the selftests of the
-# tooling itself run only when tools/, .githooks/, .github/ or .config/
-# changed; the full run always runs them. With --static the same selftests are
-# scoped by the paths staged in the index being committed (a rename counts both
-# of its sides), and always run in CI or when HEAD does not resolve. The full
+# tooling itself run only when tools/, .githooks/, .github/, .config/, python/
+# or pyproject.toml changed; the full run always runs them. With --static the
+# same selftests are scoped by the paths staged in the index being committed (a
+# rename counts both of its sides), and always run in CI or when HEAD does not
+# resolve. The full
 # run builds, lints and tests the theme sheet (`theme sheet feature`) and checks its size
 # budget only when a path under crates/ui*/ or crates/gui/, or the root
 # Cargo.toml, Cargo.lock or rust-toolchain.toml, changed; it always does in CI
@@ -90,9 +92,9 @@ case "$TAIL_LINES" in
   ''|*[!0-9]*) usage ;;
 esac
 
-# shellcheck source=lib/cargo-jobs.sh
-. "$REPO/tools/lib/cargo-jobs.sh"
-CARGO_BUILD_JOBS="$(cargo_jobs)"
+# Cargo's default is the core count; the Slint UI crate is one rustc process of
+# over 13 GB, so the jobs are capped at 24.
+: "${CARGO_BUILD_JOBS:=$(c=$(getconf _NPROCESSORS_ONLN); echo $((c < 24 ? c : 24)))}"
 export CARGO_BUILD_JOBS
 
 # On a Linux desktop the test stages briefly saturate every core and push
@@ -171,7 +173,7 @@ if [ "$MODE" = static ]; then
 fi
 TOOLS_CHANGED=1
 if [ "$MODE" != full ] && [ "$TOOLS_PATHS" != ALL ] \
-  && ! grep -qE '^(tools/|\.githooks/|\.github/|\.config/)' <<<"$TOOLS_PATHS"; then
+  && ! grep -qE '^(tools/|\.githooks/|\.github/|\.config/|python/|pyproject\.toml$)' <<<"$TOOLS_PATHS"; then
   TOOLS_CHANGED=0
 fi
 
@@ -249,6 +251,17 @@ test_tmp_residue() {
   [ -z "$left" ] && return 0
   echo "the workspace test run left these behind in ${dir#"$REPO"/}:"
   ls -lA "$dir"
+  # What a folder still holds, and how its files start, tells which test made
+  # it: a capture log's first line names the run's targets.
+  (cd "$dir" && for entry in * .[!.]*; do
+    [ -e "$entry" ] || continue
+    find "$entry" | head -n 10
+    find "$entry" -type f | head -n 3 | while IFS= read -r file; do
+      printf '%s starts: ' "$file"
+      head -n 1 "$file" | head -c 300 | LC_ALL=C tr -cd '[:print:]'
+      echo
+    done
+  done)
   return 1
 }
 
@@ -281,6 +294,39 @@ build_gate_cli() {
   [ -f "$GATE_CLI" ] || [ -f "$GATE_CLI.exe" ]
 }
 
+# The capture crate is the hardware-neutral half of the capture boundary: a
+# serial, USB, Bluetooth or camera crate in its normal dependency graph means
+# a device leaked into the logic.
+capture_boundary() {
+  local tree hits
+  tree="$(cargo tree -p focusforge-capture -e normal --prefix none)" || return 1
+  hits="$(grep -E '^(serialport|tokio-serial|mio-serial|btleplug|bluer|rusb|nusb|hidapi|libusb)' <<<"$tree")"
+  [ -z "$hits" ] && return 0
+  echo "focusforge-capture depends on a hardware I/O crate:"
+  echo "$hits"
+  return 1
+}
+
+# Lints and tests the off-by-default capture features that no other stage
+# turns on (`--all-features` is not used: it pulls in gpu-tests).
+capture_backends() {
+  cargo clippy -p focusforge-capture-backends -p focusforge-cli \
+    --features focusforge-cli/capture-simulator,focusforge-capture-backends/simulator,focusforge-capture-backends/folder \
+    --all-targets -- -D warnings || return 1
+  # nextest, not `cargo test`: it runs every test binary of a call at once
+  # instead of one after another (the stage's test runs: 146 s before, 70 s after).
+  cargo nextest run -p focusforge-capture-backends --features simulator || return 1
+  cargo nextest run -p focusforge-capture-backends --features folder,simulator || return 1
+  cargo nextest run -p focusforge-capture-backends --features process,simulator || return 1
+  # `capture-process` is a default feature, so one call covers capture_process too.
+  cargo nextest run -p focusforge-cli --features capture-simulator --bin focusforge-cli \
+    --test capture_cli --test capture_run --test capture_search --test capture_setup \
+    --test capture_process || return 1
+  cargo clippy -p focusforge-gui --features capture-simulator --all-targets -- -D warnings || return 1
+  cargo nextest run -p focusforge-gui --features capture-simulator,capture-process \
+    --test capture_rig --test capture_motion --test capture_run || return 1
+}
+
 # --- static checks: seconds each, no side effects ---------------------------
 run_gate "rustfmt"          cargo fmt --all --check
 run_gate "licenses"         tools/check-licenses.sh
@@ -290,20 +336,18 @@ tool_selftest "source headers selftest" tools/check-headers-selftest.sh
 run_gate "NOTICE"           tools/check-notice.sh
 tool_selftest "NOTICE selftest"  tools/check-notice-selftest.sh
 tool_selftest "logging selftest" tools/check-logging-selftest.sh
-tool_selftest "workflow selftest" python3 tools/check-workflow-selftest.py
 tool_selftest "release assets selftest" python3 tools/check-release-assets-selftest.py
+tool_selftest "python locator selftest" python3 -I tools/python-locator-selftest.py
 tool_selftest "release smoke selftest" tools/smoke-release-selftest.sh
 run_gate "fixture manifest" tools/check-fixtures.sh
 tool_selftest "fixture manifest selftest" tools/check-fixtures-selftest.sh
 tool_selftest "host Lua selftest" tools/check-host-lua-selftest.sh
 tool_selftest "lock directory selftest" tools/with-lock-selftest.sh
-tool_selftest "cargo jobs selftest" tools/cargo-jobs-selftest.sh
 tool_selftest "tiff-diff selftest" python3 tools/tiff-diff.py --selftest
 tool_selftest "image-metrics selftest" python3 tools/image-metrics.py --selftest
 tool_selftest "editor-latency selftest" python3 tools/editor-latency.py --selftest
 tool_selftest "perf-summary selftest" python3 tools/perf-summary.py --selftest
 tool_selftest "rawtiff selftest" python3 tools/lib/rawtiff.py --selftest
-tool_selftest "download selftest" python3 tools/lib/download.py --selftest
 tool_selftest "make-fixtures selftest" python3 tools/lib/make_fixtures.py --selftest
 run_gate "test bodies"      python3 tools/check-test-bodies.py
 tool_selftest "test bodies selftest" python3 tools/check-test-bodies.py --selftest
@@ -404,9 +448,13 @@ if [ "$STATIC_ONLY" -eq 0 ]; then
   # without running anything. ~35s on an already-compiled tree: ~24s of
   # `trace_cli`, whose tests run focusforge-cli over fixtures/mantis-512, and
   # ~9s of `editor_trace`, whose two traced tests need a graphics adapter and
-  # skip without one.
+  # skip without one, and the live preview's span test, which only compiles
+  # with the feature and runs in the `--lib` target.
   [ "$QUICK" -eq 1 ] || run_gate "trace feature"  sh -c 'cargo test -p focusforge-cli --features trace --test trace_cli \
-                                && cargo test -p focusforge-gui --features trace --test editor_trace'
+                                && cargo test -p focusforge-gui --features trace --test editor_trace \
+                                && cargo test -p focusforge-gui --features trace --lib live_stack::tests::live_preview_records'
+  [ "$QUICK" -eq 1 ] || run_gate "capture backends" capture_backends
+  run_gate "capture boundary" capture_boundary
   # The theme sheet is built out of the stages above; this one lints it and runs
   # its tests, when a UI path or workspace input changed.
   if [ "$QUICK" -eq 0 ]; then

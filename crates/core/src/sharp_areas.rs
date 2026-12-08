@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //! Sharp areas per image: square cells of `cell-size` px from the top left
 //! (smaller at the right and bottom edges), each scored per frame by the mean
 //! depth-map focus score. A cell counts in the frame of its peak score (the
@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use serde::Serialize;
 
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use crate::fuse::PyramidError;
 use crate::fuse::laplacian::score_plane;
 use crate::fuse::sharpness::{DETAIL_REACH, detail_plane};
@@ -91,7 +91,7 @@ pub static SHARP_AREA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     ]
 });
 
-/// The result of [`count_sharp_areas`].
+/// The result of `count_sharp_areas`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharpAreas {
     /// Cells in the image: `ceil(width / cell-size) × ceil(height / cell-size)`.
@@ -125,7 +125,6 @@ impl PairOverlap {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SharpAreasError {
     #[error(transparent)]
     Params(#[from] ParamError),
@@ -167,7 +166,7 @@ pub(crate) fn score_tile(
         read.width as usize * read.height as usize * spp as usize,
         0u16,
     );
-    reader.read_tile_into(frame, read, samples)?;
+    reader.read(ReadReq::plain(frame, read), ReadBuf::U16(samples))?;
     let detail = detail_plane(samples, read.width, read.height, spp)?;
     Ok(score_plane(&detail, SCORE_RADIUS))
 }
@@ -518,6 +517,7 @@ pub fn develop_for_count(
 ///
 /// `values` are checked against [`SHARP_AREA_PARAMS`] before any read.
 /// `control` is asked to stop before each tile read and told of each finished one.
+#[cfg(feature = "test-algorithms")]
 pub fn count_sharp_areas(
     reader: &dyn TileReader,
     frames: usize,
@@ -527,7 +527,7 @@ pub fn count_sharp_areas(
     tile_size: u32,
     control: &dyn TileControl,
 ) -> Result<SharpAreas, SharpAreasError> {
-    count_sharp_areas_reporting(
+    count_sharp_areas_reporting_with_backend(
         reader,
         frames,
         extent,
@@ -536,10 +536,11 @@ pub fn count_sharp_areas(
         tile_size,
         control,
         &mut |_| {},
+        None,
     )
 }
 
-/// [`count_sharp_areas`], reading every frame of one tile before the next
+/// `count_sharp_areas`, reading every frame of one tile before the next
 /// tile, and calling `on_tile` after each tile with the counts of the cells
 /// decided so far. A cell is decided once every tile covering it has been
 /// read in every frame, so the reported counts never decrease and the last
@@ -548,27 +549,12 @@ pub fn count_sharp_areas(
 /// read so a raised cap widens a running count; the result is bit-identical
 /// at every cap. `control` is asked to stop before each frame's read of a
 /// tile and told of each finished read; a held control makes the count wait.
-#[allow(clippy::too_many_arguments)]
-pub fn count_sharp_areas_reporting(
-    reader: &dyn TileReader,
-    frames: usize,
-    extent: (u32, u32),
-    spp: u32,
-    values: &ParamValues,
-    tile_size: u32,
-    control: &dyn TileControl,
-    on_tile: &mut dyn FnMut(&[u32]),
-) -> Result<SharpAreas, SharpAreasError> {
-    count_sharp_areas_reporting_with_backend(
-        reader, frames, extent, spp, values, tile_size, control, on_tile, None,
-    )
-}
-
-/// [`count_sharp_areas_reporting`] with the frame tile scores computed by
-/// `backend` when the run reaches its [`SharpnessBackend::min_pixel_frames`];
-/// the per-cell sums and decisions stay on the host in `f64`, so the result
-/// differs from the CPU count only where a cell's score lies within the
-/// backend's score error of a decision rule.
+///
+/// With a `backend`, it computes the frame tile scores when the run reaches
+/// its [`SharpnessBackend::min_pixel_frames`]; the per-cell sums and decisions
+/// stay on the host in `f64`, so the result differs from the CPU count only
+/// where a cell's score lies within the backend's score error of a decision
+/// rule.
 #[allow(clippy::too_many_arguments)]
 pub fn count_sharp_areas_reporting_with_backend(
     reader: &dyn TileReader,
@@ -784,47 +770,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::io::{FrameError, TiffError};
     use crate::job::JobControl;
     use crate::params::ParamViolation;
+    use crate::test_algorithms::MemStack;
     use crate::tile::{NoControl, Rect};
 
     const WIDTH: u32 = 200;
     const HEIGHT: u32 = 136;
     const TILE: u32 = 96;
 
-    struct VecReader {
-        frames: Vec<Vec<u16>>,
-    }
+    type VecReader = MemStack<u16>;
 
-    impl TileReader for VecReader {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            let expected = rect.width as usize * rect.height as usize;
-            if out.len() != expected {
-                return Err(AlgorithmError::Frame(FrameError::Tiff(
-                    TiffError::BufferSize {
-                        expected,
-                        got: out.len(),
-                    },
-                )));
-            }
-            for (row, chunk) in out.chunks_exact_mut(rect.width as usize).enumerate() {
-                let start = (rect.y as usize + row) * WIDTH as usize + rect.x as usize;
-                chunk.copy_from_slice(&self.frames[frame][start..start + chunk.len()]);
-            }
-            Ok(())
-        }
+    fn stack(frames: Vec<Vec<u16>>) -> VecReader {
+        MemStack::new(WIDTH, HEIGHT, 1, frames)
     }
 
     struct PanicReader;
 
     impl TileReader for PanicReader {
-        fn read_tile_into(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
             panic!("a refused count must not read");
         }
     }
@@ -857,9 +821,11 @@ mod tests {
 
     /// Frame 0 is sharp left of column 128, frame 2 right of it, frame 1 flat.
     fn split_stack() -> VecReader {
-        VecReader {
-            frames: vec![frame(|x| x < 128), frame(|_| false), frame(|x| x >= 128)],
-        }
+        stack(vec![
+            frame(|x| x < 128),
+            frame(|_| false),
+            frame(|x| x >= 128),
+        ])
     }
 
     fn values(pairs: &[(&str, ParamValue)]) -> ParamValues {
@@ -986,27 +952,21 @@ mod tests {
 
     #[test]
     fn a_tied_peak_counts_in_the_lowest_index_frame() {
-        let tied = VecReader {
-            frames: vec![frame(|_| true), frame(|_| true), frame(|_| false)],
-        };
+        let tied = stack(vec![frame(|_| true), frame(|_| true), frame(|_| false)]);
         let result = count(&tied, &ParamValues::new()).unwrap();
         assert_eq!(result.counts, vec![12, 0, 0]);
     }
 
     #[test]
     fn a_flat_stack_counts_nothing() {
-        let flat = VecReader {
-            frames: vec![frame(|_| false), frame(|_| false)],
-        };
+        let flat = stack(vec![frame(|_| false), frame(|_| false)]);
         let result = count(&flat, &ParamValues::new()).unwrap();
         assert_eq!(result.counts, vec![0, 0]);
     }
 
     #[test]
     fn a_single_frame_counts_nothing() {
-        let single = VecReader {
-            frames: vec![frame(|_| true)],
-        };
+        let single = stack(vec![frame(|_| true)]);
         let result = count(&single, &ParamValues::new()).unwrap();
         assert_eq!(result.counts, vec![0]);
     }
@@ -1031,9 +991,7 @@ mod tests {
                 (30_000 + (t - 30_000) / 3) as u16
             })
             .collect();
-        let stack = VecReader {
-            frames: vec![frame(|_| true), faint],
-        };
+        let stack = stack(vec![frame(|_| true), faint]);
         let at = |contrast| {
             count(
                 &stack,
@@ -1120,7 +1078,7 @@ mod tests {
         tile_size: u32,
     ) -> (Vec<Vec<u32>>, SharpAreas) {
         let mut reported = Vec::new();
-        let result = count_sharp_areas_reporting(
+        let result = count_sharp_areas_reporting_with_backend(
             reader,
             reader.frames.len(),
             (WIDTH, HEIGHT),
@@ -1129,6 +1087,7 @@ mod tests {
             tile_size,
             &NoControl,
             &mut |counts| reported.push(counts.to_vec()),
+            None,
         )
         .unwrap();
         (reported, result)
@@ -1193,7 +1152,7 @@ mod tests {
     }
 
     impl TileReader for Probe {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -1206,7 +1165,10 @@ mod tests {
                 .unwrap()
                 .push((frame, rect.x, rect.y, rect.width, rect.height));
             std::thread::sleep(std::time::Duration::from_millis(5));
-            let result = self.inner.read_tile_into(frame, rect, out);
+            let result = self
+                .inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop);
             self.live.fetch_sub(1, Ordering::SeqCst);
             result
         }
@@ -1231,7 +1193,7 @@ mod tests {
                     let control = JobControl::new();
                     control.set_admission_cap(cap);
                     let mut reported = Vec::new();
-                    let result = count_sharp_areas_reporting(
+                    let result = count_sharp_areas_reporting_with_backend(
                         &stack,
                         3,
                         (WIDTH, HEIGHT),
@@ -1240,6 +1202,7 @@ mod tests {
                         tile_size,
                         &*control,
                         &mut |counts| reported.push(counts.to_vec()),
+                        None,
                     )
                     .unwrap();
                     (reported, result)
@@ -1259,7 +1222,7 @@ mod tests {
         let control = JobControl::new();
         control.set_admission_cap(Some(1));
         let mut peak_after_first_tile = None;
-        let result = count_sharp_areas_reporting(
+        let result = count_sharp_areas_reporting_with_backend(
             &probe,
             3,
             (WIDTH, HEIGHT),
@@ -1273,6 +1236,7 @@ mod tests {
                     control.set_admission_cap(None);
                 }
             },
+            None,
         )
         .unwrap();
         assert_eq!(peak_after_first_tile, Some(1), "one read at a time at low");
@@ -1370,7 +1334,7 @@ mod tests {
         let frames = (0..4)
             .map(|index| frame_where(|x, y| overlap_roles(x / 16, y / 16).contains(&index)))
             .collect();
-        VecReader { frames }
+        stack(frames)
     }
 
     fn overlap_values() -> ParamValues {
@@ -1409,7 +1373,7 @@ mod tests {
             for cap in [Some(1), None] {
                 let control = JobControl::new();
                 control.set_admission_cap(cap);
-                let result = count_sharp_areas_reporting(
+                let result = count_sharp_areas_reporting_with_backend(
                     &stack,
                     4,
                     (WIDTH, HEIGHT),
@@ -1418,6 +1382,7 @@ mod tests {
                     tile_size,
                     &*control,
                     &mut |_| {},
+                    None,
                 )
                 .unwrap();
                 assert_eq!(result, wanted, "tile {tile_size}, cap {cap:?}");
@@ -1427,18 +1392,14 @@ mod tests {
 
     #[test]
     fn overlap_of_a_single_frame_is_empty() {
-        let single = VecReader {
-            frames: vec![frame(|_| true)],
-        };
+        let single = stack(vec![frame(|_| true)]);
         let result = count(&single, &ParamValues::new()).unwrap();
         assert!(result.overlaps.is_empty());
     }
 
     #[test]
     fn overlap_of_a_flat_stack_has_no_data() {
-        let flat = VecReader {
-            frames: vec![frame(|_| false), frame(|_| false), frame(|_| false)],
-        };
+        let flat = stack(vec![frame(|_| false), frame(|_| false), frame(|_| false)]);
         let result = count(&flat, &ParamValues::new()).unwrap();
         assert_eq!(result.overlaps, vec![PairOverlap { both: 0, either: 0 }; 2]);
         assert!(result.overlaps.iter().all(|pair| pair.share().is_none()));

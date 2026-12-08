@@ -1,13 +1,15 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Analytics overlay's rows: one per frame in fuse order, with the
-//! frame's sharp-area count. Plain Rust, no `use slint::` -- `crate::controller`
+//! frame's sharp-area count, or one per position of the last capture-range
+//! sweep, with the cells peaking there. Plain Rust, no `use slint::` -- `crate::controller`
 //! owns the state and `crate::bridge` maps `AnalyticsRow` onto the overlay.
 
 use std::path::{Path, PathBuf};
 
+use focusforge_capture::search::{Range, Visit};
 use focusforge_core::gpu::SharpnessBackend;
-use focusforge_core::io::{FrameReader, RawPrecision, open_frame_set_at};
+use focusforge_core::io::{FrameReader, RawPrecision, open_frame_set_with};
 use focusforge_core::params::ParamValues;
 pub(crate) use focusforge_core::sharp_areas::SharpAreas;
 use focusforge_core::sharp_areas::{
@@ -18,6 +20,7 @@ use focusforge_core::tile::{HostBudget, TileControl};
 use focusforge_core::zmap::source_color;
 
 use crate::images::file_name;
+use crate::live_stack::millimetres;
 
 /// How far a row's count is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub struct AnalyticsRow {
     pub fraction: f32,
     pub count: u32,
     pub value: RowValue,
+    /// Drawn on the subtle accent fill: a swept position where the subject peaks.
+    pub tinted: bool,
 }
 
 /// One segment of the overlap bar: a neighbour pair of frames.
@@ -64,12 +69,17 @@ pub enum AnalyticsView {
     /// No stack is open to count.
     #[default]
     Waiting,
+    /// The Live stack tab before its first capture-range sweep.
+    NoSweep,
     /// The stack's rows while its count runs, each pending or partial.
     Counting(Vec<AnalyticsRow>),
     /// The finished count: the rows and one overlap segment per neighbour pair.
     Rows(Vec<AnalyticsRow>, Vec<OverlapSegment>),
     /// The count failed; no rows are shown.
     Failed(String),
+    /// The last capture-range sweep: one row per swept position and the
+    /// proposed range line, empty when the sweep proposed none.
+    Capture(Vec<AnalyticsRow>, String),
 }
 
 /// How hard the live count works.
@@ -111,8 +121,30 @@ pub(crate) fn build_rows(frames: &[PathBuf], counts: &[u32], value: RowValue) ->
             },
             count,
             value,
+            tinted: false,
         })
         .collect()
+}
+
+/// The view of a finished sweep: per visit, its position in mm and its subject
+/// cells as the count, tinted when any cell peaks there; `range` as the
+/// proposed range, in sweep direction.
+pub(crate) fn capture_view(visits: &[Visit], range: Option<Range>) -> AnalyticsView {
+    let frames: Vec<PathBuf> = visits.iter().map(|visit| visit.frame.clone()).collect();
+    let counts: Vec<u32> = visits
+        .iter()
+        .map(|visit| u32::try_from(visit.subject_cells).unwrap_or(u32::MAX))
+        .collect();
+    let mm = |nm: i64| format!("{} mm", millimetres(nm as f64 / 1e6));
+    let mut rows = build_rows(&frames, &counts, RowValue::Final);
+    for (row, visit) in rows.iter_mut().zip(visits) {
+        row.mm_text = mm(visit.position_nm);
+        row.tinted = visit.subject_cells > 0;
+    }
+    let proposal = range.map_or_else(String::new, |(from, to)| {
+        format!("Proposed range {} to {}", mm(from), mm(to))
+    });
+    AnalyticsView::Capture(rows, proposal)
 }
 
 /// Sharp areas in either frame below which a pair's share is not trusted.
@@ -208,7 +240,7 @@ pub(crate) fn count_frames<B: SharpnessBackend>(
         Some(reader) => reader,
         None => {
             let budget = HostBudget::host_derived(&focusforge_core::host::snapshot());
-            opened = open_frame_set_at(frames, budget, RawPrecision::F32)
+            opened = open_frame_set_with(frames, budget, Some(RawPrecision::F32))
                 .map_err(|err| CountError::Failed(err.to_string()))?;
             develop_for_count(
                 opened.reader.as_ref(),
@@ -255,6 +287,47 @@ mod tests {
         assert_eq!(rows[1].name, "01.tif");
         assert_eq!(rows[2].chip, source_color(2, 3));
         assert!(rows.iter().all(|r| r.mm_text.is_empty()));
+    }
+
+    #[test]
+    fn capture_rows_give_each_visit_its_mm_and_count_and_tint_the_subject_ones() {
+        let visits: Vec<Visit> = [
+            (5_150_000, 0),
+            (3_200_000, 4),
+            (1_250_000, 8),
+            (-600_000, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (position_nm, subject_cells))| Visit {
+            position_nm,
+            frame: PathBuf::from(format!("/sweep/frame-{i:04}.tif")),
+            subject_cells,
+        })
+        .collect();
+        // A sweep from high to low proposes its range in that direction.
+        let view = capture_view(&visits, Some((5_150_000, 1_250_000)));
+        let AnalyticsView::Capture(rows, proposal) = view else {
+            panic!("a capture view: {view:?}");
+        };
+        assert_eq!(proposal, "Proposed range 5.150 mm to 1.250 mm");
+        let mm: Vec<&str> = rows.iter().map(|r| r.mm_text.as_str()).collect();
+        assert_eq!(mm, ["5.150 mm", "3.200 mm", "1.250 mm", "\u{2212}0.600 mm"]);
+        assert_eq!(
+            rows.iter().map(|r| r.count).collect::<Vec<_>>(),
+            [0, 4, 8, 0]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.tinted).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+        assert_eq!(rows[1].name, "frame-0001.tif");
+        assert_eq!(rows[1].fraction, 0.5);
+        assert!(rows.iter().all(|r| r.value == RowValue::Final));
+        assert!(matches!(
+            capture_view(&visits, None),
+            AnalyticsView::Capture(_, ref line) if line.is_empty()
+        ));
     }
 
     /// Declines every tile after counting the offer, so the count runs on the CPU.
@@ -335,13 +408,14 @@ mod tests {
     }
 
     impl focusforge_core::algorithm::TileReader for StoreCalls {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: focusforge_core::tile::Rect,
             out: &mut [u16],
         ) -> Result<(), focusforge_core::algorithm::AlgorithmError> {
-            self.inner.read_tile_into(frame, rect, out)
+            let req = focusforge_core::algorithm::ReadReq::plain(frame, rect);
+            self.inner.read(req, out.into()).map(drop)
         }
     }
 

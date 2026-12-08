@@ -1,23 +1,21 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The out-of-core tile scheduler: walks a [`TilePlan`] in parallel with a
 //! **scheduler-owned** rayon thread pool (never the global default, which is
 //! sized from the machine and from `RAYON_NUM_THREADS`), and hands every tile
 //! to a [`TileConsumer`] as an on-demand [`TileCtx`]: frame `f`'s matching
-//! tile is read through a [`TileReader`] when the consumer reaches it, passed
-//! through the [`FramePreprocess`] hook, and overwritten by
-//! the next frame. A tile therefore holds one frame-tile and one coverage
-//! mask, never one per frame.
+//! tile is read through a [`TileReader`] when the consumer reaches it and
+//! overwritten by the next frame. A tile therefore holds one frame-tile and
+//! one coverage mask, never one per frame.
 //!
 //! # A consumer that supplies its own pixels
 //!
 //! A [`TileConsumer`] answering [`TileConsumer::supplies_own_pixels`] `true`
 //! (a GPU-backed consumer, for instance) is handed an empty context and reads
 //! nothing here -- it pulls its own, possibly footprint-grown, source rects
-//! instead of the scheduler's own destination read rect. Two consequences
-//! follow: [`TileRunReport::frame_tiles_read`] is `0` on that path, because
-//! the scheduler genuinely read no frame-tile; and the [`FramePreprocess`]
-//! hook is never called for that tile.
+//! instead of the scheduler's own destination read rect.
+//! [`TileRunReport::frame_tiles_read`] is `0` on that path, because the
+//! scheduler genuinely read no frame-tile.
 //!
 //! # Memory budget: an admission gate, not the thread count
 //!
@@ -59,7 +57,7 @@
 //! available), the stated
 //! [`DEFAULT_MAX_BYTES_IN_FLIGHT`] constant when the host probe degrades
 //! (`Provenance::HostFallback`), or whatever a caller supplies explicitly
-//! (`Provenance::Explicit`, via [`TileSchedulerOptions::explicit_budget`]).
+//! (`Provenance::Explicit`, via `TileSchedulerOptions::explicit_budget`).
 //! A host-derived budget below one tile refuses the run outright
 //! (`TileError::HostMemoryTooSmall`); an explicit or flag-capped budget
 //! floors at 1 tile instead. During a run, the gate
@@ -75,6 +73,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rayon::prelude::*;
 
 use crate::algorithm::{TileCtx, TileReader};
+#[cfg(feature = "test-algorithms")]
 use crate::host::HostFacts;
 use crate::params::{Provenance, StackContext};
 use crate::tile::TileError;
@@ -82,7 +81,6 @@ use crate::tile::budget::{HostBudget, HostBudgetGate, HostSources};
 use crate::tile::consumer::{TileConsumer, TileJob};
 use crate::tile::control::{NoControl, TileControl};
 use crate::tile::plan::{DEFAULT_TILE_SIZE, PlannedTile, TilePlan, TileSupport};
-use crate::tile::preprocess::FramePreprocess;
 use crate::tile::scratch::ScratchDir;
 use crate::timing::measurement_scope;
 
@@ -174,6 +172,7 @@ impl TileSchedulerOptions {
     /// A caller-stated budget in bytes: never probes, never arms the
     /// runtime back-off, and floors at 1 tile rather than refusing.
     /// What every existing test site uses.
+    #[cfg(feature = "test-algorithms")]
     pub fn explicit_budget(scratch_base: impl Into<PathBuf>, max_bytes_in_flight: u64) -> Self {
         TileSchedulerOptions {
             tile_size: DEFAULT_TILE_SIZE,
@@ -189,6 +188,7 @@ impl TileSchedulerOptions {
     /// A fabricated [`HostFacts`] in place of a live probe -- the seam a
     /// test uses to substitute a large or a tiny host without touching the
     /// machine actually running the suite.
+    #[cfg(feature = "test-algorithms")]
     pub fn with_host_facts(scratch_base: impl Into<PathBuf>, facts: &HostFacts) -> Self {
         TileSchedulerOptions {
             tile_size: DEFAULT_TILE_SIZE,
@@ -292,29 +292,53 @@ pub(crate) fn pool_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-/// The order a run hands `tiles` to the pool. Without bands it is the order
-/// given (plan order); with `band_columns` of `w` it walks the plan in
-/// vertical bands of `w` tile columns, band by band, row by row within a band,
-/// so a tile's vertical neighbour starts `w` tiles after it instead of a whole
-/// plan row later and its shared pages are still cached. Columns are ranked
-/// over the whole `plan`, so a resume subset lands in the same bands.
+/// The order a run hands `tiles` to the pool, starting at the image centre.
+/// With the whole stack in the file cache (`stack_cached`) it runs square
+/// rings of tiles outward, plan order within a ring. Otherwise it runs whole
+/// tile rows, the middle row first, so the tiles of a row share their reads.
+///
+/// When `band_columns` is narrower than the plan it walks vertical bands of
+/// that many tile columns instead, band by band, row by row within a band, so
+/// a tile's vertical neighbour starts that many tiles after it and its shared
+/// pages are still cached. Columns and rows are ranked over the whole `plan`,
+/// so a resume subset keeps the same order.
 fn dispatch_order<'a>(
     plan: &TilePlan,
     tiles: &'a [PlannedTile],
     band_columns: Option<usize>,
+    stack_cached: bool,
 ) -> Vec<&'a PlannedTile> {
+    let origins = |axis: fn(&PlannedTile) -> u32| {
+        let mut origins: Vec<u32> = plan.tiles().iter().map(axis).collect();
+        origins.sort_unstable();
+        origins.dedup();
+        origins
+    };
+    let columns = origins(|t| t.interior().x);
+    let rows = origins(|t| t.interior().y);
+    let rank = |origins: &[u32], origin: u32| {
+        origins
+            .binary_search(&origin)
+            .expect("a tile's origin is one of the plan's")
+    };
+
     let mut order: Vec<&PlannedTile> = tiles.iter().collect();
-    if let Some(width) = band_columns {
-        let mut columns: Vec<u32> = plan.tiles().iter().map(|t| t.interior().x).collect();
-        columns.sort_unstable();
-        columns.dedup();
-        let band = |tile: &PlannedTile| {
-            let rank = columns
-                .binary_search(&tile.interior().x)
-                .expect("a tile's column origin is one of the plan's");
-            rank / width.max(1)
-        };
-        order.sort_by_key(|tile| (band(tile), tile.interior().y, tile.interior().x));
+    match band_columns {
+        Some(width) if width < columns.len() => order.sort_by_key(|tile| {
+            let band = rank(&columns, tile.interior().x) / width.max(1);
+            (band, tile.interior().y, tile.interior().x)
+        }),
+        // Twice the distance from the middle rank, so an even tile count has
+        // an integer centre too. The sort is stable.
+        _ => order.sort_by_key(|tile| {
+            let dx = (2 * rank(&columns, tile.interior().x)).abs_diff(columns.len() - 1);
+            let dy = (2 * rank(&rows, tile.interior().y)).abs_diff(rows.len() - 1);
+            if stack_cached {
+                (dx.max(dy), 0, 0)
+            } else {
+                (dy, tile.interior().y, tile.interior().x)
+            }
+        }),
     }
     order
 }
@@ -326,7 +350,8 @@ pub struct TileRunReport {
     pub frame_tiles_read: usize,
     pub in_flight_limit: usize,
     /// The width, in tile columns, of the vertical bands tiles were admitted
-    /// in; `None` when they were admitted in plan order.
+    /// in. Tiles start at the image centre instead when this is `None` or
+    /// covers every column.
     pub band_columns: Option<usize>,
     pub peak_in_flight: usize,
     /// The budget's byte value, as reported by `HostBudget::bytes()` at
@@ -357,10 +382,9 @@ pub struct ControlledRun {
 
 /// Internal short-circuit sentinel for
 /// [`TileScheduler::run_tiles_controlled`]'s `try_for_each_init`. Never a
-/// [`TileError`] variant -- `TileError` is `#[non_exhaustive]` and every one
-/// of its variants already means failure; a `Cancelled` variant there
-/// would make every existing `match` on `TileError` read a user's pause as a
-/// broken run.
+/// [`TileError`] variant -- every one of that type's variants already means
+/// failure; a `Cancelled` variant there would make every existing `match` on
+/// `TileError` read a user's pause as a broken run.
 ///
 /// `Failed` carries no payload: `TileError` is not `Clone` (it wraps
 /// `std::io::Error` and `rayon::ThreadPoolBuildError`, neither of which is),
@@ -459,16 +483,17 @@ pub struct TileScheduler<'a> {
     pool_threads: usize,
     bytes_per_tile: u64,
     page_cache_bytes_per_tile: u64,
+    stack_cached: bool,
     budget: HostBudget,
     gate: HostBudgetGate,
 }
 
 impl<'a> TileScheduler<'a> {
     /// `samples_per_pixel` is a separate argument, not a `StackContext`
-    /// field: `StackContext` is `#[non_exhaustive]` with a three-argument
-    /// `new`, and `TileReader` exposes no geometry of its own. A value that
-    /// disagrees with the reader surfaces on the first tile as that
-    /// reader's own error, wrapped in [`TileError::Consumer`].
+    /// field: `StackContext::new` takes three arguments, and `TileReader`
+    /// exposes no geometry of its own. A value that disagrees with the reader
+    /// surfaces on the first tile as that reader's own error, wrapped in
+    /// [`TileError::Consumer`].
     pub fn new(
         reader: &'a dyn TileReader,
         stack: StackContext,
@@ -503,6 +528,16 @@ impl<'a> TileScheduler<'a> {
             pool_threads,
             options.host.clone(),
         );
+        let stack_bytes = [
+            u64::from(stack.width),
+            u64::from(stack.height),
+            u64::from(samples_per_pixel),
+            reader.sample_format().bytes(),
+            stack.frame_count as u64,
+        ]
+        .into_iter()
+        .fold(1u64, u64::saturating_mul);
+        let stack_cached = gate.cache_holds(stack_bytes);
 
         Ok(TileScheduler {
             reader,
@@ -513,6 +548,7 @@ impl<'a> TileScheduler<'a> {
             pool_threads,
             bytes_per_tile: bytes,
             page_cache_bytes_per_tile: working_set,
+            stack_cached,
             budget: options.budget,
             gate,
         })
@@ -538,7 +574,8 @@ impl<'a> TileScheduler<'a> {
     /// The width, in tile columns, of the vertical bands a run admits tiles
     /// in: how many tiles' page-cache working sets the host's memory limit
     /// holds. `None` when the reader reports no working set or the host
-    /// facts are unavailable; tiles are then admitted in plan order.
+    /// facts are unavailable. Tiles start at the image centre when this
+    /// is `None` or covers every column.
     pub fn band_columns(&self) -> Option<usize> {
         self.gate.band_columns()
     }
@@ -559,6 +596,7 @@ impl<'a> TileScheduler<'a> {
 
     /// The rayon pool's own thread count -- `available_parallelism()`,
     /// independent of the memory budget.
+    #[cfg(feature = "test-algorithms")]
     pub fn pool_threads(&self) -> usize {
         self.pool_threads
     }
@@ -575,40 +613,20 @@ impl<'a> TileScheduler<'a> {
         self.gate.limit()
     }
 
-    /// Run every tile of this scheduler's plan.
-    pub fn run(
-        &self,
-        preprocess: &dyn FramePreprocess,
-        consumer: &dyn TileConsumer,
-    ) -> Result<TileRunReport, TileError> {
-        self.run_tiles(self.plan.tiles(), preprocess, consumer)
-    }
-
-    /// Run exactly `tiles` (a subset of, or all of, `self.plan().tiles()`).
-    /// The subset entry point the ignored reference-stack test uses to
-    /// schedule a bounded number of tiles without materializing a frame,
-    /// and a resume path can reuse to restart a partially-completed
-    /// run.
-    pub fn run_tiles(
-        &self,
-        tiles: &[PlannedTile],
-        preprocess: &dyn FramePreprocess,
-        consumer: &dyn TileConsumer,
-    ) -> Result<TileRunReport, TileError> {
-        self.run_tiles_controlled(tiles, preprocess, consumer, &NoControl)
+    /// Runs every tile of this scheduler's plan.
+    pub fn run(&self, consumer: &dyn TileConsumer) -> Result<TileRunReport, TileError> {
+        self.run_tiles_controlled(self.plan.tiles(), consumer, &NoControl)
             .map(|controlled| controlled.report)
     }
 
-    /// The controlled entry point [`run`](Self::run) and
-    /// [`run_tiles`](Self::run_tiles) delegate to with [`NoControl`], and
-    /// `core::job::Job::run` drives directly: the per-tile loop, with a
-    /// control check as the very first statement of the per-tile closure
-    /// (before `live.fetch_add`, so a skipped unit never counts as in
-    /// flight and never perturbs `peak_in_flight`), and
+    /// Runs exactly `tiles` (a subset of, or all of, `self.plan().tiles()`):
+    /// the per-tile loop, with a control check as the very first statement of
+    /// the per-tile closure (before `live.fetch_add`, so a skipped unit never
+    /// counts as in flight and never perturbs `peak_in_flight`), and
     /// per-index completion bookkeeping so a caller can resume from exactly
-    /// the tiles this call did not finish. This is what makes
-    /// "byte-identical with and without the engine" fall out of the shape
-    /// rather than needing a second code path.
+    /// the tiles this call did not finish. [`run`](Self::run) delegates here
+    /// with [`NoControl`] and `core::job::Job::run` with its own control, so
+    /// output is byte-identical with and without the engine.
     ///
     /// A consumer answering [`TileConsumer::supplies_own_pixels`] `true`
     /// short-circuits the host read loop: it is handed a
@@ -635,7 +653,6 @@ impl<'a> TileScheduler<'a> {
     pub fn run_tiles_controlled(
         &self,
         tiles: &[PlannedTile],
-        preprocess: &dyn FramePreprocess,
         consumer: &dyn TileConsumer,
         control: &dyn TileControl,
     ) -> Result<ControlledRun, TileError> {
@@ -678,11 +695,16 @@ impl<'a> TileScheduler<'a> {
         // names the run it belongs to.
         let parent = tracing::Span::current();
 
+        let order = dispatch_order(
+            &self.plan,
+            tiles,
+            self.gate.band_columns(),
+            self.stack_cached,
+        );
+
         let install_result: Result<(), RunStop> = pool.install(|| {
-            dispatch_order(&self.plan, tiles, self.gate.band_columns())
-                .into_iter()
-                .par_bridge()
-                .try_for_each(|planned: &PlannedTile| -> Result<(), RunStop> {
+            order.into_iter().par_bridge().try_for_each(
+                |planned: &PlannedTile| -> Result<(), RunStop> {
                     // The budget admission permit is acquired first, above
                     // the control check below: the rayon pool's own thread
                     // count is independent of the budget (`pool_threads` is
@@ -736,8 +758,7 @@ impl<'a> TileScheduler<'a> {
                                 });
                         }
 
-                        let ctx =
-                            TileCtx::on_demand(read_rect, frame_count, spp, reader, preprocess);
+                        let ctx = TileCtx::on_demand(read_rect, frame_count, spp, reader);
                         let job = TileJob::new(planned, ctx, &scratch_path);
                         let _consume = measurement_scope("fusion_consume");
                         let consumed = consumer.consume(&job);
@@ -769,7 +790,8 @@ impl<'a> TileScheduler<'a> {
                             Err(RunStop::Failed)
                         }
                     }
-                })
+                },
+            )
         });
 
         // A recorded genuine error always wins over a mere stop request.
@@ -987,7 +1009,16 @@ mod tests {
     }
 
     fn order(plan: &TilePlan, tiles: &[PlannedTile], band_columns: Option<usize>) -> Vec<usize> {
-        dispatch_order(plan, tiles, band_columns)
+        order_with(plan, tiles, band_columns, true)
+    }
+
+    fn order_with(
+        plan: &TilePlan,
+        tiles: &[PlannedTile],
+        band_columns: Option<usize>,
+        stack_cached: bool,
+    ) -> Vec<usize> {
+        dispatch_order(plan, tiles, band_columns, stack_cached)
             .into_iter()
             .map(PlannedTile::index)
             .collect()
@@ -1013,12 +1044,25 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_order_is_plan_order_without_bands_or_with_one_band() {
+    fn dispatch_order_runs_rings_outward_without_bands_or_with_one_band() {
         let plan = seven_column_plan();
-        let plan_order: Vec<usize> = (0..21).collect();
-        assert_eq!(order(&plan, plan.tiles(), None), plan_order);
-        assert_eq!(order(&plan, plan.tiles(), Some(7)), plan_order);
-        assert_eq!(order(&plan, plan.tiles(), Some(100)), plan_order);
+        let rings = [
+            10, // centre
+            2, 3, 4, 9, 11, 16, 17, 18, //
+            1, 5, 8, 12, 15, 19, //
+            0, 6, 7, 13, 14, 20,
+        ];
+        assert_eq!(order(&plan, plan.tiles(), None), rings);
+        assert_eq!(order(&plan, plan.tiles(), Some(7)), rings);
+        assert_eq!(order(&plan, plan.tiles(), Some(100)), rings);
+    }
+
+    #[test]
+    fn dispatch_order_runs_the_middle_row_first_when_the_stack_is_not_cached() {
+        let plan = seven_column_plan();
+        let rows: Vec<usize> = (7..14).chain(0..7).chain(14..21).collect();
+        assert_eq!(order_with(&plan, plan.tiles(), None, false), rows);
+        assert_eq!(order_with(&plan, plan.tiles(), Some(7), false), rows);
     }
 
     #[test]

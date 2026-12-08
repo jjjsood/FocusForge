@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::{Path, PathBuf};
 
@@ -71,17 +71,9 @@ pub fn open_frame_set(paths: &[PathBuf], budget: HostBudget) -> Result<FrameSet,
 }
 
 /// [`open_frame_set`] for a RAW set developed at `precision`: its develop
-/// store is written at that width and its reads equal a store's at it. A TIFF
-/// or JPEG set ignores the precision.
-pub fn open_frame_set_at(
-    paths: &[PathBuf],
-    budget: HostBudget,
-    precision: RawPrecision,
-) -> Result<FrameSet, FrameError> {
-    open_frame_set_with(paths, budget, Some(precision))
-}
-
-fn open_frame_set_with(
+/// store is written at that width and its reads equal a store's at it. `None`
+/// is what [`open_frame_set`] does. A TIFF or JPEG set ignores the precision.
+pub fn open_frame_set_with(
     paths: &[PathBuf],
     budget: HostBudget,
     precision: Option<RawPrecision>,

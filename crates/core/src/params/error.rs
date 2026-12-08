@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Validation and parse failures for [`crate::params`].
 //!
@@ -84,6 +84,7 @@ impl ParamError {
     }
 
     /// The individual violations, in the order they were found.
+    #[cfg(feature = "test-algorithms")]
     pub fn violations(&self) -> &[ParamViolation] {
         &self.violations
     }

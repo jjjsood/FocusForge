@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`BackendFusionConsumer`]: the [`TileConsumer`] that drives a
 //! [`TileBackend`] through the whole warp-then-fuse pipeline for one tile,
@@ -15,7 +15,7 @@ use crate::algorithm::{AlgorithmError, TileCtx, TileReader};
 use crate::align::{Transform, WarpingReader};
 use crate::fuse::FusionConsumer;
 use crate::gpu::TileBackend;
-use crate::tile::{NoopPreprocess, SampleFormat, TileConsumer, TileJob};
+use crate::tile::{SampleFormat, TileConsumer, TileJob};
 
 /// Joins a [`TileBackend`] to a [`FusionConsumer`] sink: `consume` calls
 /// [`TileBackend::warp_fuse_tile`] over the **raw** `reader` (never a
@@ -92,7 +92,7 @@ impl<'a> BackendFusionConsumer<'a> {
     /// what makes a tile finished here equal to the same tile on a run that
     /// never had a backend at all.
     ///
-    /// The context reads through [`TileReader::read_tile_coverage_into`], so
+    /// The context reads through a coverage [`TileReader::read`], so
     /// the sink sees the coverage a warp leaves.
     fn consume_on_host(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
         let warping = WarpingReader::new(
@@ -109,7 +109,6 @@ impl<'a> BackendFusionConsumer<'a> {
             self.transforms.len(),
             self.samples_per_pixel,
             &warping,
-            &NoopPreprocess,
         );
         self.sink
             .consume(&TileJob::new(job.tile(), ctx, job.scratch()))
@@ -160,7 +159,7 @@ impl TileConsumer for BackendFusionConsumer<'_> {
             ) {
                 Ok(output) => {
                     self.device_tiles.fetch_add(1, Ordering::Relaxed);
-                    self.sink.write_output_f32(job, &output)
+                    self.sink.write_output(job, &output)
                 }
                 Err(err) => self.backend_failed(job, err),
             },

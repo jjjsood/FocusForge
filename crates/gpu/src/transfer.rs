@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The upload/readback half of the packed-`u32` storage-buffer path
 //! (`pack.rs` is the arithmetic half).

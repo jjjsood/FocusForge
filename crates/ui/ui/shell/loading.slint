@@ -1,16 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A background load's own progress indicator, centred over the canvas.
 
 import { Theme } from "../theme.slint";
 import { FFLoadingPanel } from "../components/ff_loading_panel.slint";
+import { Shell } from "../shell_state.slint";
 
 export component FFLoadingIndicator inherits Rectangle {
-    in property <bool> load-active: false;
-    in property <string> caption: "Loading…";
-    // Mirrored so a headless test can read whether the threshold has
-    // let the indicator become visible, with no running window.
-    out property <bool> load-visible: gate.shown;
+    property <bool> load-active: Shell.load-active;
 
     // Resets the gate the moment a load ends, so the next one starts its
     // own delay from scratch rather than showing immediately.
@@ -39,7 +36,7 @@ export component FFLoadingIndicator inherits Rectangle {
     panel := FFLoadingPanel {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        caption: root.caption;
+        caption: Shell.load-caption;
         opacity: (root.load-active && gate.shown) ? 1.0 : 0.0;
         // A fully faded panel leaves the render tree: its spinner would
         // otherwise read the animation clock and keep the window redrawing.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Release archives are verified before their executable is used.  The manifest
 # checksums authenticate the per-target checksums below.
 [dump_syms]

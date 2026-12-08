@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/fixture-e2e.sh
 #
 # Drive the built CLI over the checked-in fixtures: the binary someone actually

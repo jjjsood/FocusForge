@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The tab strip doubles as the title bar. Holds project tabs, the drag
 // region, and the three window-control glyphs.
@@ -7,15 +7,10 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFChip } from "../components/ff_chip.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
-
-// One open project's tab -- the plain twin of `crate::controller::ProjectTabView`.
-export struct ProjectTabView {
-    title: string,
-    unsaved: bool,
-    selected: bool,
-    // "" idle, "play" running/paused/cancelling, "ellipsis" waiting.
-    run-mark-icon: string,
-}
+import { FFPressRipple } from "../components/ff_press_ripple.slint";
+import { FFStatusText } from "../components/ff_status_text.slint";
+import { FFTabGlyph } from "../components/ff_tab_glyph.slint";
+import { ProjectTabView } from "../shell_state.slint";
 
 // The one box every element of the tab strip is drawn in -- projects
 // button, scroll arrows, each tab and "+". Shared so their top edge, height
@@ -28,11 +23,18 @@ export struct ProjectTabView {
 component FFStripBox inherits Rectangle {
     in property <bool> active: false;
     in property <bool> hovered: false;
+    // Draws the resting fill at half alpha.
+    in property <bool> disabled: false;
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    out property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    property <color> enabled-fill: root.active ? Theme.surface-raised
+        : (root.hovered ? Theme.surface-hover : Theme.surface-base);
 
     y: ShellGeometry.strip-box-top;
     width: ShellGeometry.strip-box-width;
     height: ShellGeometry.strip-box-height;
-    background: root.active ? Theme.surface-raised : (root.hovered ? Theme.surface-hover : Theme.surface-base);
+    background: Theme.surface-base.with-alpha(0.5).mix(root.enabled-fill, root.disabled-mix);
 
     Rectangle {
         x: 0px;
@@ -101,16 +103,30 @@ component FFTab inherits FFStripBox {
         padding-right: Theme.space-3;
         spacing: Theme.space-3;
 
-        Text {
-            text: root.view.title;
-            color: root.view.selected ? Theme.text-primary : Theme.text-secondary;
-            font-size: Theme.text-body.size;
-            // The selected tab's title reads bold against its inactive
-            // neighbours' regular weight.
-            font-weight: root.view.selected ? 600 : Theme.text-body.weight;
-            overflow: elide;
-            vertical-alignment: center;
+        HorizontalLayout {
+            spacing: Theme.space-1;
             horizontal-stretch: 1;
+
+            if root.view.leading-icon != "": FFTabGlyph {
+                icon: @image-url("../../../../assets/icons/camera.svg");
+                selected: root.view.selected;
+            }
+            Text {
+                text: root.view.title;
+                color: root.view.selected ? Theme.text-primary : Theme.text-secondary;
+                font-size: Theme.text-body.size;
+                // The selected tab's title reads bold against its inactive
+                // neighbours' regular weight.
+                font-weight: root.view.selected ? 600 : Theme.text-body.weight;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+
+        if root.view.badge != "": FFStatusText {
+            text: root.view.badge;
+            tone: root.view.badge-live ? "accent" : "none";
         }
 
         // The run mark takes the unsaved chip's own slot while a tab is
@@ -159,17 +175,25 @@ component FFTabStripIconButton inherits FFStripBox {
     callback triggered();
 
     hovered: area.has-hover && root.enabled;
-    // Disabled reads half opacity with no hover and no clicks -- an icon
-    // button has no other disabled treatment.
-    opacity: root.enabled ? 1.0 : 0.5;
+    // Disabled takes no hover and no clicks.
+    disabled: !root.enabled;
 
     area := TouchArea {
         enabled: root.enabled;
-        clicked => { root.triggered(); }
+        clicked => {
+            ripple.click();
+            root.triggered();
+        }
+    }
+    ripple := FFPressRipple {
+        pressed: area.pressed;
+        pressed-x: area.pressed-x;
+        pressed-y: area.pressed-y;
+        enabled: root.enabled;
     }
     Image {
         source: root.glyph;
-        colorize: Theme.text-secondary;
+        colorize: Theme.text-disabled.mix(Theme.text-secondary, root.disabled-mix);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Theme.icon-md;

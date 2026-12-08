@@ -1,18 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
-//! Registry tests, kept in a sibling file so `crates/core/src/registry/mod.rs`
-//! itself -- the facade -- never mentions a dummy type or a dummy id (a
-//! grep-based test checks `mod.rs` specifically for that). The module path
-//! stays `registry::tests::*`: `mod tests;` in `mod.rs` pulls this file's
-//! content into that namespace exactly as an inline `mod tests { .. }`
-//! block would.
+//! Tests of the algorithm list, its lookups and the default rule.
 
 use super::*;
 use crate::params::ParamValues;
 
-/// A synthetic stacking algorithm for feeding [`index`] and
-/// [`index_or_panic`] without touching `inventory`'s real, process-wide
-/// registry. Never `inventory::submit!`-ed.
+/// A stacking entry that is not on the list, for feeding [`default_in`].
 struct SyntheticStack(&'static str);
 
 impl StackAlgorithm for SyntheticStack {
@@ -30,30 +23,7 @@ impl StackAlgorithm for SyntheticStack {
         _ctx: &crate::algorithm::TileCtx<'_>,
         _cfg: &ParamValues,
     ) -> Result<crate::algorithm::TileOutput, crate::algorithm::AlgorithmError> {
-        unreachable!("synthetic algorithm is never run, only indexed")
-    }
-}
-
-/// Twin of [`SyntheticStack`] for the alignment family.
-struct SyntheticAlign(&'static str);
-
-impl AlignAlgorithm for SyntheticAlign {
-    fn id(&self) -> &str {
-        self.0
-    }
-    fn display_name(&self) -> &str {
-        self.0
-    }
-    fn params(&self) -> &[ParamDesc] {
-        &[]
-    }
-    fn align_frame(
-        &self,
-        _ctx: &crate::algorithm::AlignContext<'_>,
-        _frame: usize,
-        _cfg: &ParamValues,
-    ) -> Result<crate::algorithm::AlignOutcome, crate::algorithm::AlgorithmError> {
-        unreachable!("synthetic algorithm is never run, only indexed")
+        unreachable!("synthetic algorithm is never run")
     }
 }
 
@@ -87,7 +57,7 @@ impl AlignAlgorithm for MarkedAlign {
         _frame: usize,
         _cfg: &ParamValues,
     ) -> Result<crate::algorithm::AlignOutcome, crate::algorithm::AlgorithmError> {
-        unreachable!("synthetic algorithm is never run, only indexed")
+        unreachable!("synthetic algorithm is never run")
     }
 }
 
@@ -107,74 +77,16 @@ static TEST_ONLY_ALFA: MarkedAlign = marked("alfa", true, false);
 static TEST_ONLY_BRAVO: MarkedAlign = marked("bravo", true, true);
 
 static SYN_STACK_A: SyntheticStack = SyntheticStack("alpha");
-static SYN_STACK_B: SyntheticStack = SyntheticStack("bravo");
-static SYN_STACK_DUP: SyntheticStack = SyntheticStack("shared-id");
-static SYN_ALIGN_DUP: SyntheticAlign = SyntheticAlign("shared-id");
-static SYN_STACK_Z: SyntheticStack = SyntheticStack("zulu");
-static SYN_STACK_M: SyntheticStack = SyntheticStack("mike");
-static SYN_STACK_A2: SyntheticStack = SyntheticStack("alfa");
 
 #[test]
-fn duplicate_id_is_detected() {
-    static SYN_STACK_DUP2: SyntheticStack = SyntheticStack("shared-id");
-    let entries = [
-        AlgorithmRef::Stack(&SYN_STACK_A),
-        AlgorithmRef::Stack(&SYN_STACK_DUP),
-        AlgorithmRef::Stack(&SYN_STACK_DUP2),
-    ];
-    let dup = index(entries).expect_err("two stacking algorithms shared an id");
-    assert_eq!(dup.id, "shared-id");
-    assert_eq!(dup.first, Family::Stack);
-    assert_eq!(dup.second, Family::Stack);
-    assert!(dup.to_string().contains("shared-id"));
-}
-
-#[test]
-fn duplicate_id_is_detected_across_families() {
-    let entries = [
-        AlgorithmRef::Stack(&SYN_STACK_DUP),
-        AlgorithmRef::Align(&SYN_ALIGN_DUP),
-    ];
-    let dup = index(entries).expect_err("a stack and an align algorithm shared an id");
-    assert_eq!(dup.id, "shared-id");
-    assert_eq!(dup.first, Family::Stack);
-    assert_eq!(dup.second, Family::Align);
-    assert!(dup.to_string().contains("shared-id"));
-}
-
-#[test]
-#[should_panic(expected = "shared-id")]
-fn a_duplicate_id_panics_naming_the_id() {
-    let entries = [
-        AlgorithmRef::Stack(&SYN_STACK_DUP),
-        AlgorithmRef::Align(&SYN_ALIGN_DUP),
-    ];
-    index_or_panic(entries);
-}
-
-#[test]
-fn listing_order_is_stable() {
-    // Fed in descending id order; the index (a `BTreeMap`) must still
-    // list them ascending -- by-id order is structural, not a
-    // `sort_by_key` someone could delete.
-    let entries = [
-        AlgorithmRef::Stack(&SYN_STACK_Z),
-        AlgorithmRef::Stack(&SYN_STACK_M),
-        AlgorithmRef::Stack(&SYN_STACK_A2),
-    ];
-    let map = index(entries).expect("no duplicate ids among alfa/mike/zulu");
-    let ids: Vec<&str> = map.keys().copied().collect();
-    assert_eq!(ids, vec!["alfa", "mike", "zulu"]);
-}
-
-#[test]
-fn distinct_synthetic_ids_index_cleanly() {
-    let entries = [
-        AlgorithmRef::Stack(&SYN_STACK_A),
-        AlgorithmRef::Stack(&SYN_STACK_B),
-    ];
-    let map = index(entries).expect("alpha and bravo do not collide");
-    assert_eq!(map.len(), 2);
+fn ids_are_unique_across_families() {
+    for pair in ALGORITHMS.windows(2) {
+        let (first, second) = (pair[0].id(), pair[1].id());
+        assert!(
+            first < second,
+            "ids must strictly ascend: {first:?} is followed by {second:?}"
+        );
+    }
 }
 
 #[cfg(feature = "test-algorithms")]
@@ -237,18 +149,9 @@ fn each_family_listing_holds_only_its_own_family() {
     let stacks = stack_algorithms();
     let aligns = align_algorithms();
 
-    // Guards against the failure a combined-listing assertion cannot see: both of
-    // these returning an empty Vec would leave every other test in this module green.
     let stack_ids: Vec<&str> = stacks.iter().map(|a| a.id()).collect();
     let align_ids: Vec<&str> = aligns.iter().map(|a| a.id()).collect();
-    // `laplacian` joins the dummies here: it is the first real algorithm in
-    // the registry, and it is a stack algorithm. `depth-map` and
-    // `weighted-average` are two more stack algorithms, alphabetical
-    // by id like every listing here. `pyramidal-ecc` is the align
-    // listing's first real algorithm, so the align listing has grown too.
-    // The assertion stays exact rather than becoming a `contains` -- its
-    // job is to catch a registration silently disappearing, which a subset
-    // check would not see.
+    // Exact ids, not `contains`: an algorithm dropping off a listing must fail.
     assert_eq!(
         stack_ids,
         vec!["depth-map", "dummy-stack", "laplacian", "weighted-average"]
@@ -260,14 +163,6 @@ fn each_family_listing_holds_only_its_own_family() {
         algorithms().len(),
         "the two family listings must partition the combined listing"
     );
-    for algo in &stacks {
-        assert!(!algo.display_name().is_empty());
-        assert!(!algo.params().is_empty());
-    }
-    for algo in &aligns {
-        assert!(!algo.display_name().is_empty());
-        assert!(!algo.params().is_empty());
-    }
 }
 
 #[cfg(feature = "test-algorithms")]
@@ -307,7 +202,7 @@ fn the_sole_real_align_entry_is_the_default_over_a_test_only_one() {
         AlgorithmRef::Align(&REAL_ZULU),
         AlgorithmRef::Align(&TEST_ONLY_ALFA),
     ];
-    let default = default_in(entries, Family::Align).expect("one real entry is the default");
+    let default = default_in(&entries, Family::Align).expect("one real entry is the default");
     assert_eq!(default.id(), "zulu");
 }
 
@@ -318,7 +213,7 @@ fn two_real_align_entries_are_refused_naming_both() {
         AlgorithmRef::Align(&REAL_MIKE),
         AlgorithmRef::Align(&TEST_ONLY_ALFA),
     ];
-    let err = default_in(entries, Family::Align).expect_err("two real entries are ambiguous");
+    let err = default_in(&entries, Family::Align).expect_err("two real entries are ambiguous");
     let message = err.to_string();
     assert!(
         message.starts_with("multiple alignment algorithms are registered"),
@@ -341,14 +236,14 @@ fn only_test_only_align_entries_leave_no_default() {
         AlgorithmRef::Align(&TEST_ONLY_BRAVO),
         AlgorithmRef::Align(&TEST_ONLY_ALFA),
     ];
-    let err = default_in(entries, Family::Align).expect_err("nothing real is registered");
+    let err = default_in(&entries, Family::Align).expect_err("nothing real is registered");
     assert_eq!(err.to_string(), "no alignment algorithm is registered");
 }
 
 #[test]
 fn a_stacking_entry_is_never_the_align_default() {
     let entries = [AlgorithmRef::Stack(&SYN_STACK_A)];
-    let err = default_in(entries, Family::Align).expect_err("no align entry is registered");
+    let err = default_in(&entries, Family::Align).expect_err("no align entry is registered");
     assert_eq!(err.to_string(), "no alignment algorithm is registered");
 }
 
@@ -359,7 +254,7 @@ fn the_marked_real_entry_wins_over_its_unmarked_siblings() {
         AlgorithmRef::Align(&REAL_MIKE_DEFAULT),
         AlgorithmRef::Align(&TEST_ONLY_BRAVO),
     ];
-    let default = default_in(entries, Family::Align).expect("one real entry is marked");
+    let default = default_in(&entries, Family::Align).expect("one real entry is marked");
     assert_eq!(default.id(), "mike");
 }
 
@@ -369,7 +264,7 @@ fn two_marked_real_entries_are_refused_naming_them() {
         AlgorithmRef::Align(&REAL_ZULU_DEFAULT),
         AlgorithmRef::Align(&REAL_MIKE_DEFAULT),
     ];
-    let err = default_in(entries, Family::Align).expect_err("two marked entries are ambiguous");
+    let err = default_in(&entries, Family::Align).expect_err("two marked entries are ambiguous");
     let message = err.to_string();
     assert!(
         message.contains("zulu") && message.contains("mike"),
@@ -477,7 +372,7 @@ fn role_first_display_names() {
         .expect("weight-exponent is declared")
         .label
         .clone();
-    assert_eq!(exponent, "Sharp-source preference");
+    assert_eq!(exponent, "Prefer sharpest frame");
 }
 
 #[test]

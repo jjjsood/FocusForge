@@ -1,6 +1,6 @@
 # Notice for developers of the Lightroom Classic plug-in
 
-This plug-in is GPL-3.0-or-later and independent of Adobe. It was written from Adobe's public SDK documentation and contains no Adobe code: no SDK files, no sample code or sample text, no Lua compiler, no Adobe images. Keep it that way.
+This plug-in is GPL-3.0-only and independent of Adobe. It was written from Adobe's public SDK documentation and contains no Adobe code: no SDK files, no sample code or sample text, no Lua compiler, no Adobe images. Keep it that way.
 
 - Do not copy or adapt SDK sample plug-ins or SDK text into this folder. API module names and manifest keys fixed by the API are fine.
 - Do not add SDK files or Adobe's `luac` to the repository. Checks use the distribution's Lua.

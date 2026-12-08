@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of the per-level selection rule: strictly-greater,
 // whole-pixel (never per-channel), frames ascending -- the lowest-indexed

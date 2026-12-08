@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Laplacian fusion path in WGSL: one kernel per CPU twin in
 //! `crates/core/src/fuse/{pyramid,laplacian}.rs`, composed by
@@ -21,7 +21,9 @@ pub(crate) mod sharpness;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use focusforge_core::algorithm::{AlgorithmError, Sharpness, TileOutput, TileReader};
+use focusforge_core::algorithm::{
+    AlgorithmError, ReadBuf, ReadReq, Sharpness, TileOutput, TileReader,
+};
 use focusforge_core::fuse::laplacian::{EligibleMasks, score_radius};
 use focusforge_core::tile::{Rect, Sample, Tile};
 use focusforge_core::timing::{
@@ -32,7 +34,7 @@ use focusforge_core::zmap::{NO_SOURCE, validate_tile};
 use crate::device::SharedDevice;
 use crate::pack::{packed_len, unpack_samples};
 use crate::pipeline::{
-    Pipeline, build_pipeline, record_pass, run_pass, storage_entry, submit, uniform_entry,
+    Pipeline, build_pipeline, linear_groups, record_dispatch, storage_entry, submit, uniform_entry,
     upload_params,
 };
 use crate::transfer::{
@@ -123,7 +125,13 @@ macro_rules! pipeline_getter {
     ($name:ident, $wgsl:literal, $label:literal, $entry:literal, $shape:expr) => {
         fn $name(&self, device: &wgpu::Device) -> &Pipeline {
             self.$name.get_or_init(|| {
-                build_pipeline(device, include_str!($wgsl), $label, $entry, &$shape())
+                build_pipeline(
+                    device,
+                    concat!(include_str!("../prelude.wgsl"), include_str!($wgsl)),
+                    $label,
+                    $entry,
+                    &$shape(),
+                )
             })
         }
     };
@@ -373,7 +381,7 @@ impl<'a> TileBatch<'a> {
         buffer
     }
 
-    /// Records one 1-D dispatch; see [`record_pass`].
+    /// Records one 1-D dispatch; see [`record_dispatch`].
     pub(crate) fn record(
         &mut self,
         pipeline: &Pipeline,
@@ -382,12 +390,12 @@ impl<'a> TileBatch<'a> {
         label: &str,
     ) {
         let device = self.device;
-        record_pass(
+        record_dispatch(
             device,
             self.encoder(),
             pipeline,
             entries,
-            invocation_count,
+            linear_groups(invocation_count),
             label,
         );
     }
@@ -910,7 +918,7 @@ pub fn fuse_tile_gpu(
         samples.resize(sample_count, 0);
         {
             let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
-            reader.read_tile_into(frame, rect, &mut samples)?;
+            reader.read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut samples))?;
         }
         let covered = coverage.get(frame).cloned().flatten();
         Ok((

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // GPU twin of `focusforge_core::retouch::blend::detail_output`: Detail's box
 // blur and its target, both over buffers of one u32 per sample. A window sum

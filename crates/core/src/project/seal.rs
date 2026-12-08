@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`seal`]: the one function `crates/cli` calls to turn a finished run into
 //! a project.
@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::blob::{self, Plane, PlaneBlob, StagedBlob};
+use super::capture_log::{self, CaptureLogWarning};
 use super::checkpoint::{Checkpoint, FuseRecord, Op, StrokeSource};
 use super::container::{ContainerWriter, PartialFile};
 use super::error::ProjectError;
@@ -66,28 +67,24 @@ pub struct SealedProject {
     pub composite: BlobRecord,
     pub zmap: BlobRecord,
     pub checkpoint: String,
+    /// Where the capture log beside the sources and the sources disagree.
+    pub capture_warnings: Vec<CaptureLogWarning>,
 }
 
 /// Seals a finished run into a project at `request.project_path`, stamping
 /// the current wall clock.
 pub fn seal(request: SealRequest<'_>) -> Result<SealedProject, ProjectError> {
-    seal_at(request, now_unix())
+    seal_at_precision(request, now_unix(), RawPrecision::default())
 }
 
 /// [`seal`] with the creation timestamp supplied rather than read from the
-/// clock.
+/// clock, for sources developed at `precision`.
 ///
 /// `created_at` is the **only** thing that differs between two seals of the
 /// same inputs, which makes this the entry point a reproducibility check
-/// uses.
-pub fn seal_at(request: SealRequest<'_>, created_at: i64) -> Result<SealedProject, ProjectError> {
-    seal_at_precision(request, created_at, RawPrecision::default())
-}
-
-/// [`seal_at`] for sources developed at `precision`: a project made from RAW
-/// frames records it. Half precision also raises the project's format
-/// version to 3, so a build that reads RAW sources at full precision refuses
-/// the project.
+/// uses. A project made from RAW frames records `precision`. Half precision
+/// also raises the project's format version to 3, so a build that reads RAW
+/// sources at full precision refuses the project.
 pub fn seal_at_precision(
     request: SealRequest<'_>,
     created_at: i64,
@@ -102,8 +99,8 @@ pub(super) fn is_raw_path(path: &Path) -> bool {
     has_extension(path, RAW_EXTENSIONS)
 }
 
-/// [`seal_at`] with the composite's blob already staged: it is written as
-/// it is and stays where it is.
+/// [`seal_at_precision`] with the composite's blob already staged: it is
+/// written as it is and stays where it is.
 pub(super) fn seal_with(
     request: SealRequest<'_>,
     created_at: i64,
@@ -119,6 +116,7 @@ pub(super) fn seal_with(
     for path in request.sources {
         sources.push(source_ref(path, project_dir)?);
     }
+    let capture_warnings = attach_captures(&mut sources, request.sources);
     let stack_fingerprint = blob::stack_fingerprint(&sources);
 
     let mut writer = ContainerWriter::create(request.project_path)?;
@@ -213,11 +211,26 @@ pub(super) fn seal_with(
         composite: composite_record,
         zmap: zmap_record,
         checkpoint: checkpoint_id,
+        capture_warnings,
     })
 }
 
+/// Sets each source's `capture` from the capture log beside its frame and
+/// returns what did not match.
+pub(super) fn attach_captures(
+    sources: &mut [SourceRef],
+    paths: &[PathBuf],
+) -> Vec<CaptureLogWarning> {
+    let matched = capture_log::match_frames(paths);
+    for (source, capture) in sources.iter_mut().zip(matched.captures) {
+        source.capture = capture;
+    }
+    matched.warnings
+}
+
 /// A finished run kept outside any container: its two planes as TIFF files
-/// plus everything [`seal_at`] and [`super::append_at`] record beside them.
+/// plus everything [`seal_at_precision`] and [`super::append_at_precision`]
+/// record beside them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeldCheckpoint {
     pub composite: PathBuf,
@@ -695,6 +708,7 @@ pub(super) fn source_ref(path: &Path, project_dir: &Path) -> Result<SourceRef, P
         bytes: stamp.bytes,
         modified_ns: stamp.modified_ns,
         file_id: stamp.file_id,
+        capture: None,
     })
 }
 

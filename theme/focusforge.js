@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 // The manual offers the two FocusForge themes only: Light, and Dark on mdBook's
 // "coal" slot. The other built-in themes are removed from the theme menu.
 (function () {

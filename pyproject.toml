@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# The Python wheel: the focusforge package plus a focusforge-cli without camera capture.
+
+[build-system]
+requires = ["maturin>=1.9.2,<2"]
+build-backend = "maturin"
+
+[project]
+name = "focusforge"
+dynamic = ["version"]
+description = "Focus stacking from Python: folders, files and NumPy arrays in, the stacked image out."
+readme = "python/README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["numpy", "tifffile"]
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/cli/Cargo.toml"
+# The CLI's default features pull in every capture backend and its system libraries.
+no-default-features = true
+features = ["gpu"]
+strip = true
+locked = true
+module-name = "focusforge"
+python-source = "python"
+
+[tool.maturin.sbom]
+# The Rust SBOM records the absolute path of every local crate on the build machine.
+rust = false

@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
-//! The profiling layers: a Chrome-trace writer and a Tracy client, both
-//! reading the spans the subscriber already carries.
+//! The profiling layer: a Chrome-trace writer reading the spans the
+//! subscriber already carries.
 
 use std::path::PathBuf;
 
@@ -16,14 +16,13 @@ use crate::WORKSPACE_TARGETS;
 /// written and no profiling output path is opened at all.
 const TRACE_FILE_VAR: &str = "FOCUSFORGE_TRACE_FILE";
 
-/// A layer that fits either profiler's slot in the subscriber's chain.
+/// The profiling layer's slot in the subscriber's chain.
 type BoxedLayer<S> = Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>;
 
-/// Both profiling layers' per-target filter: this workspace's own targets
+/// The profiling layer's per-target filter: this workspace's own targets
 /// down to DEBUG, everything else off. An unfiltered layer would raise the
 /// registry's global maximum level to TRACE, turning every `wgpu` and
-/// `naga` record arriving through the `log` bridge into a trace event and a
-/// profiler message.
+/// `naga` record arriving through the `log` bridge into a trace event.
 fn trace_targets() -> Targets {
     Targets::new()
         .with_default(LevelFilter::OFF)
@@ -78,18 +77,6 @@ where
             refused: Some((path, error)),
         },
     }
-}
-
-/// The Tracy layer. Constructing it starts the Tracy client, which in this
-/// build's configuration listens on localhost and collects nothing until a
-/// profiler connects.
-pub(crate) fn tracy<S>() -> BoxedLayer<S>
-where
-    S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
-{
-    tracing_tracy::TracyLayer::default()
-        .with_filter(trace_targets())
-        .boxed()
 }
 
 #[cfg(test)]

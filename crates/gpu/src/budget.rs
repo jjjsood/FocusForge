@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The VRAM working-set budget: how many tiles `crate::stack_tile`'s
 //! pipeline keeps in flight on the device, the device-side twin of the tile
@@ -337,7 +337,7 @@ pub fn buffer_limit_shortfalls(
 const INVOCATIONS_PER_WORKGROUP: u64 = 64;
 
 /// The `max_compute_workgroups_per_dimension` shortfall of a 1-D dispatch of
-/// `invocations` invocations, or `None` when it fits: `crate::pipeline::run_pass`
+/// `invocations` invocations, or `None` when it fits: `crate::pipeline::linear_groups`
 /// dispatches `ceil(invocations / 64)` workgroups on x alone.
 pub fn dispatch_limit_shortfall(
     invocations: u64,
@@ -484,21 +484,6 @@ pub fn probe_budget(
     }
 }
 
-/// An RAII permit from [`VramBudget::acquire`]: dropping it always
-/// decrements the in-flight count and wakes every waiter, so an early `?`
-/// return from inside the wrapped call releases the permit exactly as
-/// reliably as falling off the end of it.
-pub struct Permit<'a> {
-    budget: &'a VramBudget,
-    bytes: u64,
-}
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.budget.release(self.bytes, PermitKind::Live);
-    }
-}
-
 /// Whether a permit counts toward the gate's live count or only toward its
 /// byte sum.
 #[derive(Clone, Copy)]
@@ -507,8 +492,9 @@ enum PermitKind {
     Resident,
 }
 
-/// A [`Permit`] that owns its budget, for a holder that outlives the call
-/// that admitted it (an ECC session). Same release-on-drop guarantee.
+/// An RAII permit that owns its budget, so a holder may outlive the call that
+/// admitted it (an ECC session). Dropping it always releases what it counted
+/// and wakes every waiter, an early `?` return included.
 pub struct OwnedPermit {
     budget: Arc<VramBudget>,
     bytes: u64,
@@ -524,7 +510,7 @@ impl Drop for OwnedPermit {
 /// Bytes and permits the budget currently admits against, live and resident.
 #[derive(Default)]
 struct Gate {
-    /// Permits from [`VramBudget::acquire`] and [`VramBudget::acquire_owned`].
+    /// Permits from [`VramBudget::acquire_owned`].
     live_count: usize,
     live_bytes: u64,
     /// Permits from [`VramBudget::acquire_resident`].
@@ -545,7 +531,7 @@ impl Gate {
 
 /// A counting gate bounding how many tiles' device allocations are live at
 /// once, mirroring the tile scheduler's host-memory budget one crate over.
-/// Blocking a rayon worker inside [`Self::acquire`] cannot deadlock here:
+/// Blocking a rayon worker inside [`Self::acquire_owned`] cannot deadlock here:
 /// the permit is released by an RAII guard on the same thread, nothing
 /// nested inside the permit region re-enters the pool, and the scheduler's
 /// pool always has at least one thread.
@@ -590,18 +576,9 @@ impl VramBudget {
 
     /// Blocks until [`byte_sum_admission`] admits a tile of `bytes_per_tile`
     /// device bytes, then returns its RAII permit, which holds those bytes
-    /// until it drops.
-    pub fn acquire(&self, bytes_per_tile: u64) -> Permit<'_> {
-        self.admit(bytes_per_tile, "scoped");
-        Permit {
-            budget: self,
-            bytes: bytes_per_tile,
-        }
-    }
-
-    /// [`Self::acquire`] returning a permit that keeps the budget alive.
+    /// until it drops and keeps the budget alive.
     pub fn acquire_owned(self: &Arc<Self>, bytes_per_tile: u64) -> OwnedPermit {
-        self.admit(bytes_per_tile, "owned");
+        self.admit(bytes_per_tile);
         OwnedPermit {
             budget: Arc::clone(self),
             bytes: bytes_per_tile,
@@ -642,7 +619,7 @@ impl VramBudget {
             .admits(bytes, self.max_device_bytes, self.cap)
     }
 
-    fn admit(&self, bytes_per_tile: u64, kind: &'static str) {
+    fn admit(&self, bytes_per_tile: u64) {
         let mut gate = self.in_flight.lock().unwrap();
         while !gate.admits(bytes_per_tile, self.max_device_bytes, self.cap) {
             gate = self.condvar.wait(gate).unwrap();
@@ -651,7 +628,7 @@ impl VramBudget {
         gate.live_bytes += bytes_per_tile;
         self.peak.fetch_max(gate.live_count, Ordering::SeqCst);
         tracing::debug!(
-            kind,
+            kind = "owned",
             bytes = bytes_per_tile,
             live = gate.live_count,
             live_bytes = gate.live_bytes,
@@ -686,7 +663,7 @@ impl VramBudget {
 
     /// Restarts the high-water interval [`Self::peak_in_flight`] reads.
     /// Call only while no permit is live: a reset racing a concurrent
-    /// `acquire`'s `fetch_max` would lose a real admission.
+    /// `acquire_owned`'s `fetch_max` would lose a real admission.
     pub fn reset_peak(&self) {
         self.peak.store(0, Ordering::SeqCst);
     }
@@ -1333,7 +1310,7 @@ mod tests {
             let live = live.clone();
             let observed_concurrent = observed_concurrent.clone();
             handles.push(std::thread::spawn(move || {
-                let _permit = budget.acquire(1);
+                let _permit = budget.acquire_owned(1);
                 let now = live.fetch_add(1, Ordering::SeqCst) + 1;
                 observed_concurrent.fetch_max(now, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1389,18 +1366,18 @@ mod tests {
     #[test]
     fn reset_peak_restarts_the_high_water_interval() {
         // One permit at a time on one thread: `cap` comes from
-        // `available_parallelism`, so a nested `acquire` on a single-core
+        // `available_parallelism`, so a nested `acquire_owned` on a single-core
         // host would block forever.
-        let budget = VramBudget::new(1);
+        let budget = Arc::new(VramBudget::new(1));
 
-        let permit = budget.acquire(1);
+        let permit = budget.acquire_owned(1);
         drop(permit);
         assert_eq!(budget.peak_in_flight(), 1);
 
         budget.reset_peak();
         assert_eq!(budget.peak_in_flight(), 0);
 
-        let permit = budget.acquire(1);
+        let permit = budget.acquire_owned(1);
         drop(permit);
         // The second interval is measured on its own, not as the max over
         // both.

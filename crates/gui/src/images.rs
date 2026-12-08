@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The `Images` dock panel: one row per frame in fuse order, its legend
 //! colour, name and capture time, and the copy for the frame-set-change
@@ -531,24 +531,25 @@ pub fn frame_set_warning_copy(
     kind: FrameSetChangeKind,
     checkpoint_count: usize,
 ) -> FrameSetWarningCopy {
-    let body = format!(
-        "The whole stack is fused from scratch. This project already holds {checkpoint_count} checkpoint{}, and confirming keeps every one of them.",
-        if checkpoint_count == 1 { "" } else { "s" }
-    );
-    let (title, confirm_label, new_project_button, exclude_instead_button, info) = match kind {
+    let body = if checkpoint_count == 1 {
+        "The stack is fused again from the start. Your 1 checkpoint stays.".to_string()
+    } else {
+        format!(
+            "The stack is fused again from the start. Your {checkpoint_count} checkpoints stay."
+        )
+    };
+    let (title, confirm_label, new_project_button, exclude_instead_button) = match kind {
         FrameSetChangeKind::Add => (
             "Add frames and fuse again?".to_string(),
-            "Add and re-fuse".to_string(),
+            "Add and fuse again".to_string(),
             true,
             false,
-            "Or start a new project with the same settings instead.".to_string(),
         ),
         FrameSetChangeKind::Move => (
             "Reorder and fuse again?".to_string(),
-            "Move and re-fuse".to_string(),
+            "Move and fuse again".to_string(),
             true,
             false,
-            "Or start a new project with the same settings instead.".to_string(),
         ),
         FrameSetChangeKind::Sort(order) => (
             match order {
@@ -556,23 +557,21 @@ pub fn frame_set_warning_copy(
                 FrameSort::CaptureTime => "Sort by capture time and fuse again?",
             }
             .to_string(),
-            "Sort and re-fuse".to_string(),
+            "Sort and fuse again".to_string(),
             true,
             false,
-            "Or start a new project with the same settings instead.".to_string(),
         ),
         FrameSetChangeKind::Remove => (
             "Remove and fuse again?".to_string(),
-            "Remove and re-fuse".to_string(),
+            "Remove and fuse again".to_string(),
             true,
             true,
-            "You can also start a new project with the same settings instead.".to_string(),
         ),
     };
     FrameSetWarningCopy {
         title,
         body,
-        info,
+        info: String::new(),
         confirm_label,
         default_button: DefaultButton::Cancel,
         new_project_button,
@@ -846,10 +845,7 @@ mod tests {
                 "New project instead",
                 "{count} checkpoints"
             );
-            assert_eq!(
-                copy.info,
-                "You can also start a new project with the same settings instead."
-            );
+            assert_eq!(copy.info, "");
             assert!(copy.body.contains(&count.to_string()));
             assert_eq!(copy.default_button, DefaultButton::Cancel);
         }
@@ -878,7 +874,7 @@ mod tests {
             assert_eq!(by_name.title, "Sort by name and fuse again?");
             assert_eq!(by_time.title, "Sort by capture time and fuse again?");
             assert_eq!(by_name.body, by_time.body);
-            assert_eq!(by_name.confirm_label, "Sort and re-fuse");
+            assert_eq!(by_name.confirm_label, "Sort and fuse again");
             assert_eq!(by_name.confirm_label, by_time.confirm_label);
             assert_eq!(by_name.secondary_label(), "New project instead");
             assert_eq!(by_name.secondary_label(), by_time.secondary_label());

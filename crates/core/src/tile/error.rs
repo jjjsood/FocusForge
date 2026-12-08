@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Failures the tile scheduler and its tiling plan can produce.
 //!
@@ -16,7 +16,6 @@ use crate::tile::Rect;
 /// Everything that can go wrong building a [`super::plan::TilePlan`] or
 /// running [`super::scheduler::TileScheduler`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum TileError {
     /// A tiling plan was requested over a zero-area extent.
     #[error("extent {width}x{height} is empty")]

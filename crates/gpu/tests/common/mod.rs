@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Path and parity helpers shared by this crate's integration tests, resolving
 //! upward from `CARGO_MANIFEST_DIR` -- never a bare relative string, since a
@@ -6,12 +6,13 @@
 
 use std::path::{Path, PathBuf};
 
-use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileOutput, TileReader};
 use focusforge_core::align::Transform;
 use focusforge_core::fuse::laplacian::{score_plane, score_radius};
 use focusforge_core::fuse::pyramid;
 use focusforge_core::gpu::TileBackend;
 use focusforge_core::io::TiffStack;
+use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::{HostBudget, Rect, Sample, SampleFormat, TileSchedulerOptions};
 
 /// `crates/gpu/../..` -- the workspace root.
@@ -46,7 +47,7 @@ pub fn frame_samples(
 ) -> Vec<u16> {
     let mut all = vec![0u16; rect.width as usize * rect.height as usize * native];
     stack
-        .read_tile_into(frame, rect, &mut all)
+        .read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut all))
         .expect("read fixture tile");
     if spp == native {
         all
@@ -125,27 +126,25 @@ impl MantisF32 {
 }
 
 impl TileReader for MantisF32 {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        TileReader::read_tile_into(&self.stack, frame, rect, out)
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
+        self.stack
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+            .map(drop)
     }
 
     fn sample_format(&self) -> SampleFormat {
         SampleFormat::F32
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
         let mut scratch = vec![0u16; out.len()];
-        TileReader::read_tile_into(&self.stack, frame, rect, &mut scratch)?;
+        self.stack
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut scratch))?;
         for (o, &s) in out.iter_mut().zip(&scratch) {
             *o = f32::from(s) + self.offset;
         }
@@ -218,68 +217,27 @@ pub fn assert_matches_cpu_outside_near_ties<S: Sample, O: Sample>(
     );
 }
 
-/// Whole frames held in memory, each `width` pixels wide at `spp` samples.
-pub struct InMemoryFrames {
-    pub frames: Vec<Vec<u16>>,
-    pub width: u32,
-    pub spp: u32,
-}
-
-impl InMemoryFrames {
-    /// One `width x height` frame per entry of `sources`, each repeating that
-    /// `mantis-512` frame across the canvas.
-    pub fn repeating_mantis(sources: &[usize], width: u32, height: u32) -> Self {
-        let stack = open_stack();
-        let spp = stack.header(0).samples_per_pixel;
-        let source_rect = Rect {
-            x: 0,
-            y: 0,
-            width: 512,
-            height: 512,
-        };
-        let frames = sources
-            .iter()
-            .map(|&frame| {
-                let source = frame_samples(&stack, frame, source_rect, spp as usize, spp as usize);
-                let mut samples = Vec::with_capacity((width * height * spp) as usize);
-                for y in 0..height {
-                    for x in 0..width {
-                        let at = (((y % 512) * 512 + x % 512) * spp) as usize;
-                        samples.extend_from_slice(&source[at..at + spp as usize]);
-                    }
+/// One `width x height` frame per entry of `sources`, each repeating that
+/// `mantis-512` frame across the canvas.
+pub fn repeating_mantis(sources: &[usize], width: u32, height: u32) -> MemStack<u16> {
+    let stack = open_stack();
+    let spp = stack.header(0).samples_per_pixel;
+    let source_rect = Rect::new(0, 0, 512, 512);
+    let frames = sources
+        .iter()
+        .map(|&frame| {
+            let source = frame_samples(&stack, frame, source_rect, spp as usize, spp as usize);
+            let mut samples = Vec::with_capacity((width * height * spp) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let at = (((y % 512) * 512 + x % 512) * spp) as usize;
+                    samples.extend_from_slice(&source[at..at + spp as usize]);
                 }
-                samples
-            })
-            .collect();
-        InMemoryFrames { frames, width, spp }
-    }
-
-    pub fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    /// `(width, height)` of every frame.
-    pub fn dimensions(&self) -> (u32, u32) {
-        let row = (self.width * self.spp) as usize;
-        (self.width, (self.frames[0].len() / row) as u32)
-    }
-}
-
-impl TileReader for InMemoryFrames {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        let row_len = (rect.width * self.spp) as usize;
-        for row in 0..rect.height {
-            let from = (((rect.y + row) * self.width + rect.x) * self.spp) as usize;
-            let to = row as usize * row_len;
-            out[to..to + row_len].copy_from_slice(&self.frames[frame][from..from + row_len]);
-        }
-        Ok(())
-    }
+            }
+            samples
+        })
+        .collect();
+    MemStack::new(width, height, spp, frames)
 }
 
 /// The size a run over `reader`'s `frame`-sized frames derives for the

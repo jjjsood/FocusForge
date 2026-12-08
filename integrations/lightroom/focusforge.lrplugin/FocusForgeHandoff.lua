@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- The Lightroom side of the hand-off to FocusForge: the render settings, the binary
 -- locations, the run of either mode and the catalog import. Command lines, quoting, the
 -- groups file and every verdict come from focusforge_handoff.lua.

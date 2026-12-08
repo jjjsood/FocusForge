@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Wall-clock stage timing, carried out of `core` as data exactly as
 //! [`crate::tile::scheduler::TileRunReport`] already is. `core` never
@@ -858,8 +858,8 @@ pub fn emit_timing_summary() {
 
 /// One run's named phases, deliberately its own vocabulary -- not
 /// [`crate::job::StageCache`]'s `StageKey` (a cache-key type, not a timing
-/// one) and not [`crate::job::JobStage`] (`#[non_exhaustive]`, the job
-/// engine's own control/ledger vocabulary).
+/// one) and not [`crate::job::JobStage`] (the job engine's
+/// own control/ledger vocabulary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     /// Everything before alignment: opening the stack, resolving
@@ -874,7 +874,7 @@ pub enum Stage {
     /// or never entered at all under `--no-align`.
     Align,
     /// Scheduler build, staging, ledger open and
-    /// `FusionConsumer::create`/`resume`, plus `job::drive`'s own fan-out
+    /// `FusionConsumer::create_as`/`resume_as`, plus `job::drive`'s own fan-out
     /// over the tile scheduler's rayon pool.
     Fuse,
     /// `focusforge-cli align --write-warped`'s per-frame warped-TIFF dump.
@@ -908,13 +908,12 @@ impl Stage {
 /// `mark(stage)` closes the span since the previous `mark` (or since
 /// `new()`) and credits it to `stage` -- marking the same stage twice
 /// **sums** the two spans rather than overwriting the first. Exactly one
-/// clock read at construction and exactly one per `mark` call:
-/// [`StageTimer::clock_reads`] is public so that bound is an assertion a
-/// test can make, not a claim left undemonstrated -- the count tracks
-/// marks, never the tiles or frames a stage happens to process.
+/// clock read at construction and exactly one per `mark` call: the count
+/// tracks marks, never the tiles or frames a stage happens to process.
 pub struct StageTimer {
     started: Instant,
     last: Instant,
+    #[cfg(feature = "test-algorithms")]
     clock_reads: u32,
     setup: f64,
     develop: f64,
@@ -947,6 +946,7 @@ impl StageTimer {
         StageTimer {
             started,
             last: started,
+            #[cfg(feature = "test-algorithms")]
             clock_reads: 1,
             setup: 0.0,
             develop: 0.0,
@@ -983,7 +983,10 @@ impl StageTimer {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
-        self.clock_reads += 1;
+        #[cfg(feature = "test-algorithms")]
+        {
+            self.clock_reads += 1;
+        }
         match stage {
             Stage::Setup => {
                 self.setup += elapsed;
@@ -1016,6 +1019,7 @@ impl StageTimer {
     /// How many times this timer has read the clock: one at [`Self::new`]
     /// plus one per [`Self::mark`] call. A function of stage count alone,
     /// never of tiles or frames.
+    #[cfg(feature = "test-algorithms")]
     pub fn clock_reads(&self) -> u32 {
         self.clock_reads
     }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The step calculator overlay: the optics switch, the illustration with its
 // entered fields at leader lines and calculated values as dimension marks,
@@ -18,16 +18,10 @@ import { FFCalculatorIllustration } from "../components/ff_calculator_illustrati
 import { FFCalculatorInset } from "../components/ff_calculator_inset.slint";
 import { FFSummaryBand, SummaryCell } from "../components/ff_summary_band.slint";
 import { FFCalculatorLegend } from "../components/ff_calculator_legend.slint";
+import { FFButton } from "../components/ff_button.slint";
+import { CalculatorFieldView, Shell } from "../shell_state.slint";
 
 export { SummaryCell }
-
-export struct CalculatorFieldView {
-    label: string,
-    text: string,
-    // The violation line shown under the field; empty while the entry is valid.
-    error: string,
-    shown: bool,
-}
 
 // One entered field with its label (`above`, `below` or `right`) and its
 // violation line under the box. The slot's origin is the box's top-left.
@@ -72,28 +66,10 @@ component FieldSlot inherits Rectangle {
 }
 
 export component FFCalculatorOverlay inherits FFAppear {
-    in property <bool> open: false;
-    in property <bool> objective: false;
-    in property <[string]> optics-labels: [];
-    in property <string> optics-selected: "";
-    // The five entered fields in layout order: time per frame, magnification,
-    // the optics' own input, overlap, depth range.
-    in property <[CalculatorFieldView]> fields: [];
-    in property <[SummaryCell]> entered: [];
-    in property <[SummaryCell]> calculated: [];
-    in property <string> step-text: "";
-    in property <string> depth-of-field-text: "";
-    in property <string> frames-text: "";
-    in property <string> duration-text: "";
-    in property <int> planes: 13;
-    in property <float> overlap: 0.25;
-    callback close-requested();
-    callback optics-chosen(string);
-    callback field-edited(int, string);
-
     // While a field whose caption sits below its box shows a violation line, that
     // caption moves down and the footer gives the same height to the summary band.
-    property <bool> below-line-shown: root.fields[2].error != "" || root.fields[4].error != "";
+    property <bool> below-line-shown: Shell.calculator-fields[2].error != "" || Shell.calculator-fields[4].error != ""
+        || (Shell.live-stack-selected && Shell.calculator-fields[5].error != "");
 
     // The drawing is laid out on a board 892 x 543 px (the overlay body at the
     // smallest window) and scaled uniformly, centred between the header rule and
@@ -113,7 +89,7 @@ export component FFCalculatorOverlay inherits FFAppear {
 
     // While the Overlap violation line shows, the inset card is taller by this much
     // and everything below it, with the centred box, moves down by the same amount.
-    property <length> grow: root.fields[3].error != "" ? Theme.space-4 + Theme.space-1 : 0px;
+    property <length> grow: Shell.calculator-fields[3].error != "" ? Theme.space-4 + Theme.space-1 : 0px;
 
     // A field box keeps its size; its corner sits where its leader's field end
     // is drawn, plus the board offset between the two.
@@ -124,7 +100,7 @@ export component FFCalculatorOverlay inherits FFAppear {
         root.drawing-y + root.drawing-scale * end + (corner - end)
     }
 
-    shown: root.open;
+    shown: Shell.calculator-open;
     fade-out: true;
     slide: true;
 
@@ -134,7 +110,7 @@ export component FFCalculatorOverlay inherits FFAppear {
     FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
-                root.close-requested();
+                Shell.calculator-toggled();
                 return accept;
             }
             reject
@@ -144,7 +120,7 @@ export component FFCalculatorOverlay inherits FFAppear {
             title: "Step calculator";
             footer-height: Theme.space-12 + Theme.space-2
                 - (root.below-line-shown ? ShellGeometry.violation-line-height + ShellGeometry.violation-line-gap : 0px);
-            close-requested => { root.close-requested(); }
+            close-requested => { Shell.calculator-toggled(); }
 
             FFRowLabel {
                 x: Theme.space-4;
@@ -157,9 +133,9 @@ export component FFCalculatorOverlay inherits FFAppear {
                 width: 240px;
                 height: ShellGeometry.field-height;
                 section: true;
-                segments: root.optics-labels;
-                selected: root.optics-selected;
-                segment-selected(label) => { root.optics-chosen(label); }
+                segments: Shell.calculator-optics-labels;
+                selected: Shell.calculator-optics-selected;
+                segment-selected(label) => { Shell.calculator-optics-chosen(label); }
             }
 
             drawing := Rectangle {
@@ -173,8 +149,8 @@ export component FFCalculatorOverlay inherits FFAppear {
                 illustration := FFCalculatorIllustration {
                     x: 62px;
                     y: 157.3px + root.grow;
-                    objective: root.objective;
-                    plane-count: root.planes;
+                    objective: Shell.calculator-objective;
+                    plane-count: Shell.calculator-planes;
                     art-scale: root.drawing-scale;
                 }
                 FFDimensionMark {
@@ -182,9 +158,9 @@ export component FFCalculatorOverlay inherits FFAppear {
                     y: 357.5px + root.grow;
                     width: illustration.stack-span;
                     label: "Frames";
-                    value: root.frames-text;
+                    value: Shell.calculator-frames;
                     label2: "Duration";
-                    value2: root.duration-text;
+                    value2: Shell.calculator-duration;
                 }
                 FFDimensionMark {
                     x: 542.2px;
@@ -204,67 +180,76 @@ export component FFCalculatorOverlay inherits FFAppear {
                 inset := FFCalculatorInset {
                     x: 456.5px;
                     y: 11.5px;
-                    step-text: root.step-text;
-                    depth-of-field-text: root.depth-of-field-text;
-                    overlap: root.overlap;
+                    step-text: Shell.calculator-step;
+                    depth-of-field-text: Shell.calculator-depth-of-field;
+                    overlap: Shell.calculator-overlap;
                     extra-height: root.grow;
                 }
 
                 // Leader lines from each field to the part it names.
                 leader-0 := FFLeaderLine { x: 201.5px; y: 123px + root.grow; width: 5px; height: 84.1px; show-dot: false; }
                 leader-1 := FFLeaderLine { x: 175.2px; y: 204.6px + root.grow; width: 29.3px; height: 5px; horizontal: true; dot-at-end: false; }
-                if !root.objective: leader-2 := FFLeaderLine { x: 285px; y: 179px + root.grow; width: 5px; height: 52.9px; }
+                if !Shell.calculator-objective: leader-2 := FFLeaderLine { x: 285px; y: 179px + root.grow; width: 5px; height: 52.9px; }
                 leader-3 := FFLeaderLine {
-                    x: root.objective ? 352.4px : 344.1px;
-                    y: (root.objective ? 287px : 315.7px) + root.grow;
+                    x: Shell.calculator-objective ? 352.4px : 344.1px;
+                    y: (Shell.calculator-objective ? 287px : 315.7px) + root.grow;
                     width: 5px;
-                    height: root.objective ? 116px : 87.3px;
+                    height: Shell.calculator-objective ? 116px : 87.3px;
                     dot-at-end: false;
                 }
                 leader-4 := FFLeaderLine { x: 670.2px; y: 387px + root.grow; width: 5px; height: 16px; dot-at-end: false; }
                 leader-5 := FFLeaderLine { x: 579px; y: 98.5px; width: 5px; height: 40.5px; dot-at-end: false; }
+                if Shell.live-stack-selected: leader-6 := FFLeaderLine { x: 155px; y: 347px + root.grow; width: 5px; height: 56px; dot-at-end: false; }
             }
 
             slot-0 := FieldSlot {
                 x: root.anchor-x(203.5px, 176px);
                 y: root.anchor-y(123px + root.grow, 97px + root.grow);
-                view: root.fields[0];
-                edited(text) => { root.field-edited(0, text); }
+                view: Shell.calculator-fields[0];
+                edited(text) => { Shell.calculator-field-edited(0, text); }
             }
             slot-1 := FieldSlot {
                 x: root.anchor-x(287px, 256px);
                 y: root.anchor-y(179px + root.grow, 153px + root.grow);
-                view: root.fields[1];
-                edited(text) => { root.field-edited(1, text); }
+                view: Shell.calculator-fields[1];
+                edited(text) => { Shell.calculator-field-edited(1, text); }
             }
             slot-2 := FieldSlot {
-                x: root.anchor-x(root.objective ? 354.4px : 346.1px, root.objective ? 328px : 304px);
+                x: root.anchor-x(Shell.calculator-objective ? 354.4px : 346.1px, Shell.calculator-objective ? 328px : 304px);
                 y: root.anchor-y(403px + root.grow, 401px + root.grow);
-                view: root.fields[2];
+                view: Shell.calculator-fields[2];
                 label-side: "below";
-                edited(text) => { root.field-edited(2, text); }
+                edited(text) => { Shell.calculator-field-edited(2, text); }
             }
             slot-3 := FieldSlot {
                 x: root.anchor-x(581px, 552px);
                 y: root.anchor-y(139px, 137px);
-                view: root.fields[3];
+                view: Shell.calculator-fields[3];
                 label-side: "right";
-                edited(text) => { root.field-edited(3, text); }
+                edited(text) => { Shell.calculator-field-edited(3, text); }
             }
             slot-4 := FieldSlot {
                 x: root.anchor-x(672.2px, 648px);
                 y: root.anchor-y(403px + root.grow, 401px + root.grow);
-                view: root.fields[4];
+                view: Shell.calculator-fields[4];
                 label-side: "below";
-                edited(text) => { root.field-edited(4, text); }
+                edited(text) => { Shell.calculator-field-edited(4, text); }
+            }
+
+            if Shell.live-stack-selected: slot-5 := FieldSlot {
+                x: root.anchor-x(157px, 128px);
+                y: root.anchor-y(403px + root.grow, 401px + root.grow);
+                view: Shell.calculator-fields[5];
+                label-side: "below";
+                edited(text) => { Shell.calculator-field-edited(5, text); }
             }
 
             summary := FFSummaryBand {
                 x: 0px;
                 y: frame.footer-y - frame.header-height - 1px - self.height;
                 width: frame.width;
-                entered: root.entered;
-                calculated: root.calculated;
+                entered: Shell.calculator-entered;
+                calculated: Shell.calculator-calculated;
             }
         }
         FFCalculatorLegend {
@@ -272,6 +257,17 @@ export component FFCalculatorOverlay inherits FFAppear {
             y: frame.footer-y + (frame.footer-height - self.height) / 2;
             width: self.preferred-width;
             height: Theme.space-4;
+        }
+        if Shell.live-stack-selected: apply := FFButton {
+            x: frame.width - Theme.space-4 - self.width;
+            y: frame.footer-y + (frame.footer-height - self.height) / 2;
+            width: 160px;
+            kind: "primary";
+            compact: true;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/check.svg");
+            text: "Apply values";
+            clicked => { Shell.calculator-apply-requested(); }
         }
     }
 }

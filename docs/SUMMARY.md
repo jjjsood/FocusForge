@@ -34,4 +34,6 @@
 - [How much free RAM a stack needs](free-ram.md)
 - [Command-line reference](reference/cli.md)
 - [Batch runs from the command line](reference/batch-runs.md)
+- [Use FocusForge from Python](reference/python.md)
 - [Use FocusForge from Lightroom Classic and darktable](reference/host-integration.md)
+- [Capture driver protocol](reference/capture-driver-protocol.md)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Offline mutation checks for release packaging and publication policy."""
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import fnmatch
 import gzip
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -22,7 +21,6 @@ import tempfile
 import struct
 import types
 import tomllib
-import urllib.error
 import xml.etree.ElementTree as ET
 import plistlib
 from pathlib import Path
@@ -36,10 +34,6 @@ CHECKER = ROOT / "tools/check-package-linux.sh"
 NATIVE_COLLECTOR = ROOT / "tools/collect-native-artifacts.py"
 SYMBOL_PACKAGER = ROOT / "tools/package-symbols.py"
 SYMBOL_TOOLS = ROOT / "packaging/symbol-tools.toml"
-spec = importlib.util.spec_from_file_location("release_gate", ROOT / "tools/check-release-gate.py")
-gate = importlib.util.module_from_spec(spec)
-assert spec and spec.loader
-spec.loader.exec_module(gate)
 collector_spec = importlib.util.spec_from_file_location("native_collector", NATIVE_COLLECTOR)
 collector = importlib.util.module_from_spec(collector_spec)
 assert collector_spec and collector_spec.loader
@@ -60,14 +54,6 @@ def call(args: list[str], success: bool = True) -> subprocess.CompletedProcess[s
 
 def shell(script: str, *args: str, success: bool = True) -> None:
     call(["bash", "-c", script, "selftest", *args], success)
-
-
-def release_run(sha: str, conclusion: object = "success", status: str = "completed", attempt: int = 2) -> dict[str, object]:
-    return {"id": 7, "path": ".github/workflows/check.yml", "event": "push", "head_sha": sha, "created_at": f"2026-10-10T00:0{attempt}:00Z", "run_attempt": attempt, "status": status, "conclusion": conclusion}
-
-
-def release_jobs(sha: str, attempt: int = 2) -> dict[str, object]:
-    return {"workflow_run_id": 7, "head_sha": sha, "run_attempt": attempt, "total_count": 3, "pages": [{"jobs": [{"name": name, "run_id": 7, "head_sha": sha, "run_attempt": attempt, "status": "completed", "conclusion": "success"} for name in ("ubuntu-24.04", "macos-15", "windows-2022")]}]}
 
 
 def producer() -> None:
@@ -245,7 +231,7 @@ def cli_asset_helper_cases() -> None:
         shutil.copytree(ROOT / "assets/man", source / "assets/man")
         shutil.copytree(ROOT / "assets/completions", source / "assets/completions")
         expected = helper.sources(source)
-        assert len(expected) == 24
+        assert len(expected) == 38
         staged = []
         for destination in (
             directory / "appimage/usr",
@@ -374,200 +360,6 @@ def checker() -> None:
         binary.write_bytes(data.replace(marker, b"GLIBC_9.99", 1)); call(args, False)
 
 
-def gate_checks() -> None:
-    sha = "a" * 40; good_runs = {"pages": [{"workflow_runs": [release_run(sha)]}]}; good_jobs = release_jobs(sha)
-    assert gate.approved(good_runs, good_jobs, sha)
-    for conclusion in ("failure", "cancelled", "skipped", "neutral", None): assert not gate.approved({"pages": [{"workflow_runs": [release_run(sha, conclusion)]}]}, good_jobs, sha)
-    assert not gate.approved({"pages": [{"workflow_runs": []}]}, good_jobs, sha)
-    assert not gate.approved({"pages": [{"workflow_runs": [release_run("b" * 40)]}]}, good_jobs, sha)
-    assert not gate.approved({"pages": [{"workflow_runs": [release_run(sha, status="in_progress")]}]}, good_jobs, sha)
-    assert not gate.approved({"pages": [{"workflow_runs": [release_run(sha, attempt=1), release_run(sha, "failure", attempt=2)]}]}, good_jobs, sha)
-    assert gate.approved({"total_count": 1, "pages": [{"workflow_runs": []}, {"workflow_runs": [release_run(sha)]}]}, good_jobs, sha)
-    bad = release_jobs(sha); bad["pages"][0]["jobs"][0]["conclusion"] = "skipped"; assert not gate.approved(good_runs, bad, sha)
-    for field, value in (("head_sha", "b" * 40), ("run_id", 8), ("run_attempt", 3)):
-        mutated = json.loads(json.dumps(good_jobs)); mutated["pages"][0]["jobs"][0][field] = value; assert not gate.approved(good_runs, mutated, sha)
-    for field, value in (("head_sha", "b" * 40), ("workflow_run_id", 8), ("run_attempt", 3)):
-        mutated = json.loads(json.dumps(good_jobs)); mutated[field] = value; assert not gate.approved(good_runs, mutated, sha)
-    for conclusion in ("failure", "cancelled", "neutral"):
-        mutated = json.loads(json.dumps(good_jobs)); mutated["pages"][0]["jobs"][0]["conclusion"] = conclusion; assert not gate.approved(good_runs, mutated, sha)
-    missing = json.loads(json.dumps(good_jobs)); missing["pages"][0]["jobs"].pop(); missing["total_count"] = 2; assert not gate.approved(good_runs, missing, sha)
-    duplicate = json.loads(json.dumps(good_jobs)); duplicate["pages"][0]["jobs"].append(duplicate["pages"][0]["jobs"][0]); duplicate["total_count"] = 4; assert not gate.approved(good_runs, duplicate, sha)
-    with tempfile.TemporaryDirectory() as temp:
-        runs, jobs = Path(temp) / "runs", Path(temp) / "jobs"; runs.write_text(json.dumps(good_runs)); jobs.write_text(json.dumps(good_jobs))
-        call([str(ROOT / "tools/check-release-gate.py"), "--sha", sha, "--runs", str(runs), "--jobs", str(jobs)])
-        runs.write_text("["); call([str(ROOT / "tools/check-release-gate.py"), "--sha", sha, "--runs", str(runs), "--jobs", str(jobs)], False)
-    class Response(io.BytesIO):
-        def __init__(self, body: dict[str, object], link: str = "") -> None: super().__init__(json.dumps(body).encode()); self.headers = {"Link": link}
-        def __enter__(self) -> "Response": return self
-        def __exit__(self, *args: object) -> None: self.close()
-    original = gate.urllib.request.urlopen
-    def fake(request: object, timeout: float) -> Response:
-        return Response({"total_count": 1, "workflow_runs": [release_run(sha)]}) if request.full_url.endswith("page=2") else Response({"total_count": 1, "workflow_runs": []}, '<https://api.github.com/page=2>; rel="next"')
-    gate.urllib.request.urlopen = fake
-    try:
-        assert gate.request_pages("https://api.github.com/runs", 1e20, False)["pages"][1]["workflow_runs"]
-        gate.urllib.request.urlopen = lambda request, timeout: (_ for _ in ()).throw(urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None))
-        try: gate.request_pages("https://api.github.com/runs", 1e20, False)
-        except urllib.error.HTTPError: pass
-        else: raise AssertionError("API failure accepted")
-        try: gate.request_pages("https://api.github.com/runs", 0, False)
-        except ValueError: pass
-        else: raise AssertionError("pending timeout accepted")
-    finally: gate.urllib.request.urlopen = original
-    original_pages, original_clock, original_sleep, original_remote = gate.request_pages, gate.time.monotonic, gate.time.sleep, gate.remote
-    ticks = iter((0.0, 0.1, 0.2, 2.0)); sleeps: list[float] = []
-    def pending(url: str, deadline: float, use_token: bool) -> dict:
-        return {"pages": [{"workflow_runs": [release_run(sha, status="in_progress")]}]} if "/workflows/" in url else {"pages": [{"jobs": []}]}
-    gate.request_pages = pending; gate.time.monotonic = lambda: next(ticks); gate.time.sleep = sleeps.append
-    try:
-        runs, pending_jobs = gate.remote("owner/repo", sha, 1, False); assert sleeps and not gate.approved(runs, pending_jobs, sha)
-        gate.remote = lambda *args: (_ for _ in ()).throw(urllib.error.URLError("offline")); assert gate.main(["--sha", sha, "--repository", "owner/repo"]) == 2
-    finally:
-        gate.request_pages, gate.time.monotonic, gate.time.sleep, gate.remote = original_pages, original_clock, original_sleep, original_remote
-    clock = [0.0]; pauses: list[float] = []; requests: list[str] = []
-    original_pages, original_clock, original_sleep = gate.request_pages, gate.time.monotonic, gate.time.sleep
-    def delayed_success(url: str, deadline: float, use_token: bool) -> dict:
-        requests.append(url)
-        if "/workflows/" in url:
-            return good_runs if clock[0] >= 180 else {"pages": [{"workflow_runs": [release_run(sha, status="in_progress")]}]}
-        return json.loads(json.dumps(good_jobs))
-    def advance(seconds: float) -> None:
-        pauses.append(seconds); clock[0] += seconds
-    gate.request_pages = delayed_success; gate.time.monotonic = lambda: clock[0]; gate.time.sleep = advance
-    try:
-        runs, jobs = gate.remote("owner/repo", sha, 3600, False)
-        assert gate.approved(runs, jobs, sha) and pauses == [90, 90] and len(requests) == 4
-    finally:
-        gate.request_pages, gate.time.monotonic, gate.time.sleep = original_pages, original_clock, original_sleep
-    calls: list[tuple[str, str, int, bool]] = []
-    original_remote = gate.remote
-    gate.remote = lambda repository, commit, wait, token: (calls.append((repository, commit, wait, token)) or (good_runs, good_jobs))
-    try:
-        assert gate.main(["--sha", sha, "--repository", "owner/repo"]) == 0
-        assert calls == [("owner/repo", sha, 3600, True)]
-    finally:
-        gate.remote = original_remote
-
-
-def gate_retry_cases() -> None:
-    url = "https://api.github.com/runs"
-    page = {"total_count": 0, "workflow_runs": []}
-    class Reply(io.BytesIO):
-        headers = {"Link": ""}
-        def __enter__(self) -> "Reply": return self
-        def __exit__(self, *args: object) -> None: self.close()
-    def failure(code: int, **headers: str) -> urllib.error.HTTPError:
-        return urllib.error.HTTPError(url, code, "stub", headers, None)
-    def run(*outcomes: Exception, limit: float = 1e6) -> tuple[object, list[float], int]:
-        script, sleeps, clock = list(outcomes), [], [0.0]
-        def urlopen(request: object, timeout: float) -> Reply:
-            if script:
-                raise script.pop(0)
-            return Reply(json.dumps(page).encode())
-        def pause(seconds: float) -> None: sleeps.append(seconds); clock[0] += seconds
-        saved = gate.urllib.request.urlopen, gate.time.sleep, gate.time.monotonic, gate.time.time
-        gate.urllib.request.urlopen, gate.time.sleep, gate.time.monotonic, gate.time.time = urlopen, pause, lambda: clock[0], lambda: 1000.0
-        try:
-            try: result: object = gate.request_pages(url, limit, True)
-            except (ValueError, urllib.error.HTTPError) as error: result = error
-        finally:
-            gate.urllib.request.urlopen, gate.time.sleep, gate.time.monotonic, gate.time.time = saved
-        return result, sleeps, len(script)
-    result, sleeps, _ = run(failure(403, **{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}))
-    assert result == {"pages": [page], "total_count": 0} and sleeps == [31.0], (result, sleeps)
-    result, sleeps, _ = run(failure(403, **{"Retry-After": "7"}))
-    assert isinstance(result, dict) and sleeps == [7.0]
-    result, sleeps, _ = run(failure(429))
-    assert isinstance(result, dict) and sleeps == [5.0]
-    result, sleeps, _ = run(failure(408))
-    assert isinstance(result, dict) and sleeps == [5.0], (result, sleeps)
-    result, sleeps, _ = run(failure(502), urllib.error.URLError("offline"), TimeoutError("slow"))
-    assert isinstance(result, dict) and sleeps == [5.0, 10.0, 20.0]
-    for permanent in (failure(403), failure(403, **{"X-RateLimit-Remaining": "12"}), failure(404), failure(401)):
-        result, sleeps, left = run(permanent, failure(429))
-        assert isinstance(result, urllib.error.HTTPError) and result.code == permanent.code and not sleeps and left == 1
-    result, sleeps, _ = run(*[failure(403, **{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "99999"})] * 5, limit=200)
-    assert isinstance(result, ValueError) and "HTTP Error 403" in str(result) and "timed out" in str(result) and sum(sleeps) == 200, (result, sleeps)
-    saved_main, saved_open = gate.main, gate.urllib.request.urlopen
-    gate.urllib.request.urlopen = lambda request, timeout: (_ for _ in ()).throw(failure(401))
-    try: assert saved_main(["--sha", "a" * 40, "--repository", "owner/repo"]) == 2
-    finally: gate.urllib.request.urlopen = saved_open
-
-
-def workflow_jobs(release: str) -> dict[str, str]:
-    body = release[release.index("\njobs:\n"):]
-    return {match.group(1): match.group(2) for match in re.finditer(r"^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", body, re.MULTILINE | re.DOTALL)}
-
-
-def job_steps(job: str) -> list[str]:
-    return re.split(r"^      - ", job[job.index("    steps:\n"):], flags=re.MULTILINE)[1:]
-
-
-def valid_release(release: str) -> bool:
-    """The invariants the release workflow keeps: a gate before any build, publishing only on a tag, pinned actions."""
-    jobs = workflow_jobs(release)
-    if set(jobs) != {"meta", "package-linux", "package-macos", "package-windows", "assemble", "publish"}: return False
-    if not re.search(r"^permissions: \{\}$", release, re.MULTILINE): return False
-    if re.search(r"continue-on-error|\|\| true|--anonymous|pull_request_target", release): return False
-    if any(not re.fullmatch(r"[0-9a-f]{40}", action.split("@", 1)[1]) for action in re.findall(r"uses:\s*([^\s]+)", release)): return False
-    if any("timeout-minutes:" not in job for job in jobs.values()): return False
-    write = [name for name, job in jobs.items() if "contents: write" in job]
-    if write != ["publish"]: return False
-    checker = 'python3 tools/check-release-gate.py --sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"'
-    gate = [step for step in job_steps(jobs["meta"]) if "check-release-gate.py" in step]
-    if len(gate) != 1 or "if: github.ref_type == 'tag'" not in gate[0] or "GH_TOKEN: ${{ github.token }}" not in gate[0] or f"run: {checker}" not in gate[0]: return False
-    if "actions: read" not in jobs["meta"]: return False
-    packagers = {"package-linux": "tools/package-linux.sh", "package-macos": "tools/package-macos.sh", "package-windows": "tools/package-windows.ps1"}
-    for name, command in packagers.items():
-        job = jobs[name]
-        if not re.search(r"^    needs: meta$", job, re.MULTILINE) or re.search(r"^    if:", job, re.MULTILINE): return False
-        built = [step for step in job_steps(job) if re.search(rf"run: {re.escape(command)}\b", step)]
-        if len(built) != 1 or "if:" in built[0]: return False
-    if not re.search(r"^    needs: \[meta, package-linux, package-macos, package-windows\]$", jobs["assemble"], re.MULTILINE): return False
-    if "tools/release-assets.py assemble" not in jobs["assemble"] or "tools/collect-native-artifacts.py" not in jobs["assemble"]: return False
-    publish = jobs["publish"]
-    if not re.search(r"^    if: github\.ref_type == 'tag'$", publish, re.MULTILINE) or not re.search(r"^    needs: \[meta, assemble\]$", publish, re.MULTILINE): return False
-    if re.findall(r"^          (?:name|pattern): (\S+)$", publish, re.MULTILINE) != ["release-assets"]: return False
-    if "gh release create" not in publish or "--verify-tag" not in publish or "gh release" in "".join(job for name, job in jobs.items() if name != "publish"): return False
-    # Diagnostics and receipts upload after a failure; nothing else may run on `always()`.
-    for job in jobs.values():
-        for step in job_steps(job):
-            if "if: always()" in step and "actions/upload-artifact@" not in step: return False
-    return True
-
-
-def graph() -> None:
-    release = (ROOT / ".github/workflows/release.yml").read_text()
-    assert valid_release(release)
-    assert not (ROOT / "dist-workspace.toml").exists() and not (ROOT / ".github/build-setup.yml").exists() and not (ROOT / ".github/workflows/package-native.yml").exists()
-    gate_if = "        if: github.ref_type == 'tag'\n        env:\n          GH_TOKEN"
-    refused = {
-        "gate skipped": release.replace(gate_if, "        if: false\n        env:\n          GH_TOKEN", 1),
-        "gate without token": release.replace("          GH_TOKEN: ${{ github.token }}\n        run: python3 tools/check-release-gate.py", "        run: python3 tools/check-release-gate.py", 1),
-        "gate anonymous": release.replace("tools/check-release-gate.py --sha", "tools/check-release-gate.py --anonymous --sha", 1),
-        "gate tolerated": release.replace('"$GITHUB_REPOSITORY"\n\n  package-linux', '"$GITHUB_REPOSITORY" || true\n\n  package-linux', 1),
-        "gate step tolerated": release.replace("      - name: Require exact check run\n", "      - name: Require exact check run\n        continue-on-error: true\n", 1),
-        "no actions permission": release.replace("      actions: read\n", "", 1),
-        "workflow-wide rights": release.replace("permissions: {}", "permissions:\n  contents: write", 1),
-        "assemble may write": release.replace("  assemble:\n    needs: [meta, package-linux, package-macos, package-windows]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    permissions:\n      contents: read", "  assemble:\n    needs: [meta, package-linux, package-macos, package-windows]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    permissions:\n      contents: write", 1),
-        "publish on pull requests": release.replace("    if: github.ref_type == 'tag'\n    needs: [meta, assemble]", "    needs: [meta, assemble]", 1),
-        "publish without verified tag": release.replace(" --verify-tag", "", 1),
-        "publish skips assemble": release.replace("    needs: [meta, assemble]", "    needs: [meta]", 1),
-        "publish takes native trees": release.replace("          name: release-assets\n          path: release-assets\n      - name: Create GitHub Release", "          pattern: native-*\n          path: release-assets\n      - name: Create GitHub Release", 1),
-        "build ahead of the gate": release.replace("  package-macos:\n    needs: meta", "  package-macos:\n    needs: []", 1),
-        "build skipped": release.replace("      - name: Build native package\n        run: tools/package-macos.sh", "      - name: Build native package\n        if: false\n        run: tools/package-macos.sh", 1),
-        "build tolerated": release.replace("      - name: Build Linux package\n", "      - name: Build Linux package\n        continue-on-error: true\n", 1),
-        "assemble ignores a platform": release.replace("[meta, package-linux, package-macos, package-windows]", "[meta, package-linux, package-macos]", 1),
-        "unpinned action": release.replace("actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "actions/checkout@v6", 1),
-        "no timeout": release.replace("    timeout-minutes: 10\n", "", 1),
-        "always() on a build step": release.replace("      - name: Check Linux package\n", "      - name: Check Linux package\n        if: always()\n", 1),
-        "release created outside publish": release.replace("      - name: Assemble the release\n", "      - name: Assemble the release\n        run: gh release create x\n", 1),
-    }
-    for name, mutated in refused.items():
-        assert mutated != release, f"mutation did not apply: {name}"
-        assert not valid_release(mutated), f"accepted: {name}"
-
-
 def native_identity() -> str:
     match = re.search(r'const APP_ID: &str = "([^"]+)";', (ROOT / "crates/gui/src/native_notify.rs").read_text())
     assert match, "APP_ID not found in the notification adapter"
@@ -617,8 +409,8 @@ def native_boundaries() -> None:
         and any(file.attrib.get("Source", "").startswith("$(var.CliAssets)") for file in component if file.tag.endswith("File"))
     ]
     assert wix.tag.endswith("Wix") and "UpgradeCode" in package.attrib and root_files == {("focusforge-cli.exe", "$(var.Cli)", "yes"), ("focusforge-gui.exe", "$(var.Gui)", "yes"), ("LICENSE", "$(var.License)", "yes"), ("NOTICE", "$(var.Notice)", "yes"), ("focusforge.ico", "$(var.Icon)", "yes")}
-    assert len(asset_sources) == 24 and "$(var.CliAssets)\\powershell\\completions\\_focusforge-cli.ps1" in asset_sources
-    assert len(asset_components) == 24 and all(
+    assert len(asset_sources) == 38 and "$(var.CliAssets)\\powershell\\completions\\_focusforge-cli.ps1" in asset_sources
+    assert len(asset_components) == 38 and all(
         len([file for file in component if file.tag.endswith("File")]) == 1
         and next(file for file in component if file.tag.endswith("File")).attrib.get("KeyPath") == "yes"
         for component in asset_components
@@ -704,15 +496,12 @@ def native_boundaries() -> None:
 
 
 def symbol_download_cases() -> None:
-    """Tool downloads retry transient failures only, and pinning stays strict."""
+    """Tool downloads are verified against their pins before anything is extracted."""
     spec = importlib.util.spec_from_file_location("symbol_packager_download", SYMBOL_PACKAGER)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(module)
     target = "x86_64-unknown-linux-gnu"
-    class Reply(io.BytesIO):
-        def __enter__(self) -> "Reply": return self
-        def __exit__(self, *args: object) -> None: self.close()
     def fixture(directory: Path, archive_sha: str | None = None) -> tuple[dict, dict[str, bytes]]:
         payload = directory / "tool.tar.xz"
         with tarfile.open(payload, "w:xz") as archive:
@@ -724,76 +513,55 @@ def symbol_download_cases() -> None:
         payload.unlink(); body.unlink()
         served = {"https://example.invalid/manifest.json": manifest, f"https://example.invalid/{payload.name}": data}
         return pins, served
-    def run(outcomes: list[Exception], served: dict[str, bytes], pins: dict, directory: Path) -> tuple[object, list[str], list[float], str]:
-        script, calls, sleeps = list(outcomes), [], []
-        def urlopen(request: object, timeout: float) -> Reply:
-            url = getattr(request, "full_url", request)
+    def run(served: dict[str, bytes], pins: dict, directory: Path) -> tuple[object, list[str]]:
+        calls: list[str] = []
+        def fetch(url: str, path: Path) -> None:
             calls.append(url)
-            if script:
-                raise script.pop(0)
-            return Reply(served[url])
-        downloader = sys.modules["download"]
-        saved = downloader.urllib.request.urlopen, downloader.time.sleep
-        downloader.urllib.request.urlopen, downloader.time.sleep = urlopen, sleeps.append
-        errors = io.StringIO()
+            path.write_bytes(served[url])
+        saved, module.fetch = module.fetch, fetch
         try:
-            with contextlib.redirect_stderr(errors):
-                try: result: object = module.install(pins, "stackwalk", target, directory)
-                except (ValueError, OSError) as error: result = error
+            try: result: object = module.install(pins, "stackwalk", target, directory)
+            except (ValueError, OSError) as error: result = error
         finally:
-            downloader.urllib.request.urlopen, downloader.time.sleep = saved
-        return result, calls, sleeps, errors.getvalue()
-    def failure(code: int) -> urllib.error.HTTPError:
-        return urllib.error.HTTPError("https://example.invalid/x", code, "stub", {}, None)
+            module.fetch = saved
+        return result, calls
+    manifest_url = "https://example.invalid/manifest.json"
     with tempfile.TemporaryDirectory() as temporary:
         pins, served = fixture(Path(temporary))
-        cache = Path(temporary) / "cache"
-        result, calls, sleeps, _ = run([failure(504), urllib.error.URLError("offline"), TimeoutError("slow")], served, pins, cache)
-        assert isinstance(result, Path) and result.is_file(), result
-        assert len(calls) == 5 and sleeps == [5.0, 10.0, 20.0], (calls, sleeps)
-        result, calls, sleeps, _ = run([ConnectionResetError("reset")], served, pins, Path(temporary) / "second")
-        assert isinstance(result, Path) and len(calls) == 3 and sleeps == [5.0], (result, calls, sleeps)
-        result, calls, sleeps, errors = run([failure(504)] * 9, served, pins, Path(temporary) / "down")
-        assert isinstance(result, OSError) and "https://example.invalid/manifest.json" in str(result), result
-        assert "504" in str(result) and "8 attempts" in str(result), result
-        assert len(calls) == 8 and sleeps == [5.0, 10.0, 20.0, 40.0, 80.0, 90.0, 90.0], (calls, sleeps)
-        lines = [line for line in errors.splitlines() if "https://example.invalid/manifest.json" in line]
-        assert len(lines) == 7, errors
-        result, calls, sleeps, _ = run([failure(404)], served, pins, Path(temporary) / "missing")
-        assert isinstance(result, urllib.error.HTTPError) and result.code == 404 and len(calls) == 1 and not sleeps, (result, calls)
-    manifest_url = "https://example.invalid/manifest.json"
+        result, calls = run(served, pins, Path(temporary) / "cache")
+        assert isinstance(result, Path) and result.is_file() and calls == [manifest_url, "https://example.invalid/tool.tar.xz"], (result, calls)
     with tempfile.TemporaryDirectory() as temporary:
         pins, served = fixture(Path(temporary))
         good_manifest, served[manifest_url] = served[manifest_url], b"{}"
         cache = Path(temporary) / "cache"
-        result, calls, sleeps, _ = run([], served, pins, cache)
-        assert isinstance(result, ValueError) and "release manifest checksum mismatch" in str(result) and len(calls) == 1 and not sleeps, (result, calls)
+        result, calls = run(served, pins, cache)
+        assert isinstance(result, ValueError) and "release manifest checksum mismatch" in str(result) and len(calls) == 1, (result, calls)
         assert not list(cache.glob("*manifest.json")), list(cache.iterdir())
         served[manifest_url] = good_manifest
-        result, calls, sleeps, _ = run([], served, pins, cache)
-        assert isinstance(result, Path) and result.is_file() and len(calls) == 2 and not sleeps, (result, calls)
+        result, calls = run(served, pins, cache)
+        assert isinstance(result, Path) and result.is_file() and len(calls) == 2, (result, calls)
     with tempfile.TemporaryDirectory() as temporary:
         pins, served = fixture(Path(temporary), archive_sha="0" * 64)
-        result, calls, sleeps, _ = run([], served, pins, Path(temporary) / "cache")
-        assert isinstance(result, ValueError) and "does not match pinned archive" in str(result) and len(calls) == 1 and not sleeps, (result, calls)
+        result, calls = run(served, pins, Path(temporary) / "cache")
+        assert isinstance(result, ValueError) and "does not match pinned archive" in str(result) and len(calls) == 1, (result, calls)
     with tempfile.TemporaryDirectory() as temporary:
         pins, served = fixture(Path(temporary))
         good = served["https://example.invalid/tool.tar.xz"]
         served["https://example.invalid/tool.tar.xz"] = b"corrupt"
         cache = Path(temporary) / "cache"
-        result, calls, sleeps, _ = run([], served, pins, cache)
-        assert isinstance(result, ValueError) and "archive checksum mismatch" in str(result) and len(calls) == 2 and not sleeps, (result, calls)
+        result, calls = run(served, pins, cache)
+        assert isinstance(result, ValueError) and "archive checksum mismatch" in str(result) and len(calls) == 2, (result, calls)
         assert not list(cache.glob("*.tar.xz")), list(cache.iterdir())
         served["https://example.invalid/tool.tar.xz"] = good
-        result, calls, sleeps, _ = run([], served, pins, cache)
-        assert isinstance(result, Path) and result.is_file() and len(calls) == 1 and not sleeps, (result, calls)
+        result, calls = run(served, pins, cache)
+        assert isinstance(result, Path) and result.is_file() and len(calls) == 1, (result, calls)
     with tempfile.TemporaryDirectory() as temporary:
         pins, served = fixture(Path(temporary))
         cache = Path(temporary) / "cache"
         cache.mkdir()
         (cache / "stackwalk-0.0-manifest.json").write_bytes(b"stale")
-        result, calls, sleeps, _ = run([], served, pins, cache)
-        assert isinstance(result, Path) and result.is_file() and calls == [manifest_url, "https://example.invalid/tool.tar.xz"] and not sleeps, (result, calls)
+        result, calls = run(served, pins, cache)
+        assert isinstance(result, Path) and result.is_file() and calls == [manifest_url, "https://example.invalid/tool.tar.xz"], (result, calls)
 
 
 def linux_download_retry_cases() -> None:
@@ -880,8 +648,9 @@ def symbol_tool_cases() -> None:
         manifest = {"artifacts": {payload.name: {"checksums": {"sha256": module.digest(payload)}, "target_triples": ["x86_64-unknown-linux-gnu"]}}}
         (cache / "stackwalk-0.0-manifest.json").write_text(json.dumps(manifest))
         pins = {"stackwalk": {"version": "0.0", "manifest_sha256": module.digest(cache / "stackwalk-0.0-manifest.json"), "artifact": [{"target": "x86_64-unknown-linux-gnu", "url": f"https://example.invalid/{payload.name}", "sha256": module.digest(payload), "executable": "minidump-stackwalk"}]}}
-        original = sys.modules["download"].urllib.request.urlopen
-        sys.modules["download"].urllib.request.urlopen = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cached tool attempted network"))
+        def offline(*_args: object) -> None:
+            raise AssertionError("cached tool attempted network")
+        original, module.fetch = module.fetch, offline
         try:
             assert module.install(pins, "stackwalk", "x86_64-unknown-linux-gnu", cache).is_file()
             payload.write_bytes(b"corrupt")
@@ -889,7 +658,7 @@ def symbol_tool_cases() -> None:
             except AssertionError: pass
             else: raise AssertionError("corrupt cached archive accepted without a verified replacement")
         finally:
-            sys.modules["download"].urllib.request.urlopen = original
+            module.fetch = original
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         (root / "native").mkdir()
@@ -1704,7 +1473,6 @@ def macos_checker_mock() -> None:
         shutil.copytree(ROOT / "assets/completions", directory / "assets/completions")
         shutil.copytree(ROOT / "fixtures/mantis-64", directory / "fixtures/mantis-64")
         shutil.copy(ROOT / "tools/package-symbols.py", directory / "tools/package-symbols.py")
-        (directory / "tools/lib").mkdir(); shutil.copy(ROOT / "tools/lib/download.py", directory / "tools/lib/download.py")
         shutil.copy(ROOT / "tools/package-cli-assets.py", directory / "tools/package-cli-assets.py")
         shutil.copy(ROOT / "tools/symbolicate.py", directory / "tools/symbolicate.py")
         smoke = directory / "tools/smoke-release.sh"
@@ -1728,12 +1496,12 @@ def macos_checker_mock() -> None:
         template = directory / "template"; shutil.copytree(mount / "FocusForge.app", template / "FocusForge.app")
         stackwalk = directory / "stackwalk"; stackwalk.write_text("#!/bin/sh\nexit 0\n"); stackwalk.chmod(0o755)
         bridge = directory / "symbolicate-bridge.py"; bridge.write_text("import importlib.util, json, os, subprocess, sys\nfrom pathlib import Path\nsource = Path(__file__).with_name('tools') / 'symbolicate.py'\nspec = importlib.util.spec_from_file_location('symbolicate_fixture', source); module = importlib.util.module_from_spec(spec); assert spec and spec.loader; spec.loader.exec_module(module)\nmodule._module.install = lambda *_: Path(os.environ['MOCK_STACKWALK'])\nreport = {'modules': [{'filename': 'focusforge-cli', 'debug_file': 'focusforge-cli', 'debug_id': '000000000000000000000000000000010', 'loaded_symbols': True}], 'crashing_thread': {'frames': [{'function': 'focusforge_cli::main', 'module': 'focusforge-cli', 'file': 'crates/cli/src/main.rs', 'line': 1}]}}\nmodule.subprocess.run = lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, json.dumps(report), '')\nsys.argv = [str(source), *sys.argv[1:]]; module.main()\n")
-        commands = {"codesign": "#!/usr/bin/env bash\napp=${!#}\n[[ -f $app/Contents/_CodeSignature/CodeResources ]] || { echo \"$app: code object is not signed at all\" >&2; exit 1; }\nif [[ $1 == --verify ]]; then printf '%s: valid on disk\\n%s: satisfies its Designated Requirement\\n' \"$app\" \"$app\" >&2; else printf 'Executable=%s/Contents/MacOS/focusforge-gui\\nSignature=adhoc\\nSealed Resources%s\\n' \"$app\" \"${MOCK_SEALED- version=2 rules=13 files=40}\" >&2; fi\n", "hdiutil": f"#!/bin/sh\necho \"$1\" >> {log}\nif [ \"$1\" = attach ]; then cp -R {template}/FocusForge.app \"$5\"/; fi\n", "lipo": "#!/bin/sh\necho \"${MOCK_ARCHES:-arm64}\"\n", "file": "#!/bin/sh\necho 'Mach-O 64-bit executable arm64'\n", "otool": "#!/bin/sh\nexit 0\n", "dwarfdump": "#!/bin/sh\nprintf 'UUID: 00000000-0000-0000-0000-000000000001 (arm64) %s\\n' \"$2\"\n", "python3": f"#!/bin/sh\nif [ \"$1\" = '{directory}/tools/symbolicate.py' ]; then shift; exec /usr/bin/python3 '{bridge}' \"$@\"; fi\nexec /usr/bin/python3 \"$@\"\n", "PlistBuddy": "#!/bin/sh\ncase \"$2\" in *Executable*) echo focusforge-gui;; *ShortVersion*|*BundleVersion*) echo \"${MOCK_PLIST_VERSION:-" + NUMERIC + "}\";; *IconFile*) echo focusforge;; *Identifier*) echo \"${MOCK_BUNDLE_ID-org.focusforge.FocusForge}\";; esac\n"}
+        commands = {"codesign": "#!/usr/bin/env bash\napp=${!#}\n[[ -f $app/Contents/_CodeSignature/CodeResources ]] || { echo \"$app: code object is not signed at all\" >&2; exit 1; }\nif [[ $1 == --verify ]]; then printf '%s: valid on disk\\n%s: satisfies its Designated Requirement\\n' \"$app\" \"$app\" >&2; else printf 'Executable=%s/Contents/MacOS/focusforge-gui\\nSignature=adhoc\\nSealed Resources%s\\n' \"$app\" \"${MOCK_SEALED- version=2 rules=13 files=40}\" >&2; fi\n", "hdiutil": f"#!/bin/sh\necho \"$1\" >> {log}\nif [ \"$1\" = attach ]; then cp -R {template}/FocusForge.app \"$5\"/; fi\n", "lipo": "#!/bin/sh\necho \"${MOCK_ARCHES:-arm64}\"\n", "file": "#!/bin/sh\necho 'Mach-O 64-bit executable arm64'\n", "otool": "#!/bin/sh\nexit 0\n", "dwarfdump": "#!/bin/sh\nprintf 'UUID: 00000000-0000-0000-0000-000000000001 (arm64) %s\\n' \"$2\"\n", "python3": f"#!/bin/sh\nif [ \"$1\" = '{directory}/tools/symbolicate.py' ]; then shift; exec /usr/bin/python3 '{bridge}' \"$@\"; fi\nexec /usr/bin/python3 \"$@\"\n", "PlistBuddy": "#!/bin/sh\ncase \"$2\" in *Executable*) echo focusforge-gui;; *ShortVersion*|*BundleVersion*) echo \"${MOCK_PLIST_VERSION:-" + NUMERIC + "}\";; *IconFile*) echo focusforge;; *NSBluetooth*) echo \"${MOCK_BLUETOOTH_USAGE-Connects to the capture rig over Bluetooth.}\";; *Identifier*) echo \"${MOCK_BUNDLE_ID-org.focusforge.FocusForge}\";; esac\n"}
         for name, body in commands.items(): path = mock / name; path.write_text(body); path.chmod(0o755)
         info_file.write_text(info)
         checker_copy = directory / "tools/check-package-macos.sh"
         original = (ROOT / "tools/check-package-macos.sh").read_text()
-        assert original.count("/usr/libexec/PlistBuddy") == 5
+        assert original.count("/usr/libexec/PlistBuddy") == 6
         checker_copy.write_text(original.replace("/usr/libexec/PlistBuddy", str(mock / "PlistBuddy")))
         env = {**os.environ, "PATH": f"{mock}:{os.environ['PATH']}", "MOCK_STACKWALK": str(stackwalk)}
         result = subprocess.run(["bash", str(checker_copy), "dummy.dmg", str(symbols)], text=True, capture_output=True, env=env)
@@ -1755,6 +1523,8 @@ def macos_checker_mock() -> None:
         for wrong in ("org.focusforge.app", ""):
             result = subprocess.run(["bash", str(checker_copy), "dummy.dmg", str(symbols)], text=True, capture_output=True, env=env | {"MOCK_BUNDLE_ID": wrong})
             assert result.returncode != 0 and f"invalid bundle identifier: {wrong}" in result.stderr, (result.stdout, result.stderr)
+        result = subprocess.run(["bash", str(checker_copy), "dummy.dmg", str(symbols)], text=True, capture_output=True, env=env | {"MOCK_BLUETOOTH_USAGE": ""})
+        assert result.returncode != 0 and "Info.plist lacks NSBluetoothAlwaysUsageDescription" in result.stderr, (result.stdout, result.stderr)
         version_file.write_text("0.1.1\n")
         result = subprocess.run(["bash", str(checker_copy), "dummy.dmg", str(symbols)], text=True, capture_output=True, env=env)
         assert result.returncode != 0
@@ -1774,7 +1544,7 @@ def macos_checker_mock() -> None:
         write_macos_symbols(symbols / "aarch64-apple-darwin", "aarch64-apple-darwin")
         info_file.write_text('{"frame_count":3,"unreadable_count":0,"files":[]}')
         result = subprocess.run(["bash", str(checker_copy), "dummy.dmg", str(symbols)], text=True, capture_output=True, env=env)
-        assert result.returncode != 0 and log.read_text().count("detach") == 13
+        assert result.returncode != 0 and log.read_text().count("detach") == 14
         info_file.write_text(info)
         version_file.write_text(f"{PRERELEASE}\n")
         (directory / "Cargo.toml").write_text(with_prerelease((directory / "Cargo.toml").read_text()))
@@ -1799,7 +1569,6 @@ def macos_producer_mock() -> None:
         shutil.copytree(ROOT / "assets/completions", root / "assets/completions")
         shutil.copytree(ROOT / "packaging", root / "packaging")
         shutil.copy(ROOT / "tools/package-symbols.py", tools / "package-symbols.py")
-        (tools / "lib").mkdir(); shutil.copy(ROOT / "tools/lib/download.py", tools / "lib/download.py")
         shutil.copy(ROOT / "tools/package-cli-assets.py", tools / "package-cli-assets.py")
         producer_copy = tools / "package-macos.sh"; producer_copy.write_text((ROOT / "tools/package-macos.sh").read_text())
         macho = root / "macho"; macho.write_bytes(thin_macho())
@@ -1947,7 +1716,6 @@ def windows_checker_mock() -> None:
         root = Path(temp) / "space root"; root.mkdir(); tools = root / "tools"; tools.mkdir()
         checker_copy = tools / "check-package-windows.ps1"; checker_copy.write_text((ROOT / "tools/check-package-windows.ps1").read_text())
         shutil.copy(ROOT / "tools/package-symbols.py", tools / "package-symbols.py")
-        (tools / "lib").mkdir(); shutil.copy(ROOT / "tools/lib/download.py", tools / "lib/download.py")
         shutil.copy(ROOT / "tools/symbolicate.py", tools / "symbolicate.py")
         shutil.copytree(ROOT / "packaging", root / "packaging")
         for name in ("Cargo.toml", "LICENSE", "NOTICE"): shutil.copy(ROOT / name, root / name)
@@ -2094,49 +1862,12 @@ def smoke_callers() -> None:
     linux = (ROOT / "tools/check-package-linux.sh").read_text()
     macos = (ROOT / "tools/check-package-macos.sh").read_text()
     windows = (ROOT / "tools/check-package-windows.ps1").read_text()
-    release = (ROOT / ".github/workflows/release.yml").read_text()
-    jobs = workflow_jobs(release)
     assert linux.count("tools/smoke-release.sh") == 2
     assert '"$tree/bin/focusforge-cli"' in linux and '"/usr/bin/focusforge-cli"' in linux
     assert 'tools/smoke-release.sh" "$app/Contents/MacOS/focusforge-cli"' in macos
     assert "cygpath -u \"$1\"" in windows and "cygpath -u \"$2\"" in windows and "cygpath -u \"$3\"" in windows
     assert "if ($LASTEXITCODE -ne 0) { throw 'installed CLI smoke failed' }" in windows
-    for name, builder, checker in (("package-linux", "tools/package-linux.sh", "tools/check-package-linux.sh .scratch/package-linux"), ("package-macos", "tools/package-macos.sh", "tools/check-package-macos.sh"), ("package-windows", "tools/package-windows.ps1", "tools/check-package-windows.ps1")):
-        steps = job_steps(jobs[name])
-        built = [index for index, step in enumerate(steps) if re.search(rf"run: {re.escape(builder)}\b", step)]
-        checked = [index for index, step in enumerate(steps) if re.search(rf"run: {re.escape(checker)}\b", step)]
-        assert len(built) == 1 and len(checked) == 1 and built[0] < checked[0], name
-        assert "if:" not in steps[checked[0]] and "|| true" not in steps[checked[0]] and "continue-on-error" not in steps[checked[0]]
-    upload = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-    receipt_specs = (
-        (jobs["package-macos"], "tools/check-package-macos.sh", "package-smoke-receipts-macos", (".scratch/check-package-macos.*/smoke",), True),
-        (jobs["package-windows"], "tools/check-package-windows.ps1", "package-smoke-receipts-windows", (".scratch/check-package-windows/*/smoke",), True),
-        (jobs["package-linux"], "tools/check-package-linux.sh .scratch/package-linux", "package-smoke-receipts-linux", (".scratch/package-linux/check/result/appimage/smoke", ".scratch/package-linux/check/result/deb-smoke"), False),
-    )
-    for source, checker, name, roots, launch in receipt_specs:
-        checked = source.index(checker)
-        step = source.index("- name: Upload package smoke receipts", checked)
-        end = source.find("\n      - ", step)
-        block = source[step:len(source) if end < 0 else end]
-        assert checked < step and f"name: {name}" in block and upload in block
-        assert "if: always()" in block and "include-hidden-files: true" in block and "if-no-files-found: warn" in block
-        assert "continue-on-error" not in block and "|| true" not in block
-        suffixes = ("commands.log", "exit-status", "installed-cli.sha256", "source-os", "logs/*.stdout", "logs/*.stderr", "logs/*.exit")
-        paths = {line.strip() for line in block.split("path: |\n", 1)[1].split("          include-hidden-files: true", 1)[0].splitlines() if line.strip()}
-        expected_paths = {f"{root}/{suffix}" for root in roots for suffix in suffixes}
-        if launch: expected_paths |= {f"{root.rsplit('/smoke', 1)[0]}/launch.png" for root in roots}
-        if name == "package-smoke-receipts-macos": expected_paths |= {".scratch/check-package-macos.*/crashes/*/data/focusforge/crashes/*", ".scratch/check-package-macos.*/crashes/*/stderr"}
-        assert paths == expected_paths
     diagnostics_path = ".scratch/package-macos-diagnostics/"
-    macos_job = jobs["package-macos"]
-    producer = macos_job.index("tools/package-macos.sh --output")
-    check = macos_job.index("tools/check-package-macos.sh", producer)
-    step = macos_job.index("- name: Upload package build diagnostics", producer)
-    block = macos_job[step:macos_job.index("      - name:", step + 1)]
-    assert producer < step < check and "if: always()" in block and upload in block
-    assert "name: package-build-diagnostics-macos" in block and "include-hidden-files: true" in block and "if-no-files-found: warn" in block
-    assert "continue-on-error" not in block and "|| true" not in block
-    assert [line.split("path:", 1)[1].strip() for line in block.splitlines() if line.strip().startswith("path:")] == [diagnostics_path]
     assert diagnostics_path.rstrip("/") in (ROOT / "tools/package-macos.sh").read_text()
 
 
@@ -2150,7 +1881,7 @@ def main(argv: list[str]) -> int:
         return 1
     pwsh_groups = (wix_version_cases, wix_download_cases, windows_checker_mock)
     groups = (
-        producer, producer_cleanup_mock, checker, cli_asset_helper_cases, gate_checks, gate_retry_cases, graph,
+        producer, producer_cleanup_mock, checker, cli_asset_helper_cases,
         native_boundaries, symbol_download_cases, linux_download_retry_cases, symbol_tool_placement_cases, symbol_tool_cases, linux_known_main_cases, linux_crash_roundtrip_cases, source_privacy_cases,
         hosted_runner_path_cases, macos_source_cases, windows_identity_cases, wix_version_cases, wix_download_cases, macos_checker_mock,
         macos_producer_mock, linux_producer_fresh_root, windows_checker_mock, smoke_callers,

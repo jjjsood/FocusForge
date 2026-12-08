@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The stage cache: intermediate **stage** results keyed on the input
 //! fingerprint plus only the parameters that stage reads, so re-running a
@@ -166,7 +166,8 @@ fn key_param_value(value: &ParamValue) -> KeyParamValue {
         ParamValue::Int(i) => KeyParamValue::Int(*i),
         ParamValue::Float(f) => KeyParamValue::FloatBits(f.to_bits()),
         ParamValue::Bool(b) => KeyParamValue::Bool(*b),
-        ParamValue::Enum(s) => KeyParamValue::Enum(s.clone()),
+        // A `Text` reloads as `Enum` from a saved file, so both key the same.
+        ParamValue::Enum(s) | ParamValue::Text(s) => KeyParamValue::Enum(s.clone()),
     }
 }
 
@@ -218,8 +219,8 @@ pub struct StageKey {
     stage: CachedStage,
     frames: Vec<FrameKey>,
     align: AlignIdentity,
-    /// [`Self::digest`], taken once when the key is built; the fields above
-    /// are private, so it cannot go stale.
+    /// The blake3 hex of [`Self::canonical_bytes`], taken once when the key
+    /// is built; the fields above are private, so it cannot go stale.
     #[serde(skip)]
     digest: String,
 }
@@ -240,15 +241,15 @@ impl StageKey {
     }
 
     /// The frames this key projects, in stack order.
+    #[cfg(feature = "test-algorithms")]
     pub fn frames(&self) -> &[FrameKey] {
         &self.frames
     }
 
-    /// The canonical byte representation this key hashes to
-    /// [`Self::digest`]: every `f64` widened to a `u64` via
-    /// `key_param_value`, so the digest is bit-exact and independent of
-    /// `serde_json`'s own float formatter. See this module's own docs, "The
-    /// key".
+    /// The canonical byte representation this key's digest hashes: every `f64`
+    /// widened to a `u64` via `key_param_value`, so the digest is bit-exact and
+    /// independent of `serde_json`'s own float formatter. See this module's own
+    /// docs, "The key".
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let params = self
             .align
@@ -271,6 +272,7 @@ impl StageKey {
     }
 
     /// The key's digest: `blake3::hash(canonical_bytes)`, 64 hex characters.
+    #[cfg(feature = "test-algorithms")]
     pub fn digest(&self) -> String {
         self.digest.clone()
     }
@@ -307,8 +309,8 @@ pub struct EqualizeKey {
     defects: Option<String>,
     /// The RAW develop width the estimate was measured at.
     raw_precision: RawPrecision,
-    /// [`Self::digest`], taken once when the key is built; the fields above
-    /// are private, so it cannot go stale.
+    /// The blake3 hex of [`Self::canonical_bytes`], taken once when the key
+    /// is built; the fields above are private, so it cannot go stale.
     digest: String,
 }
 
@@ -351,7 +353,7 @@ impl EqualizeKey {
         self
     }
 
-    /// The bytes [`Self::digest`] hashes; every `f64` enters as its bits.
+    /// The bytes this key's digest hashes; every `f64` enters as its bits.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mirror = EqualizeKeyMirror {
             stage: CachedStage::Equalize,
@@ -366,6 +368,7 @@ impl EqualizeKey {
     }
 
     /// `blake3::hash(canonical_bytes)`, 64 hex characters.
+    #[cfg(feature = "test-algorithms")]
     pub fn digest(&self) -> String {
         self.digest.clone()
     }
@@ -800,6 +803,9 @@ mod tests {
     use crate::align::FailurePolicy;
     use crate::equalize::EqualizeSettings;
     use crate::params::ParamValues;
+    use crate::test_algorithms::stage_cache_fixtures::{
+        sample_content, sample_fingerprint, sample_frame, sample_hash, sample_identity,
+    };
 
     /// A directory of its own for one test, removed when the returned guard
     /// drops -- including while a panic unwinds out of the test.
@@ -807,40 +813,18 @@ mod tests {
         tempfile::TempDir::with_prefix(format!("ff-stage-cache-{label}-")).unwrap()
     }
 
-    fn sample_frame(idx: usize) -> FrameFingerprint {
-        FrameFingerprint {
-            path: PathBuf::from(format!("frame-{idx}.tif")),
-            file_size: 1_000 + idx as u64,
-            image_description: None,
-            orientation: 1,
-            width: 64,
-            height: 64,
-            samples_per_pixel: 3,
-            strip_offsets: vec![8, 16],
-            strip_byte_counts: vec![100, 100],
-            raw_identity: None,
-        }
-    }
-
-    fn sample_fingerprint(n: usize) -> StackFingerprint {
-        StackFingerprint {
-            frames: (0..n).map(sample_frame).collect(),
-        }
-    }
-
-    fn sample_identity(algorithm: &str, policy: FailurePolicy) -> AlignIdentity {
-        let mut params = ParamValues::new();
-        params.insert("max-iterations".to_string(), ParamValue::Int(50));
-        AlignIdentity::new(algorithm, params, policy, Vec::new())
-    }
-
-    /// Frame `i`'s content hash in the synthetic stacks.
-    fn sample_hash(i: usize) -> Option<String> {
-        Some(format!("{i:064x}"))
-    }
-
-    fn sample_content(n: usize) -> Vec<String> {
-        (0..n).map(|i| sample_hash(i).unwrap()).collect()
+    #[test]
+    fn a_text_value_and_the_enum_it_reloads_as_key_the_same() {
+        let key = |value: ParamValue| {
+            let mut params = ParamValues::new();
+            params.insert("port".to_string(), value);
+            let identity = AlignIdentity::new("a", params, FailurePolicy::Strict, Vec::new());
+            StageKey::align(&sample_fingerprint(2), &identity).canonical_bytes()
+        };
+        assert_eq!(
+            key(ParamValue::Text("x".to_string())),
+            key(ParamValue::Enum("x".to_string()))
+        );
     }
 
     const EQ_SETTINGS: EqualizeSettings = EqualizeSettings {

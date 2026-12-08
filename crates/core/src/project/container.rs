@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The project file: a fixed header, records appended one after another and
 //! a footer that indexes every live record.
@@ -165,6 +165,7 @@ impl Index {
     }
 
     /// Every live record as `(name, offset, length)`, in name order.
+    #[cfg(feature = "test-algorithms")]
     pub fn entries(&self) -> impl Iterator<Item = (&str, u64, u64)> {
         self.entries
             .iter()
@@ -177,6 +178,7 @@ impl Index {
     }
 
     /// Where the footer of this state starts.
+    #[cfg(feature = "test-algorithms")]
     pub fn footer_start(&self) -> u64 {
         self.end - self.footer_len
     }
@@ -194,6 +196,7 @@ impl Index {
     }
 
     /// Reads one record whole from the file at `path`.
+    #[cfg(feature = "test-algorithms")]
     pub fn read_entry(&self, path: &Path, name: &str) -> Result<Vec<u8>, ProjectError> {
         let file = File::open(path).map_err(|source| ProjectError::io(path, source))?;
         let mut bytes = Vec::new();

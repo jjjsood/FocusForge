@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A panic on a named pool thread leaves a crash report naming that thread.
 //! `init` installs the process-wide subscriber and the panic hook exactly

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Specimen images for the theme sheet, read from the `mantis-512` fixture.
 
@@ -19,12 +19,7 @@ pub fn preview_specimens() -> Result<Vec<crate::theme_sheet::PreviewSpecimen>, S
     use focusforge_core::tile::Rect;
 
     const IMAGE: (u32, u32) = (512, 512);
-    const TILE: Rect = Rect {
-        x: 272,
-        y: 10,
-        width: 240,
-        height: 200,
-    };
+    const TILE: Rect = Rect::new(272, 10, 240, 200);
     const CENTRE: Point = Point { x: 400, y: 110 };
     const OPAQUE_Q16: u32 = 1 << 16;
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-512");

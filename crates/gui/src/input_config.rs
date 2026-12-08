@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The input table's file format: the `[input]` table of
 //! `<config_dir>/settings.toml`. Reads and writes that one file -- the
 //! fourth file in the crate with a legitimate reason to touch storage
-//! (`crates/gui/tests/shell.rs`'s `checkpoint_panel_touches_no_storage`
+//! (`crates/gui/tests/it/shell.rs`'s `checkpoint_panel_touches_no_storage`
 //! exclusion list). No `use slint::` anywhere in this file
 //! (`input_modules_are_slint_free`).
 
@@ -171,10 +171,10 @@ fn validate(parsed: ConfigFile, src: &str, path: PathBuf) -> Loaded {
         // and a partial or out-of-order file must never shift or delete an
         // unrelated row.
         //
-        // A trigger that parses but names none of the table's fifteen known
+        // A trigger that parses but names none of the table's known
         // triggers is refused the same way an unparseable spelling is: this
         // table's rows are display-indexed (`InputTable::display_groups`,
-        // `DEFAULT_BINDINGS`'s fixed fifteen-slot layout), so a trigger this
+        // `DEFAULT_BINDINGS`'s fixed layout), so a trigger this
         // table has no row for cannot be shown in the settings modal, and
         // silently accepting it would show a table that does not match the
         // active bindings. Refusing is final -- "rebind" means reassigning
@@ -289,7 +289,9 @@ const HEADER: &str = "\
 # Accepted actions: zoom-at-cursor, step-source-frame, pan-horizontal, pan,
 # brush-size, brush-softness, undo, redo, pick-source-under-pointer, paint,
 # brush-mode-normal, brush-mode-lighten, brush-mode-darken, brush-mode-detail,
-# toggle-brush-preview.
+# toggle-brush-preview, open-function-search, jog-back, jog-forward,
+# jog-back-fine, jog-forward-fine, stop-motion, toggle-overlay,
+# cycle-overlay-mode.
 #
 # Omit `stacking` or `editor` to leave that mode with no binding.
 ";

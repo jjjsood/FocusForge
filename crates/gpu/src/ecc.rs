@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The device side of the ECC solve's sampling and masked reductions.
 //!
@@ -20,10 +20,12 @@ use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 use crate::budget::{OwnedPermit, VramBudget, buffer_limit_shortfalls, permit_bytes};
 use crate::device::{GpuError, SharedDevice, block_on};
 use crate::errors;
-use crate::pipeline::{Pipeline, build_pipeline, storage_entry, uniform_entry, upload_params};
+use crate::pipeline::{
+    Pipeline, build_pipeline, entry, storage_entry, uniform_entry, upload_params, words_to_bytes,
+};
 use crate::transfer::{WAIT_TIMEOUT, create_storage_buffer, upload_f32};
 
-const SOURCE: &str = include_str!("ecc.wgsl");
+const SOURCE: &str = concat!(include_str!("prelude.wgsl"), include_str!("ecc.wgsl"));
 
 /// Invocations per workgroup, as `@workgroup_size` in the kernel.
 const WORKGROUP: u32 = 256;
@@ -265,7 +267,7 @@ impl Geometry {
     }
 
     /// The kernel's parameter block for `warp`.
-    fn params(&self, warp: &Transform) -> Result<[u8; PARAMS_BYTES], AlgorithmError> {
+    fn params(&self, warp: &Transform) -> Result<Vec<u8>, AlgorithmError> {
         let Some(([a, b, bx, c, d, by], ox, oy)) =
             window_map(&warp.m, (self.region.x, self.region.y), self.origin)
         else {
@@ -292,11 +294,7 @@ impl Geometry {
             (self.pixels as f32).to_bits(),
             oy as u32,
         ];
-        let mut bytes = [0u8; PARAMS_BYTES];
-        for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        Ok(bytes)
+        Ok(words_to_bytes(&words))
     }
 }
 
@@ -398,10 +396,7 @@ fn bind(
 ) -> wgpu::BindGroup {
     let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
         .iter()
-        .map(|&(binding, buffer)| wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        })
+        .map(|&(binding, buffer)| entry(binding, buffer))
         .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("ecc-bind"),
@@ -564,7 +559,7 @@ struct Session {
 }
 
 impl Session {
-    fn iterate(&self, params: &[u8; PARAMS_BYTES]) -> Result<[f64; ECC_MOMENTS], GpuError> {
+    fn iterate(&self, params: &[u8]) -> Result<[f64; ECC_MOMENTS], GpuError> {
         let device = self.device.device();
         let queue = self.device.queue();
         #[cfg(feature = "gpu-tests")]

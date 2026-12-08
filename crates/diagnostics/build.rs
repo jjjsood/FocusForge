@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Bakes the short commit hash of the checkout being built into
 //! `FOCUSFORGE_COMMIT_HASH`, or the literal `unknown` when git cannot

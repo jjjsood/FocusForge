@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The GPU score chain behind the stack sharpness maps and the sharp-area
 //! count against their CPU twins: `sharpness_maps` and
 //! `count_sharp_areas_reporting_with_backend` through the device, compared
-//! with `sharpness_map_tile` and `count_sharp_areas_reporting`.
+//! with `sharpness_map_tile` and the same count without a backend.
 
 use crate::full_frame_render_identity::core_common;
 
@@ -13,9 +13,7 @@ use focusforge_core::algorithm::{AlgorithmError, TileReader};
 use focusforge_core::gpu::{ScalePeaks, SharpnessBackend};
 use focusforge_core::io::{TiffStack, frame_paths};
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::sharp_areas::{
-    SharpAreas, count_sharp_areas_reporting, count_sharp_areas_reporting_with_backend,
-};
+use focusforge_core::sharp_areas::{SharpAreas, count_sharp_areas_reporting_with_backend};
 use focusforge_core::sharpness_map::{
     BINS, PeakErrorBound, bin_peaks, fold_peaks, sharpness_map_tile, sharpness_maps,
     sharpness_plan, stack_sharpness_scale, stack_sharpness_scale_with_backend,
@@ -293,12 +291,7 @@ struct Synthetic {
 const SIDE: u32 = 512;
 
 impl TileReader for Synthetic {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         for (row, chunk) in out.chunks_exact_mut(rect.width as usize).enumerate() {
             let start = (rect.y as usize + row) * self.side as usize + rect.x as usize;
             chunk.copy_from_slice(&self.frames[frame][start..start + chunk.len()]);
@@ -455,7 +448,7 @@ fn sharpness_device_lost_finishes_on_the_cpu() {
     let (worst, tiles) = worst_map_lsb(&stack, frames, extent, spp, scale, tile_size, &backend);
     assert!(tiles > 0);
     assert!(worst <= 1.0, "{worst} LSB after the loss");
-    let counted = count_sharp_areas_reporting(
+    let counted = count_sharp_areas_reporting_with_backend(
         &stack,
         frames,
         extent,
@@ -464,6 +457,7 @@ fn sharpness_device_lost_finishes_on_the_cpu() {
         tile_size,
         &NoControl,
         &mut |_| {},
+        None,
     )
     .unwrap();
     assert_eq!(counted, cpu);
@@ -524,7 +518,7 @@ fn reference_stack_sharpness_matches_cpu() {
     .unwrap();
     println!("gpu count in {:.1?}", started.elapsed());
     let started = std::time::Instant::now();
-    let cpu = count_sharp_areas_reporting(
+    let cpu = count_sharp_areas_reporting_with_backend(
         &stack,
         frames,
         extent,
@@ -533,6 +527,7 @@ fn reference_stack_sharpness_matches_cpu() {
         tile_size,
         &NoControl,
         &mut |_| {},
+        None,
     )
     .unwrap();
     println!("cpu count in {:.1?}", started.elapsed());

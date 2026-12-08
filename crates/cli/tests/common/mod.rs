@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Path helpers shared by this crate's integration tests, resolving upward
 //! from `CARGO_MANIFEST_DIR` -- never a bare relative string, since a test
@@ -186,6 +186,45 @@ pub fn only_project(dir: &Path) -> PathBuf {
     found.pop().unwrap()
 }
 
+/// The run folders `<prefix>-…` directly in `parent`, sorted by name; none
+/// when `parent` does not exist.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn run_dirs(parent: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{prefix}-")))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The one `<prefix>-…` run folder in `parent`; fails the test when there are
+/// none or several.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn only_run_dir(parent: &Path, prefix: &str) -> PathBuf {
+    let mut found = run_dirs(parent, prefix);
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one {prefix}-… in {parent:?}: {found:?}"
+    );
+    found.pop().unwrap()
+}
+
 /// `<path>.partial`, the sibling an export writes before renaming into place.
 ///
 /// `#[allow(dead_code)]`: not every test binary in this crate calls this
@@ -265,6 +304,46 @@ pub fn run_in(cmd: &mut Command, dir: &Path, args: &[&str]) -> CliOutput {
         .into()
 }
 
+/// `path` as a command-line argument.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn path_arg(path: &Path) -> &str {
+    path.to_str().expect("test paths are UTF-8")
+}
+
+/// Runs [`cli_bin`] for `test` with `args`, from the crate directory.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn run(test: &str, args: &[&str]) -> CliOutput {
+    cli_bin(test)
+        .args(args)
+        .output()
+        .expect("the CLI binary starts")
+        .into()
+}
+
+/// Saves the capture profile `name` for `backend` into `dir` with `cmd`;
+/// `rest` follows those flags.
+///
+/// `#[allow(dead_code)]`: not every test binary in this crate calls this
+/// helper.
+#[allow(dead_code)]
+pub fn save_profile(cmd: &mut Command, dir: &Path, name: &str, backend: &str, rest: &[&str]) {
+    let output: CliOutput = cmd
+        .args(["capture", "profile", "save", name, "--profile-dir"])
+        .arg(dir)
+        .args(["--backend", backend])
+        .args(rest)
+        .output()
+        .expect("the CLI binary starts")
+        .into();
+    assert!(output.success, "{}", output.stderr);
+}
+
 /// A grey 8-bit PNG defect mask of `size` pixels at `path`: white except the
 /// `black` positions, which mark defects.
 ///
@@ -289,20 +368,6 @@ pub fn write_defect_mask(path: &Path, size: (u32, u32), black: &[(u32, u32)]) {
         .expect("the mask file is writable");
 }
 
-/// The rectangle covering a `width` x `height` image.
-///
-/// `#[allow(dead_code)]`: not every test binary in this crate calls this
-/// helper.
-#[allow(dead_code)]
-pub fn full_rect(width: u32, height: u32) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }
-}
-
 /// Whole-image read: samples, width, height, samples-per-pixel.
 ///
 /// `#[allow(dead_code)]`: not every test binary in this crate calls this
@@ -313,7 +378,7 @@ pub fn read_whole(path: &Path) -> (Vec<u16>, u32, u32, u32) {
     let (w, h) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let samples = stack
-        .read_tile(0, full_rect(w, h))
+        .read_tile(0, Rect::new(0, 0, w, h))
         .expect("read must succeed")
         .samples;
     (samples, w, h, spp)
@@ -481,7 +546,7 @@ pub fn write_synthetic_stack(dir: &Path, width: u32, height: u32, shifts: &[(f64
         )
         .expect("synthetic frame writer must create");
         writer
-            .write_tile(full_rect(width, height), &samples)
+            .write_tile(Rect::new(0, 0, width, height), &samples)
             .expect("synthetic frame writer must accept the full tile");
         writer.finish().expect("synthetic frame writer must finish");
     }

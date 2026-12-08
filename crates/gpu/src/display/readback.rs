@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The only place a display texture is copied back to the host. The parity
 //! tests and the canvas test helpers read it; `crates/gui` never maps or

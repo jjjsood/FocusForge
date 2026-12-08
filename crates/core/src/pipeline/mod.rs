@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The align -> fuse -> seal spine: opens a stack, resolves its two
 //! algorithm schemas, aligns it, tiles and fuses it under
@@ -13,7 +13,6 @@
 //! poll thread it owns calls the observer, never a `println!`.
 
 use std::ffi::OsString;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -22,7 +21,9 @@ use std::time::{Duration, Instant};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::Serialize;
 
-use crate::algorithm::{AlgorithmError, AlignAlgorithm, StackAlgorithm, TileReader};
+use crate::algorithm::{
+    AlgorithmError, AlignAlgorithm, ReadBuf, ReadReq, StackAlgorithm, TileReader, derived_read,
+};
 use crate::align::{
     AlignDriverOptions, FailurePolicy, FrameAlignment, ReferencePolicy, Registration,
     StackAlignment, Transform, WarpingReader, align_stack_with, auto_crop,
@@ -41,7 +42,7 @@ use crate::io::raw::document_clip;
 use crate::io::tiff::writer::file_len;
 use crate::io::{
     COMPOSITE_FILENAME, DevelopStore, FrameDesc, FrameReader, FrameSet, RawPrecision, ReaderKind,
-    Rect, TiffStack, ZMAP_FILENAME, open_frame_set_at,
+    Rect, TiffStack, ZMAP_FILENAME, open_frame_set_with,
 };
 use crate::job::{
     AlignIdentity, ControlState, EqualizeKey, FrameFingerprint, Job, JobControl, JobOutcome,
@@ -54,8 +55,8 @@ use crate::project::{
 };
 use crate::tile::scheduler::pool_threads;
 use crate::tile::{
-    HostBudget, InFlightBound, NoopPreprocess, SampleFormat, TileConsumer, TileError, TilePlan,
-    TileScheduler, TileSchedulerOptions,
+    HostBudget, InFlightBound, SampleFormat, TileConsumer, TileError, TilePlan, TileScheduler,
+    TileSchedulerOptions,
 };
 use crate::timing::{Stage, StageTimer, StageTimings, equalize_scope, timing_enabled};
 
@@ -209,7 +210,8 @@ pub struct FuseReport {
     /// The term that set `in_flight_limit` before the floor of 1.
     pub in_flight_bound: InFlightBound,
     /// The width, in tile columns, of the vertical bands tiles were admitted
-    /// in; `None` when they were admitted in plan order.
+    /// in. Tiles start at the image centre instead when this is `None` or
+    /// covers every column.
     pub band_columns: Option<usize>,
     /// The file-cache bytes one tile's reads kept hot across all frames,
     /// which sized `band_columns`; `None` when the reader reported none.
@@ -452,7 +454,7 @@ pub enum PrepareSource {
 
 /// A front end's presentational hooks into [`run`]. Every method has a
 /// no-op default, which is what a headless caller (a test, or the GUI's own
-/// `--test job` path) runs on. `Sync`: the poll thread this module owns
+/// `job` tests) runs on. `Sync`: the poll thread this module owns
 /// calls these methods from a thread other than the caller's.
 pub trait StageObserver: Sync {
     fn stage(&self, _stage: RunStage) {}
@@ -502,7 +504,6 @@ pub const ALIGN_RERUN_NOTICE: &str = "; the align stage reran on the CPU";
 
 /// Every early exit from the spine, typed by the stage that raised it.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PipelineError {
     #[error("{0}")]
     Input(String),
@@ -858,66 +859,23 @@ impl TileReader for FirstRead<'_> {
         self.inner.sample_format()
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.note(frame);
-        self.inner.read_tile_into(frame, rect, out)
+        self.inner
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+            .map(drop)
     }
 
-    fn read_tile_coverage_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        self.note(frame);
-        self.inner.read_tile_coverage_into(frame, rect, out)
-    }
-
-    fn read_tile_gained_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.note(frame);
-        self.inner.read_tile_gained_into(frame, rect, gain, out)
-    }
-
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
         self.note(frame);
-        self.inner.read_tile_f32_into(frame, rect, out)
-    }
-
-    fn read_tile_coverage_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        self.note(frame);
-        self.inner.read_tile_coverage_f32_into(frame, rect, out)
-    }
-
-    fn read_tile_gained_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        gain: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.note(frame);
-        self.inner.read_tile_gained_f32_into(frame, rect, gain, out)
+        self.inner
+            .read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+            .map(drop)
     }
 
     fn linear_means(&self, frame: usize) -> Result<Option<[f64; 3]>, AlgorithmError> {
@@ -932,17 +890,16 @@ impl TileReader for FirstRead<'_> {
         self.inner.read_page_cache_bytes(width, height)
     }
 
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.note(frame);
-        self.inner
-            .read_tile_step_into(frame, rect, step, samples_per_pixel, out)
+    /// Whole-rect requests and ungained stepped `u16` ones are the inner
+    /// reader's. Stepped `f32` and gained stepped requests are
+    /// [`derived_read`]'s, row by row through this reader.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        self.note(req.frame);
+        let inner_steps = matches!(out, ReadBuf::U16(_)) && req.gain.is_none();
+        if req.step.get() > 1 && !inner_steps {
+            return derived_read(self, req, out);
+        }
+        self.inner.read(req, out)
     }
 }
 
@@ -973,17 +930,17 @@ pub fn run(
     stage_cache: Option<&StageCache>,
 ) -> Result<FuseOutcome, PipelineError> {
     let start = Instant::now();
-    let opened = open_frame_set_at(
+    let opened = open_frame_set_with(
         &request.frames,
         scheduler_options(request).budget,
-        request.raw_precision,
+        Some(request.raw_precision),
     )
     .map_err(|err| PipelineError::Input(err.to_string()))?;
     run_from(start, request, opened, observer, control, stage_cache)
 }
 
 /// [`run`] over a frame set the caller already opened. `opened` must be what
-/// `open_frame_set_at` returns for `request.frames` under
+/// `open_frame_set_with` returns for `request.frames` under
 /// `request.max_host_memory` at `request.raw_precision`.
 pub fn run_with_frames(
     request: &FuseRequest,
@@ -1620,12 +1577,7 @@ fn run_from(
         ));
     }
     let applied_crop = if request.crop { crop_rect_value } else { None };
-    let output_extent = applied_crop.unwrap_or(Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    });
+    let output_extent = applied_crop.unwrap_or(Rect::new(0, 0, width, height));
     let mosaic = feed
         .as_ref()
         .and_then(|feed| feed.begin_composite(output_extent, spp));
@@ -1991,7 +1943,7 @@ fn run_from(
                 metrics,
             },
             project::now_unix(),
-            precision,
+            Some(precision),
         )
         .map(FuseProduct::Sealed)
         .map_err(PipelineError::from),
@@ -2192,7 +2144,7 @@ fn run_segment(
         let handle = scope.spawn(|| {
             let _parent = parent.enter();
             let _wake = WakeOnDrop::new(&done, waiter);
-            job.run(&NoopPreprocess, consumer)
+            job.run(consumer)
         });
         tick_until_done(&done, poll, || {
             observer.tick(&control.progress());
@@ -2421,12 +2373,7 @@ fn measure_metrics(
 }
 
 fn centered(width: u32, height: u32, side_w: u32, side_h: u32) -> Rect {
-    Rect {
-        x: (width - side_w) / 2,
-        y: (height - side_h) / 2,
-        width: side_w,
-        height: side_h,
-    }
+    Rect::new((width - side_w) / 2, (height - side_h) / 2, side_w, side_h)
 }
 
 fn lapvar(reader: &dyn TileReader, frame: usize, rect: Rect, spp: u32) -> Option<f64> {
@@ -2444,7 +2391,9 @@ fn lapvar_into(
     buf: &mut [u16],
 ) -> Option<f64> {
     let samples = &mut buf[..rect.width as usize * rect.height as usize * spp as usize];
-    reader.read_tile_into(frame, rect, samples).ok()?;
+    reader
+        .read(ReadReq::plain(frame, rect), ReadBuf::U16(samples))
+        .ok()?;
     Some(crate::fuse::metrics::laplacian_variance(
         samples,
         rect.width,
@@ -2720,7 +2669,7 @@ mod tests {
     }
 
     impl TileReader for Frames {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -2774,16 +2723,12 @@ mod tests {
             hashed
         });
         let mut out = vec![0u16; 4 * 4 * 3];
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
+        let rect = Rect::new(0, 0, 4, 4);
         for read in reads {
             match read {
                 Some(frame) => paced
-                    .read_tile_into(*frame, rect, &mut out)
+                    .read(ReadReq::plain(*frame, rect), ReadBuf::U16(&mut out))
+                    .map(drop)
                     .expect("the test frames read"),
                 None => paced.close(),
             }

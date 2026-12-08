@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The projective transform: a 3x3 matrix, composition, inversion, forward
 //! point mapping and the source-footprint query every tiled warp starts
@@ -112,6 +112,7 @@ impl Transform {
 
     /// The general projective case (8 degrees of freedom up to scale): the
     /// matrix `m` verbatim, with no restriction on its bottom row.
+    #[cfg(feature = "test-algorithms")]
     pub const fn projective(m: [[f64; 3]; 3]) -> Self {
         Transform { m }
     }
@@ -125,7 +126,7 @@ impl Transform {
     /// This is a decomposition, not a general affine factorization: it
     /// reads the exact entries a similarity matrix has and says nothing
     /// about a matrix with independent shear or non-uniform scale (an
-    /// [`Transform::affine`] or [`Transform::projective`] built by hand).
+    /// [`Transform::affine`] or `Transform::projective` built by hand).
     /// It is exact for `EccMode::Translation` and `EccMode::Similarity`
     /// outputs, both of which produce similarity matrices.
     pub fn similarity_parts(&self) -> (f64, f64, f64, f64) {
@@ -270,12 +271,12 @@ impl Transform {
         }
 
         Ok(SourceFootprint::Covers {
-            read: Rect {
-                x: x_lo as u32,
-                y: y_lo as u32,
-                width: (x_hi - x_lo + 1) as u32,
-                height: (y_hi - y_lo + 1) as u32,
-            },
+            read: Rect::new(
+                x_lo as u32,
+                y_lo as u32,
+                (x_hi - x_lo + 1) as u32,
+                (y_hi - y_lo + 1) as u32,
+            ),
             clamped: x_clamped || y_clamped,
         })
     }
@@ -458,12 +459,7 @@ mod tests {
         let (x, y) = t.map_point(0.0, 0.0).expect("w == 1 here, well inside");
         assert!(x.is_finite() && y.is_finite());
 
-        let dst = Rect {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
+        let dst = Rect::new(0, 0, 4, 4);
         match t.source_footprint(dst, (100, 100)) {
             Err(AlignError::HorizonCrossesRect { rect }) => assert_eq!(rect, dst),
             other => panic!("expected HorizonCrossesRect, got {other:?}"),
@@ -473,12 +469,7 @@ mod tests {
     #[test]
     fn footprint_contains_every_sample() {
         let t = Transform::similarity(1.3, 0.5, 11.0, -4.0);
-        let dst = Rect {
-            x: 10,
-            y: 10,
-            width: 20,
-            height: 15,
-        };
+        let dst = Rect::new(10, 10, 20, 15);
         let frame = (500, 500);
         let footprint = t.source_footprint(dst, frame).expect("no horizon crossing");
         let read = match footprint {

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Hot-pixel detection on frames as read, before alignment. A stuck, hot or
 //! dead sensor pixel sits at the same sensor position in every frame, so a
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use crate::defect_mask::DefectMask;
 use crate::equalize::strip_rows_for;
 use crate::tile::Rect;
@@ -155,15 +155,9 @@ fn vote_strip(
     let spp = strip.samples_per_pixel;
     let width = width as usize;
     buffer.resize(width * (bottom - top) as usize * spp, 0);
-    reader.read_tile_into(
-        index,
-        Rect {
-            x: 0,
-            y: top,
-            width: width as u32,
-            height: bottom - top,
-        },
-        buffer,
+    reader.read(
+        ReadReq::plain(index, Rect::new(0, top, width as u32, bottom - top)),
+        ReadBuf::U16(buffer),
     )?;
     let buffer_rows = (bottom - top) as usize;
     let sample = |x: usize, row: usize, channel: usize| buffer[(row * width + x) * spp + channel];
@@ -243,42 +237,20 @@ fn is_outlier(centre: u16, neighbours: &[u16], threshold: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_algorithms::MemStack;
 
     const NEVER: &(dyn Fn() -> bool + Sync) = &|| false;
 
     /// Frames held in memory, interleaved channels, row-major.
-    struct Frames {
-        frames: Vec<Vec<u16>>,
-        width: u32,
-        spp: u32,
-    }
-
-    impl TileReader for Frames {
-        fn read_tile_into(
-            &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            let spp = self.spp as usize;
-            let mut at = 0;
-            for y in rect.y..rect.y + rect.height {
-                for x in rect.x..rect.x + rect.width {
-                    let px = (y * self.width + x) as usize;
-                    out[at..at + spp].copy_from_slice(&self.frames[frame][px * spp..][..spp]);
-                    at += spp;
-                }
-            }
-            Ok(())
-        }
-    }
+    type Frames = MemStack<u16>;
 
     fn flat(width: u32, height: u32, spp: u32, frames: usize, value: u16) -> Frames {
-        Frames {
-            frames: vec![vec![value; (width * height * spp) as usize]; frames],
+        MemStack::new(
             width,
+            height,
             spp,
-        }
+            vec![vec![value; (width * height * spp) as usize]; frames],
+        )
     }
 
     fn set(stack: &mut Frames, frame: usize, x: u32, y: u32, channel: u32, value: u16) {
@@ -380,11 +352,7 @@ mod tests {
     /// half the frames.
     fn textured_stack() -> (Frames, Vec<(u32, u32)>) {
         let (width, height, spp) = (37u32, 23u32, 3u32);
-        let mut frames = Frames {
-            frames: Vec::new(),
-            width,
-            spp,
-        };
+        let mut frames = MemStack::new(width, height, spp, Vec::new());
         for _ in 0..5 {
             let mut samples = Vec::new();
             for y in 0..height {
@@ -619,7 +587,7 @@ mod tests {
     }
 
     impl TileReader for FailingStrip {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -628,7 +596,9 @@ mod tests {
             if frame == self.frame && (rect.y..rect.y + rect.height).contains(&self.row) {
                 return Err(failed(format!("unreadable strip at row {}", self.row)));
             }
-            self.frames.read_tile_into(frame, rect, out)
+            self.frames
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
     }
 

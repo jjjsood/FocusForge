@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `diagnostics`: package the logs, the crash evidence and this machine's
 //! own facts into one ZIP the user can attach to a report. The file list is

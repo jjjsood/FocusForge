@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own binary because it destroys the shared device
 //! (`SharedDevice::force_loss`); see `compute_loss.rs`.
@@ -21,12 +21,7 @@ fn blend_on_a_lost_device_returns_an_error() {
         return;
     };
     let blender = Blender::new(shared.device(), shared.queue());
-    let region = Rect {
-        x: 0,
-        y: 0,
-        width: 32,
-        height: 32,
-    };
+    let region = Rect::new(0, 0, 32, 32);
     let info = ZMapInfo::new(32, 32, 2).unwrap();
     let op = Op::frame_stroke(1, vec![Point { x: 16, y: 16 }], 10.0, 0.5);
     let base: Vec<u16> = (0..32 * 32).map(|i| i * 3).collect();

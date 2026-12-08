@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The two measures `focusforge-cli review` reports over one already-written
 //! project: the composite sharpness ratio (divided from the manifest's
@@ -29,7 +29,7 @@ pub struct ReviewMetrics {
     /// [`crate::zmap::NO_SOURCE`] is never counted.
     pub distinct_sources: u32,
     /// The all-8-identical coherence fraction,
-    /// [`crate::zmap::metrics::all_eight_identical_fraction`]'s definition.
+    /// [`crate::zmap::ZMapSpread::coherence`]'s definition.
     pub coherence: f64,
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The canvas region: two panes, a divider between them, each pane carrying
 // the wgpu-written image, a label and an undock control.
@@ -7,105 +7,16 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFEmptyState } from "empty_state.slint";
 import { FFPane } from "../components/ff_pane.slint";
-import { FFPanePlaceholder } from "../components/ff_pane_placeholder.slint";
-import { FFStageView, StageTile } from "../components/ff_stage_view.slint";
+import { FFPanePlaceholder, LivePaneCopy } from "../components/ff_pane_placeholder.slint";
+import { FFStageView } from "../components/ff_stage_view.slint";
+import { FFPaneLabel } from "../components/ff_pane_label.slint";
 import { FFBrushCursor } from "../components/ff_brush_cursor.slint";
+import { Shell } from "../shell_state.slint";
 
 export component FFCanvas inherits Rectangle {
-    in property <image> composite-source;
-    // The left pane's own source, label and refusal -- see
-    // `FFPane::message-lines`.
-    in property <image> frame-source;
-    in property <string> frame-label: "";
-    in property <bool> frame-label-icon: false;
-    in property <bool> frame-label-swatch: false;
-    in property <color> frame-label-icon-color;
-    in property <[string]> frame-message-lines: [];
-    // The right pane's refusal -- see `FFPane::message-lines`.
-    in property <[string]> composite-message-lines: [];
-    in property <bool> undock-enabled: true;
-    // "frame" or "composite" names the pane outside the main window; empty while both are docked.
-    in property <string> detached-pane: "";
-    // Forwarded to both panes' chrome -- see `FFPane::project-loaded`.
-    in property <bool> project-loaded: false;
-    // Whether the active tab has a composite -- governs the right pane's
-    // not-yet-fused placeholder.
-    in property <bool> composite-ready: false;
-    // The right pane's label and the live stage view of a fuse run.
-    in property <string> composite-label: "Composite";
-    in property <bool> stage-visible: false;
-    in property <image> stage-source;
-    in property <length> stage-image-x;
-    in property <length> stage-image-y;
-    in property <length> stage-image-w;
-    in property <length> stage-image-h;
-    in property <[StageTile]> stage-tiles: [];
-    in property <bool> stage-inset-visible: false;
-    in property <bool> stage-inset-only: false;
-    in property <bool> stage-mosaic-fading: false;
-    in property <bool> stage-inset-fading: false;
-    in property <image> stage-heat;
-    // The card shown while a run has no image yet; empty for none.
-    in property <string> stage-card-title: "";
-    in property <string> stage-card-body: "";
-    // The one shared viewport's placement -- forwarded identically to
-    // both panes below, which is what makes "one viewport
-    // over two panes" structural rather than a synchronisation. The right
-    // pane draws the sealed composite/Z-Map at this extent.
-    in property <length> image-x;
-    in property <length> image-y;
-    in property <length> image-w;
-    in property <length> image-h;
-    in property <length> crop-x;
-    in property <length> crop-y;
-    in property <length> crop-w;
-    in property <length> crop-h;
-    // The left pane's own placement, over the same extent as the right pane.
-    in property <length> frame-image-x;
-    in property <length> frame-image-y;
-    in property <length> frame-image-w;
-    in property <length> frame-image-h;
-    // Each pane's low-detail backdrop -- see `FFPane::backdrop`.
-    in property <image> frame-backdrop;
-    in property <length> frame-backdrop-x;
-    in property <length> frame-backdrop-y;
-    in property <length> frame-backdrop-w;
-    in property <length> frame-backdrop-h;
-    in property <image> backdrop;
-    in property <length> backdrop-x;
-    in property <length> backdrop-y;
-    in property <length> backdrop-w;
-    in property <length> backdrop-h;
-    in property <length> frame-crop-x;
-    in property <length> frame-crop-y;
-    in property <length> frame-crop-w;
-    in property <length> frame-crop-h;
-    in property <bool> pixelated;
     // Whether editor mode is active -- the right pane's accent border and
     // the brush cursor both show only then.
     in property <bool> editor-mode: false;
-    // The brush cursor's own `Path` geometry, already scaled to on-screen
-    // px -- see `AppController::brush_cursor_view`.
-    in property <length> cursor-extent;
-    in property <string> cursor-ring-commands;
-    in property <string> cursor-core-commands;
-    in property <bool> cursor-picking: false;
-    in property <color> cursor-pick-color;
-    in property <string> cursor-mode-tag: "";
-    in property <length> cursor-tag-origin;
-    in property <bool> cursor-checkpoint-source: false;
-    in property <bool> cursor-visible: false;
-    in property <length> cursor-frame-x;
-    in property <length> cursor-frame-y;
-    in property <length> cursor-composite-x;
-    in property <length> cursor-composite-y;
-    // The stroke preview layer over the composite cursor, its rectangle in
-    // that cursor's own square.
-    in property <image> cursor-preview;
-    in property <length> cursor-preview-x;
-    in property <length> cursor-preview-y;
-    in property <length> cursor-preview-width;
-    in property <length> cursor-preview-height;
     out property <bool> pane-hovered: hit-area.has-hover
         && ((pane-left.visible && hit-area.mouse-x >= pane-left.x
                 && hit-area.mouse-x <= pane-left.x + pane-left.width
@@ -115,40 +26,6 @@ export component FFCanvas inherits Rectangle {
                 && hit-area.mouse-x <= pane-right.x + pane-right.width
                 && hit-area.mouse-y >= pane-right.y
                 && hit-area.mouse-y <= pane-right.y + pane-right.height));
-    callback pane-hover-changed();
-    callback frame-undock-requested();
-    callback composite-undock-requested();
-    // Forwards the rebindable canvas gestures. The two extra `length`s carry
-    // the wheel's own cursor position (`self.mouse-x`/`mouse-y` are written
-    // before `scroll-event` is invoked), since `moved` only fires while the
-    // pointer is pressed and cannot track a hovering cursor.
-    callback canvas-scrolled(length, length, length, length, bool, bool, bool);
-    // The `int` is `event.kind` folded to 0 = Down, 1 = Up or Cancel,
-    // 2 = Move -- `PointerEventKind` itself is not publicly nameable from
-    // `src/bridge.rs` (unlike `PointerEventButton`), so the fold happens
-    // here rather than forwarding an unnameable type. `Move` fires on every
-    // mouse movement over the area, before `moved`; the dispatch point
-    // (`AppController::pointer`, `PointerKind::Move`) is what ignores it.
-    callback canvas-pointer(PointerEventButton, int, length, length, bool, bool, bool);
-    callback canvas-dragged(length, length);
-    // Fires whenever this component's own size changes, so `src/bridge.rs`
-    // can re-read the five geometry properties below and re-fit/re-clamp
-    // the viewport. Nothing is passed: the bridge reads
-    // the `out` properties itself, which also covers the initial value a
-    // `changed` handler never fires for (`src/main.rs`'s own startup read).
-    callback canvas-resized();
-
-    // The empty state: `true` while no tab is open.
-    // Placed last (below) so it covers the canvas region without moving
-    // either pane -- `tests/shell.rs`'s pane-geometry tests keep finding
-    // `pane-left`/`pane-right` at their fixed rects regardless.
-    in property <bool> show-empty-state: true;
-    in property <bool> drop-unavailable: false;
-    // A background load in flight: hides the empty state for that span, so
-    // its own text never bleeds around the loading indicator drawn over
-    // this same region.
-    in property <bool> load-active: false;
-    callback open-requested();
 
     // The pane geometry `AppController::set_pane_geometry` needs, read back
     // as plain property reads -- no arithmetic, `pane-gutter`/`pane-divider`
@@ -164,16 +41,16 @@ export component FFCanvas inherits Rectangle {
     out property <length> pane-right-width: pane-right.width;
     out property <length> pane-right-height: pane-right.height;
 
-    changed width => { root.canvas-resized(); }
-    changed height => { root.canvas-resized(); }
-    changed pane-hovered => { root.pane-hover-changed(); }
+    changed width => { Shell.canvas-resized(); }
+    changed height => { Shell.canvas-resized(); }
+    changed pane-hovered => { Shell.canvas-hover-changed(); }
 
     background: Theme.surface-base;
 
     // Whether the pointer sits over the right or left pane's own rect --
     // both brush cursors' visibility and the hidden system cursor gate on
     // hovering either, not just `has-hover` over the whole canvas.
-    property <bool> show-brush-cursor: root.editor-mode && root.cursor-visible;
+    property <bool> show-brush-cursor: root.editor-mode && Shell.cursor-visible;
 
     // First child so it spans the whole canvas region while the
     // later-declared panes and their `FFUndockControl` `TouchArea`s keep
@@ -184,50 +61,52 @@ export component FFCanvas inherits Rectangle {
         mouse-cursor: root.show-brush-cursor ? MouseCursor.none : MouseCursor.default;
 
         scroll-event(event) => {
-            root.canvas-scrolled(event.delta-x, event.delta-y, self.mouse-x, self.mouse-y,
+            Shell.canvas-scrolled(event.delta-x, event.delta-y, self.mouse-x, self.mouse-y,
                 event.modifiers.control, event.modifiers.shift, event.modifiers.alt);
             accept
         }
         pointer-event(event) => {
-            root.canvas-pointer(event.button,
+            Shell.canvas-pointer(event.button,
                 event.kind == PointerEventKind.down ? 0 : (event.kind == PointerEventKind.move ? 2 : 1),
                 self.mouse-x, self.mouse-y, event.modifiers.control, event.modifiers.shift,
                 event.modifiers.alt);
         }
-        moved => { root.canvas-dragged(self.mouse-x, self.mouse-y); }
+        moved => { Shell.canvas-dragged(self.mouse-x, self.mouse-y); }
     }
 
     pane-left := FFPane {
         x: ShellGeometry.pane-gutter;
         y: ShellGeometry.pane-gutter;
-        width: root.detached-pane == "composite" ? parent.width - 2 * ShellGeometry.pane-gutter
-            : root.detached-pane == "frame" ? 0px
+        width: Shell.detached-pane == "composite" ? parent.width - 2 * ShellGeometry.pane-gutter
+            : Shell.detached-pane == "frame" ? 0px
             : (parent.width - 3 * ShellGeometry.pane-gutter) / 2;
         height: parent.height - 2 * ShellGeometry.pane-gutter;
-        visible: root.detached-pane != "frame";
-        source: root.frame-source;
-        label: root.frame-label;
-        label-icon: root.frame-label-icon;
-        label-swatch: root.frame-label-swatch;
-        label-icon-color: root.frame-label-icon-color;
-        message-lines: root.frame-message-lines;
-        undock-enabled: root.undock-enabled;
-        project-loaded: root.project-loaded;
-        image-x: root.frame-image-x;
-        image-y: root.frame-image-y;
-        image-w: root.frame-image-w;
-        image-h: root.frame-image-h;
-        backdrop: root.frame-backdrop;
-        backdrop-x: root.frame-backdrop-x;
-        backdrop-y: root.frame-backdrop-y;
-        backdrop-w: root.frame-backdrop-w;
-        backdrop-h: root.frame-backdrop-h;
-        crop-x: root.frame-crop-x;
-        crop-y: root.frame-crop-y;
-        crop-w: root.frame-crop-w;
-        crop-h: root.frame-crop-h;
-        pixelated: root.pixelated;
-        undock-requested => { root.frame-undock-requested(); }
+        visible: Shell.detached-pane != "frame";
+        source: Shell.frame-source;
+        label: Shell.frame-label;
+        label-icon: Shell.frame-label-icon;
+        label-swatch: Shell.frame-label-swatch;
+        label-icon-color: Shell.frame-label-icon-color;
+        message-lines: Shell.frame-message-lines;
+        undock-enabled: Shell.canvas-undock-enabled;
+        // The label shows once there is a frame to name.
+        project-loaded: Shell.project-loaded || (Shell.live-stack-selected && Shell.frame-label != "");
+        live-stack: Shell.live-stack-selected;
+        image-x: Shell.frame-image-x;
+        image-y: Shell.frame-image-y;
+        image-w: Shell.frame-image-w;
+        image-h: Shell.frame-image-h;
+        backdrop: Shell.frame-backdrop;
+        backdrop-x: Shell.frame-backdrop-x;
+        backdrop-y: Shell.frame-backdrop-y;
+        backdrop-w: Shell.frame-backdrop-w;
+        backdrop-h: Shell.frame-backdrop-h;
+        crop-x: Shell.frame-crop-x;
+        crop-y: Shell.frame-crop-y;
+        crop-w: Shell.frame-crop-w;
+        crop-h: Shell.frame-crop-h;
+        pixelated: Shell.pixelated;
+        undock-requested => { Shell.frame-undock-requested(); }
     }
 
     // Centred inside the gutter between the panes, not added on top of it.
@@ -238,72 +117,103 @@ export component FFCanvas inherits Rectangle {
         width: ShellGeometry.pane-divider;
         height: parent.height - 2 * ShellGeometry.pane-gutter;
         background: Theme.border-default;
-        visible: root.detached-pane == "";
+        visible: Shell.detached-pane == "";
     }
 
     pane-right := FFPane {
-        x: root.detached-pane == "frame" ? ShellGeometry.pane-gutter
-            : root.detached-pane == "composite" ? parent.width
+        x: Shell.detached-pane == "frame" ? ShellGeometry.pane-gutter
+            : Shell.detached-pane == "composite" ? parent.width
             : parent.width - ShellGeometry.pane-gutter - pane-left.width;
         y: ShellGeometry.pane-gutter;
-        width: root.detached-pane == "frame" ? parent.width - 2 * ShellGeometry.pane-gutter
-            : root.detached-pane == "composite" ? 0px
+        width: Shell.detached-pane == "frame" ? parent.width - 2 * ShellGeometry.pane-gutter
+            : Shell.detached-pane == "composite" ? 0px
             : pane-left.width;
         height: pane-left.height;
-        visible: root.detached-pane != "composite";
-        source: root.composite-source;
-        label: root.composite-label;
-        message-lines: root.composite-message-lines;
-        undock-enabled: root.undock-enabled;
-        project-loaded: root.project-loaded;
-        image-x: root.image-x;
-        image-y: root.image-y;
-        image-w: root.image-w;
-        image-h: root.image-h;
-        backdrop: root.backdrop;
-        backdrop-x: root.backdrop-x;
-        backdrop-y: root.backdrop-y;
-        backdrop-w: root.backdrop-w;
-        backdrop-h: root.backdrop-h;
-        crop-x: root.crop-x;
-        crop-y: root.crop-y;
-        crop-w: root.crop-w;
-        crop-h: root.crop-h;
-        pixelated: root.pixelated;
-        undock-requested => { root.composite-undock-requested(); }
+        visible: Shell.detached-pane != "composite";
+        source: Shell.composite-source;
+        label: Shell.composite-label;
+        message-lines: Shell.composite-message-lines;
+        undock-enabled: Shell.canvas-undock-enabled;
+        project-loaded: Shell.project-loaded || Shell.live-stack-selected;
+        live-stack: Shell.live-stack-selected;
+        image-x: Shell.image-x;
+        image-y: Shell.image-y;
+        image-w: Shell.image-w;
+        image-h: Shell.image-h;
+        backdrop: Shell.backdrop;
+        backdrop-x: Shell.backdrop-x;
+        backdrop-y: Shell.backdrop-y;
+        backdrop-w: Shell.backdrop-w;
+        backdrop-h: Shell.backdrop-h;
+        crop-x: Shell.crop-x;
+        crop-y: Shell.crop-y;
+        crop-w: Shell.crop-w;
+        crop-h: Shell.crop-h;
+        pixelated: Shell.pixelated;
+        undock-requested => { Shell.composite-undock-requested(); }
+        gap-cells: Shell.live-stack-selected ? Shell.live-gap-cells : [];
+        gap-labels: Shell.live-stack-selected ? Shell.live-gap-labels : [];
 
         FFStageView {
             width: parent.width;
             height: parent.height;
-            visible: root.stage-visible;
-            source: root.stage-source;
-            image-x: root.stage-image-x;
-            image-y: root.stage-image-y;
-            image-w: root.stage-image-w;
-            image-h: root.stage-image-h;
-            tiles: root.stage-tiles;
-            inset-visible: root.stage-inset-visible;
-            inset-only: root.stage-inset-only;
-            mosaic-fading: root.stage-mosaic-fading;
-            inset-fading: root.stage-inset-fading;
-            heat: root.stage-heat;
+            visible: Shell.stage-visible;
+            source: Shell.stage-source;
+            image-x: Shell.stage-image-x;
+            image-y: Shell.stage-image-y;
+            image-w: Shell.stage-image-w;
+            image-h: Shell.stage-image-h;
+            tiles: Shell.stage-tiles;
+            mosaic-fading: Shell.stage-mosaic-fading;
         }
     }
 
     pane-placeholder := FFPanePlaceholder {
         x: pane-right.x + (pane-right.width - self.width) / 2;
         y: pane-right.y + (pane-right.height - self.height) / 2;
-        visible: root.project-loaded && !root.composite-ready
-            && !(root.stage-visible && !root.stage-inset-only) && root.stage-card-title == "" && root.detached-pane != "composite";
+        visible: Shell.project-loaded && !Shell.composite-ready
+            && !Shell.stage-visible && Shell.stage-card-title == "" && Shell.detached-pane != "composite";
     }
 
     stage-card := FFPanePlaceholder {
         x: pane-right.x + (pane-right.width - self.width) / 2;
         y: pane-right.y + (pane-right.height - self.height) / 2;
-        title: root.stage-card-title;
-        body: root.stage-card-body;
-        visible: root.project-loaded && root.stage-card-title != ""
-            && root.detached-pane != "composite";
+        title: Shell.stage-card-title;
+        body: Shell.stage-card-body;
+        visible: Shell.project-loaded && Shell.stage-card-title != ""
+            && Shell.detached-pane != "composite";
+    }
+
+    live-frame-placeholder := FFPanePlaceholder {
+        x: pane-left.x + (pane-left.width - self.width) / 2;
+        y: pane-left.y + (pane-left.height - self.height) / 2;
+        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        body: Shell.live-preview-reason;
+        visible: Shell.live-stack-selected && !Shell.live-frame-ready && Shell.detached-pane != "frame";
+    }
+
+    live-composite-placeholder := FFPanePlaceholder {
+        x: pane-right.x + (pane-right.width - self.width) / 2;
+        y: pane-right.y + (pane-right.height - self.height) / 2;
+        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        body: Shell.live-preview-reason;
+        visible: Shell.live-stack-selected && !Shell.live-composite-ready && Shell.detached-pane != "composite";
+    }
+
+    // Under the picture, and over it once it reaches down to the jog bar: a
+    // field plus space-3 high, space-3 above the pane's bottom edge. Without a
+    // picture it sits above the jog bar.
+    live-caption := FFPaneLabel {
+        x: pane-right.x + ShellGeometry.pane-chrome-inset;
+        y: pane-right.y + min(
+            Shell.live-composite-ready ? Shell.live-image-bottom + Theme.space-3 : pane-right.height,
+            pane-right.height - 2 * Theme.space-3 - ShellGeometry.field-height - Theme.space-2
+                - self.height);
+        label: Shell.live-preview-stopped ? LivePaneCopy.caption-stopped
+            : Shell.live-preview-aligned ? LivePaneCopy.caption-aligned : LivePaneCopy.caption;
+        muted: true;
+        visible: Shell.live-stack-selected && (Shell.live-composite-ready || Shell.live-preview-stopped)
+            && Shell.detached-pane != "composite";
     }
 
     brush-cursor-left-clip := Rectangle {
@@ -314,17 +224,17 @@ export component FFCanvas inherits Rectangle {
         clip: true;
 
         brush-cursor-left := FFBrushCursor {
-            x: root.cursor-frame-x - self.width / 2;
-            y: root.cursor-frame-y - self.height / 2;
+            x: Shell.cursor-frame-x - self.width / 2;
+            y: Shell.cursor-frame-y - self.height / 2;
             visible: root.show-brush-cursor;
-            extent: root.cursor-extent;
-            ring-commands: root.cursor-ring-commands;
-            core-commands: root.cursor-core-commands;
-            picking: root.cursor-picking;
-            pick-color: root.cursor-pick-color;
-            mode-tag: root.cursor-mode-tag;
-            tag-origin: root.cursor-tag-origin;
-            checkpoint-source: root.cursor-checkpoint-source;
+            extent: Shell.cursor-extent;
+            ring-commands: Shell.cursor-ring-commands;
+            core-commands: Shell.cursor-core-commands;
+            picking: Shell.cursor-picking;
+            pick-color: Shell.cursor-pick-color;
+            mode-tag: Shell.cursor-mode-tag;
+            tag-origin: Shell.cursor-tag-origin;
+            checkpoint-source: Shell.cursor-checkpoint-source;
         }
     }
 
@@ -336,23 +246,23 @@ export component FFCanvas inherits Rectangle {
         clip: true;
 
         brush-cursor-right := FFBrushCursor {
-            x: root.cursor-composite-x - self.width / 2;
-            y: root.cursor-composite-y - self.height / 2;
+            x: Shell.cursor-composite-x - self.width / 2;
+            y: Shell.cursor-composite-y - self.height / 2;
             visible: root.show-brush-cursor;
-            extent: root.cursor-extent;
-            ring-commands: root.cursor-ring-commands;
-            core-commands: root.cursor-core-commands;
-            picking: root.cursor-picking;
-            pick-color: root.cursor-pick-color;
-            mode-tag: root.cursor-mode-tag;
-            tag-origin: root.cursor-tag-origin;
-            checkpoint-source: root.cursor-checkpoint-source;
-            preview: root.cursor-preview;
-            preview-x: root.cursor-preview-x;
-            preview-y: root.cursor-preview-y;
-            preview-width: root.cursor-preview-width;
-            preview-height: root.cursor-preview-height;
-            preview-pixelated: root.pixelated;
+            extent: Shell.cursor-extent;
+            ring-commands: Shell.cursor-ring-commands;
+            core-commands: Shell.cursor-core-commands;
+            picking: Shell.cursor-picking;
+            pick-color: Shell.cursor-pick-color;
+            mode-tag: Shell.cursor-mode-tag;
+            tag-origin: Shell.cursor-tag-origin;
+            checkpoint-source: Shell.cursor-checkpoint-source;
+            preview: Shell.cursor-preview;
+            preview-x: Shell.cursor-preview-x;
+            preview-y: Shell.cursor-preview-y;
+            preview-width: Shell.cursor-preview-width;
+            preview-height: Shell.cursor-preview-height;
+            preview-pixelated: Shell.pixelated;
         }
     }
 
@@ -361,8 +271,6 @@ export component FFCanvas inherits Rectangle {
         y: 0px;
         width: 100%;
         height: 100%;
-        visible: root.show-empty-state && !root.load-active;
-        drop-unavailable: root.drop-unavailable;
-        open-requested => { root.open-requested(); }
+        visible: Shell.show-empty-state && !Shell.load-active;
     }
 }

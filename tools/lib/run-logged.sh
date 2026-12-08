@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Bounded stdout for any tool that drives a noisy subprocess. Sourced, never
-# executed -- tools/run-logged.sh is the command-line front end.
+# executed.
 #
 #   . "$(dirname "$0")/lib/run-logged.sh"
 #   runlog_init                       # optional: names the run directory
@@ -49,7 +49,7 @@
 #   FF_TOOL_TAIL=N      lines of a failing log printed inline (default 40, 0 none)
 #   FF_TOOL_LOG_DIR=D   write into D instead of a fresh run directory (no pruning)
 #   FF_TOOL_LOG_ROOT=D  parent of the run directories (default .logs/tool)
-#   FF_TOOL_KEEP=N      finished run directories kept under the root (default 10)
+#   FF_TOOL_KEEP=N      run directories kept (newest by mtime) under the root (default 10)
 
 # Sourcing this twice (a script that sources it and calls another that does)
 # must not reset the arrays mid-run.
@@ -81,61 +81,6 @@ RUNLOG_BG_TAILS=()
 
 runlog_slug() {
   printf '%s' "$1" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-'
-}
-
-# Field 22 of /proc/<pid>/stat -- the process's start time in clock ticks
-# since boot, which cannot be reused the way a pid can. Empty if the process
-# is gone. `comm` (field 2) can itself contain spaces and parentheses, so
-# split on the LAST ") " rather than the first, then read into an array
-# (never `set -- $rest`, which would glob and clobber positionals).
-runlog_proc_starttime() {
-  local pid="$1" stat rest
-  stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 0
-  rest="${stat##*) }"
-  local f
-  read -r -a f <<<"$rest"
-  printf '%s' "${f[19]:-}"
-}
-
-# Record this run's identity so a later prune pass -- this process's own or
-# another one's, into the same root -- can tell the directory is still being
-# written to. Only called on the prune=1 branch: a caller-named
-# FF_TOOL_LOG_DIR/RUNLOG_DIR is not this run's to mark, and is instead
-# protected by the explicit self-skip in the prune loop below. A dot-file in
-# a run directory is already precedent (.status-NN); nothing globs `.*`.
-runlog_write_owner() {
-  local starttime
-  starttime="$(runlog_proc_starttime "$$")"
-  printf '%s %s\n' "$$" "${starttime:-unknown}" >"$RUNLOG_DIR/.owner"
-}
-
-runlog_dir_mtime() {  # runlog_dir_mtime <directory>
-  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
-}
-
-# A candidate directory is finished only when its absent owner file or a
-# readable Linux process identity proves that. Missing metadata, an unreadable
-# owner, or a host without /proc stays live: pruning an unknown active run is
-# worse than retaining an old directory.
-runlog_dir_is_live() {
-  local dir="$1" pid starttime mtime current
-  [ -f "$dir/.owner" ] || return 1
-  read -r pid starttime <"$dir/.owner" 2>/dev/null || return 0
-  [ -n "$pid" ] && [ -n "$starttime" ] || return 0
-
-  # GNU and BSD stat spell this differently. If neither works, retain the
-  # candidate: pruning an unknown live run is worse than leaving one behind.
-  mtime="$(runlog_dir_mtime "$dir")" || return 0
-
-  # /proc unreadable at all means there is no way to prove the run finished.
-  [ -d /proc ] || return 0
-  [ "$starttime" = unknown ] && return 0
-
-  [ -d "/proc/$pid" ] || return 1
-  current="$(runlog_proc_starttime "$pid")"
-  [ -n "$current" ] || return 0
-  [ "$current" = "$starttime" ] && return 0
-  return 1
 }
 
 # One append-only line per gate transition, for anything watching a run from
@@ -176,28 +121,15 @@ runlog_init() {
     echo "run-logged: cannot create log dir: $RUNLOG_DIR" >&2
     return 2
   }
-  # Keep the last few FINISHED runs only. Bounded by construction: the glob is
-  # this library's own root directory, never an argument. A directory that is
-  # still being written to -- this process's own, or another one's sharing
-  # the root -- is never a deletion candidate and never counts against
-  # RUNLOG_KEEP; only a directory that has actually finished does.
+  # Keep the newest RUNLOG_KEEP other run directories by mtime. The glob is
+  # this library's own root, never an argument, and this run's directory is
+  # never a candidate.
   if [ "$prune" -eq 1 ]; then
-    if ! runlog_write_owner; then
-      echo "run-logged: cannot write log owner: $RUNLOG_DIR/.owner" >&2
-      return 2
-    fi
     local old kept=0
     while read -r old; do
-      [ -d "$old" ] || continue
-      if [ "$old" != "$RUNLOG_DIR" ] && runlog_dir_is_live "$old"; then
-        continue
-      fi
+      [ -d "$old" ] && [ "$old" != "$RUNLOG_DIR" ] || continue
       kept=$((kept + 1))
       [ "$kept" -gt "$RUNLOG_KEEP" ] || continue
-      # Never delete the directory of the process doing the pruning, even if
-      # something above went wrong -- explicit, not merely implied by the
-      # owner file just written.
-      [ "$old" = "$RUNLOG_DIR" ] && continue
       case "$old" in
         "$RUNLOG_ROOT"/*) rm -rf -- "$old" ;;
       esac

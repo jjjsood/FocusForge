@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The WGSL twin of [`focusforge_core::retouch::blend::apply`]: one soft brush
 //! stroke blended over a region in the same integer fixed point. WGSL has
@@ -18,13 +18,13 @@ use crate::display::Retained;
 use crate::errors::with_validation_scope;
 use crate::pack::{pack_samples_into, packed_len, unpack_samples};
 use crate::pipeline::{
-    Pipeline, build_pipeline, create_uniform_buffer, record_pass_2d, storage_entry, submit,
-    uniform_entry,
+    Pipeline, build_pipeline, create_uniform_buffer, entry, grid_groups, record_dispatch,
+    storage_entry, submit, uniform_entry, words_to_bytes,
 };
 use crate::transfer::{collect_staging, contain_device_loss, operation_lost, write_counted};
 
 const WGSL_SRC: &str = concat!(include_str!("mask.wgsl"), include_str!("blend.wgsl"));
-pub(crate) const DETAIL_WGSL_SRC: &str = include_str!("detail.wgsl");
+const DETAIL_WGSL_SRC: &str = include_str!("detail.wgsl");
 const WIDEN_WGSL_SRC: &str = include_str!("widen.wgsl");
 
 /// Packed words a `widen` or `narrow` row of invocations covers.
@@ -103,9 +103,7 @@ fn plan(
     max_binding: u64,
 ) -> Result<Option<Plan>, BlendError> {
     let footprint = blend::footprint(op, info)?;
-    let Op::BrushStroke { mode, opacity, .. } = op else {
-        return Err(RetouchError::Unsupported.into());
-    };
+    let Op::BrushStroke { mode, opacity, .. } = op;
     if spp > MAX_SPP {
         return Err(refused(
             "samples",
@@ -172,10 +170,7 @@ fn plan(
 
     let Op::BrushStroke {
         path, radius: px, ..
-    } = op
-    else {
-        return Err(RetouchError::Unsupported.into());
-    };
+    } = op;
     let pairs: Vec<(Point, Point)> = match path.as_slice() {
         [p] => vec![(*p, *p)],
         path => path.windows(2).map(|w| (w[0], w[1])).collect(),
@@ -254,13 +249,6 @@ fn gather(samples: &[u16], rect: Rect, active: Rect, spp: usize, scratch: &mut G
     scratch.samples.len()
 }
 
-pub(crate) fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
 /// The kernel's mode word: 0 mixes toward the source (Normal, and Detail's
 /// target), 1 Lighten, 2 Darken.
 pub(crate) fn mode_code(mode: BrushMode) -> u32 {
@@ -269,11 +257,6 @@ pub(crate) fn mode_code(mode: BrushMode) -> u32 {
         BrushMode::Lighten => 1,
         BrushMode::Darken => 2,
     }
-}
-
-/// `words` as little-endian bytes.
-pub(crate) fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 /// The kernel's uniform: twelve little-endian words, the last two padding.
@@ -340,7 +323,7 @@ pub(crate) fn blur_chain(
 ) {
     for i in 0..6 {
         let lines = if i % 2 == 0 { read.height } else { read.width };
-        record_pass_2d(
+        record_dispatch(
             device,
             encoder,
             box_pass,
@@ -349,7 +332,7 @@ pub(crate) fn blur_chain(
                 entry(1, chain[i + 1]),
                 entry(2, params[i % 2]),
             ],
-            (lines, spp as u32),
+            grid_groups((lines, spp as u32)),
             "focusforge-gpu-detail-box",
         );
     }
@@ -498,12 +481,12 @@ fn record_convert(
     (uniform, samples): (&wgpu::Buffer, usize),
 ) {
     let (words, row) = word_grid(samples);
-    record_pass_2d(
+    record_dispatch(
         device,
         encoder,
         pipeline,
         &[entry(0, input), entry(1, output), entry(2, uniform)],
-        (row, words.div_ceil(row)),
+        grid_groups((row, words.div_ceil(row))),
         "focusforge-gpu-blend-convert",
     );
 }
@@ -516,6 +499,35 @@ fn write_convert(queue: &wgpu::Queue, uniform: &wgpu::Buffer, samples: usize) {
         uniform,
         &words_to_bytes(&[words, samples as u32, row, 0]),
     );
+}
+
+/// The Detail box-blur pass and the Detail-target pass, built for `device`.
+pub(crate) fn detail_pipelines(device: &wgpu::Device) -> (Pipeline, Pipeline) {
+    let box_pass = build_pipeline(
+        device,
+        DETAIL_WGSL_SRC,
+        "focusforge-gpu-detail-box",
+        "box_pass",
+        &[
+            storage_entry(0, true),
+            storage_entry(1, false),
+            uniform_entry(2),
+        ],
+    );
+    let detail_target = build_pipeline(
+        device,
+        DETAIL_WGSL_SRC,
+        "focusforge-gpu-detail-target",
+        "detail_target",
+        &[
+            storage_entry(3, true),
+            storage_entry(4, true),
+            storage_entry(5, true),
+            storage_entry(6, false),
+            uniform_entry(7),
+        ],
+    );
+    (box_pass, detail_target)
 }
 
 impl Blender {
@@ -532,30 +544,7 @@ impl Blender {
                 uniform_entry(3),
             ],
         );
-        let box_pass = build_pipeline(
-            device,
-            DETAIL_WGSL_SRC,
-            "focusforge-gpu-detail-box",
-            "box_pass",
-            &[
-                storage_entry(0, true),
-                storage_entry(1, false),
-                uniform_entry(2),
-            ],
-        );
-        let detail_target = build_pipeline(
-            device,
-            DETAIL_WGSL_SRC,
-            "focusforge-gpu-detail-target",
-            "detail_target",
-            &[
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(6, false),
-                uniform_entry(7),
-            ],
-        );
+        let (box_pass, detail_target) = detail_pipelines(device);
         let convert = |entry_point| {
             build_pipeline(
                 device,
@@ -633,7 +622,7 @@ impl Blender {
             [source_h, source_v],
             (plan.source_read, spp),
         );
-        record_pass_2d(
+        record_dispatch(
             device,
             encoder,
             &self.pipelines.detail_target,
@@ -644,7 +633,7 @@ impl Blender {
                 entry(6, bufs.target.buffer()),
                 entry(7, &uniforms.target),
             ],
-            (plan.active.width, plan.active.height),
+            grid_groups((plan.active.width, plan.active.height)),
             "focusforge-gpu-detail-target",
         );
     }
@@ -791,7 +780,7 @@ impl Blender {
                 } else {
                     source_image.words.buffer()
                 };
-                record_pass_2d(
+                record_dispatch(
                     device,
                     &mut encoder,
                     &pipelines.blend,
@@ -801,7 +790,7 @@ impl Blender {
                         entry(2, bufs.segments.buffer()),
                         entry(3, &uniforms.blend),
                     ],
-                    (plan.active.width, plan.active.height),
+                    grid_groups((plan.active.width, plan.active.height)),
                     "focusforge-gpu-blend",
                 );
                 record_convert(
@@ -875,12 +864,7 @@ pub(crate) mod tests {
     }
 
     fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
+        Rect::new(x, y, width, height)
     }
 
     fn info() -> ZMapInfo {
@@ -1766,12 +1750,7 @@ mod convert_tests {
         let blender = Blender::new(&device, &queue);
         let (width, height, spp) = (37u32, 21u32, 3usize);
         let info = ZMapInfo::new(width, height, 4).unwrap();
-        let region = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let region = Rect::new(0, 0, width, height);
         let samples = |seed: usize| -> Vec<u16> {
             (0..width as usize * height as usize * spp)
                 .map(|i| ((i * 40_503 + seed) % 65_536) as u16)

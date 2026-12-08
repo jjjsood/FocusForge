@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// One editor function on the bar; its body selects it, its chevron opens its
-// flyout.
+// One editor function on the bar: body selects, chevron opens its flyout. As a
+// `selector`, a name and chevron that open a list.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 // A 1 px edge drawn as straight segments, `dash-on` long with `dash-off`
 // between, on the outline of the box it fills.
@@ -64,10 +65,12 @@ export component FFFunctionChip inherits Rectangle {
     in property <bool> temporary: false;
     // Draws the hover state without a pointer over the chip.
     in property <bool> hovered: false;
+    // A drop-down field: no glyph, one click target, inert while `muted`.
+    in property <bool> selector: false;
     callback selected();
     callback flyout-toggled();
 
-    property <bool> hot: root.hovered || body-area.has-hover || chevron-area.has-hover;
+    property <bool> hot: root.hovered || body-hit.has-hover || chevron-hit.has-hover;
     property <bool> accent-edge: root.open || root.focused;
     property <color> ink: root.muted ? Theme.text-disabled
         : root.hot ? Theme.text-primary : Theme.text-secondary;
@@ -83,12 +86,29 @@ export component FFFunctionChip inherits Rectangle {
         : root.muted ? Theme.border-default
         : root.hot ? Theme.border-strong : transparent;
 
+    body-ripple := FFPressRipple {
+        pressed: body-hit.pressed;
+        pressed-x: body-hit.pressed-x;
+        pressed-y: body-hit.pressed-y;
+        x: body-hit.x;
+        width: body-hit.width;
+        // An unavailable function cannot be selected.
+        enabled: !root.muted;
+    }
+    chevron-ripple := FFPressRipple {
+        pressed: chevron-hit.pressed;
+        pressed-x: chevron-hit.pressed-x;
+        pressed-y: chevron-hit.pressed-y;
+        x: chevron-hit.x;
+        width: chevron-hit.width;
+    }
+
     row := HorizontalLayout {
         padding-left: ShellGeometry.function-chip-inset-left;
         padding-right: ShellGeometry.function-chip-inset-right;
         spacing: ShellGeometry.function-chip-gap;
 
-        Rectangle {
+        if !root.selector: Rectangle {
             width: ShellGeometry.function-chip-glyph-box;
             if root.show-dot: Rectangle {
                 x: (parent.width - self.width) / 2;
@@ -113,6 +133,8 @@ export component FFFunctionChip inherits Rectangle {
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
             vertical-alignment: center;
+            // Holds the chevron at the right inset of a wider chip.
+            horizontal-stretch: 1;
         }
         if root.value-text != "": Text {
             text: root.value-text;
@@ -141,22 +163,55 @@ export component FFFunctionChip inherits Rectangle {
         ink: Theme.text-muted;
     }
 
-    body-area := TouchArea {
+    // The pointer targets. The elements over them carry the accessibility
+    // properties, because `accessible-role` cannot follow `selector`.
+    body-hit := TouchArea {
         x: 0px;
-        width: chevron-cell.x - ShellGeometry.function-chip-gap;
+        width: root.selector ? 0px : chevron-cell.x - ShellGeometry.function-chip-gap;
+        clicked => {
+            body-ripple.click();
+            root.selected();
+        }
+    }
+    chevron-hit := TouchArea {
+        x: body-hit.width;
+        width: root.width - self.x;
+        enabled: !(root.selector && root.muted);
+        clicked => {
+            chevron-ripple.click();
+            root.flyout-toggled();
+        }
+    }
+    if !root.selector: body-area := Rectangle {
+        x: body-hit.x;
+        width: body-hit.width;
         accessible-role: button;
         accessible-label: root.label;
         accessible-checkable: true;
         accessible-checked: root.active;
-        clicked => { root.selected(); }
     }
-    chevron-area := TouchArea {
-        x: body-area.width;
-        width: root.width - self.x;
+    if !root.selector: chevron-area := Rectangle {
+        x: chevron-hit.x;
+        width: chevron-hit.width;
         accessible-role: button;
         accessible-label: root.label + " settings";
         accessible-expandable: true;
         accessible-expanded: root.open;
-        clicked => { root.flyout-toggled(); }
+    }
+    // Two elements, so a muted selector has no default action.
+    if root.selector && !root.muted: Rectangle {
+        accessible-role: combobox;
+        accessible-label: root.label;
+        accessible-enabled: true;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { root.flyout-toggled(); }
+    }
+    if root.selector && root.muted: Rectangle {
+        accessible-role: combobox;
+        accessible-label: root.label;
+        accessible-enabled: false;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
     }
 }

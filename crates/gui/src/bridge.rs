@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The Slint side of the seam, and the only file in this crate that names
 //! `winit`. Owns the `AppController`, installs its observer sink, wires
-//! every `AppWindow` callback as a one-line forward, and performs each
-//! `ShellEvent` against the window.
+//! every `Shell` and `AppWindow` callback as a one-line forward, and performs
+//! each `ShellEvent` against the window.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -28,8 +28,8 @@ use crate::canvas::{
 use crate::comparison::{self, ComparisonWindow};
 use crate::controller::{
     AppController, ChromeKey, DockTab, FramePane, GroupingQuestion, GuardSecondary, JobView,
-    LabelMark, LocateTarget, OpenAs, OpenOutcome, RefusalAction, SaveAsk, SettingsSection,
-    ShellEvent, ShellMode, StoragePath, WindowChromeIntent, WindowTarget,
+    LabelMark, LocateTarget, OpenAs, OpenOutcome, OverlayMode, RefusalAction, SaveAsk,
+    SettingsSection, ShellEvent, ShellMode, StoragePath, WindowChromeIntent, WindowTarget,
 };
 use crate::diagnostics::{
     DiagnosticsStatus, DiagnosticsView, InputBatch, InputSurface, finish_input_batches,
@@ -41,22 +41,28 @@ use crate::diagnostics::{
     measurement_scope_with_fields, record_timing,
 };
 use crate::gpu_canvas::{CanvasRenderer, InstallResult};
+use crate::images::ROW_HEIGHT;
 use crate::input_map::{Button, Modifiers, PointerKind};
 use crate::job;
+use crate::live_stack::{self, CardRow, RangeField};
 use crate::notifications::Kind;
 use crate::overlay::{Thumbnail, grouping_body};
 use crate::picker::{self, DialogAnswer, DialogRequest};
+use crate::rig::{Column, Control, RigEditor};
 use crate::settings_panel::{HeadingState, PanelModel, RowKind};
 use crate::viewport::{PaneDraw, PaneRect};
 use focusforge_ui::{
     AboutState, AnalyticsRowView, AppWindow, CalculatorFieldView,
     CheckpointEntryView as GeneratedCheckpointEntry, CheckpointStickyView, ExportRowView,
-    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView,
-    ImageRowView as GeneratedImageRow, NotificationRowView, OverlapSegmentView, PerformanceCap,
-    PerformanceState, ProjectCardView as GeneratedProjectCard, ProjectTabView,
-    RecentRowView as GeneratedRecentRow, SearchGroupView, SearchRowView, SectionHeadView,
-    SettingsRow as GeneratedSettingsRow, StoragePathState, StorageState, SummaryCell, Theme,
-    UpdateControlsState,
+    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView, GapTag,
+    ImageRowView as GeneratedImageRow, JogBarView, LiveFindRange, LiveInfo, LiveRangeField,
+    LiveRunCard, LiveSettings, LiveTimingRow, LiveTurntable, LiveTurntableField,
+    NotificationRowView, OverlapSegmentView, PerformanceCap, PerformanceState,
+    ProjectCardView as GeneratedProjectCard, ProjectTabView, RecentRowView as GeneratedRecentRow,
+    RigColumnView, RigEditorView, RigFieldView, RigProfileRow, RigSettingRowView, RigTestView,
+    RigView, RunSummaryGap, RunSummaryLine, RunSummaryRow, SearchGroupView, SearchRowView,
+    SectionHeadView, SettingsRow as GeneratedSettingsRow, Shell, StoragePathState, StorageState,
+    SummaryCell, TestStepView, Theme, UpdateControlsState,
 };
 
 /// `slint::platform::PointerEventButton` -> `input_map::Button` -- the only
@@ -77,6 +83,24 @@ fn modifiers(controller: &AppController, ctrl: bool, shift: bool, alt: bool) -> 
         alt,
         space: controller.space_held(),
     }
+}
+
+/// The stop key as both of its routes press it: the window's key capture and
+/// the winit event hook.
+fn stop_from_key(
+    controller: &mut AppController,
+    text: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+) -> bool {
+    let mods = modifiers(controller, ctrl, shift, alt);
+    let stopped = controller.stop_key(text, mods, repeat);
+    if stopped {
+        record_gallery_input();
+    }
+    stopped
 }
 
 /// `install`'s return: the controller handle so `src/main.rs` can read the
@@ -220,6 +244,14 @@ impl Canvas {
         match renderer.set_planes(composite, zmap) {
             Ok(()) => renderer.set_clip_source(clip_source),
             Err(err) => tracing::error!("failed to open the project's planes: {err}"),
+        }
+    }
+
+    /// Opens the live preview's planes, which belong to no project tab.
+    fn load_live(&mut self, composite: &Path, zmap: &Path) {
+        self.tab = None;
+        if let Err(err) = self.renderer_mut().set_live_planes(composite, zmap) {
+            tracing::error!("failed to open the live preview's planes: {err}");
         }
     }
 
@@ -490,6 +522,7 @@ impl Canvas {
                     &prepared.job,
                     &mut prepared.samples,
                     &prepared.colors,
+                    &prepared.weights,
                     edited,
                 );
                 if prepared.job.pane == crate::canvas::Pane::Frame
@@ -507,23 +540,75 @@ impl Canvas {
     }
 }
 
-type CompletionHandler = Rc<dyn Fn(ShellEvent)>;
-
 thread_local! {
-    /// What the worker's wake runs on the event loop: publish, then show.
-    static PREPARED_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    /// What a save worker's wake runs on the event loop: settle the save,
-    /// then show its outcome.
-    static SAVE_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    /// What a region-render worker's wake runs on the event loop: install the
-    /// rendered regions, then repaint.
-    static REGION_RENDER_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    /// What a checkpoint-render, edit-session or origin-readers worker's wake
-    /// runs on the event loop: settle that completion, then repaint.
-    static COMPLETION_HANDLER: RefCell<Option<CompletionHandler>> = const { RefCell::new(None) };
+    /// The canvas of the installed window, for event-loop work that cannot
+    /// capture it.
+    static WINDOW_CANVAS: RefCell<Option<Rc<RefCell<Canvas>>>> = const { RefCell::new(None) };
     /// The one optional detached pane. The source textures stay in `Canvas`;
     /// this window only binds the matching image on the shared device.
     static COMPARISON_WINDOW: RefCell<Option<Rc<ComparisonWindow>>> = const { RefCell::new(None) };
+}
+
+fn window_canvas() -> Option<Rc<RefCell<Canvas>>> {
+    WINDOW_CANVAS.with(|slot| slot.borrow().clone())
+}
+
+/// Installs the region renders a worker parked, then repaints when any landed.
+fn settle_region_renders(
+    app: &AppWindow,
+    controller: &Arc<Mutex<AppController>>,
+    canvas: &Rc<RefCell<Canvas>>,
+) {
+    let installed = {
+        let _settle = measurement_scope("gui_region_render_settle");
+        controller.lock().unwrap().install_parked_region_renders()
+    };
+    // A tick the repaint already settled leaves nothing to show.
+    if installed {
+        repaint(app, controller, canvas);
+    }
+}
+
+/// Repaints, then refreshes the Live stack tab's shots.
+fn show_live_preview(
+    app: &AppWindow,
+    controller: &Arc<Mutex<AppController>>,
+    canvas: &Rc<RefCell<Canvas>>,
+) {
+    repaint(app, controller, canvas);
+    push_live_frames(app, &controller.lock().unwrap());
+}
+
+/// Settles the checkpoint render, edit session or origin readers `event`
+/// names, then repaints.
+fn settle_completion(
+    app: &AppWindow,
+    controller: &Arc<Mutex<AppController>>,
+    canvas: &Rc<RefCell<Canvas>>,
+    event: &ShellEvent,
+) {
+    {
+        let mut controller = controller.lock().unwrap();
+        match event {
+            ShellEvent::EditSessionReady => {
+                let _settle = measurement_scope("gui_session_settle");
+                controller.settle_edit_session();
+            }
+            ShellEvent::FocusPeakingReady => {
+                let _settle = measurement_scope("gui_peaking_settle");
+                controller.settle_focus_peaking();
+            }
+            ShellEvent::OriginReadersReady => {
+                let _settle = measurement_scope("gui_origin_settle");
+                controller.settle_origin_readers();
+            }
+            _ => {
+                let _settle = measurement_scope("gui_checkpoint_render_settle");
+                controller.settle_checkpoint_render();
+            }
+        }
+    }
+    repaint(app, controller, canvas);
 }
 
 /// Shows the loading indicator while a load or a save is running, or a
@@ -531,8 +616,10 @@ thread_local! {
 /// for a save whenever one is.
 pub fn push_busy(app: &AppWindow, controller: &AppController) {
     let saving = controller.save_in_flight();
-    app.set_load_caption(if saving { "Saving…" } else { "Loading…" }.into());
-    app.set_load_active(controller.load_in_flight() || saving || controller.opening_pending());
+    app.global::<Shell>()
+        .set_load_caption(if saving { "Saving…" } else { "Loading…" }.into());
+    app.global::<Shell>()
+        .set_load_active(controller.load_in_flight() || saving || controller.opening_pending());
 }
 
 /// Fills the Input map tab: its grouped rows, its provenance line and the
@@ -557,11 +644,13 @@ pub fn push_input_map_view(app: &AppWindow, controller: &AppController) {
             }
         })
         .collect();
-    app.set_input_groups(Rc::new(slint::VecModel::from(groups)).into());
+    app.global::<Shell>()
+        .set_input_groups(Rc::new(slint::VecModel::from(groups)).into());
     let (source, problems) = controller.input_source();
-    app.set_input_source(source.into());
+    app.global::<Shell>().set_input_source(source.into());
     let problems: Vec<slint::SharedString> = problems.into_iter().map(Into::into).collect();
-    app.set_input_problems(Rc::new(slint::VecModel::from(problems)).into());
+    app.global::<Shell>()
+        .set_input_problems(Rc::new(slint::VecModel::from(problems)).into());
 }
 
 /// Records that the Composite shows edit `generation` and tells the controller.
@@ -599,10 +688,10 @@ pub fn publish_completed(
         (controller.frame_draw(), controller.plane_draw())
     };
     if let Some(lines) = changed_lines(
-        app.get_frame_message_lines(),
+        app.global::<Shell>().get_frame_message_lines(),
         canvas.borrow().frame_refusal(),
     ) {
-        app.set_frame_message_lines(lines);
+        app.global::<Shell>().set_frame_message_lines(lines);
     }
     show_panes(app, &canvas.borrow(), frame_draw, plane_draw);
     push_stage_view_after_draw(app, controller, &canvas.borrow(), plane_draw);
@@ -638,31 +727,33 @@ fn show_panes(
     });
     match frame {
         Some((draw, (image, dst))) => {
-            set_image_if_changed(&app.get_frame_source(), image, |image| {
-                app.set_frame_source(image)
+            set_image_if_changed(&app.global::<Shell>().get_frame_source(), image, |image| {
+                app.global::<Shell>().set_frame_source(image)
             });
-            app.set_frame_image_x(dst.0);
-            app.set_frame_image_y(dst.1);
-            app.set_frame_image_w(dst.2);
-            app.set_frame_image_h(dst.3);
-            app.set_frame_crop_x(draw.crop.0);
-            app.set_frame_crop_y(draw.crop.1);
-            app.set_frame_crop_w(draw.crop.2);
-            app.set_frame_crop_h(draw.crop.3);
-            app.set_pixelated(draw.pixelated);
+            app.global::<Shell>().set_frame_image_x(dst.0);
+            app.global::<Shell>().set_frame_image_y(dst.1);
+            app.global::<Shell>().set_frame_image_w(dst.2);
+            app.global::<Shell>().set_frame_image_h(dst.3);
+            app.global::<Shell>().set_frame_crop_x(draw.crop.0);
+            app.global::<Shell>().set_frame_crop_y(draw.crop.1);
+            app.global::<Shell>().set_frame_crop_w(draw.crop.2);
+            app.global::<Shell>().set_frame_crop_h(draw.crop.3);
+            app.global::<Shell>().set_pixelated(draw.pixelated);
         }
         None => {
-            set_image_if_changed(&app.get_frame_source(), slint::Image::default(), |image| {
-                app.set_frame_source(image)
-            });
-            app.set_frame_image_x(0.0);
-            app.set_frame_image_y(0.0);
-            app.set_frame_image_w(0.0);
-            app.set_frame_image_h(0.0);
-            app.set_frame_crop_x(0.0);
-            app.set_frame_crop_y(0.0);
-            app.set_frame_crop_w(0.0);
-            app.set_frame_crop_h(0.0);
+            set_image_if_changed(
+                &app.global::<Shell>().get_frame_source(),
+                slint::Image::default(),
+                |image| app.global::<Shell>().set_frame_source(image),
+            );
+            app.global::<Shell>().set_frame_image_x(0.0);
+            app.global::<Shell>().set_frame_image_y(0.0);
+            app.global::<Shell>().set_frame_image_w(0.0);
+            app.global::<Shell>().set_frame_image_h(0.0);
+            app.global::<Shell>().set_frame_crop_x(0.0);
+            app.global::<Shell>().set_frame_crop_y(0.0);
+            app.global::<Shell>().set_frame_crop_w(0.0);
+            app.global::<Shell>().set_frame_crop_h(0.0);
         }
     }
 
@@ -671,23 +762,25 @@ fn show_panes(
     let (backdrop, rect) = frame_draw
         .and_then(|draw| canvas.frame_backdrop_placement(&draw))
         .unwrap_or_default();
-    set_image_if_changed(&app.get_frame_backdrop(), backdrop, |image| {
-        app.set_frame_backdrop(image)
-    });
-    app.set_frame_backdrop_x(rect.0);
-    app.set_frame_backdrop_y(rect.1);
-    app.set_frame_backdrop_w(rect.2);
-    app.set_frame_backdrop_h(rect.3);
+    set_image_if_changed(
+        &app.global::<Shell>().get_frame_backdrop(),
+        backdrop,
+        |image| app.global::<Shell>().set_frame_backdrop(image),
+    );
+    app.global::<Shell>().set_frame_backdrop_x(rect.0);
+    app.global::<Shell>().set_frame_backdrop_y(rect.1);
+    app.global::<Shell>().set_frame_backdrop_w(rect.2);
+    app.global::<Shell>().set_frame_backdrop_h(rect.3);
     let (backdrop, rect) = plane_draw
         .and_then(|draw| renderer?.backdrop_placement(Pane::Composite, &draw))
         .unwrap_or_default();
-    set_image_if_changed(&app.get_backdrop(), backdrop, |image| {
-        app.set_backdrop(image)
+    set_image_if_changed(&app.global::<Shell>().get_backdrop(), backdrop, |image| {
+        app.global::<Shell>().set_backdrop(image)
     });
-    app.set_backdrop_x(rect.0);
-    app.set_backdrop_y(rect.1);
-    app.set_backdrop_w(rect.2);
-    app.set_backdrop_h(rect.3);
+    app.global::<Shell>().set_backdrop_x(rect.0);
+    app.global::<Shell>().set_backdrop_y(rect.1);
+    app.global::<Shell>().set_backdrop_w(rect.2);
+    app.global::<Shell>().set_backdrop_h(rect.3);
 
     let planes = plane_draw.and_then(|draw| {
         let placed = renderer?.placement(Pane::Composite, &draw)?;
@@ -695,33 +788,35 @@ fn show_panes(
     });
     match planes {
         Some((draw, (image, dst))) => {
-            set_image_if_changed(&app.get_composite_source(), image, |image| {
-                app.set_composite_source(image)
-            });
-            app.set_image_x(dst.0);
-            app.set_image_y(dst.1);
-            app.set_image_w(dst.2);
-            app.set_image_h(dst.3);
-            app.set_crop_x(draw.crop.0);
-            app.set_crop_y(draw.crop.1);
-            app.set_crop_w(draw.crop.2);
-            app.set_crop_h(draw.crop.3);
-            app.set_pixelated(draw.pixelated);
+            set_image_if_changed(
+                &app.global::<Shell>().get_composite_source(),
+                image,
+                |image| app.global::<Shell>().set_composite_source(image),
+            );
+            app.global::<Shell>().set_image_x(dst.0);
+            app.global::<Shell>().set_image_y(dst.1);
+            app.global::<Shell>().set_image_w(dst.2);
+            app.global::<Shell>().set_image_h(dst.3);
+            app.global::<Shell>().set_crop_x(draw.crop.0);
+            app.global::<Shell>().set_crop_y(draw.crop.1);
+            app.global::<Shell>().set_crop_w(draw.crop.2);
+            app.global::<Shell>().set_crop_h(draw.crop.3);
+            app.global::<Shell>().set_pixelated(draw.pixelated);
         }
         None => {
             set_image_if_changed(
-                &app.get_composite_source(),
+                &app.global::<Shell>().get_composite_source(),
                 slint::Image::default(),
-                |image| app.set_composite_source(image),
+                |image| app.global::<Shell>().set_composite_source(image),
             );
-            app.set_image_x(0.0);
-            app.set_image_y(0.0);
-            app.set_image_w(0.0);
-            app.set_image_h(0.0);
-            app.set_crop_x(0.0);
-            app.set_crop_y(0.0);
-            app.set_crop_w(0.0);
-            app.set_crop_h(0.0);
+            app.global::<Shell>().set_image_x(0.0);
+            app.global::<Shell>().set_image_y(0.0);
+            app.global::<Shell>().set_image_w(0.0);
+            app.global::<Shell>().set_image_h(0.0);
+            app.global::<Shell>().set_crop_x(0.0);
+            app.global::<Shell>().set_crop_y(0.0);
+            app.global::<Shell>().set_crop_w(0.0);
+            app.global::<Shell>().set_crop_h(0.0);
         }
     }
 }
@@ -744,17 +839,37 @@ fn show_comparison_pane(
     plane_draw: Option<PaneDraw>,
 ) {
     let cursor_hovered = cursor_hovered(app);
-    let (detached, frame_label, label_mark, project_loaded, editor_mode, messages, cursor) = {
+    let (detached, frame_label, label_mark, project_loaded, live, editor_mode, messages, cursor) = {
         let controller = controller.lock().unwrap();
         let label_mark = controller.frame_pane_label_mark();
+        let detached = controller.detached_pane();
+        // A Live stack pane with a picture is drawn like a project's pane.
+        let live_ready = controller.live_stack_selected()
+            && match detached {
+                Some(PaneSource::Frame) => {
+                    controller.live_frame().is_some() && frame_draw.is_some()
+                }
+                Some(PaneSource::Composite) => controller.live_planes().is_some(),
+                None => false,
+            };
         (
-            controller.detached_pane(),
+            detached,
             pane_label_text(&controller.frame_pane_label(), label_mark),
             label_mark,
-            controller.active_project().is_some(),
+            controller.active_project().is_some() || live_ready,
+            controller.live_stack_selected() && !live_ready,
             controller.mode() == ShellMode::Editor,
             controller.composite_message_lines(),
             controller.brush_cursor_view(),
+        )
+    };
+    let (live_selected, composite_ready, preview_stopped, preview_aligned) = {
+        let controller = controller.lock().unwrap();
+        (
+            controller.live_stack_selected(),
+            controller.live_planes().is_some(),
+            controller.live_preview_stopped(),
+            controller.live_preview_aligned(),
         )
     };
     let Some(detached) = detached else {
@@ -765,7 +880,17 @@ fn show_comparison_pane(
             return;
         };
         window.set_project_loaded(project_loaded);
+        window.set_live_pane(if live { pane_name(detached) } else { "" }.into());
         window.set_editor_mode(editor_mode);
+        window.set_live_caption_visible(
+            live_selected
+                && detached == PaneSource::Composite
+                && (composite_ready || preview_stopped),
+        );
+        window.set_live_composite_ready(composite_ready);
+        window.set_live_preview_stopped(preview_stopped);
+        window.set_live_preview_aligned(preview_aligned);
+        window.set_live_image_bottom(plane_draw.map_or(0.0, |draw| draw.crop.1 + draw.crop.3));
         if let Some(cursor) = cursor {
             window.set_cursor_extent(cursor.extent);
             window.set_cursor_ring_commands(cursor.ring_commands.into());
@@ -908,9 +1033,12 @@ fn label_mark_color(mark: Option<LabelMark>) -> slint::Color {
 }
 
 fn set_frame_label_mark(app: &AppWindow, mark: Option<LabelMark>) {
-    app.set_frame_label_icon(matches!(mark, Some(LabelMark::Icon(_))));
-    app.set_frame_label_swatch(matches!(mark, Some(LabelMark::Swatch(_))));
-    app.set_frame_label_icon_color(label_mark_color(mark));
+    app.global::<Shell>()
+        .set_frame_label_icon(matches!(mark, Some(LabelMark::Icon(_))));
+    app.global::<Shell>()
+        .set_frame_label_swatch(matches!(mark, Some(LabelMark::Swatch(_))));
+    app.global::<Shell>()
+        .set_frame_label_icon_color(label_mark_color(mark));
 }
 
 /// A fresh model for `lines`, or `None` when `current` already holds them:
@@ -989,18 +1117,27 @@ pub fn repaint(
             batch.publication,
         )
     });
-    let (feed, message_lines) = {
+    let (feed, loaded, live, live_planes, message_lines) = {
         let loaded = canvas.borrow().tab();
         let mut controller = controller.lock().unwrap();
         controller.fit_if_unfitted();
         let feed = controller.canvas_feed(loaded);
         controller.ensure_origin_readers();
-        (feed, controller.composite_message_lines())
+        controller.ensure_focus_peaking();
+        let live = controller.live_stack_selected();
+        let live_planes = live.then(|| controller.live_planes()).flatten();
+        let lines = controller.composite_message_lines();
+        (feed, loaded, live, live_planes, lines)
     };
-    if let Some(lines) = changed_lines(app.get_composite_message_lines(), &message_lines) {
-        app.set_composite_message_lines(lines);
+    if let Some(lines) = changed_lines(
+        app.global::<Shell>().get_composite_message_lines(),
+        &message_lines,
+    ) {
+        app.global::<Shell>().set_composite_message_lines(lines);
     }
     match feed {
+        // The open live planes stay: they belong to no tab the feed knows.
+        CanvasFeed::Clear if loaded.is_none() && live_planes.is_some() => {}
         CanvasFeed::Keep => {}
         CanvasFeed::Clear => canvas.borrow_mut().clear(),
         CanvasFeed::Load {
@@ -1016,6 +1153,14 @@ pub fn repaint(
                 .as_ref()
                 .map(|(first, gains)| (first.as_path(), gains.as_slice())),
         ),
+    }
+    match live_planes {
+        Some(planes) => canvas
+            .borrow_mut()
+            .load_live(&planes.composite, &planes.zmap),
+        // A preview that has written nothing shows none of an earlier one.
+        None if live => canvas.borrow_mut().clear(),
+        None => {}
     }
 
     let (
@@ -1037,10 +1182,20 @@ pub fn repaint(
             controller.frame_pane(),
             controller
                 .selected_frame_path()
+                .or_else(|| {
+                    controller
+                        .live_stack_selected()
+                        .then(|| controller.live_frame().map(Path::to_path_buf))
+                        .flatten()
+                })
                 .filter(|path| {
                     crate::canvas::is_jpeg_frame(path) || crate::canvas::is_raw_frame(path)
                 })
-                .and_then(|_| controller.frame_paths())
+                .and_then(|path| match controller.live_stack_selected() {
+                    // The live frame is read as a stack of its own.
+                    true => Some(vec![path]),
+                    false => controller.frame_paths(),
+                })
                 .unwrap_or_default(),
             controller.shared_frames(),
             controller.raw_precision(),
@@ -1065,17 +1220,25 @@ pub fn repaint(
         canvas.show_frame_pane(frame_pane, &frame_label);
     }
 
-    app.set_zoom_readout(readout.into());
-    app.set_project_loaded(project_loaded);
-    app.set_frame_label(pane_label_text(&frame_label, frame_label_mark).into());
+    app.global::<Shell>().set_zoom_readout(readout.into());
+    app.global::<Shell>().set_project_loaded(project_loaded);
+    app.global::<Shell>()
+        .set_frame_label(pane_label_text(&frame_label, frame_label_mark).into());
     set_frame_label_mark(app, frame_label_mark);
     if let Some(lines) = changed_lines(
-        app.get_frame_message_lines(),
+        app.global::<Shell>().get_frame_message_lines(),
         canvas.borrow().frame_refusal(),
     ) {
-        app.set_frame_message_lines(lines);
+        app.global::<Shell>().set_frame_message_lines(lines);
     }
     push_brush_cursor(app, &controller.lock().unwrap());
+    {
+        let controller = controller.lock().unwrap();
+        if controller.live_stack_selected() {
+            push_overlay_controls(app, &controller);
+            push_live_panes(app, &controller);
+        }
+    }
 
     let (frame_backdrop, plane_backdrop) = {
         let controller = controller.lock().unwrap();
@@ -1165,13 +1328,15 @@ pub fn show_brush_preview(
         layer => (layer, None),
     };
     let (image, (x, y, width, height)) = main.unwrap_or_default();
-    set_image_if_changed(&app.get_cursor_preview(), image, |image| {
-        app.set_cursor_preview(image)
-    });
-    app.set_cursor_preview_x(x);
-    app.set_cursor_preview_y(y);
-    app.set_cursor_preview_width(width);
-    app.set_cursor_preview_height(height);
+    set_image_if_changed(
+        &app.global::<Shell>().get_cursor_preview(),
+        image,
+        |image| app.global::<Shell>().set_cursor_preview(image),
+    );
+    app.global::<Shell>().set_cursor_preview_x(x);
+    app.global::<Shell>().set_cursor_preview_y(y);
+    app.global::<Shell>().set_cursor_preview_width(width);
+    app.global::<Shell>().set_cursor_preview_height(height);
     if let Some(window) = window {
         let (image, (x, y, width, height)) = side.unwrap_or_default();
         set_image_if_changed(&window.get_cursor_preview(), image, |image| {
@@ -1247,6 +1412,7 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::RegionRenderReady
         | ShellEvent::EditSessionReady
         | ShellEvent::OriginReadersReady
+        | ShellEvent::FocusPeakingReady
         | ShellEvent::CheckpointRenderReady
         | ShellEvent::ThumbnailsReady
         | ShellEvent::ExportReady
@@ -1259,6 +1425,7 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         | ShellEvent::LocateReady
         | ShellEvent::OverlayChanged
         | ShellEvent::CalculatorChanged
+        | ShellEvent::LiveStackChanged
         | ShellEvent::AnalyticsChanged
         | ShellEvent::AnalyticsReady
         | ShellEvent::GalleryScrolled => InputSurface::Gallery,
@@ -1309,7 +1476,7 @@ fn close_refusal_dialog(
     canvas: &Rc<RefCell<Canvas>>,
 ) {
     if let Some(app) = app_weak.upgrade() {
-        app.set_refusal_open(false);
+        app.global::<Shell>().set_refusal_open(false);
         direct_publication_scope(InputSurface::Gallery);
         repaint(&app, controller, canvas);
     }
@@ -1376,114 +1543,125 @@ fn record_layout_callback() {
     let _scope = measurement_scope("gui_layout_callback");
 }
 
-/// Locks `controller`, runs `mutate` against it, then repaints if the
-/// window is still alive.
-fn dispatch(
-    controller: &Arc<Mutex<AppController>>,
-    canvas: &Rc<RefCell<Canvas>>,
-    app_weak: &slint::Weak<AppWindow>,
-    mutate: impl FnOnce(&mut AppController),
-) {
-    let sequence = record_input(InputSurface::Canvas);
-    let _input = measurement_scope_with_fields(
-        "gui_input",
-        sequence,
-        sequence,
-        1,
-        0,
-        input_trace_incomplete(),
-        0,
-    );
-    mutate(&mut controller.lock().unwrap());
-    if let Some(app) = app_weak.upgrade() {
-        repaint(&app, controller, canvas);
-    } else {
-        for batch in record_destroyed_window().into_iter().flatten() {
-            terminal_input_scope("gui_input_window_destroyed", batch);
-        }
+/// The `PointerEventKind` fold a `.slint` file forwards: 0 = Down, 1 = Up or
+/// Cancel, 2 = Move.
+fn pointer_kind(kind: i32) -> PointerKind {
+    match kind {
+        0 => PointerKind::Down,
+        2 => PointerKind::Move,
+        _ => PointerKind::Up,
     }
 }
 
-fn dispatch_gallery(
-    controller: &Arc<Mutex<AppController>>,
-    canvas: &Rc<RefCell<Canvas>>,
-    app_weak: &slint::Weak<AppWindow>,
-    mutate: impl FnOnce(&mut AppController),
-) {
-    dispatch_shared(InputSurface::Gallery, controller, canvas, app_weak, mutate);
-}
-
-/// [`dispatch`] for a callback whose input belongs to `surface` as well as
-/// the canvas it repaints.
-fn dispatch_shared(
-    surface: InputSurface,
-    controller: &Arc<Mutex<AppController>>,
-    canvas: &Rc<RefCell<Canvas>>,
-    app_weak: &slint::Weak<AppWindow>,
-    mutate: impl FnOnce(&mut AppController),
-) {
-    record_shared_surface_input(surface, InputSurface::Canvas);
-    mutate(&mut controller.lock().unwrap());
-    if let Some(app) = app_weak.upgrade() {
-        repaint(&app, controller, canvas);
-    } else {
-        for batch in record_destroyed_window().into_iter().flatten() {
-            terminal_input_scope("gui_input_window_destroyed", batch);
-        }
+/// Closes the input scopes a destroyed window left open.
+fn record_window_destroyed() {
+    for batch in record_destroyed_window().into_iter().flatten() {
+        terminal_input_scope("gui_input_window_destroyed", batch);
     }
 }
 
-/// [`dispatch`] for pointer events: `mutate` runs at once, the repaint is
-/// deferred to one zero-delay timer, so every pointer event delivered before
-/// it fires shares one repaint and a drag costs one per event-loop turn.
-/// `mutate` returns whether the event changed anything a repaint shows; one
-/// that did not schedules none, and its input closes on its own unless a
-/// repaint is already pending to carry it.
-fn dispatch_coalesced(
-    controller: &Arc<Mutex<AppController>>,
-    canvas: &Rc<RefCell<Canvas>>,
-    app_weak: &slint::Weak<AppWindow>,
-    gate: &Rc<RepaintGate>,
-    mutate: impl FnOnce(&mut AppController) -> bool,
-) {
-    let sequence = record_input(InputSurface::Canvas);
-    let _input = measurement_scope_with_fields(
-        "gui_input",
-        sequence,
-        sequence,
-        1,
-        0,
-        input_trace_incomplete(),
-        0,
-    );
-    let changed = mutate(&mut controller.lock().unwrap());
-    if !changed && !gate.pending() {
-        if let Some(batch) = take_published_input(InputSurface::Canvas) {
-            terminal_input_scope("gui_input_unchanged", batch);
-        }
-        return;
+/// What a window callback reaches: the controller, the canvas it repaints and
+/// the main window.
+#[derive(Clone)]
+struct Context {
+    controller: Arc<Mutex<AppController>>,
+    canvas: Rc<RefCell<Canvas>>,
+    app: slint::Weak<AppWindow>,
+}
+
+/// Registers `$handler` on `$target`, handing it its own clone of `$ctx`.
+macro_rules! forward {
+    ($target:ident.$register:ident, $ctx:ident, $handler:expr) => {{
+        let $ctx = $ctx.clone();
+        $target.$register($handler);
+    }};
+}
+
+impl Context {
+    fn lock(&self) -> MutexGuard<'_, AppController> {
+        self.controller.lock().unwrap()
     }
-    if !gate.request() {
-        record_coalesced_input(InputSurface::Canvas);
-        return;
-    }
-    let (controller, canvas, app_weak, gate) = (
-        controller.clone(),
-        canvas.clone(),
-        app_weak.clone(),
-        gate.clone(),
-    );
-    slint::Timer::single_shot(Duration::ZERO, move || {
-        if gate.take()
-            && let Some(app) = app_weak.upgrade()
-        {
-            repaint(&app, &controller, &canvas);
+
+    /// Locks `controller`, runs `mutate` against it, then repaints if the
+    /// window is still alive.
+    fn dispatch(&self, mutate: impl FnOnce(&mut AppController)) {
+        let sequence = record_input(InputSurface::Canvas);
+        let _input = measurement_scope_with_fields(
+            "gui_input",
+            sequence,
+            sequence,
+            1,
+            0,
+            input_trace_incomplete(),
+            0,
+        );
+        mutate(&mut self.lock());
+        if let Some(app) = self.app.upgrade() {
+            repaint(&app, &self.controller, &self.canvas);
         } else {
-            for batch in record_destroyed_window().into_iter().flatten() {
-                terminal_input_scope("gui_input_window_destroyed", batch);
-            }
+            record_window_destroyed();
         }
-    });
+    }
+
+    fn dispatch_gallery(&self, mutate: impl FnOnce(&mut AppController)) {
+        self.dispatch_shared(InputSurface::Gallery, mutate);
+    }
+
+    /// [`Context::dispatch`] for a callback whose input belongs to `surface` as well as
+    /// the canvas it repaints.
+    fn dispatch_shared(&self, surface: InputSurface, mutate: impl FnOnce(&mut AppController)) {
+        record_shared_surface_input(surface, InputSurface::Canvas);
+        mutate(&mut self.lock());
+        if let Some(app) = self.app.upgrade() {
+            repaint(&app, &self.controller, &self.canvas);
+        } else {
+            record_window_destroyed();
+        }
+    }
+
+    /// [`Context::dispatch`] for pointer events: `mutate` runs at once, the repaint is
+    /// deferred to one zero-delay timer, so every pointer event delivered before
+    /// it fires shares one repaint and a drag costs one per event-loop turn.
+    /// `mutate` returns whether the event changed anything a repaint shows; one
+    /// that did not schedules none, and its input closes on its own unless a
+    /// repaint is already pending to carry it.
+    fn dispatch_coalesced(
+        &self,
+        gate: &Rc<RepaintGate>,
+        mutate: impl FnOnce(&mut AppController) -> bool,
+    ) {
+        let sequence = record_input(InputSurface::Canvas);
+        let _input = measurement_scope_with_fields(
+            "gui_input",
+            sequence,
+            sequence,
+            1,
+            0,
+            input_trace_incomplete(),
+            0,
+        );
+        let changed = mutate(&mut self.lock());
+        if !changed && !gate.pending() {
+            if let Some(batch) = take_published_input(InputSurface::Canvas) {
+                terminal_input_scope("gui_input_unchanged", batch);
+            }
+            return;
+        }
+        if !gate.request() {
+            record_coalesced_input(InputSurface::Canvas);
+            return;
+        }
+        let (ctx, gate) = (self.clone(), gate.clone());
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if gate.take()
+                && let Some(app) = ctx.app.upgrade()
+            {
+                repaint(&app, &ctx.controller, &ctx.canvas);
+            } else {
+                record_window_destroyed();
+            }
+        });
+    }
 }
 
 /// Reads `FFCanvas`'s five geometry `out` properties (mirrored at the root)
@@ -1510,14 +1688,19 @@ pub fn read_pane_geometry(app: &AppWindow) -> (PaneRect, PaneRect) {
     )
 }
 
+/// The name the window components know a pane by.
+fn pane_name(pane: PaneSource) -> &'static str {
+    match pane {
+        PaneSource::Frame => "frame",
+        PaneSource::Composite => "composite",
+    }
+}
+
 fn push_detached_pane(app: &AppWindow, controller: &AppController) {
-    let detached = match controller.detached_pane() {
-        Some(PaneSource::Frame) => "frame",
-        Some(PaneSource::Composite) => "composite",
-        None => "",
-    };
-    app.set_detached_pane(detached.into());
-    app.set_canvas_undock_enabled(detached.is_empty());
+    let detached = controller.detached_pane().map_or("", pane_name);
+    app.global::<Shell>().set_detached_pane(detached.into());
+    app.global::<Shell>()
+        .set_canvas_undock_enabled(detached.is_empty());
 }
 
 fn comparison_rect(window: &ComparisonWindow) -> PaneRect {
@@ -1578,71 +1761,49 @@ fn open_comparison(
     window
         .global::<comparison::Theme>()
         .set_reduce_motion(controller.lock().unwrap().reduce_motion());
-    window.on_dock_requested({
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                dock_comparison(&app, pane, &controller, &canvas);
+    let ctx = Context {
+        controller: controller.clone(),
+        canvas: canvas.clone(),
+        app: app.as_weak(),
+    };
+    forward!(window.on_dock_requested, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            dock_comparison(&app, pane, &ctx.controller, &ctx.canvas);
+        }
+    });
+    forward!(
+        window.on_window_drag_pointer,
+        ctx,
+        move |pointer_button, down| {
+            if down {
+                record_direct_input();
             }
+            ctx.lock()
+                .window_drag_pointer(WindowTarget::Comparison, button(pointer_button), down);
         }
-    });
-    let controller_for_chrome = controller.clone();
-    window.on_window_drag_pointer(move |pointer_button, down| {
-        if down {
-            record_direct_input();
-        }
-        controller_for_chrome.lock().unwrap().window_drag_pointer(
-            WindowTarget::Comparison,
-            button(pointer_button),
-            down,
-        );
-    });
-    let controller_for_chrome = controller.clone();
-    window.on_window_minimize_requested(move || {
-        controller_for_chrome
-            .lock()
-            .unwrap()
+    );
+    forward!(window.on_window_minimize_requested, ctx, move || {
+        ctx.lock()
             .window_chrome(WindowTarget::Comparison, WindowChromeIntent::Minimize);
     });
-    let controller_for_chrome = controller.clone();
-    window.on_window_maximize_toggled(move || {
-        controller_for_chrome
-            .lock()
-            .unwrap()
+    forward!(window.on_window_maximize_toggled, ctx, move || {
+        ctx.lock()
             .window_chrome(WindowTarget::Comparison, WindowChromeIntent::ToggleMaximize);
     });
-    window.on_window_close_requested({
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                dock_comparison(&app, pane, &controller, &canvas);
-            }
+    forward!(window.on_window_close_requested, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            dock_comparison(&app, pane, &ctx.controller, &ctx.canvas);
         }
     });
-    window.window().on_close_requested({
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                dock_comparison(&app, pane, &controller, &canvas);
-            }
-            slint::CloseRequestResponse::HideWindow
+    let slint_window = window.window();
+    forward!(slint_window.on_close_requested, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            dock_comparison(&app, pane, &ctx.controller, &ctx.canvas);
         }
+        slint::CloseRequestResponse::HideWindow
     });
     let ready = Rc::new(Cell::new(false));
-    install_comparison_input(
-        &window,
-        pane,
-        app.as_weak(),
-        controller.clone(),
-        canvas.clone(),
-        ready.clone(),
-    );
+    install_comparison_input(&window, pane, ctx, ready.clone());
     let last_scale = Cell::new(window.window().scale_factor());
     let window_weak = window.as_weak();
     // A scale-factor change without a resize fires no Slint callback.
@@ -1735,6 +1896,12 @@ pub fn comparison_window_size() -> Option<(slint::PhysicalSize, f32)> {
     })
 }
 
+#[cfg(feature = "test-hooks")]
+/// The detached pane's window, when it is open.
+pub fn comparison_window() -> Option<Rc<ComparisonWindow>> {
+    COMPARISON_WINDOW.with(|slot| slot.borrow().clone())
+}
+
 /// Uses the detached pane's own dock control path for timed inspection.
 pub fn dock_comparison_for_inspection() {
     let window = COMPARISON_WINDOW.with(|slot| slot.borrow().as_ref().cloned());
@@ -1748,53 +1915,43 @@ pub fn dock_comparison_for_inspection() {
 fn install_comparison_input(
     window: &ComparisonWindow,
     pane: PaneSource,
-    app_weak: slint::Weak<AppWindow>,
-    controller: Arc<Mutex<AppController>>,
-    canvas: Rc<RefCell<Canvas>>,
+    ctx: Context,
     ready: Rc<Cell<bool>>,
 ) {
     let gate = Rc::new(RepaintGate::default());
-    window.on_pane_hover_changed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app_weak.clone();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(window.on_pane_hover_changed, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    window.on_pane_key_pressed({
-        let app_weak = app_weak.clone();
+    forward!(
+        window.on_pane_key_pressed,
+        ctx,
         move |text, ctrl, shift, alt| {
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = ctx.app.upgrade() {
                 app.invoke_canvas_key_pressed(text, ctrl, shift, alt);
             }
         }
-    });
-    window.on_pane_key_released({
-        let app_weak = app_weak.clone();
+    );
+    forward!(
+        window.on_pane_key_released,
+        ctx,
         move |text, ctrl, shift, alt| {
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = ctx.app.upgrade() {
                 app.invoke_canvas_key_released(text, ctrl, shift, alt);
             }
         }
-    });
-    window.on_pane_focus_changed({
-        let app_weak = app_weak.clone();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                app.invoke_canvas_focus_changed();
-            }
+    );
+    forward!(window.on_pane_focus_changed, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().invoke_canvas_focus_changed();
         }
     });
     window.on_pane_scrolled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app_weak.clone();
+        let ctx = ctx.clone();
         let gate = gate.clone();
         move |delta_x, delta_y, x, y, ctrl, shift, alt| {
-            dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
+            ctx.dispatch_coalesced(&gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel_for_pane(pane, delta_x, delta_y, x, y, mods);
                 true
@@ -1802,46 +1959,36 @@ fn install_comparison_input(
         }
     });
     window.on_pane_pointer({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app_weak.clone();
+        let ctx = ctx.clone();
         let gate = gate.clone();
         move |btn, kind, x, y, ctrl, shift, alt| {
-            dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
+            ctx.dispatch_coalesced(&gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
-                let kind = match kind {
-                    0 => PointerKind::Down,
-                    2 => PointerKind::Move,
-                    _ => PointerKind::Up,
-                };
+                let kind = pointer_kind(kind);
                 controller.pointer_for_pane(pane, kind, button(btn), x, y, mods)
             });
         }
     });
     window.on_pane_dragged({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app_weak.clone();
+        let ctx = ctx.clone();
         let gate = gate.clone();
         move |x, y| {
-            dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
+            ctx.dispatch_coalesced(&gate, |controller| {
                 controller.pointer_moved_for_pane(pane, x, y);
                 true
             });
         }
     });
     window.on_pane_resized({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app_weak.clone();
+        let ctx = ctx.clone();
         let window_weak = window.as_weak();
         move || {
             if !ready.get() {
                 return;
             }
-            if let (Some(app), Some(window)) = (app_weak.upgrade(), window_weak.upgrade()) {
-                update_detached_geometry(&app, &window, &controller);
-                repaint(&app, &controller, &canvas);
+            if let (Some(app), Some(window)) = (ctx.app.upgrade(), window_weak.upgrade()) {
+                update_detached_geometry(&app, &window, &ctx.controller);
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
         }
     });
@@ -1861,7 +2008,8 @@ fn dispatch_manifest_scroll(
         controller.manifest_scroll_offset()
     };
     if let Some(app) = app_weak.upgrade() {
-        app.set_diagnostics_manifest_scroll_offset(offset);
+        app.global::<Shell>()
+            .set_diagnostics_manifest_scroll_offset(offset);
         direct_publication_scope(InputSurface::Other);
     }
 }
@@ -1881,25 +2029,30 @@ pub fn push_diagnostics_view(app: &AppWindow, controller: &Arc<Mutex<AppControll
             not_redacted: entry.not_redacted,
         })
         .collect();
-    app.set_diagnostics_rows(Rc::new(slint::VecModel::from(rows)).into());
-    app.set_diagnostics_note(view.note.as_deref().unwrap_or_default().into());
-    app.set_diagnostics_include_minidumps(view.include_minidumps);
-    app.set_diagnostics_loading(view.loading);
-    app.set_diagnostics_manifest_scroll_offset(view.manifest_scroll_offset);
-    app.set_diagnostics_manifest_content_height(view.manifest_content_height);
+    app.global::<Shell>()
+        .set_diagnostics_rows(Rc::new(slint::VecModel::from(rows)).into());
+    app.global::<Shell>()
+        .set_diagnostics_note(view.note.as_deref().unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_diagnostics_include_minidumps(view.include_minidumps);
+    app.global::<Shell>().set_diagnostics_loading(view.loading);
+    app.global::<Shell>()
+        .set_diagnostics_manifest_scroll_offset(view.manifest_scroll_offset);
+    app.global::<Shell>()
+        .set_diagnostics_manifest_content_height(view.manifest_content_height);
     set_diagnostics_destination_fields(app, &view);
 }
 
 /// Pushes the destination field and the footer it drives, leaving the
-/// manifest rows model in place: a keystroke or a cursor move changes
-/// nothing else.
+/// manifest rows model in place: a keystroke changes nothing else.
 fn push_diagnostics_destination(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let view = controller.lock().unwrap().diagnostics_view();
     set_diagnostics_destination_fields(app, &view);
 }
 
 fn set_diagnostics_destination_fields(app: &AppWindow, view: &DiagnosticsView) {
-    app.set_diagnostics_destination(view.destination.as_str().into());
+    app.global::<Shell>()
+        .set_diagnostics_destination(view.destination.as_str().into());
     let status = match view.status {
         DiagnosticsStatus::Idle => "idle",
         DiagnosticsStatus::ExistingFile => "existing-file",
@@ -1907,25 +2060,36 @@ fn set_diagnostics_destination_fields(app: &AppWindow, view: &DiagnosticsView) {
         DiagnosticsStatus::Written => "written",
         DiagnosticsStatus::Failed => "failed",
     };
-    app.set_diagnostics_status(status.into());
-    app.set_diagnostics_message(view.message.as_str().into());
-    app.set_diagnostics_primary_label(view.primary_label.as_str().into());
-    app.set_diagnostics_busy(view.busy);
-    app.set_diagnostics_destination_scroll_offset(view.destination_scroll_offset);
-}
-
-/// Which Performance cap field the user is typing in.
-#[derive(Clone, Copy)]
-enum EditedCap {
-    HostMemory,
-    Vram,
+    app.global::<Shell>().set_diagnostics_status(status.into());
+    app.global::<Shell>()
+        .set_diagnostics_message(view.message.as_str().into());
+    app.global::<Shell>()
+        .set_diagnostics_primary_label(view.primary_label.as_str().into());
+    app.global::<Shell>().set_diagnostics_busy(view.busy);
 }
 
 /// Rebuilds the Performance tab's whole view from the controller and pushes
 /// it into the window. The view is built under the controller lock and
 /// pushed after the guard drops.
 pub fn push_performance_view(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
-    push_performance(app, controller, None);
+    let view = controller.lock().unwrap().performance_view();
+    let cap = |field: &crate::performance_settings::CapField| PerformanceCap {
+        text: field.text.as_str().into(),
+        placeholder: field.placeholder.into(),
+        unit: field.unit.label().into(),
+        invalid: field.invalid,
+        enabled: field.enabled,
+        limit: field.limit.as_str().into(),
+        unit_open: field.unit_open,
+    };
+    app.global::<Shell>().set_performance(PerformanceState {
+        gpu: view.gpu,
+        gpu_enabled: view.gpu_enabled,
+        backend: view.backend.into(),
+        host_cap: cap(&view.host_cap),
+        vram_cap: cap(&view.vram_cap),
+        note: view.note.into(),
+    });
 }
 
 /// Applies `change` to the controller, then pushes the Performance view.
@@ -1942,41 +2106,6 @@ fn performance_change(
     }
 }
 
-/// [`push_performance_view`] that leaves the text of the field being typed in
-/// as the window has it, so a push never rewrites what the user is typing.
-fn push_performance(
-    app: &AppWindow,
-    controller: &Arc<Mutex<AppController>>,
-    editing: Option<EditedCap>,
-) {
-    let view = controller.lock().unwrap().performance_view();
-    let cap = |field: &crate::performance_settings::CapField| PerformanceCap {
-        text: field.text.as_str().into(),
-        placeholder: field.placeholder.into(),
-        unit: field.unit.label().into(),
-        invalid: field.invalid,
-        enabled: field.enabled,
-        scroll_offset: field.scroll_offset,
-        limit: field.limit.as_str().into(),
-        unit_open: field.unit_open,
-    };
-    let mut state = PerformanceState {
-        gpu: view.gpu,
-        gpu_enabled: view.gpu_enabled,
-        backend: view.backend.into(),
-        host_cap: cap(&view.host_cap),
-        vram_cap: cap(&view.vram_cap),
-        note: view.note.into(),
-    };
-    let shown = app.get_performance();
-    match editing {
-        Some(EditedCap::HostMemory) => state.host_cap.text = shown.host_cap.text,
-        Some(EditedCap::Vram) => state.vram_cap.text = shown.vram_cap.text,
-        None => {}
-    }
-    app.set_performance(state);
-}
-
 /// Rebuilds the Storage tab's whole view from the controller and pushes it
 /// into the window. The view is built under the controller lock and pushed
 /// after the guard drops.
@@ -1987,7 +2116,7 @@ pub fn push_storage_view(app: &AppWindow, controller: &Arc<Mutex<AppController>>
         missing: row.missing,
         available: row.available,
     };
-    app.set_storage(StorageState {
+    app.global::<Shell>().set_storage(StorageState {
         settings_file: path(view.settings_file),
         logs: path(view.logs),
         crashes: path(view.crashes),
@@ -2002,24 +2131,25 @@ pub fn push_storage_view(app: &AppWindow, controller: &Arc<Mutex<AppController>>
 /// them into the window.
 pub fn push_update_controls_view(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let view = controller.lock().unwrap().update_controls_view();
-    app.set_update_controls(UpdateControlsState {
-        check_on_start: view.check_on_start,
-        check_enabled: view.check_enabled,
-        checking: view.checking,
-        status: view.status.into(),
-        status_tone: view.status_tone.as_str().into(),
-        result_text: view.result_text.into(),
-        skip_enabled: view.skip_enabled,
-        failure: view.failure.into(),
-        save_error: view.save_error.into(),
-    });
+    app.global::<Shell>()
+        .set_update_controls(UpdateControlsState {
+            check_on_start: view.check_on_start,
+            check_enabled: view.check_enabled,
+            checking: view.checking,
+            status: view.status.into(),
+            status_tone: view.status_tone.as_str().into(),
+            result_text: view.result_text.into(),
+            skip_enabled: view.skip_enabled,
+            failure: view.failure.into(),
+            save_error: view.save_error.into(),
+        });
 }
 
 /// Pushes the About tab's view into the window: the build's version and
 /// repository, the repository shown without its scheme.
 pub fn push_about_view(app: &AppWindow) {
     let repository = env!("CARGO_PKG_REPOSITORY");
-    app.set_about(AboutState {
+    app.global::<Shell>().set_about(AboutState {
         version: env!("CARGO_PKG_VERSION").into(),
         source: repository
             .strip_prefix("https://")
@@ -2049,12 +2179,18 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let mut controller = controller.lock().unwrap();
     push_tab_rows(app, &controller);
     push_tab_scroll(app, &controller);
-    app.set_show_empty_state(controller.active_project().is_none());
+    app.global::<Shell>()
+        .set_show_empty_state(controller.plus_selected());
+    app.global::<Shell>()
+        .set_live_stack_selected(controller.live_stack_selected());
+    // The open calculator shows Wait before shot only on the Live stack tab.
+    push_calculator(app, &controller);
     // The grouping question closes itself here rather than in its own
     // answer handler -- answering opens a project, which raises this same
     // `ProjectsChanged` push, so the dialog only needs to track whether a
     // question is still pending.
-    app.set_question_open(controller.pending_question().is_some());
+    app.global::<Shell>()
+        .set_question_open(controller.pending_question().is_some());
     match controller
         .pending_close()
         .or_else(|| controller.pending_quit_copy())
@@ -2062,33 +2198,50 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
         .or_else(|| controller.pending_fuse_copy())
     {
         Some(copy) => {
-            app.set_close_guard_title(copy.title.into());
-            app.set_close_guard_context(copy.context.into());
-            app.set_close_guard_body(copy.body.into());
-            app.set_close_guard_info(copy.info.into());
-            app.set_close_guard_secondary_label(copy.secondary_label.into());
-            app.set_close_guard_confirm_label(copy.confirm_label.into());
-            app.set_close_guard_open(true);
+            app.global::<Shell>()
+                .set_close_guard_title(copy.title.into());
+            app.global::<Shell>()
+                .set_close_guard_context(copy.context.into());
+            app.global::<Shell>().set_close_guard_body(copy.body.into());
+            app.global::<Shell>().set_close_guard_info(copy.info.into());
+            app.global::<Shell>()
+                .set_close_guard_secondary_label(copy.secondary_label.into());
+            app.global::<Shell>()
+                .set_close_guard_confirm_label(copy.confirm_label.into());
+            app.global::<Shell>().set_close_guard_open(true);
         }
-        None => app.set_close_guard_open(false),
+        None => app.global::<Shell>().set_close_guard_open(false),
     }
+    app.global::<Shell>()
+        .set_rail_close_open(controller.rail_close_open());
+    app.global::<Shell>()
+        .set_live_close_open(controller.live_close_open());
+    app.global::<Shell>()
+        .set_series_stop_open(controller.series_stop_open());
+    push_resume_list(app, &controller);
     match controller.pending_checkpoint_delete_copy() {
         Some((context, body)) => {
-            app.set_checkpoint_delete_context(context.into());
-            app.set_checkpoint_delete_body(body.into());
-            app.set_checkpoint_delete_open(true);
+            app.global::<Shell>()
+                .set_checkpoint_delete_context(context.into());
+            app.global::<Shell>()
+                .set_checkpoint_delete_body(body.into());
+            app.global::<Shell>().set_checkpoint_delete_open(true);
         }
-        None => app.set_checkpoint_delete_open(false),
+        None => app.global::<Shell>().set_checkpoint_delete_open(false),
     }
     // The dock's own gate for the tab row, the settings panel and the
     // "No project open." note (`crates/ui/ui/shell/dock.slint`) -- otherwise stuck at
     // whatever a canvas gesture (`repaint`, above) last set it to, since a
     // tab switch or close never fires one of its own.
-    app.set_project_loaded(controller.active_project().is_some());
-    app.set_composite_ready(controller.composite_ready());
+    app.global::<Shell>()
+        .set_project_loaded(controller.active_project().is_some());
+    app.global::<Shell>()
+        .set_composite_ready(controller.composite_ready());
     push_overlay_controls(app, &controller);
-    app.set_checkpoint_line(controller.checkpoint_panel_line().into());
-    app.set_plus_selected(controller.plus_selected());
+    app.global::<Shell>()
+        .set_checkpoint_line(controller.checkpoint_panel_line().into());
+    app.global::<Shell>()
+        .set_plus_selected(controller.plus_selected());
     // The active tab may have changed with no `JobChanged`/poll event of its
     // own in between -- push its own run onto the bar right here rather than
     // leaving the words the previously active tab last wrote.
@@ -2111,7 +2264,7 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
     let would_queue = active
         .and_then(|i| rows.get(i))
         .is_some_and(|row| row.would_queue);
-    app.set_toolbar_would_queue(would_queue);
+    app.global::<Shell>().set_toolbar_would_queue(would_queue);
     let tabs: Vec<ProjectTabView> = rows
         .into_iter()
         .map(|t| ProjectTabView {
@@ -2119,10 +2272,13 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
             unsaved: t.unsaved,
             selected: t.selected,
             run_mark_icon: t.run_mark_icon.into(),
+            leading_icon: t.leading_icon.into(),
+            badge: t.badge.into(),
+            badge_live: t.badge_live,
         })
         .collect();
-    let updates = sync_rows(app.get_project_tabs(), tabs, |model| {
-        app.set_project_tabs(model)
+    let updates = sync_rows(app.global::<Shell>().get_project_tabs(), tabs, |model| {
+        app.global::<Shell>().set_project_tabs(model)
     });
     record_timing(TimingCounter::RowUpdates, updates as u64);
 }
@@ -2130,10 +2286,14 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
 /// Pushes the tab strip's scroll offset, overflow layout and two arrow
 /// flags -- the one place `ShellEvent::TabScrollChanged` is performed.
 fn push_tab_scroll(app: &AppWindow, controller: &AppController) {
-    app.set_tab_scroll_x(controller.tab_scroll_x());
-    app.set_tabs_overflow(controller.tabs_overflow());
-    app.set_can_scroll_left(controller.can_scroll_left());
-    app.set_can_scroll_right(controller.can_scroll_right());
+    app.global::<Shell>()
+        .set_tab_scroll_x(controller.tab_scroll_x());
+    app.global::<Shell>()
+        .set_tabs_overflow(controller.tabs_overflow());
+    app.global::<Shell>()
+        .set_can_scroll_left(controller.can_scroll_left());
+    app.global::<Shell>()
+        .set_can_scroll_right(controller.can_scroll_right());
 }
 
 /// Shows the notification queue's visible toast and arms
@@ -2175,12 +2335,7 @@ fn push_notification_rows(app: &AppWindow, controller: &AppController) {
                     None => ("unacknowledged", String::new()),
                 },
             };
-            let message = if crash_state == "acknowledged" {
-                "This crash report was acknowledged. Its original notification remains available \
-                 for this session."
-            } else {
-                n.message.as_str()
-            };
+            let message = n.message.as_str();
             NotificationRowView {
                 id: i32::try_from(n.id).unwrap_or(i32::MAX),
                 kind: kind_word(n.kind).into(),
@@ -2195,14 +2350,17 @@ fn push_notification_rows(app: &AppWindow, controller: &AppController) {
         })
         .collect();
     let count_text = format!(
-        "{} notification{} · this session",
+        "{} notification{}",
         records.len(),
         if records.len() == 1 { "" } else { "s" }
     );
-    app.set_notification_count_text(count_text.into());
-    sync_rows(app.get_notification_rows(), rows, |model| {
-        app.set_notification_rows(model)
-    });
+    app.global::<Shell>()
+        .set_notification_count_text(count_text.into());
+    sync_rows(
+        app.global::<Shell>().get_notification_rows(),
+        rows,
+        |model| app.global::<Shell>().set_notification_rows(model),
+    );
 }
 
 fn kind_word(kind: Kind) -> &'static str {
@@ -2245,10 +2403,11 @@ fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     }
     match shown {
         Some((id, kind, title, has_page)) => {
-            app.set_toast_id(i32::try_from(id).unwrap_or(i32::MAX));
-            app.set_toast_kind(kind.into());
-            app.set_toast_title(title.into());
-            app.set_toast_link_label(
+            app.global::<Shell>()
+                .set_toast_id(i32::try_from(id).unwrap_or(i32::MAX));
+            app.global::<Shell>().set_toast_kind(kind.into());
+            app.global::<Shell>().set_toast_title(title.into());
+            app.global::<Shell>().set_toast_link_label(
                 if has_page {
                     "Open download page"
                 } else {
@@ -2256,17 +2415,18 @@ fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
                 }
                 .into(),
             );
-            app.set_toast_open(true);
+            app.global::<Shell>().set_toast_open(true);
         }
-        None => app.set_toast_open(false),
+        None => app.global::<Shell>().set_toast_open(false),
     }
     {
         let controller = lock_job_tick(controller);
-        app.set_notifications_unread(
+        app.global::<Shell>().set_notifications_unread(
             i32::try_from(controller.unread_notifications()).unwrap_or(i32::MAX),
         );
         let center_open = controller.notification_center_open();
-        app.set_notification_center_open(center_open);
+        app.global::<Shell>()
+            .set_notification_center_open(center_open);
         if center_open {
             push_notification_rows(app, &controller);
         }
@@ -2300,12 +2460,20 @@ fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
 /// Pushes the run's current view onto the toolbar/bottom-bar properties --
 /// the one place `ShellEvent::JobChanged` and the poll timer both write.
 pub fn push_job(app: &AppWindow, view: &JobView) {
-    app.set_toolbar_run_state(view.toolbar_run_state.as_str().into());
-    app.set_stage_word(view.stage_word.as_str().into());
-    app.set_step_text(view.step_text.as_str().into());
-    app.set_bar_fraction(view.fraction);
-    app.set_bar_tone(view.bar_tone.as_str().into());
-    app.set_fuse_enabled(view.fuse_enabled);
+    app.global::<Shell>()
+        .set_toolbar_run_state(view.toolbar_run_state.as_str().into());
+    app.global::<Shell>()
+        .set_stage_word(view.stage_word.as_str().into());
+    app.global::<Shell>()
+        .set_step_text(view.step_text.as_str().into());
+    app.global::<Shell>().set_bar_fraction(view.fraction);
+    app.global::<Shell>()
+        .set_bar_tone(view.bar_tone.as_str().into());
+    app.global::<Shell>().set_fuse_enabled(view.fuse_enabled);
+    app.global::<Shell>()
+        .set_capture_error(view.capture_error.as_str().into());
+    app.global::<Shell>()
+        .set_capture_resume_reason(view.resume_reason.as_str().into());
 }
 
 /// The sharpness ramp from the theme's five colour tokens, darkest stop
@@ -2341,12 +2509,8 @@ struct StageProps {
     label: String,
     card: (&'static str, &'static str),
     visible: bool,
-    inset_only: bool,
-    inset_visible: bool,
     mosaic_fading: bool,
-    inset_fading: bool,
     source: slint::Image,
-    heat: slint::Image,
     rect: (f32, f32, f32, f32),
     tiles: Vec<TileRect>,
 }
@@ -2371,12 +2535,8 @@ macro_rules! apply_stage {
         t.set_stage_card_title(p.card.0.into());
         t.set_stage_card_body(p.card.1.into());
         t.set_stage_visible(p.visible);
-        t.set_stage_inset_only(p.inset_only);
-        t.set_stage_inset_visible(p.inset_visible);
         t.set_stage_mosaic_fading(p.mosaic_fading);
-        t.set_stage_inset_fading(p.inset_fading);
         set_image_if_changed(&t.get_stage_source(), p.source.clone(), |image| t.set_stage_source(image));
-        set_image_if_changed(&t.get_stage_heat(), p.heat.clone(), |image| t.set_stage_heat(image));
         t.set_stage_image_x(p.rect.0);
         t.set_stage_image_y(p.rect.1);
         t.set_stage_image_w(p.rect.2);
@@ -2411,13 +2571,6 @@ fn stage_props(controller: &AppController) -> StageProps {
         ..StageProps::default()
     };
     match controller.stage_view(Instant::now()) {
-        Some(job::StageView::Inset { pixels, fading }) => {
-            props.inset_only = true;
-            props.inset_fading = fading;
-            props.inset_visible = true;
-            props.visible = true;
-            props.heat = source_preview_image(Some(&pixels));
-        }
         Some(job::StageView::Picture(stage)) => {
             if let Some(draw) = controller.plane_draw() {
                 props.label = truncate_pane_label(&stage.label);
@@ -2446,11 +2599,8 @@ fn stage_props(controller: &AppController) -> StageProps {
                     })
                     .collect();
                 props.source = source_preview_image(Some(&stage.pixels));
-                props.heat = source_preview_image(stage.inset.as_ref());
                 props.rect = (x, y, w, h);
                 props.mosaic_fading = stage.fading;
-                props.inset_fading = stage.inset_fading;
-                props.inset_visible = stage.inset.is_some();
                 props.visible = true;
             }
         }
@@ -2465,8 +2615,9 @@ fn stage_props(controller: &AppController) -> StageProps {
 pub fn push_stage_view(app: &AppWindow, controller: &AppController) {
     let _push = measurement_scope("gui_stage_view_push");
     let props = stage_props(controller);
-    app.set_composite_label(props.label.as_str().into());
-    apply_stage!(app, props, focusforge_ui::StageTile);
+    app.global::<Shell>()
+        .set_composite_label(props.label.as_str().into());
+    apply_stage!(app.global::<Shell>(), props, focusforge_ui::StageTile);
     if controller.detached_pane() == Some(PaneSource::Composite) {
         COMPARISON_WINDOW.with(|slot| {
             if let Some(window) = slot.borrow().as_ref() {
@@ -2501,6 +2652,7 @@ thread_local! {
     };
 }
 
+#[cfg(feature = "test-hooks")]
 /// Returns this thread's [`JobTickCounts`] and resets them.
 #[doc(hidden)]
 pub fn take_job_tick_counts() -> JobTickCounts {
@@ -2567,9 +2719,9 @@ fn start_job_timer(
         if let Some(view) = view {
             push_job(&app, &view);
         }
-        // Checked before the push: the tick that finds the inset's time up
+        // Checked before the push: the tick that finds the landing finished
         // drops it, clears it from the pane and may stop the timer.
-        let inset_pending = lock_job_tick(&controller).inset_pending(Instant::now());
+        let landing_pending = lock_job_tick(&controller).landing_pending(Instant::now());
         push_stage_view(&app, &lock_job_tick(&controller));
         push_projects_overlay(&app, &lock_job_tick(&controller));
         push_divergence(&app, &lock_job_tick(&controller));
@@ -2583,8 +2735,8 @@ fn start_job_timer(
                 push_settings_panel(&app, &controller);
                 push_images_panel(&app, &controller);
             }
-            if app.get_settings_open() {
-                let section = app.get_settings_section();
+            if app.global::<Shell>().get_settings_open() {
+                let section = app.global::<Shell>().get_settings_section();
                 if section.as_str() == SettingsSection::Performance.slug() {
                     // The finished run's backend line replaces the one on show.
                     push_performance_view(&app, &controller);
@@ -2595,7 +2747,7 @@ fn start_job_timer(
             }
         }
         if !live
-            && !inset_pending
+            && !landing_pending
             && let Some(t) = timer_slot.borrow().as_ref()
         {
             t.stop();
@@ -2717,6 +2869,16 @@ fn sync_rows<T: Clone + PartialEq + 'static>(
         }
     }
     updates
+}
+
+/// `existing` brought to `rows` by [`sync_rows`], or a fresh model in its place.
+fn synced<T: Clone + PartialEq + 'static>(
+    existing: slint::ModelRc<T>,
+    rows: Vec<T>,
+) -> slint::ModelRc<T> {
+    let mut model = existing.clone();
+    sync_rows(existing, rows, |fresh| model = fresh);
+    model
 }
 
 /// A `VecModel` that remembers each row's key.
@@ -2886,7 +3048,7 @@ fn retained_strings(
 pub fn push_settings_panel(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_settings_rows");
     let panel = controller.settings_panel();
-    let existing = app.get_settings_rows();
+    let existing = app.global::<Shell>().get_settings_rows();
     let rows: Vec<GeneratedSettingsRow> = panel
         .rows
         .iter()
@@ -2912,20 +3074,24 @@ pub fn push_settings_panel(app: &AppWindow, controller: &AppController) {
             }
         })
         .collect();
-    let updates = sync_rows(existing, rows, |model| app.set_settings_rows(model));
+    let updates = sync_rows(existing, rows, |model| {
+        app.global::<Shell>().set_settings_rows(model)
+    });
     record_timing(TimingCounter::RowUpdates, updates as u64);
-    app.set_settings_content_height(panel.content_height);
+    app.global::<Shell>()
+        .set_settings_content_height(panel.content_height);
     push_settings_scroll(app, &panel);
-    app.set_settings_enabled(!controller.job_running() && controller.active_project().is_some());
+    app.global::<Shell>()
+        .set_settings_enabled(!controller.job_running() && controller.active_project().is_some());
 }
 
 /// Pushes the settings panel's scroll offset and sticky heading alone -- the
 /// one place `ShellEvent::SettingsScrolled` is performed. Rows sit in content
 /// space, so a scroll moves no row.
 pub fn push_settings_scroll(app: &AppWindow, panel: &PanelModel) {
-    app.set_settings_scroll_y(panel.scroll_y);
+    app.global::<Shell>().set_settings_scroll_y(panel.scroll_y);
     let sticky = panel.sticky.map(|i| &panel.rows[i]);
-    app.set_settings_sticky(SectionHeadView {
+    app.global::<Shell>().set_settings_sticky(SectionHeadView {
         visible: sticky.is_some(),
         section: sticky
             .map(|r| r.section.as_str())
@@ -2957,7 +3123,8 @@ const ANALYTICS_NAME_MAX_CHARS: usize = 16;
 pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_image_rows");
     prune_source_preview_images();
-    app.set_editor_enabled(controller.editor_enabled());
+    app.global::<Shell>()
+        .set_editor_enabled(controller.editor_enabled());
     let panel = controller.images_panel();
     let visible_rows = controller.visible_image_rows(&panel);
     let published = controller.published_image_rows(&panel);
@@ -3000,6 +3167,7 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                         .collect::<Vec<slint::SharedString>>(),
                 )),
                 collapsed: row.collapsed,
+                warning: slint::SharedString::new(),
                 top: row.top,
                 height: row.height,
                 index: index as i32,
@@ -3036,41 +3204,57 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
             }
         })
         .collect();
-    let updates = sync_image_rows(app.get_images_rows(), rows, |model| {
-        app.set_images_rows(model)
+    let updates = sync_image_rows(app.global::<Shell>().get_images_rows(), rows, |model| {
+        app.global::<Shell>().set_images_rows(model)
     });
     controller.set_published_preview_bytes(native_preview_bytes);
     record_timing(TimingCounter::RowUpdates, updates as u64);
-    app.set_images_content_height(panel.content_height());
-    app.set_images_list_viewport_y(-controller.images_scroll_y_in(panel.content_height()));
-    app.set_images_header_text(panel.header_text.into());
+    app.global::<Shell>()
+        .set_images_content_height(panel.content_height());
+    app.global::<Shell>()
+        .set_images_list_viewport_y(-controller.images_scroll_y_in(panel.content_height()));
+    app.global::<Shell>()
+        .set_images_header_text(panel.header_text.into());
     let sort = match controller.frame_sort() {
         Some(crate::images::FrameSort::Name) => "name",
         Some(crate::images::FrameSort::CaptureTime) => "capture-time",
         None => "",
     };
-    app.set_images_sort(sort.into());
-    app.set_images_sort_menu_open(controller.images_sort_menu_open());
-    app.set_images_dragging_row(controller.dragging_row().map_or(-1, |i| i as i32));
-    app.set_images_drag_offset(controller.drag_offset());
-    app.set_images_drag_capture_active(controller.drag_capture_active());
-    app.set_images_drag_target_row(controller.drag_target_row().map_or(-1, |i| i as i32));
-    app.set_images_enabled(!controller.job_running());
-    app.set_images_presentation(controller.source_presentation().slug().into());
+    app.global::<Shell>().set_images_sort(sort.into());
+    app.global::<Shell>()
+        .set_images_sort_menu_open(controller.images_sort_menu_open());
+    app.global::<Shell>()
+        .set_images_dragging_row(controller.dragging_row().map_or(-1, |i| i as i32));
+    app.global::<Shell>()
+        .set_images_drag_offset(controller.drag_offset());
+    app.global::<Shell>()
+        .set_images_drag_capture_active(controller.drag_capture_active());
+    app.global::<Shell>()
+        .set_images_drag_target_row(controller.drag_target_row().map_or(-1, |i| i as i32));
+    app.global::<Shell>()
+        .set_images_enabled(!controller.job_running());
+    app.global::<Shell>()
+        .set_images_presentation(controller.source_presentation().slug().into());
 
     match controller.pending_frame_change() {
         Some(copy) => {
             let secondary = copy.secondary_label();
             let tertiary = copy.tertiary_label();
-            app.set_frame_warning_open(true);
-            app.set_frame_warning_title(copy.title.into());
-            app.set_frame_warning_body(copy.body.into());
-            app.set_frame_warning_info(copy.info.into());
-            app.set_frame_warning_confirm_label(copy.confirm_label.into());
-            app.set_frame_warning_secondary_label(secondary.into());
-            app.set_frame_warning_tertiary_label(tertiary.into());
+            app.global::<Shell>().set_frame_warning_open(true);
+            app.global::<Shell>()
+                .set_frame_warning_title(copy.title.into());
+            app.global::<Shell>()
+                .set_frame_warning_body(copy.body.into());
+            app.global::<Shell>()
+                .set_frame_warning_info(copy.info.into());
+            app.global::<Shell>()
+                .set_frame_warning_confirm_label(copy.confirm_label.into());
+            app.global::<Shell>()
+                .set_frame_warning_secondary_label(secondary.into());
+            app.global::<Shell>()
+                .set_frame_warning_tertiary_label(tertiary.into());
         }
-        None => app.set_frame_warning_open(false),
+        None => app.global::<Shell>().set_frame_warning_open(false),
     }
 }
 
@@ -3127,7 +3311,8 @@ fn prune_source_preview_images() {
 /// twin.
 pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
     let _scope = measurement_scope("gui_checkpoint_rows");
-    app.set_checkpoint_export_enabled(controller.export_enabled());
+    app.global::<Shell>()
+        .set_checkpoint_export_enabled(controller.export_enabled());
     let panel = controller.checkpoints_panel();
     let flash = controller.take_checkpoint_flash();
     // The fresh mark is part of a row's key: a row that loses it to a newer
@@ -3155,8 +3340,8 @@ pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
             (key, row)
         })
         .collect();
-    let updates = sync_keyed_rows(app.get_checkpoint_rows(), rows, |model| {
-        app.set_checkpoint_rows(model)
+    let updates = sync_keyed_rows(app.global::<Shell>().get_checkpoint_rows(), rows, |model| {
+        app.global::<Shell>().set_checkpoint_rows(model)
     });
     record_timing(TimingCounter::RowUpdates, updates as u64);
     // The separator whose band holds the offset stays pinned at the list's
@@ -3167,17 +3352,20 @@ pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
             && entry.top <= scroll_y
             && entry.next_separator_top.is_none_or(|next| scroll_y < next)
     });
-    app.set_checkpoint_sticky(sticky.map_or_else(CheckpointStickyView::default, |entry| {
-        CheckpointStickyView {
-            label: entry.separator_label.clone().unwrap_or_default().into(),
-            y: entry.next_separator_top.map_or(0.0, |next| {
-                (next - scroll_y - crate::checkpoints::SEPARATOR_HEIGHT).min(0.0)
-            }),
-            shown: true,
-        }
-    }));
-    app.set_checkpoint_content_height(panel.content_height);
-    app.set_checkpoint_scroll_y(panel.scroll_y);
+    app.global::<Shell>()
+        .set_checkpoint_sticky(sticky.map_or_else(CheckpointStickyView::default, |entry| {
+            CheckpointStickyView {
+                label: entry.separator_label.clone().unwrap_or_default().into(),
+                y: entry.next_separator_top.map_or(0.0, |next| {
+                    (next - scroll_y - crate::checkpoints::SEPARATOR_HEIGHT).min(0.0)
+                }),
+                shown: true,
+            }
+        }));
+    app.global::<Shell>()
+        .set_checkpoint_content_height(panel.content_height);
+    app.global::<Shell>()
+        .set_checkpoint_scroll_y(panel.scroll_y);
 }
 
 /// The glyph the registry's icon `name` names; blank for a name with no
@@ -3210,15 +3398,16 @@ pub fn push_editor_toolbar(app: &AppWindow, controller: &AppController) {
             temporary: chip.temporary,
         })
         .collect();
-    sync_rows(app.get_function_chips(), chips, |model| {
-        app.set_function_chips(model)
+    sync_rows(app.global::<Shell>().get_function_chips(), chips, |model| {
+        app.global::<Shell>().set_function_chips(model)
     });
     push_function_flyout(app, controller);
     push_function_search(app, controller);
     let view = controller.brush_toolbar_view();
-    app.set_can_undo(view.can_undo);
-    app.set_can_redo(view.can_redo);
-    app.set_can_save_checkpoint(view.can_save_checkpoint);
+    app.global::<Shell>().set_can_undo(view.can_undo);
+    app.global::<Shell>().set_can_redo(view.can_redo);
+    app.global::<Shell>()
+        .set_can_save_checkpoint(view.can_save_checkpoint);
     push_overlay_controls(app, controller);
 }
 
@@ -3227,11 +3416,12 @@ pub fn push_editor_toolbar(app: &AppWindow, controller: &AppController) {
 /// nothing.
 fn push_function_search(app: &AppWindow, controller: &AppController) {
     let available = controller.function_search_available();
-    if app.get_function_search_available() != available {
-        app.set_function_search_available(available);
+    if app.global::<Shell>().get_function_search_available() != available {
+        app.global::<Shell>()
+            .set_function_search_available(available);
         push_input_map_view(app, controller);
     }
-    app.set_function_search_key_caps(
+    app.global::<Shell>().set_function_search_key_caps(
         Rc::new(slint::VecModel::from(
             controller
                 .function_search_key_caps()
@@ -3241,18 +3431,19 @@ fn push_function_search(app: &AppWindow, controller: &AppController) {
         ))
         .into(),
     );
-    app.set_function_search_open(controller.function_search_open());
+    app.global::<Shell>()
+        .set_function_search_open(controller.function_search_open());
     let groups = controller.function_search_groups();
     let query = controller.function_search_query().trim();
     let empty_text = if groups.is_empty() && !query.is_empty() {
-        format!("No functions match \u{201c}{query}\u{201d}")
+        format!("No tools match \u{201c}{query}\u{201d}")
     } else {
         String::new()
     };
-    app.set_function_search_empty_text(empty_text.into());
-    let (footer, note) = controller.function_search_footer();
-    app.set_function_search_footer_text(footer.into());
-    app.set_function_search_footer_note(note.unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_function_search_empty_text(empty_text.into());
+    app.global::<Shell>()
+        .set_function_search_footer_text(controller.function_search_footer().into());
     let groups = groups
         .into_iter()
         .map(|group| SearchGroupView {
@@ -3285,28 +3476,32 @@ fn push_function_search(app: &AppWindow, controller: &AppController) {
             .into(),
         })
         .collect();
-    sync_rows(app.get_function_search_groups(), groups, |model| {
-        app.set_function_search_groups(model)
-    });
+    sync_rows(
+        app.global::<Shell>().get_function_search_groups(),
+        groups,
+        |model| app.global::<Shell>().set_function_search_groups(model),
+    );
 }
 
-/// Pushes the open function flyout, or clears it when none is open. The rows
-/// go through `sync_rows` so a slider being dragged keeps its element.
+/// Pushes the open function flyout. When none is open the last content stays,
+/// for the flyout to fold back with. The rows go through `sync_rows` so a
+/// slider being dragged keeps its element.
 fn push_function_flyout(app: &AppWindow, controller: &AppController) {
     let flyout = controller.open_flyout();
-    app.set_function_flyout_open(flyout.is_some());
+    app.global::<Shell>()
+        .set_function_flyout_open(flyout.is_some());
     let Some(flyout) = flyout else {
-        app.set_flyout_rows(Rc::new(slint::VecModel::default()).into());
         return;
     };
-    app.set_flyout_title(flyout.title.into());
+    app.global::<Shell>().set_flyout_title(flyout.title.into());
     let caps: Vec<slint::SharedString> = flyout.key_caps.into_iter().map(Into::into).collect();
-    app.set_flyout_key_caps(Rc::new(slint::VecModel::from(caps)).into());
-    app.set_flyout_how_to(flyout.how_to.unwrap_or_default().into());
-    let (reason, remedy) = flyout.notice.unwrap_or_default();
-    app.set_flyout_notice_reason(reason.into());
-    app.set_flyout_notice_remedy(remedy.into());
-    app.set_flyout_locked(flyout.locked);
+    app.global::<Shell>()
+        .set_flyout_key_caps(Rc::new(slint::VecModel::from(caps)).into());
+    app.global::<Shell>()
+        .set_flyout_how_to(flyout.how_to.unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_flyout_notice_reason(flyout.notice.unwrap_or_default().into());
+    app.global::<Shell>().set_flyout_locked(flyout.locked);
     let rows = flyout
         .rows
         .into_iter()
@@ -3327,19 +3522,32 @@ fn push_function_flyout(app: &AppWindow, controller: &AppController) {
             on: row.on,
         })
         .collect();
-    sync_rows(app.get_flyout_rows(), rows, |model| {
-        app.set_flyout_rows(model)
+    sync_rows(app.global::<Shell>().get_flyout_rows(), rows, |model| {
+        app.global::<Shell>().set_flyout_rows(model)
     });
 }
 
-/// Pushes the bottom bar's overlay controls: state, opacity readout and
+/// Pushes the bottom bar's overlay controls: mode, state, opacity readout and
 /// whether the active tab has a fuse to draw over.
 fn push_overlay_controls(app: &AppWindow, controller: &AppController) {
     let overlay = controller.overlay_view();
-    app.set_overlay_available(controller.overlay_available());
-    app.set_overlay_on(overlay.on);
-    app.set_overlay_fraction(overlay.opacity);
-    app.set_overlay_text(format!("{:.0}%", overlay.opacity * 100.0).into());
+    app.global::<Shell>()
+        .set_overlay_mode_label(overlay.mode_label.into());
+    app.global::<Shell>()
+        .set_overlay_mode_menu_open(overlay.menu_open);
+    sync_rows(
+        app.global::<Shell>().get_overlay_mode_choices(),
+        OverlayMode::ALL
+            .map(|mode| slint::SharedString::from(mode.label()))
+            .to_vec(),
+        |model| app.global::<Shell>().set_overlay_mode_choices(model),
+    );
+    app.global::<Shell>()
+        .set_overlay_available(controller.overlay_available());
+    app.global::<Shell>().set_overlay_on(overlay.on);
+    app.global::<Shell>().set_overlay_fraction(overlay.opacity);
+    app.global::<Shell>()
+        .set_overlay_text(format!("{:.0}%", overlay.opacity * 100.0).into());
 }
 
 /// Pushes the brush cursor overlay's own view -- every repaint, since its
@@ -3347,27 +3555,37 @@ fn push_overlay_controls(app: &AppWindow, controller: &AppController) {
 /// [`push_editor_toolbar`]'s own `EditorChanged` trigger does not cover.
 fn push_brush_cursor(app: &AppWindow, controller: &AppController) {
     let Some(view) = controller.brush_cursor_view() else {
-        app.set_cursor_extent(0.0);
-        app.set_cursor_visible(false);
+        app.global::<Shell>().set_cursor_extent(0.0);
+        app.global::<Shell>().set_cursor_visible(false);
         return;
     };
-    app.set_cursor_extent(view.extent);
-    app.set_cursor_ring_commands(view.ring_commands.into());
-    app.set_cursor_core_commands(view.core_commands.into());
-    app.set_cursor_picking(view.picking);
-    app.set_cursor_mode_tag(view.mode_tag.into());
-    app.set_cursor_tag_origin(view.tag_origin);
-    app.set_cursor_checkpoint_source(view.checkpoint_colour.is_some());
-    app.set_cursor_pick_color(slint::Color::from_rgb_u8(
-        view.pick_color[0],
-        view.pick_color[1],
-        view.pick_color[2],
-    ));
-    app.set_cursor_visible(cursor_hovered(app));
-    app.set_cursor_frame_x(view.frame_position.0);
-    app.set_cursor_frame_y(view.frame_position.1);
-    app.set_cursor_composite_x(view.composite_position.0);
-    app.set_cursor_composite_y(view.composite_position.1);
+    app.global::<Shell>().set_cursor_extent(view.extent);
+    app.global::<Shell>()
+        .set_cursor_ring_commands(view.ring_commands.into());
+    app.global::<Shell>()
+        .set_cursor_core_commands(view.core_commands.into());
+    app.global::<Shell>().set_cursor_picking(view.picking);
+    app.global::<Shell>()
+        .set_cursor_mode_tag(view.mode_tag.into());
+    app.global::<Shell>().set_cursor_tag_origin(view.tag_origin);
+    app.global::<Shell>()
+        .set_cursor_checkpoint_source(view.checkpoint_colour.is_some());
+    app.global::<Shell>()
+        .set_cursor_pick_color(slint::Color::from_rgb_u8(
+            view.pick_color[0],
+            view.pick_color[1],
+            view.pick_color[2],
+        ));
+    app.global::<Shell>()
+        .set_cursor_visible(cursor_hovered(app));
+    app.global::<Shell>()
+        .set_cursor_frame_x(view.frame_position.0);
+    app.global::<Shell>()
+        .set_cursor_frame_y(view.frame_position.1);
+    app.global::<Shell>()
+        .set_cursor_composite_x(view.composite_position.0);
+    app.global::<Shell>()
+        .set_cursor_composite_y(view.composite_position.1);
 }
 
 /// Opens the Keep/Discard dialog while the active tab holds a parked run,
@@ -3375,10 +3593,11 @@ fn push_brush_cursor(app: &AppWindow, controller: &AppController) {
 fn push_divergence(app: &AppWindow, controller: &AppController) {
     match controller.pending_divergence() {
         Some(names) => {
-            app.set_divergence_body(job::divergence_body(names).into());
-            app.set_divergence_open(true);
+            app.global::<Shell>()
+                .set_divergence_body(job::divergence_body(names).into());
+            app.global::<Shell>().set_divergence_open(true);
         }
-        None => app.set_divergence_open(false),
+        None => app.global::<Shell>().set_divergence_open(false),
     }
 }
 
@@ -3415,13 +3634,633 @@ fn thumbnail_image(thumbnail: Option<&Arc<Thumbnail>>, cached: &PictureCache) ->
     slint::Image::from_rgba8(buffer)
 }
 
+/// Pushes the Live stack tab's settings, its NEXT RUN rows and the toolbar's
+/// frame count.
+pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
+    push_rig(app, controller);
+    push_live_panes(app, controller);
+    push_live_frames(app, controller);
+    push_live_run_card(app, controller);
+    push_jog_bar(app, controller);
+    let Some(view) = controller.live_settings_view() else {
+        return;
+    };
+    let range = |field: &live_stack::RangeFieldView| LiveRangeField {
+        text: field.text.as_str().into(),
+        invalid: field.invalid,
+    };
+    let timing: Vec<LiveTimingRow> = view
+        .timing
+        .iter()
+        .map(|(id, field)| LiveTimingRow {
+            id: id.as_str().into(),
+            label: field.label.as_str().into(),
+            text: field.text.as_str().into(),
+            error: field.error.as_str().into(),
+        })
+        .collect();
+    let summary: Vec<RunSummaryRow> = view
+        .summary
+        .iter()
+        .map(|(label, value)| RunSummaryRow {
+            label: label.as_str().into(),
+            value: value.as_str().into(),
+            ..RunSummaryRow::default()
+        })
+        .collect();
+    app.global::<Shell>().set_live_info(LiveInfo {
+        position: view.info.position.as_str().into(),
+        chip: view.info.chip.into(),
+        connected: view.info.connected,
+        frames: view.info.frames.as_str().into(),
+        duration: view.info.duration.as_str().into(),
+        depth_range: view.info.depth_range.as_str().into(),
+        plan_error: view.info.plan_error.as_str().into(),
+    });
+    // The rows are updated in place: a fresh model would drop the focused field.
+    let shown = app.global::<Shell>().get_live_settings();
+    app.global::<Shell>().set_live_settings(LiveSettings {
+        start: range(&view.start),
+        end: range(&view.end),
+        step: range(&view.step),
+        step_caption: view.step_caption.as_str().into(),
+        find_range: LiveFindRange {
+            available: view.find_range.available,
+            refusal: view.find_range.refusal.as_str().into(),
+            open: view.find_range.open,
+            state: view.find_range.state.into(),
+            from: range(&view.find_range.from),
+            to: range(&view.find_range.to),
+            step: range(&view.find_range.step),
+            search_enabled: view.find_range.search_enabled,
+            swept: view.find_range.swept.as_str().into(),
+            fraction: view.find_range.fraction,
+            subject: view.find_range.subject.as_str().into(),
+            proposal: view.find_range.proposal.as_str().into(),
+            error: view.find_range.error.as_str().into(),
+        },
+        turntable: view
+            .turntable
+            .as_ref()
+            .map_or_else(LiveTurntable::default, |t| {
+                let field = |index: usize| {
+                    t.fields
+                        .get(index)
+                        .map_or_else(LiveTurntableField::default, |f| LiveTurntableField {
+                            id: f.id.as_str().into(),
+                            label: f.label.as_str().into(),
+                            text: f.text.as_str().into(),
+                            invalid: f.invalid,
+                        })
+                };
+                LiveTurntable {
+                    shown: true,
+                    caption: t.caption.as_str().into(),
+                    unit: t.unit.as_str().into(),
+                    start: field(0),
+                    step: field(1),
+                    count: field(2),
+                    stacks_at: t.stacks_at.as_str().into(),
+                    error: t.error.as_str().into(),
+                }
+            }),
+        timing: synced(shown.timing, timing),
+        reshoot_label: view.reshoot_label.as_str().into(),
+        reshoot_text: view.reshoot_passes.to_string().into(),
+        reshoot_can_decrement: view.reshoot_can_decrement,
+        reshoot_can_increment: view.reshoot_can_increment,
+        align_frames: view.align_frames,
+        output_folder: view.output_folder.as_str().into(),
+        output_folder_invalid: view.output_folder_refusal.is_some(),
+        output_folder_note: if view.output_folder_missing {
+            "Created at start".into()
+        } else {
+            slint::SharedString::new()
+        },
+        summary: synced(shown.summary, summary),
+    });
+}
+
+/// Pushes the card of the running or ended capture.
+fn push_live_run_card(app: &AppWindow, controller: &AppController) {
+    let card = controller.live_run_card().unwrap_or_default();
+    let shown = app.global::<Shell>().get_live_run_card();
+    // A list with another number of rows starts at its first one.
+    if card.rows.len() != shown.gaps.row_count() {
+        app.global::<Shell>().set_live_run_gaps_viewport_y(0.0);
+    }
+    if card.positions.len() != shown.positions.row_count() {
+        app.global::<Shell>().set_live_run_positions_viewport_y(0.0);
+    }
+    let paragraphs = |texts: Vec<String>| -> Vec<RunSummaryLine> {
+        let muted = |text: String| RunSummaryLine {
+            text: text.into(),
+            muted: true,
+        };
+        texts.into_iter().map(muted).collect()
+    };
+    let rows: Vec<RunSummaryGap> = card
+        .rows
+        .into_iter()
+        .map(|row| match row {
+            CardRow::Heading(heading) | CardRow::Note(heading) => RunSummaryGap {
+                heading: heading.into(),
+                ..RunSummaryGap::default()
+            },
+            CardRow::Gap { flag, range } => RunSummaryGap {
+                tag: gap_tag(flag),
+                range: range.into(),
+                ..RunSummaryGap::default()
+            },
+        })
+        .collect();
+    app.global::<Shell>().set_live_run_card(LiveRunCard {
+        heading: card.heading.into(),
+        status_icon: card.icon.into(),
+        title: card.title.into(),
+        quiet_title: card.progress,
+        lines: synced(shown.lines, paragraphs(card.lines)),
+        positions: synced(
+            shown.positions,
+            card.positions.into_iter().map(Into::into).collect(),
+        ),
+        gaps: synced(shown.gaps, rows),
+        gap_lines_shown: card.rows_shown as i32,
+        closing_lines: synced(shown.closing_lines, paragraphs(card.closing)),
+    });
+}
+
+fn gap_tag(flag: live_stack::GapFlag) -> GapTag {
+    let [red, green, blue] = flag.color;
+    GapTag {
+        number: flag.number.to_string().into(),
+        color: slint::Color::from_rgb_u8(red, green, blue),
+    }
+}
+
+/// Pushes the Live stack tab's list of shots, and whether the next
+/// run's summary stands over the tabs.
+fn push_live_frames(app: &AppWindow, controller: &AppController) {
+    app.global::<Shell>()
+        .set_live_next_run_shown(controller.live_next_run_shown());
+    let list = controller.live_frame_list();
+    // A shorter list is a new one: it starts at its top and follows its end.
+    if list.rows.len() < app.global::<Shell>().get_live_frames().row_count() {
+        app.global::<Shell>().set_live_frames_viewport_y(0.0);
+        app.global::<Shell>().set_live_frames_at_end(true);
+    }
+    let grey = job::source_color(job::NO_SOURCE, 0);
+    let color = |[red, green, blue]: [u8; 3]| slint::Color::from_rgb_u8(red, green, blue);
+    let name_max = image_row_name_max_chars(SourcePresentation::List);
+    let rows: Vec<GeneratedImageRow> = list
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| GeneratedImageRow {
+            kind: "frame".into(),
+            index: index as i32,
+            top: index as f32 * ROW_HEIGHT,
+            height: ROW_HEIGHT,
+            chip: color(grey),
+            name: truncate_tail(&row.name, name_max).into(),
+            full_name: row.name.as_str().into(),
+            time_text: row.rail.as_str().into(),
+            warning: row.warning.as_str().into(),
+            ..GeneratedImageRow::default()
+        })
+        .collect();
+    let flags: Vec<slint::ModelRc<GapTag>> = list
+        .rows
+        .iter()
+        .map(|row| {
+            let tags: Vec<GapTag> = row.flags.iter().copied().map(gap_tag).collect();
+            Rc::new(slint::VecModel::from(tags)).into()
+        })
+        .collect();
+    app.global::<Shell>()
+        .set_live_frames_content_height(rows.len() as f32 * ROW_HEIGHT);
+    app.global::<Shell>()
+        .set_live_frames(synced(app.global::<Shell>().get_live_frames(), rows));
+    app.global::<Shell>()
+        .set_live_frame_flags(Rc::new(slint::VecModel::from(flags)).into());
+    app.global::<Shell>()
+        .set_live_frames_header(list.header.into());
+    app.global::<Shell>().set_live_frames_note(list.note.into());
+}
+
+/// Pushes the Live stack tab's jog bar and the rail message beside it.
+fn push_jog_bar(app: &AppWindow, controller: &AppController) {
+    let view = controller.jog_bar_view();
+    let (message, tone) = view.message();
+    app.global::<Shell>().set_rail_message(message.into());
+    app.global::<Shell>().set_rail_tone(tone.into());
+    app.global::<Shell>().set_jog_bar(JogBarView {
+        idle: view.idle,
+        sweeping: view.sweeping,
+        moving: view.moving,
+        coarse_label: view.coarse_label.as_str().into(),
+        fine_label: view.fine_label.as_str().into(),
+        fine: view.fine,
+        goto_mode: view.goto_mode,
+        goto_available: view.goto_available,
+        start_enabled: view.start_enabled,
+        end_enabled: view.end_enabled,
+        start_current: view.start_current,
+        end_current: view.end_current,
+        menu_open: controller.jog_mode_menu_open(),
+        warning_open: controller.move_warning_open(),
+    });
+}
+
+/// Pushes the rig header, its popover and the driver confirmation.
+fn push_rig(app: &AppWindow, controller: &AppController) {
+    let view = controller.rig().view();
+    let profiles: Vec<RigProfileRow> = view
+        .profiles
+        .iter()
+        .map(|(name, dot, chosen)| RigProfileRow {
+            name: name.as_str().into(),
+            dot: (*dot).into(),
+            chosen: *chosen,
+        })
+        .collect();
+    app.global::<Shell>().set_rig(RigView {
+        dot: view.dot.into(),
+        name: view.name.as_str().into(),
+        status: view.status.as_str().into(),
+        failed: view.failed,
+        action: view.action.into(),
+        action_enabled: view.action_enabled,
+        menu_open: controller.rig_menu_open(),
+        chosen: view.chosen,
+        connected: view.connected,
+        backend: view.backend.as_str().into(),
+        error_title: view.error_title.as_str().into(),
+        error_message: view.error_message.as_str().into(),
+        profiles: Rc::new(slint::VecModel::from(profiles)).into(),
+        test_enabled: view.test_enabled,
+        can_create: view.can_create,
+        locked: view.locked,
+        driver_open: view.driver.is_some(),
+        driver_path: view.driver.as_deref().unwrap_or_default().into(),
+    });
+    let test = controller.rig().shown_test();
+    let steps: Vec<TestStepView> = test
+        .map(crate::rig::TestRun::rows)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| TestStepView {
+            state: row.state.into(),
+            name: row.name.into(),
+            detail: row.detail.into(),
+        })
+        .collect();
+    app.global::<Shell>().set_rig_test(RigTestView {
+        open: test.is_some(),
+        running: test.is_some_and(crate::rig::TestRun::running),
+        steps: Rc::new(slint::VecModel::from(steps)).into(),
+        outcome: test
+            .map(crate::rig::TestRun::outcome_text)
+            .unwrap_or_default()
+            .into(),
+        outcome_tone: test.map_or("", crate::rig::TestRun::outcome_tone).into(),
+        refusal: test
+            .and_then(|t| t.refusal.as_deref())
+            .unwrap_or_default()
+            .into(),
+    });
+    app.global::<Shell>()
+        .set_test_close_open(controller.test_close_open());
+    push_rig_editor(app, controller, &view);
+}
+
+/// Pushes what the Live stack panes hold: which has a picture, why no preview
+/// runs, and where the composite's picture ends.
+fn push_live_panes(app: &AppWindow, controller: &AppController) {
+    let draw = controller.plane_draw();
+    app.global::<Shell>().set_live_frame_ready(
+        controller.live_frame().is_some() && controller.frame_draw().is_some(),
+    );
+    app.global::<Shell>()
+        .set_live_composite_ready(controller.live_planes().is_some());
+    app.global::<Shell>()
+        .set_live_preview_reason(controller.live_preview_reason().unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_live_preview_stopped(controller.live_preview_stopped());
+    app.global::<Shell>()
+        .set_live_preview_aligned(controller.live_preview_aligned());
+    COMPARISON_WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            window.set_live_preview_reason(app.global::<Shell>().get_live_preview_reason());
+        }
+    });
+    app.global::<Shell>()
+        .set_live_image_bottom(draw.map_or(0.0, |draw| draw.crop.1 + draw.crop.3));
+    push_gap_marks(app, &controller.live_gap_marks());
+}
+
+/// Sets `marks` on both windows; each shows them while it holds the Composite.
+fn push_gap_marks(app: &AppWindow, marks: &live_stack::GapMarks) {
+    macro_rules! set {
+        ($window:expr, $($module:ident)::+) => {{
+            let cell = |mark: &live_stack::GapCell| {
+                let ((x, y, width, height), [red, green, blue]) = (mark.rect, mark.color);
+                $($module)::+::GapCellMark {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: slint::Color::from_rgb_u8(red, green, blue),
+                }
+            };
+            let cells: Vec<_> = marks.cells.iter().map(cell).collect();
+            let labels: Vec<_> = marks
+                .labels
+                .iter()
+                .map(|label| $($module)::+::GapLabelMark {
+                    anchor: cell(&label.anchor),
+                    top: label.top,
+                    number: label.number.to_string().into(),
+                    text: label.words.as_str().into(),
+                })
+                .collect();
+            $window.set_live_gap_cells(Rc::new(slint::VecModel::from(cells)).into());
+            $window.set_live_gap_labels(Rc::new(slint::VecModel::from(labels)).into());
+        }};
+    }
+    set!(app.global::<Shell>(), focusforge_ui);
+    COMPARISON_WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            set!(window, comparison);
+        }
+    });
+}
+
+/// Pushes the Rig settings overlay over the chosen profile's connection.
+fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig::RigHeaderView) {
+    app.global::<Shell>()
+        .set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+    push_device_choice(app, controller);
+    let Some(editor) = controller.rig().editor() else {
+        app.global::<Shell>()
+            .set_rig_editor(RigEditorView::default());
+        return;
+    };
+    let model = |items: Vec<slint::SharedString>| -> slint::ModelRc<slint::SharedString> {
+        Rc::new(slint::VecModel::from(items)).into()
+    };
+    // The rows are updated in place: a fresh model would drop the focused field.
+    let shown = app.global::<Shell>().get_rig_editor();
+    let columns: Vec<RigColumnView> = Column::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, column)| {
+            let before = shown.columns.row_data(i).unwrap_or_default();
+            let kinds = RigEditor::kind_choices(column);
+            let mut group = None;
+            let fields: Vec<RigFieldView> = editor
+                .fields(column)
+                .into_iter()
+                .map(|field| {
+                    let heading = if group == Some(field.group) {
+                        String::new()
+                    } else {
+                        editor.heading(column, field.group)
+                    };
+                    group = Some(field.group);
+                    let segments = field.segments();
+                    let session = controller.rig();
+                    let auto = field.auto() == Some(true);
+                    let searching = session.device_searching(column, field.id());
+                    let (note, note_failed) =
+                        session.device_line(column, field.id()).unwrap_or_default();
+                    RigFieldView {
+                        id: field.id().into(),
+                        heading: heading.into(),
+                        label: field.label.as_str().into(),
+                        unit: field.unit.as_str().into(),
+                        text: if auto {
+                            field.automatic_text()
+                        } else {
+                            field.text.clone()
+                        }
+                        .into(),
+                        error: field.error.as_deref().unwrap_or_default().into(),
+                        required: field.required(),
+                        control: match field.control() {
+                            Control::Segmented => "enum",
+                            Control::Toggle => "toggle",
+                            Control::Field => "field",
+                        }
+                        .into(),
+                        selected: segments
+                            .iter()
+                            .find(|(id, _)| *id == field.text)
+                            .map(|(_, label)| label.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        segments: model(segments.iter().map(|(_, l)| l.as_str().into()).collect()),
+                        on: field.text == "true",
+                        removable: field.removable,
+                        folder: field.folder(),
+                        has_auto: field.auto().is_some(),
+                        auto,
+                        note: note.into(),
+                        note_failed,
+                        search: field.searchable() && !auto,
+                        search_enabled: searching
+                            || session.device_search_refusal(column, field.id()).is_none(),
+                        searching,
+                    }
+                })
+                .collect();
+            let rows: Vec<RigSettingRowView> = editor
+                .rows(column)
+                .iter()
+                .map(|row| RigSettingRowView {
+                    key: row.key.as_str().into(),
+                    text: row.text.as_str().into(),
+                    added: row.added,
+                    error: row.error.as_deref().unwrap_or_default().into(),
+                })
+                .collect();
+            let enabled = editor.column_enabled(column);
+            let missing = (column == Column::Rail && editor.kind(column).is_none())
+                || editor.fields(column).iter().any(|field| field.missing());
+            RigColumnView {
+                name: column.field().into(),
+                title: match column {
+                    Column::Rail => "Rail",
+                    Column::Trigger => "Trigger",
+                    Column::Frames => "Frames",
+                }
+                .into(),
+                number: (i + 1).to_string().into(),
+                badge: match (enabled, missing) {
+                    (false, _) => "waiting",
+                    (true, true) => "missing",
+                    (true, false) => "filled",
+                }
+                .into(),
+                enabled,
+                kind: editor.kind(column).unwrap_or_default().into(),
+                kind_label: editor.kind_name(column).into(),
+                choices: model(kinds.iter().map(|(_, name)| name.as_str().into()).collect()),
+                choice_ids: model(kinds.iter().map(|(id, _)| id.as_str().into()).collect()),
+                error: editor.kind_error(column).unwrap_or_default().into(),
+                linked_note: if column == Column::Frames && editor.linked() {
+                    "Same settings as the Trigger.".into()
+                } else {
+                    "".into()
+                },
+                takes_rows: editor.takes_rows(column),
+                fields: synced(before.fields, fields),
+                rows: synced(before.rows, rows),
+            }
+        })
+        .collect();
+    let (footer, footer_failed) = match (
+        editor.save_error.clone(),
+        controller.rig().save_refusal(),
+        editor.fill_in(),
+    ) {
+        (Some(error), ..) => (error, true),
+        (None, Some(refusal), _) => (refusal, false),
+        (None, None, fill_in) => (fill_in.unwrap_or_default(), false),
+    };
+    app.global::<Shell>().set_rig_editor(RigEditorView {
+        open: true,
+        new: editor.is_new(),
+        title: if editor.is_new() {
+            "New profile"
+        } else {
+            "Edit profile"
+        }
+        .into(),
+        name: editor.name.as_str().into(),
+        name_error: editor.name_error.as_deref().unwrap_or_default().into(),
+        test_enabled: rig.test_enabled,
+        columns: synced(shown.columns, columns),
+        open_menu: controller.rig_settings_menu().into(),
+        can_save: controller.rig().editor_can_save(),
+        delete_enabled: !rig.locked,
+        footer: footer.into(),
+        footer_failed,
+        delete_asked: controller.rig_delete_asked(),
+    });
+}
+
+/// The title, key and note columns of a pick-a-row dialog's `rows`.
+fn columns(rows: &[(String, String, String)]) -> [slint::ModelRc<slint::SharedString>; 3] {
+    let column = |pick: fn(&(String, String, String)) -> &String| {
+        let cells: Vec<slint::SharedString> = rows.iter().map(|row| pick(row).into()).collect();
+        slint::ModelRc::new(slint::VecModel::from(cells))
+    };
+    [
+        column(|row| &row.0),
+        column(|row| &row.1),
+        column(|row| &row.2),
+    ]
+}
+
+/// Pushes the "Choose a device" dialog over a pressed search's answer.
+fn push_device_choice(app: &AppWindow, controller: &AppController) {
+    let choice = controller.rig().device_choice();
+    let rows = choice
+        .map(crate::rig::DeviceChoice::rows)
+        .unwrap_or_default();
+    let [titles, keys, notes] = columns(&rows);
+    app.global::<Shell>().set_device_choice_titles(titles);
+    app.global::<Shell>().set_device_choice_keys(keys);
+    app.global::<Shell>().set_device_choice_notes(notes);
+    app.global::<Shell>()
+        .set_device_choice_selected(choice.map_or("", |choice| choice.selected.as_str()).into());
+    app.global::<Shell>()
+        .set_device_choice_open(choice.is_some());
+}
+
+thread_local! {
+    static RIG_POLL: slint::Timer = slint::Timer::default();
+}
+
+/// Polls the rig worker while it has unanswered commands, the editor's device
+/// search is running, or the live preview frames to write, pushing each change
+/// reported.
+pub fn arm_rig_poll(app_weak: &slint::Weak<AppWindow>, controller: &Arc<Mutex<AppController>>) {
+    {
+        let controller = controller.lock().unwrap();
+        if !controller.rig().busy()
+            && !controller.rig().searching()
+            && !controller.live_preview_busy()
+        {
+            return;
+        }
+    }
+    RIG_POLL.with(|timer| {
+        if timer.running() {
+            return;
+        }
+        let app_weak = app_weak.clone();
+        let controller = controller.clone();
+        timer.start(slint::TimerMode::Repeated, job::POLL, move || {
+            let lock = measurement_scope("gui_timer_lock");
+            let mut state = controller.lock().unwrap();
+            // Read before the poll: a write landing during it gets one more.
+            let writing = state.live_preview_busy();
+            let changed = state.poll_rig();
+            let preview_changed = state.take_live_preview_change();
+            let app = changed.then(|| app_weak.upgrade()).flatten();
+            if let Some(app) = &app {
+                push_calculator(app, &state);
+            }
+            if !state.rig().busy()
+                && !state.rig().searching()
+                && !writing
+                && !state.live_preview_busy()
+            {
+                RIG_POLL.with(slint::Timer::stop);
+            }
+            drop(state);
+            drop(lock);
+            if preview_changed
+                && let Some(app) = app_weak.upgrade()
+                && let Some(canvas) = window_canvas()
+            {
+                show_live_preview(&app, &controller, &canvas);
+            }
+            // A capture that ended may have a toast or a system banner due.
+            if let Some(app) = &app {
+                refresh_toast(app, &controller);
+            }
+        });
+    });
+}
+
+/// Shows what a rig input changed, which a repaint alone does not push, then
+/// polls the rig while it is busy.
+fn settle_rig_input(app_weak: &slint::Weak<AppWindow>, controller: &Arc<Mutex<AppController>>) {
+    if let Some(app) = app_weak.upgrade() {
+        push_calculator(&app, &controller.lock().unwrap());
+    }
+    arm_rig_poll(app_weak, controller);
+}
+
 /// Pushes the step calculator's open flag, entries and read-outs.
 pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_calculator");
     // Opening emits `CalculatorChanged`, which pushes the whole view, so a
     // closed calculator needs nothing beyond its open flag.
     let open = controller.calculator_open();
-    app.set_calculator_open(open);
+    app.global::<Shell>().set_calculator_open(open);
+    app.global::<Shell>()
+        .set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+    push_live_stack(app, controller);
+    // The tab's run state follows the rig and its inputs too: a range edit
+    // turns the stage word, a profile change drops an ended run and its badge.
+    if controller.live_stack_selected() {
+        push_job(app, &controller.job_view());
+        push_tab_rows(app, controller);
+    }
     if !open {
         return;
     }
@@ -3448,27 +4287,39 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
             None => CalculatorFieldView::default(),
         })
         .collect();
-    app.set_calculator_objective(view.objective);
+    app.global::<Shell>()
+        .set_calculator_objective(view.objective);
     let labels: Vec<slint::SharedString> = view.optics_labels.into_iter().map(Into::into).collect();
-    let updates = sync_rows(app.get_calculator_optics_labels(), labels, |model| {
-        app.set_calculator_optics_labels(model)
-    }) + sync_rows(app.get_calculator_fields(), fields, |model| {
-        app.set_calculator_fields(model)
-    }) + sync_rows(app.get_calculator_entered(), cells(view.entered), |model| {
-        app.set_calculator_entered(model)
-    }) + sync_rows(
-        app.get_calculator_calculated(),
+    let updates = sync_rows(
+        app.global::<Shell>().get_calculator_optics_labels(),
+        labels,
+        |model| app.global::<Shell>().set_calculator_optics_labels(model),
+    ) + sync_rows(
+        app.global::<Shell>().get_calculator_fields(),
+        fields,
+        |model| app.global::<Shell>().set_calculator_fields(model),
+    ) + sync_rows(
+        app.global::<Shell>().get_calculator_entered(),
+        cells(view.entered),
+        |model| app.global::<Shell>().set_calculator_entered(model),
+    ) + sync_rows(
+        app.global::<Shell>().get_calculator_calculated(),
         cells(view.calculated),
-        |model| app.set_calculator_calculated(model),
+        |model| app.global::<Shell>().set_calculator_calculated(model),
     );
     record_timing(TimingCounter::RowUpdates, updates as u64);
-    app.set_calculator_optics_selected(view.optics_selected.into());
-    app.set_calculator_step(view.step.into());
-    app.set_calculator_depth_of_field(view.depth_of_field.into());
-    app.set_calculator_frames(view.frames.into());
-    app.set_calculator_duration(view.duration.into());
-    app.set_calculator_planes(i32::try_from(view.planes).unwrap_or(i32::MAX));
-    app.set_calculator_overlap(view.overlap);
+    app.global::<Shell>()
+        .set_calculator_optics_selected(view.optics_selected.into());
+    app.global::<Shell>().set_calculator_step(view.step.into());
+    app.global::<Shell>()
+        .set_calculator_depth_of_field(view.depth_of_field.into());
+    app.global::<Shell>()
+        .set_calculator_frames(view.frames.into());
+    app.global::<Shell>()
+        .set_calculator_duration(view.duration.into());
+    app.global::<Shell>()
+        .set_calculator_planes(i32::try_from(view.planes).unwrap_or(i32::MAX));
+    app.global::<Shell>().set_calculator_overlap(view.overlap);
 }
 
 /// Pushes every full-canvas overlay's state and the notification center's
@@ -3487,7 +4338,8 @@ pub fn push_overlays(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
 /// segments go through `sync_rows`, so one that did not change keeps its
 /// element tree.
 pub fn push_analytics(app: &AppWindow, controller: &AppController) {
-    app.set_analytics_open(controller.analytics_open());
+    app.global::<Shell>()
+        .set_analytics_open(controller.analytics_open());
     let row_views = |rows: &[crate::analytics::AnalyticsRow]| -> Vec<AnalyticsRowView> {
         rows.iter()
             .map(|row| AnalyticsRowView {
@@ -3502,6 +4354,7 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
                     RowValue::Final => "final",
                 }
                 .into(),
+                tinted: row.tinted,
             })
             .collect()
     };
@@ -3526,8 +4379,14 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
             })
             .collect()
     };
+    let mut proposal = "";
     let (state, rows, segments, tooltips, error) = match controller.analytics_view() {
         AnalyticsView::Waiting => ("waiting", Vec::new(), Vec::new(), Vec::new(), ""),
+        AnalyticsView::NoSweep => ("no-sweep", Vec::new(), Vec::new(), Vec::new(), ""),
+        AnalyticsView::Capture(rows, line) => {
+            proposal = line;
+            ("capture", row_views(rows), Vec::new(), Vec::new(), "")
+        }
         AnalyticsView::Counting(rows) => (
             "counting",
             row_views(rows),
@@ -3550,17 +4409,27 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
             message.as_str(),
         ),
     };
-    app.set_analytics_state(state.into());
-    app.set_analytics_error(error.into());
-    sync_rows(app.get_analytics_rows(), rows, |model| {
-        app.set_analytics_rows(model);
+    app.global::<Shell>().set_analytics_state(state.into());
+    app.global::<Shell>().set_analytics_error(error.into());
+    app.global::<Shell>()
+        .set_analytics_proposal(proposal.into());
+    sync_rows(app.global::<Shell>().get_analytics_rows(), rows, |model| {
+        app.global::<Shell>().set_analytics_rows(model);
     });
-    sync_rows(app.get_analytics_segments(), segments, |model| {
-        app.set_analytics_segments(model);
-    });
-    sync_rows(app.get_analytics_boundary_tooltips(), tooltips, |model| {
-        app.set_analytics_boundary_tooltips(model);
-    });
+    sync_rows(
+        app.global::<Shell>().get_analytics_segments(),
+        segments,
+        |model| {
+            app.global::<Shell>().set_analytics_segments(model);
+        },
+    );
+    sync_rows(
+        app.global::<Shell>().get_analytics_boundary_tooltips(),
+        tooltips,
+        |model| {
+            app.global::<Shell>().set_analytics_boundary_tooltips(model);
+        },
+    );
     push_analytics_selection(app, controller);
 }
 
@@ -3570,7 +4439,7 @@ fn push_analytics_selection(app: &AppWindow, controller: &AppController) {
     let selected = controller
         .analytics_selected_frame()
         .map_or(-1, |index| i32::try_from(index).unwrap_or(i32::MAX));
-    app.set_analytics_selected_frame(selected);
+    app.global::<Shell>().set_analytics_selected_frame(selected);
 }
 
 /// Pushes the projects overlay's whole state -- the one place
@@ -3581,13 +4450,16 @@ fn push_analytics_selection(app: &AppWindow, controller: &AppController) {
 pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_projects_overlay");
     let open = controller.projects_overlay_open();
-    app.set_projects_overlay_open(open);
+    app.global::<Shell>().set_projects_overlay_open(open);
     if !open {
         return;
     }
-    app.set_projects_save_enabled(controller.save_enabled());
-    app.set_gallery_heading(controller.gallery_heading().into());
-    app.set_gallery_count_text(controller.gallery_count_text().into());
+    app.global::<Shell>()
+        .set_projects_save_enabled(controller.save_enabled());
+    app.global::<Shell>()
+        .set_gallery_heading(controller.gallery_heading().into());
+    app.global::<Shell>()
+        .set_gallery_count_text(controller.gallery_count_text().into());
     let cached = PICTURES.take();
     let mut pictures = PictureCache::new();
     let cards: Vec<GeneratedProjectCard> = controller
@@ -3619,12 +4491,14 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
         })
         .collect();
     PICTURES.set(pictures);
-    let updates = sync_rows(app.get_project_cards(), cards, |model| {
-        app.set_project_cards(model)
+    let updates = sync_rows(app.global::<Shell>().get_project_cards(), cards, |model| {
+        app.global::<Shell>().set_project_cards(model)
     });
     record_timing(TimingCounter::RowUpdates, updates as u64);
-    app.set_gallery_content_height(controller.gallery_content_height_px());
-    app.set_gallery_scroll_y(controller.gallery_scroll_y());
+    app.global::<Shell>()
+        .set_gallery_content_height(controller.gallery_content_height_px());
+    app.global::<Shell>()
+        .set_gallery_scroll_y(controller.gallery_scroll_y());
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3639,17 +4513,66 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
             date_text: r.date_text.into(),
         })
         .collect();
-    let updates = sync_rows(app.get_recent_rows(), recent, |model| {
-        app.set_recent_rows(model)
+    let updates = sync_rows(app.global::<Shell>().get_recent_rows(), recent, |model| {
+        app.global::<Shell>().set_recent_rows(model)
     });
     record_timing(TimingCounter::RowUpdates, updates as u64);
 }
 
 /// Pushes a raised [`GroupingQuestion`] into `app`'s dialog properties.
 fn push_question(app: &AppWindow, question: &GroupingQuestion) {
-    app.set_question_open(true);
-    app.set_question_body(grouping_body(&question.stack_sizes).into());
-    app.set_question_project_count(question.project_count as i32);
+    app.global::<Shell>().set_question_open(true);
+    app.global::<Shell>()
+        .set_question_body(grouping_body(&question.stack_sizes).into());
+    app.global::<Shell>()
+        .set_question_project_count(question.project_count as i32);
+}
+
+/// The key text Slint gives a pressed winit key, for the keys the input table
+/// can bind; any other named key reads as the text it types.
+fn slint_key_text(key: &winit::keyboard::Key, text: Option<&str>) -> String {
+    use winit::keyboard::{Key, NamedKey};
+    match key {
+        Key::Named(NamedKey::Escape) => "\u{1b}",
+        Key::Named(NamedKey::ArrowLeft) => "\u{f702}",
+        Key::Named(NamedKey::ArrowRight) => "\u{f703}",
+        Key::Named(NamedKey::F8) => "\u{f70b}",
+        Key::Character(character) => character,
+        _ => text.unwrap_or_default(),
+    }
+    .to_string()
+}
+
+/// Offers a winit key event to the stop key ahead of Slint, and returns whether
+/// the key was taken. A release and a synthetic press never are; `repeat` marks
+/// the repeat of a held key.
+pub fn window_stop_key(
+    controller: &mut AppController,
+    pressed: bool,
+    repeat: bool,
+    synthetic: bool,
+    key: &winit::keyboard::Key,
+    text: Option<&str>,
+    mods: winit::keyboard::ModifiersState,
+) -> bool {
+    if !pressed || synthetic {
+        return false;
+    }
+    // Slint reports the Command key as Control on Apple platforms.
+    let ctrl = if cfg!(target_vendor = "apple") {
+        mods.super_key()
+    } else {
+        mods.control_key()
+    };
+    let text = slint_key_text(key, text);
+    stop_from_key(
+        controller,
+        &text,
+        ctrl,
+        mods.shift_key(),
+        mods.alt_key(),
+        repeat,
+    )
 }
 
 /// Winit-level drop observer, installed via
@@ -3660,6 +4583,10 @@ fn push_question(app: &AppWindow, question: &GroupingQuestion) {
 /// delivered one folder path or three file paths. It also tells the
 /// controller the long edge of the screen the window is on, whenever the
 /// window is resized, rescaled or moved.
+///
+/// Every window's key presses go to [`window_stop_key`] before Slint sees
+/// them: Slint hands no handler a key while no element holds focus. A press
+/// that stops a move goes no further.
 pub struct DropHandler {
     controller: Arc<Mutex<AppController>>,
     canvas: Rc<RefCell<Canvas>>,
@@ -3671,6 +4598,8 @@ pub struct DropHandler {
     /// auto-dismiss timer early.
     toast_timer: Rc<RefCell<Option<slint::Timer>>>,
     last_pointer_stamp: Option<Instant>,
+    /// The modifiers held, as winit last reported them.
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 impl DropHandler {
@@ -3693,6 +4622,7 @@ impl DropHandler {
             load_timer: Rc::new(RefCell::new(None)),
             toast_timer,
             last_pointer_stamp: None,
+            modifiers: Default::default(),
         }
     }
 }
@@ -3734,6 +4664,29 @@ impl CustomApplicationHandler for DropHandler {
             }
             WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. } => {
                 stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), false);
+                None
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                None
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                let stopped = window_stop_key(
+                    &mut self.controller.lock().unwrap(),
+                    event.state.is_pressed(),
+                    event.repeat,
+                    *is_synthetic,
+                    &event.logical_key,
+                    event.text.as_deref(),
+                    self.modifiers,
+                );
+                if stopped {
+                    return EventResult::PreventDefault;
+                }
                 None
             }
             WindowEvent::Focused(focused) => Some(*focused),
@@ -4042,6 +4995,11 @@ pub fn install(
     toast_timer: Rc<RefCell<Option<slint::Timer>>>,
 ) -> Installed {
     TOAST_SLOT.with(|slot| *slot.borrow_mut() = Rc::downgrade(&toast_timer));
+    let accent = app.global::<Theme>().get_accent_default();
+    controller
+        .lock()
+        .unwrap()
+        .set_peaking_color([accent.red(), accent.green(), accent.blue()]);
     controller.lock().unwrap().set_heat_ramp({
         let theme = app.global::<Theme>();
         heat_ramp([
@@ -4081,6 +5039,23 @@ pub fn install(
             tracing::warn!("could not open {url} in the browser: {err}");
         }
     }));
+    controller
+        .lock()
+        .unwrap()
+        .set_folder_opener(Arc::new(|folder| {
+            let program = if cfg!(windows) {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            match std::process::Command::new(program).arg(folder).spawn() {
+                // Reaped off the UI thread; the file manager outlives it.
+                Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+                Err(err) => tracing::warn!("could not open {}: {err}", folder.display()),
+            }
+        }));
 
     {
         let app_weak = app.as_weak();
@@ -4097,526 +5072,346 @@ pub fn install(
         }));
     }
 
+    WINDOW_CANVAS.with(|slot| *slot.borrow_mut() = Some(canvas.clone()));
     {
         let app_weak = app.as_weak();
         let controller = controller.clone();
-        let canvas_for_handler = canvas.clone();
-        PREPARED_HANDLER.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::new(move || {
-                if let Some(app) = app_weak.upgrade() {
-                    publish_completed(&app, &controller, &canvas_for_handler);
-                }
-            }));
-        });
         // Errors are ignored like the sink's: no event loop, nobody to wake.
-        canvas.borrow_mut().attach_preparer(|| {
-            let _ = slint::invoke_from_event_loop(|| {
-                if let Some(handler) = PREPARED_HANDLER.with(|slot| slot.borrow().clone()) {
-                    handler();
+        canvas.borrow_mut().attach_preparer(move || {
+            let controller = controller.clone();
+            let _ = app_weak.clone().upgrade_in_event_loop(move |app| {
+                if let Some(canvas) = window_canvas() {
+                    publish_completed(&app, &controller, &canvas);
                 }
             });
         });
     }
 
-    {
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let toast_timer = toast_timer.clone();
-        SAVE_HANDLER.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::new(move || {
-                if let Some(app) = app_weak.upgrade() {
-                    publish_saved(&app, &controller, &canvas, &toast_timer);
-                }
-            }));
-        });
-    }
+    let ctx = Context {
+        controller: controller.clone(),
+        canvas,
+        app: app.as_weak(),
+    };
+    let shell = app.global::<Shell>();
+    let window = app.window();
 
-    {
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        REGION_RENDER_HANDLER.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::new(move || {
-                if let Some(app) = app_weak.upgrade() {
-                    let installed = {
-                        let _settle = measurement_scope("gui_region_render_settle");
-                        controller.lock().unwrap().install_parked_region_renders()
-                    };
-                    // A tick the repaint already settled leaves nothing to show.
-                    if installed {
-                        repaint(&app, &controller, &canvas);
-                    }
-                }
-            }));
-        });
-    }
-
-    {
-        let app_weak = app.as_weak();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        COMPLETION_HANDLER.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::new(move |event| {
-                let Some(app) = app_weak.upgrade() else {
-                    return;
-                };
-                {
-                    let mut controller = controller.lock().unwrap();
-                    match event {
-                        ShellEvent::EditSessionReady => {
-                            let _settle = measurement_scope("gui_session_settle");
-                            controller.settle_edit_session();
-                        }
-                        ShellEvent::OriginReadersReady => {
-                            let _settle = measurement_scope("gui_origin_settle");
-                            controller.settle_origin_readers();
-                        }
-                        _ => {
-                            let _settle = measurement_scope("gui_checkpoint_render_settle");
-                            controller.settle_checkpoint_render();
-                        }
-                    }
-                }
-                repaint(&app, &controller, &canvas);
-            }));
-        });
-    }
-
-    app.on_window_drag_pointer({
-        let controller = controller.clone();
+    forward!(
+        shell.on_window_drag_pointer,
+        ctx,
         move |pointer_button, down| {
             if down {
                 record_direct_input();
             }
-            controller.lock().unwrap().window_drag_pointer(
-                WindowTarget::Main,
-                button(pointer_button),
-                down,
-            )
+            ctx.lock()
+                .window_drag_pointer(WindowTarget::Main, button(pointer_button), down)
         }
+    );
+    forward!(shell.on_window_minimize_requested, ctx, move || {
+        record_direct_input();
+        ctx.lock().window_minimize()
     });
-    app.on_window_minimize_requested({
-        let controller = controller.clone();
-        move || {
-            record_direct_input();
-            controller.lock().unwrap().window_minimize()
-        }
+    forward!(shell.on_window_maximize_toggled, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().window_maximize_toggle()
     });
-    app.on_window_maximize_toggled({
-        let controller = controller.clone();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().window_maximize_toggle()
-        }
-    });
-    app.on_window_close_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.window_close();
-            });
-        }
+    forward!(shell.on_window_close_requested, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.window_close();
+        });
     });
     // A native `WindowEvent::CloseRequested` (Alt+F4, taskbar close) reaches
     // Slint's own hook, not the app-drawn x above; unregistered, it hides
     // the window with no guard at all.
-    app.window().on_close_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_native_surface_input(InputSurface::Gallery);
-            let keep_shown = {
-                let mut controller = controller.lock().unwrap();
-                controller.window_close();
-                controller.pending_close().is_some()
-                    || controller.pending_quit_copy().is_some()
-                    || controller.pending_restore_copy().is_some()
-                    || controller.pending_fuse_copy().is_some()
-                    || controller.pending_checkpoint_delete_copy().is_some()
-                    || controller.close_waits_for_export()
-            };
-            if let Some(app) = app_weak.upgrade() {
-                repaint(&app, &controller, &canvas);
+    forward!(window.on_close_requested, ctx, move || {
+        record_native_surface_input(InputSurface::Gallery);
+        let keep_shown = {
+            let mut controller = ctx.lock();
+            controller.window_close();
+            controller.pending_close().is_some()
+                || controller.pending_quit_copy().is_some()
+                || controller.pending_restore_copy().is_some()
+                || controller.pending_fuse_copy().is_some()
+                || controller.pending_checkpoint_delete_copy().is_some()
+                || controller.rail_close_open()
+                || controller.live_close_open()
+                || controller.close_waits_for_export()
+        };
+        if let Some(app) = ctx.app.upgrade() {
+            repaint(&app, &ctx.controller, &ctx.canvas);
+        }
+        if keep_shown {
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    forward!(shell.on_mode_selected, ctx, move |mode| {
+        record_surface_input(InputSurface::Other);
+        let mode = if mode.as_str() == "editor" {
+            ShellMode::Editor
+        } else {
+            ShellMode::Stacking
+        };
+        ctx.lock().set_mode(mode);
+        if let Some(app) = ctx.app.upgrade() {
+            repaint(&app, &ctx.controller, &ctx.canvas);
+        }
+    });
+    forward!(shell.on_dock_tab_selected, ctx, move |tab| {
+        record_surface_input(InputSurface::Other);
+        let tab = if tab.as_str() == "settings" {
+            DockTab::Settings
+        } else {
+            DockTab::Images
+        };
+        ctx.lock().select_dock_tab(tab);
+    });
+    forward!(shell.on_checkpoint_export_requested, ctx, move || {
+        record_direct_input();
+        ctx.lock().checkpoint_export_requested()
+    });
+    forward!(shell.on_export_confirmed, ctx, move || {
+        // The refused state's confirm button reads "Find frames…" and
+        // needs a folder, not a save destination -- the same
+        // locate-by-hash flow the missing-sources notice already runs,
+        // re-attempting the export once it settles
+        // (`AppController::settle_locate`).
+        if ctx.lock().export_stage() == "refused" {
+            locate_from_picker(&ctx.controller, |c, folder| {
+                c.export_locate_frames(folder);
+            });
+            return;
+        }
+        let request = ctx.lock().export_destination_request();
+        let ctx = ctx.clone();
+        let finish = move |chosen: Option<(u64, job::ExportFormat, PathBuf)>| {
+            if let Some((tab_id, format, path)) = chosen {
+                ctx.lock().export_destination_chosen(tab_id, format, path);
             }
-            if keep_shown {
-                slint::CloseRequestResponse::KeepWindowShown
-            } else {
-                slint::CloseRequestResponse::HideWindow
+            if let Some(app) = ctx.app.upgrade() {
+                push_export_dialog(&app, &ctx.lock());
             }
-        }
-    });
-    app.on_mode_selected({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |mode| {
-            record_surface_input(InputSurface::Other);
-            let mode = if mode.as_str() == "editor" {
-                ShellMode::Editor
-            } else {
-                ShellMode::Stacking
-            };
-            controller.lock().unwrap().set_mode(mode);
-            if let Some(app) = app_weak.upgrade() {
-                repaint(&app, &controller, &canvas);
-            }
-        }
-    });
-    app.on_dock_tab_selected({
-        let controller = controller.clone();
-        move |tab| {
-            record_surface_input(InputSurface::Other);
-            let tab = if tab.as_str() == "settings" {
-                DockTab::Settings
-            } else {
-                DockTab::Images
-            };
-            controller.lock().unwrap().select_dock_tab(tab);
-        }
-    });
-    app.on_checkpoint_export_requested({
-        let controller = controller.clone();
-        move || {
-            record_direct_input();
-            controller.lock().unwrap().checkpoint_export_requested()
-        }
-    });
-    app.on_export_confirmed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            // The refused state's confirm button reads "Locate frames…" and
-            // needs a folder, not a save destination -- the same
-            // locate-by-hash flow the missing-sources notice already runs,
-            // re-attempting the export once it settles
-            // (`AppController::settle_locate`).
-            if controller.lock().unwrap().export_stage() == "refused" {
-                locate_from_picker(&controller, |c, folder| {
-                    c.export_locate_frames(folder);
+        };
+        match request {
+            Some((tab_id, format, proposed)) => {
+                picker::request(DialogRequest::SaveImage(proposed, format), move |answer| {
+                    finish(chosen_path(answer).map(|path| (tab_id, format, path)))
                 });
-                return;
             }
-            let request = controller.lock().unwrap().export_destination_request();
-            let (controller, app_weak) = (controller.clone(), app_weak.clone());
-            let finish = move |chosen: Option<(u64, job::ExportFormat, PathBuf)>| {
-                if let Some((tab_id, format, path)) = chosen {
-                    controller
-                        .lock()
-                        .unwrap()
-                        .export_destination_chosen(tab_id, format, path);
-                }
-                if let Some(app) = app_weak.upgrade() {
-                    push_export_dialog(&app, &controller.lock().unwrap());
-                }
-            };
-            match request {
-                Some((tab_id, format, proposed)) => {
-                    picker::request(DialogRequest::SaveImage(proposed, format), move |answer| {
-                        finish(chosen_path(answer).map(|path| (tab_id, format, path)))
-                    });
-                }
-                None => finish(None),
-            }
+            None => finish(None),
         }
     });
-    app.on_export_cancelled({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().cancel_export()
+    forward!(shell.on_export_cancelled, ctx, move || ctx
+        .lock()
+        .cancel_export());
+    forward!(
+        shell.on_export_format_chosen,
+        ctx,
+        move |label| export_edit(&ctx.app, &ctx.controller, |c| c
+            .export_select_format(&label))
+    );
+    forward!(shell.on_export_menu_toggled, ctx, move |id| export_edit(
+        &ctx.app,
+        &ctx.controller,
+        |c| c.export_toggle_menu(&id)
+    ));
+    forward!(shell.on_export_option_chosen, ctx, move |id, variant| {
+        export_edit(&ctx.app, &ctx.controller, |c| {
+            c.export_choose(&id, &variant)
+        })
     });
-    app.on_export_format_chosen({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |label| export_edit(&app_weak, &controller, |c| c.export_select_format(&label))
+    forward!(shell.on_export_quality_changed, ctx, move |fraction| {
+        export_edit(&ctx.app, &ctx.controller, |c| {
+            c.export_set_quality_fraction(fraction)
+        })
     });
-    app.on_export_menu_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |id| export_edit(&app_weak, &controller, |c| c.export_toggle_menu(&id))
+    forward!(shell.on_export_chroma_chosen, ctx, move |id, label| {
+        export_edit(&ctx.app, &ctx.controller, |c| {
+            c.export_choose_label(&id, &label)
+        })
     });
-    app.on_export_option_chosen({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |id, variant| export_edit(&app_weak, &controller, |c| c.export_choose(&id, &variant))
-    });
-    app.on_export_quality_changed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |fraction| {
-            export_edit(&app_weak, &controller, |c| {
-                c.export_set_quality_fraction(fraction)
-            })
-        }
-    });
-    app.on_export_chroma_chosen({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |id, label| {
-            export_edit(&app_weak, &controller, |c| {
-                c.export_choose_label(&id, &label)
-            })
-        }
-    });
-    app.on_export_metadata_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || export_edit(&app_weak, &controller, |c| c.export_toggle_metadata())
-    });
+    forward!(shell.on_export_metadata_toggled, ctx, move || export_edit(
+        &ctx.app,
+        &ctx.controller,
+        |c| c.export_toggle_metadata()
+    ));
     // The editor toolbar: each callback is a single forward into the
     // controller method already driving the matching input-map row.
-    app.on_function_selected({
-        let controller = controller.clone();
-        move |id| {
-            if let Ok(id) = id.parse() {
-                controller.lock().unwrap().select_function(id);
-            }
+    forward!(shell.on_function_selected, ctx, move |id| {
+        if let Ok(id) = id.parse() {
+            ctx.lock().select_function(id);
         }
     });
-    app.on_function_flyout_toggled({
-        let controller = controller.clone();
-        move |id| {
-            if let Ok(id) = id.parse() {
-                controller.lock().unwrap().toggle_function_flyout(id);
-            }
+    forward!(shell.on_function_flyout_toggled, ctx, move |id| {
+        if let Ok(id) = id.parse() {
+            ctx.lock().toggle_function_flyout(id);
         }
     });
-    app.on_function_search_requested({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().open_function_search()
-    });
-    app.on_function_search_edited({
-        let controller = controller.clone();
-        move |query| controller.lock().unwrap().function_search_edited(&query)
-    });
-    app.on_function_search_chosen({
-        let controller = controller.clone();
-        move |id| {
-            if let Ok(id) = id.parse() {
-                controller.lock().unwrap().function_search_chosen(id);
-            }
+    forward!(shell.on_function_search_requested, ctx, move || ctx
+        .lock()
+        .open_function_search());
+    forward!(shell.on_function_search_edited, ctx, move |query| ctx
+        .lock()
+        .function_search_edited(&query));
+    forward!(shell.on_function_search_chosen, ctx, move |id| {
+        if let Ok(id) = id.parse() {
+            ctx.lock().function_search_chosen(id);
         }
     });
-    app.on_function_search_pin_toggled({
-        let controller = controller.clone();
-        move |id| {
-            if let Ok(id) = id.parse() {
-                controller.lock().unwrap().toggle_function_pin(id);
-            }
+    forward!(shell.on_function_search_pin_toggled, ctx, move |id| {
+        if let Ok(id) = id.parse() {
+            ctx.lock().toggle_function_pin(id);
         }
     });
-    app.on_function_search_highlight_moved({
-        let controller = controller.clone();
-        move |delta| {
-            controller
-                .lock()
-                .unwrap()
-                .function_search_move_highlight(delta)
-        }
+    forward!(
+        shell.on_function_search_highlight_moved,
+        ctx,
+        move |delta| { ctx.lock().function_search_move_highlight(delta) }
+    );
+    forward!(shell.on_function_search_accepted, ctx, move || ctx
+        .lock()
+        .function_search_accept());
+    forward!(shell.on_function_search_dismissed, ctx, move || ctx
+        .lock()
+        .close_function_search());
+    forward!(shell.on_function_flyout_dismissed, ctx, move || ctx
+        .lock()
+        .close_function_flyout());
+    forward!(shell.on_flyout_fraction_changed, ctx, move |setting, f| {
+        ctx.lock().flyout_fraction_changed(&setting, f)
     });
-    app.on_function_search_accepted({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().function_search_accept()
+    forward!(shell.on_flyout_committed, ctx, move |setting| ctx
+        .lock()
+        .flyout_committed(&setting));
+    forward!(
+        shell.on_flyout_choice_selected,
+        ctx,
+        move |setting, label| { ctx.lock().flyout_choice_selected(&setting, &label) }
+    );
+    forward!(shell.on_flyout_setting_toggled, ctx, move |setting| ctx
+        .lock()
+        .flyout_toggled(&setting));
+    // The bottom bar's overlay controls change what the `Composite` pane's
+    // next repaint blends in, so they go through `dispatch`.
+    forward!(shell.on_overlay_mode_menu_toggled, ctx, move || ctx
+        .dispatch(AppController::toggle_overlay_mode_menu));
+    forward!(shell.on_overlay_mode_chosen, ctx, move |label| {
+        ctx.dispatch(|controller| controller.choose_overlay_mode(&label));
     });
-    app.on_function_search_dismissed({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().close_function_search()
+    forward!(shell.on_overlay_toggled, ctx, move |on| {
+        ctx.dispatch(|controller| {
+            controller.set_overlay_on(on);
+        });
     });
-    app.on_function_flyout_dismissed({
-        let controller = controller.clone();
-        move || controller.lock().unwrap().close_function_flyout()
+    forward!(shell.on_overlay_fraction_changed, ctx, move |fraction| {
+        ctx.dispatch(|controller| {
+            controller.set_overlay_opacity_fraction(fraction);
+        });
     });
-    app.on_flyout_fraction_changed({
-        let controller = controller.clone();
-        move |setting, f| {
-            controller
-                .lock()
-                .unwrap()
-                .flyout_fraction_changed(&setting, f)
-        }
+    forward!(shell.on_undo_requested, ctx, move || ctx
+        .dispatch(AppController::undo));
+    forward!(shell.on_save_checkpoint_requested, ctx, move || {
+        ctx.dispatch(|controller| {
+            controller.save_checkpoint();
+        });
     });
-    app.on_flyout_committed({
-        let controller = controller.clone();
-        move |setting| controller.lock().unwrap().flyout_committed(&setting)
-    });
-    app.on_flyout_choice_selected({
-        let controller = controller.clone();
-        move |setting, label| {
-            controller
-                .lock()
-                .unwrap()
-                .flyout_choice_selected(&setting, &label)
-        }
-    });
-    app.on_flyout_setting_toggled({
-        let controller = controller.clone();
-        move |setting| controller.lock().unwrap().flyout_toggled(&setting)
-    });
-    // The bottom bar's overlay controls: both change what the `Composite`
-    // pane's next repaint blends in, so both go through `dispatch`.
-    app.on_overlay_toggled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |on| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.set_overlay_on(on);
-            });
-        }
-    });
-    app.on_overlay_fraction_changed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |fraction| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.set_overlay_opacity_fraction(fraction);
-            });
-        }
-    });
-    app.on_undo_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::undo)
-    });
-    app.on_save_checkpoint_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.save_checkpoint();
-            });
-        }
-    });
-    app.on_redo_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::redo)
-    });
+    forward!(shell.on_redo_requested, ctx, move || ctx
+        .dispatch(AppController::redo));
     // The run's own transport. `fuse-requested`/`retry-requested` start the
     // poll timer that feeds the rest; `pause-or-resume-requested` and
     // `cancel-requested` need nothing extra -- the timer already running for
     // a live job keeps polling through a pause or a cancel.
-    app.on_fuse_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
+    shell.on_fuse_requested({
+        let ctx = ctx.clone();
         let job_timer = job_timer.clone();
         let toast_timer = toast_timer.clone();
-        let app_weak = app.as_weak();
         move || {
             record_surface_input(InputSurface::Other);
-            let started = controller.lock().unwrap().start_fuse();
+            let started = ctx.lock().start_fuse();
             if started {
                 start_job_timer(
-                    app_weak.clone(),
-                    controller.clone(),
-                    canvas.clone(),
+                    ctx.app.clone(),
+                    ctx.controller.clone(),
+                    ctx.canvas.clone(),
                     job_timer.clone(),
                     toast_timer.clone(),
                 );
             }
         }
     });
-    app.on_pause_or_resume_requested({
-        let controller = controller.clone();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().pause_or_resume()
-        }
+    forward!(shell.on_pause_or_resume_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().pause_or_resume()
     });
-    app.on_cancel_requested({
-        let controller = controller.clone();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().cancel_fuse()
-        }
+    forward!(shell.on_cancel_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().cancel_fuse()
     });
-    app.on_retry_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
+    shell.on_retry_requested({
+        let ctx = ctx.clone();
         let job_timer = job_timer.clone();
         let toast_timer = toast_timer.clone();
-        let app_weak = app.as_weak();
         move || {
             record_surface_input(InputSurface::Other);
-            let started = controller.lock().unwrap().retry_fuse();
+            let started = ctx.lock().retry_fuse();
             if started {
                 start_job_timer(
-                    app_weak.clone(),
-                    controller.clone(),
-                    canvas.clone(),
+                    ctx.app.clone(),
+                    ctx.controller.clone(),
+                    ctx.canvas.clone(),
                     job_timer.clone(),
                     toast_timer.clone(),
                 );
             }
         }
     });
-    app.on_frame_undock_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_direct_input();
-            let _undock = measurement_scope("gui_comparison_undock");
-            let pane = PaneSource::Frame;
-            controller.lock().unwrap().undock_requested(pane);
-            if let Some(app) = app_weak.upgrade() {
-                push_detached_pane(&app, &controller.lock().unwrap());
-                if let Err(error) = open_comparison(&app, pane, &controller, &canvas) {
-                    tracing::error!("could not show the comparison window: {error}");
-                    controller.lock().unwrap().undocked_window_closed(pane);
-                    push_detached_pane(&app, &controller.lock().unwrap());
-                    repaint(&app, &controller, &canvas);
-                }
+    forward!(shell.on_frame_undock_requested, ctx, move || {
+        record_direct_input();
+        let _undock = measurement_scope("gui_comparison_undock");
+        let pane = PaneSource::Frame;
+        ctx.lock().undock_requested(pane);
+        if let Some(app) = ctx.app.upgrade() {
+            push_detached_pane(&app, &ctx.lock());
+            if let Err(error) = open_comparison(&app, pane, &ctx.controller, &ctx.canvas) {
+                tracing::error!("could not show the comparison window: {error}");
+                ctx.lock().undocked_window_closed(pane);
+                push_detached_pane(&app, &ctx.lock());
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
         }
     });
-    app.on_composite_undock_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_direct_input();
-            let _undock = measurement_scope("gui_comparison_undock");
-            let pane = PaneSource::Composite;
-            controller.lock().unwrap().undock_requested(pane);
-            if let Some(app) = app_weak.upgrade() {
-                push_detached_pane(&app, &controller.lock().unwrap());
-                if let Err(error) = open_comparison(&app, pane, &controller, &canvas) {
-                    tracing::error!("could not show the comparison window: {error}");
-                    controller.lock().unwrap().undocked_window_closed(pane);
-                    push_detached_pane(&app, &controller.lock().unwrap());
-                    repaint(&app, &controller, &canvas);
-                }
+    forward!(shell.on_composite_undock_requested, ctx, move || {
+        record_direct_input();
+        let _undock = measurement_scope("gui_comparison_undock");
+        let pane = PaneSource::Composite;
+        ctx.lock().undock_requested(pane);
+        if let Some(app) = ctx.app.upgrade() {
+            push_detached_pane(&app, &ctx.lock());
+            if let Err(error) = open_comparison(&app, pane, &ctx.controller, &ctx.canvas) {
+                tracing::error!("could not show the comparison window: {error}");
+                ctx.lock().undocked_window_closed(pane);
+                push_detached_pane(&app, &ctx.lock());
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
         }
     });
     let pointer_repaint = Rc::new(RepaintGate::default());
-    app.on_canvas_scrolled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_canvas_scrolled({
+        let ctx = ctx.clone();
         let gate = pointer_repaint.clone();
         move |delta_x, delta_y, x, y, ctrl, shift, alt| {
-            dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
+            ctx.dispatch_coalesced(&gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel(delta_x, delta_y, x, y, mods);
                 true
             });
         }
     });
-    app.on_canvas_pointer({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_canvas_pointer({
+        let ctx = ctx.clone();
         let gate = pointer_repaint.clone();
         move |btn, kind, x, y, ctrl, shift, alt| {
-            dispatch_coalesced(&controller, &canvas, &app_weak, &gate, |controller| {
+            ctx.dispatch_coalesced(&gate, |controller| {
                 let mods = modifiers(controller, ctrl, shift, alt);
                 // `kind` is `crates/ui/ui/shell/canvas.slint`'s fold of `PointerEventKind`:
                 // 0 = Down, 1 = Up or Cancel, 2 = Move. `Move` fires on every
@@ -4624,113 +5419,85 @@ pub fn install(
                 // motion of its own -- forwarded as `PointerKind::Move` rather
                 // than folded into `Up`, which would end a live drag on the
                 // first movement.
-                let kind = match kind {
-                    0 => PointerKind::Down,
-                    2 => PointerKind::Move,
-                    _ => PointerKind::Up,
-                };
+                let kind = pointer_kind(kind);
                 controller.pointer(kind, button(btn), x, y, mods)
             });
         }
     });
-    app.on_canvas_dragged({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |x, y| {
-            dispatch_coalesced(
-                &controller,
-                &canvas,
-                &app_weak,
-                &pointer_repaint,
-                |controller| {
-                    controller.pointer_moved(x, y);
-                    true
-                },
-            );
-        }
+    forward!(shell.on_canvas_dragged, ctx, move |x, y| {
+        ctx.dispatch_coalesced(&pointer_repaint, |controller| {
+            controller.pointer_moved(x, y);
+            true
+        });
     });
-    app.on_canvas_resized({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_layout_callback();
-            if let Some(app) = app_weak.upgrade() {
-                let (left, right) = read_pane_geometry(&app);
-                let mut guard = controller.lock().unwrap();
-                match guard.detached_pane() {
-                    Some(PaneSource::Frame) => {
-                        guard.set_pane_geometry_for(PaneSource::Composite, right)
-                    }
-                    Some(PaneSource::Composite) => {
-                        guard.set_pane_geometry_for(PaneSource::Frame, left)
-                    }
-                    None => guard.set_pane_geometry(left, right),
+    forward!(shell.on_canvas_resized, ctx, move || {
+        record_layout_callback();
+        if let Some(app) = ctx.app.upgrade() {
+            let (left, right) = read_pane_geometry(&app);
+            let mut guard = ctx.lock();
+            match guard.detached_pane() {
+                Some(PaneSource::Frame) => {
+                    guard.set_pane_geometry_for(PaneSource::Composite, right)
                 }
-                drop(guard);
-                repaint(&app, &controller, &canvas);
+                Some(PaneSource::Composite) => guard.set_pane_geometry_for(PaneSource::Frame, left),
+                None => guard.set_pane_geometry(left, right),
             }
+            drop(guard);
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_canvas_hover_changed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(shell.on_canvas_hover_changed, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_zoom_in_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::zoom_in)
-    });
-    app.on_zoom_out_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::zoom_out)
-    });
-    app.on_zoom_fit_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::fit)
-    });
+    forward!(shell.on_zoom_in_requested, ctx, move || ctx
+        .dispatch(AppController::zoom_in));
+    forward!(shell.on_zoom_out_requested, ctx, move || ctx
+        .dispatch(AppController::zoom_out));
+    forward!(shell.on_zoom_fit_requested, ctx, move || ctx
+        .dispatch(AppController::fit));
+    // Runs ahead of whatever holds keyboard focus, so neither a text field nor
+    // an overlay can swallow the stop key.
+    forward!(
+        app.on_stop_key_pressed,
+        ctx,
+        move |text, ctrl, shift, alt, repeat| {
+            let mut controller = ctx.lock();
+            stop_from_key(&mut controller, &text, ctrl, shift, alt, repeat)
+        }
+    );
     // The five chrome keys are consulted before the rebindable table on
     // every key press, whether or not the projects overlay is open, so none
     // of them can be shadowed by a user's `settings.toml` `[input]` table.
     app.on_canvas_key_pressed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         let toast_timer = toast_timer.clone();
         move |text, ctrl, shift, alt| {
             let mods = {
-                let controller = controller.lock().unwrap();
+                let controller = ctx.lock();
                 modifiers(&controller, ctrl, shift, alt)
             };
-            let chrome = controller.lock().unwrap().chrome_key(text.as_str(), mods);
+            let chrome = ctx.lock().chrome_key(text.as_str(), mods);
             match chrome {
-                ChromeKey::None => dispatch(&controller, &canvas, &app_weak, |controller| {
-                    controller.key(true, text.as_str(), mods);
-                }),
+                ChromeKey::None => {
+                    ctx.dispatch(|controller| {
+                        controller.key(true, text.as_str(), mods);
+                    });
+                    arm_rig_poll(&ctx.app, &ctx.controller);
+                }
                 ChromeKey::Consumed => record_gallery_input(),
                 ChromeKey::RefusalDismissed => {
                     record_gallery_input();
-                    close_refusal_dialog(&app_weak, &controller, &canvas);
+                    close_refusal_dialog(&ctx.app, &ctx.controller, &ctx.canvas);
                 }
                 ChromeKey::NewProject => {
                     record_surface_input(InputSurface::Other);
                     open_from_picker(
-                        &controller,
-                        &canvas,
-                        &app_weak,
+                        &ctx.controller,
+                        &ctx.canvas,
+                        &ctx.app,
                         &load_timer,
                         DialogRequest::Entry,
                     )
@@ -4738,181 +5505,143 @@ pub fn install(
                 ChromeKey::OpenProject => {
                     record_surface_input(InputSurface::Other);
                     open_from_picker(
-                        &controller,
-                        &canvas,
-                        &app_weak,
+                        &ctx.controller,
+                        &ctx.canvas,
+                        &ctx.app,
                         &load_timer,
                         DialogRequest::Project,
                     )
                 }
                 ChromeKey::SaveProject => {
                     record_gallery_input();
-                    save_active_project(&controller, &canvas, &app_weak, &toast_timer)
+                    save_active_project(&ctx.controller, &ctx.canvas, &ctx.app, &toast_timer)
                 }
             }
         }
     });
-    app.on_canvas_key_released({
-        let controller = controller.clone();
+    forward!(
+        app.on_canvas_key_released,
+        ctx,
         move |text, ctrl, shift, alt| {
             record_direct_input();
-            let mut controller = controller.lock().unwrap();
+            let mut controller = ctx.lock();
             let mods = modifiers(&controller, ctrl, shift, alt);
             controller.key(false, text.as_str(), mods);
         }
+    );
+    forward!(shell.on_canvas_focus_changed, ctx, move || {
+        record_direct_input();
+        ctx.lock().clear_input_modifiers()
     });
-    app.on_canvas_focus_changed({
-        let controller = controller.clone();
-        move || {
-            record_direct_input();
-            controller.lock().unwrap().clear_input_modifiers()
-        }
+    forward!(shell.on_notification_row_clicked, ctx, move |id| {
+        dispatch_notifications(&ctx.controller, &ctx.app, |c| {
+            c.select_notification(u64::try_from(id).unwrap_or_default());
+        });
     });
-    app.on_notification_row_clicked({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    forward!(shell.on_notification_selection_moved, ctx, move |delta| {
+        dispatch_notifications(&ctx.controller, &ctx.app, |c| {
+            c.move_notification_selection(delta as isize);
+        });
+    });
+    forward!(shell.on_notification_expansion_toggled, ctx, move || {
+        dispatch_notifications(&ctx.controller, &ctx.app, |c| {
+            c.toggle_notification_expanded()
+        });
+    });
+    forward!(
+        shell.on_notification_center_close_requested,
+        ctx,
+        move || dispatch_notifications(&ctx.controller, &ctx.app, |c| c.close_center())
+    );
+    forward!(
+        shell.on_notification_acknowledge_requested,
+        ctx,
         move |id| {
-            dispatch_notifications(&controller, &app_weak, |c| {
-                c.select_notification(u64::try_from(id).unwrap_or_default());
-            });
-        }
-    });
-    app.on_notification_selection_moved({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |delta| {
-            dispatch_notifications(&controller, &app_weak, |c| {
-                c.move_notification_selection(delta as isize);
-            });
-        }
-    });
-    app.on_notification_expansion_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_notifications(&controller, &app_weak, |c| c.toggle_notification_expanded());
-        }
-    });
-    app.on_notification_center_close_requested({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || dispatch_notifications(&controller, &app_weak, |c| c.close_center())
-    });
-    app.on_notification_acknowledge_requested({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |id| {
-            dispatch_notifications(&controller, &app_weak, |c| {
+            dispatch_notifications(&ctx.controller, &ctx.app, |c| {
                 let _ = c.acknowledge_crash(u64::try_from(id).unwrap_or_default());
             });
         }
-    });
-    app.on_notification_diagnostics_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    );
+    forward!(
+        shell.on_notification_diagnostics_requested,
+        ctx,
         move |id| {
             record_settings_input();
             let (open, section) = {
-                let mut controller = controller.lock().unwrap();
+                let mut controller = ctx.lock();
                 let open = controller.crash_diagnostics(u64::try_from(id).unwrap_or_default());
                 (open, controller.settings_section())
             };
-            if let Some(app) = app_weak.upgrade() {
-                app.set_settings_open(open);
-                app.set_settings_section(section.slug().into());
-                push_performance_view(&app, &controller);
-                push_storage_view(&app, &controller);
-                refresh_toast(&app, &controller);
+            if let Some(app) = ctx.app.upgrade() {
+                app.global::<Shell>().set_settings_open(open);
+                app.global::<Shell>()
+                    .set_settings_section(section.slug().into());
+                push_performance_view(&app, &ctx.controller);
+                push_storage_view(&app, &ctx.controller);
+                refresh_toast(&app, &ctx.controller);
                 direct_publication_scope(InputSurface::Settings);
-                repaint(&app, &controller, &canvas);
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
         }
-    });
-    app.on_toast_activated({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |id| {
-            controller
-                .lock()
-                .unwrap()
-                .activate_toast(u64::try_from(id).unwrap_or_default());
-            if let Some(app) = app_weak.upgrade() {
-                refresh_toast(&app, &controller);
-                push_projects_overlay(&app, &controller.lock().unwrap());
-            }
+    );
+    forward!(shell.on_toast_activated, ctx, move |id| {
+        ctx.lock()
+            .activate_toast(u64::try_from(id).unwrap_or_default());
+        if let Some(app) = ctx.app.upgrade() {
+            refresh_toast(&app, &ctx.controller);
+            push_projects_overlay(&app, &ctx.lock());
         }
     });
-    app.on_toast_hold_changed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |held| dispatch_notifications(&controller, &app_weak, |c| c.hold_toast(held))
+    forward!(shell.on_toast_hold_changed, ctx, move |held| {
+        dispatch_notifications(&ctx.controller, &ctx.app, |c| c.hold_toast(held))
     });
-    app.on_bell_activated({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            controller.lock().unwrap().toggle_center();
-            if let Some(app) = app_weak.upgrade() {
-                refresh_toast(&app, &controller);
-                push_projects_overlay(&app, &controller.lock().unwrap());
-                push_calculator(&app, &controller.lock().unwrap());
-                push_analytics(&app, &controller.lock().unwrap());
-            }
+    forward!(shell.on_bell_activated, ctx, move || {
+        ctx.lock().toggle_center();
+        if let Some(app) = ctx.app.upgrade() {
+            refresh_toast(&app, &ctx.controller);
+            push_projects_overlay(&app, &ctx.lock());
+            push_calculator(&app, &ctx.lock());
+            push_analytics(&app, &ctx.lock());
         }
     });
-    app.on_settings_open_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_settings_input();
-            let open = controller.lock().unwrap().open_settings();
-            if let Some(app) = app_weak.upgrade() {
-                app.set_settings_open(open);
-                push_performance_view(&app, &controller);
-                push_storage_view(&app, &controller);
-                direct_publication_scope(InputSurface::Settings);
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(shell.on_settings_open_requested, ctx, move || {
+        record_settings_input();
+        let open = ctx.lock().open_settings();
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().set_settings_open(open);
+            push_performance_view(&app, &ctx.controller);
+            push_storage_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Settings);
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_settings_close_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_settings_input();
-            let open = controller.lock().unwrap().close_settings();
-            if let Some(app) = app_weak.upgrade() {
-                app.set_settings_open(open);
-                direct_publication_scope(InputSurface::Settings);
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(shell.on_settings_close_requested, ctx, move || {
+        record_settings_input();
+        let open = ctx.lock().close_settings();
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().set_settings_open(open);
+            direct_publication_scope(InputSurface::Settings);
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_settings_section_selected({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |section| {
-            record_settings_input();
-            let Some(parsed) = SettingsSection::from_slug(section.as_str()) else {
-                return;
-            };
-            controller.lock().unwrap().select_settings_section(parsed);
-            if let Some(app) = app_weak.upgrade() {
-                app.set_input_map_viewport_y(0.0);
-                app.set_settings_section(parsed.slug().into());
-                push_performance_view(&app, &controller);
-                push_storage_view(&app, &controller);
-                direct_publication_scope(InputSurface::Settings);
-            }
+    forward!(shell.on_settings_section_selected, ctx, move |section| {
+        record_settings_input();
+        let Some(parsed) = SettingsSection::from_slug(section.as_str()) else {
+            return;
+        };
+        ctx.lock().select_settings_section(parsed);
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().set_input_map_viewport_y(0.0);
+            app.global::<Shell>()
+                .set_settings_section(parsed.slug().into());
+            push_performance_view(&app, &ctx.controller);
+            push_storage_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Settings);
         }
     });
-    app.on_appearance_presentation_selected({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        let canvas = canvas.clone();
+    forward!(
+        shell.on_appearance_presentation_selected,
+        ctx,
         move |choice| {
             let Some(presentation) =
                 crate::appearance_settings::SourcePresentation::from_slug(choice.as_str())
@@ -4920,417 +5649,585 @@ pub fn install(
                 return;
             };
             let save_error = {
-                let mut state = controller.lock().unwrap();
+                let mut state = ctx.lock();
                 state.set_source_presentation(presentation);
                 state.appearance_save_error().map(str::to_owned)
             };
-            if let Some(app) = app_weak.upgrade() {
-                app.set_appearance_presentation(presentation.slug().into());
-                app.set_appearance_menu_open(false);
-                app.set_appearance_save_error(save_error.unwrap_or_default().into());
-                push_images_panel(&app, &controller.lock().unwrap());
-                repaint(&app, &controller, &canvas);
+            if let Some(app) = ctx.app.upgrade() {
+                app.global::<Shell>()
+                    .set_appearance_presentation(presentation.slug().into());
+                app.global::<Shell>().set_appearance_menu_open(false);
+                app.global::<Shell>()
+                    .set_appearance_save_error(save_error.unwrap_or_default().into());
+                push_images_panel(&app, &ctx.lock());
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
         }
-    });
-    app.on_appearance_sharpness_heatmap_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |on| {
-            let save_error = {
-                let mut state = controller.lock().unwrap();
-                state.set_sharpness_heatmap(on);
-                state.appearance_save_error().map(str::to_owned)
-            };
-            if let Some(app) = app_weak.upgrade() {
-                app.set_appearance_sharpness_heatmap(on);
-                app.set_appearance_save_error(save_error.unwrap_or_default().into());
+    );
+    forward!(shell.on_appearance_reduce_motion_toggled, ctx, move |on| {
+        let save_error = {
+            let mut state = ctx.lock();
+            state.set_reduce_motion(on);
+            state.appearance_save_error().map(str::to_owned)
+        };
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().set_appearance_reduce_motion(on);
+            app.global::<Theme>().set_reduce_motion(on);
+            app.global::<Shell>()
+                .set_appearance_save_error(save_error.unwrap_or_default().into());
+        }
+        COMPARISON_WINDOW.with(|slot| {
+            if let Some(window) = slot.borrow().as_ref() {
+                window.global::<comparison::Theme>().set_reduce_motion(on);
             }
+        });
+    });
+    forward!(shell.on_appearance_menu_toggled, ctx, move || {
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>()
+                .set_appearance_menu_open(!app.global::<Shell>().get_appearance_menu_open());
         }
     });
-    app.on_appearance_reduce_motion_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |on| {
-            let save_error = {
-                let mut state = controller.lock().unwrap();
-                state.set_reduce_motion(on);
-                state.appearance_save_error().map(str::to_owned)
-            };
-            if let Some(app) = app_weak.upgrade() {
-                app.set_appearance_reduce_motion(on);
-                app.global::<Theme>().set_reduce_motion(on);
-                app.set_appearance_save_error(save_error.unwrap_or_default().into());
-            }
-            COMPARISON_WINDOW.with(|slot| {
-                if let Some(window) = slot.borrow().as_ref() {
-                    window.global::<comparison::Theme>().set_reduce_motion(on);
-                }
-            });
-        }
-    });
-    app.on_appearance_menu_toggled({
-        let app_weak = app.as_weak();
-        move || {
-            if let Some(app) = app_weak.upgrade() {
-                app.set_appearance_menu_open(!app.get_appearance_menu_open());
-            }
-        }
-    });
-    app.on_storage_clear_requested({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().clear_stage_cache();
-            if let Some(app) = app_weak.upgrade() {
-                push_storage_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_update_check_on_start_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |on| {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().set_update_check_on_start(on);
-            if let Some(app) = app_weak.upgrade() {
-                push_update_controls_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_update_check_now_requested({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_surface_input(InputSurface::Other);
-            // The check reports through the sink and needs no join.
-            drop(controller.lock().unwrap().check_for_updates_now());
-            if let Some(app) = app_weak.upgrade() {
-                push_update_controls_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_update_skip_requested({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().skip_update_version();
-            if let Some(app) = app_weak.upgrade() {
-                push_update_controls_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_update_page_requested({
-        let controller = controller.clone();
-        move || {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().open_update_page();
-        }
-    });
-    app.on_performance_gpu_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |on| {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().set_gpu_fusion(on);
-            if let Some(app) = app_weak.upgrade() {
-                push_performance_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_performance_host_cap_edited({
-        let controller = controller.clone();
-        move |text| {
-            record_surface_input(InputSurface::Other);
-            controller
-                .lock()
-                .unwrap()
-                .edit_host_memory_cap(text.as_str());
+    forward!(shell.on_storage_open_requested, ctx, move |row| ctx
+        .lock()
+        .open_storage_folder(&row));
+    forward!(shell.on_storage_clear_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().clear_stage_cache();
+        if let Some(app) = ctx.app.upgrade() {
+            push_storage_view(&app, &ctx.controller);
             direct_publication_scope(InputSurface::Other);
         }
     });
-    app.on_performance_vram_cap_edited({
-        let controller = controller.clone();
-        move |text| {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().edit_vram_cap(text.as_str());
+    forward!(shell.on_update_check_on_start_toggled, ctx, move |on| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().set_update_check_on_start(on);
+        if let Some(app) = ctx.app.upgrade() {
+            push_update_controls_view(&app, &ctx.controller);
             direct_publication_scope(InputSurface::Other);
         }
     });
-    app.on_performance_cap_committed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || performance_change(&app_weak, &controller, |c| c.commit_cap_drafts())
-    });
-    app.on_performance_host_unit_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || performance_change(&app_weak, &controller, |c| c.toggle_host_unit_list())
-    });
-    app.on_performance_vram_unit_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || performance_change(&app_weak, &controller, |c| c.toggle_vram_unit_list())
-    });
-    app.on_performance_host_unit_selected({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |unit| performance_change(&app_weak, &controller, |c| c.set_host_cap_unit(&unit))
-    });
-    app.on_performance_vram_unit_selected({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |unit| performance_change(&app_weak, &controller, |c| c.set_vram_cap_unit(&unit))
-    });
-    app.on_performance_unit_dismissed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || performance_change(&app_weak, &controller, |c| c.close_unit_lists())
-    });
-    app.on_performance_host_cap_cursor_moved({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |cursor_x, viewport_width| {
-            record_surface_input(InputSurface::Other);
-            controller
-                .lock()
-                .unwrap()
-                .host_memory_cap_cursor_moved(cursor_x, viewport_width);
-            if let Some(app) = app_weak.upgrade() {
-                push_performance(&app, &controller, Some(EditedCap::HostMemory));
-                direct_publication_scope(InputSurface::Other);
-            }
+    forward!(shell.on_update_check_now_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        // The check reports through the sink and needs no join.
+        drop(ctx.lock().check_for_updates_now());
+        if let Some(app) = ctx.app.upgrade() {
+            push_update_controls_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Other);
         }
     });
-    app.on_performance_vram_cap_cursor_moved({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |cursor_x, viewport_width| {
-            record_surface_input(InputSurface::Other);
-            controller
-                .lock()
-                .unwrap()
-                .vram_cap_cursor_moved(cursor_x, viewport_width);
-            if let Some(app) = app_weak.upgrade() {
-                push_performance(&app, &controller, Some(EditedCap::Vram));
-                direct_publication_scope(InputSurface::Other);
-            }
+    forward!(shell.on_update_skip_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().skip_update_version();
+        if let Some(app) = ctx.app.upgrade() {
+            push_update_controls_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Other);
         }
     });
-    app.on_diagnostics_minidumps_toggled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    forward!(shell.on_update_page_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().open_update_page();
+    });
+    forward!(shell.on_performance_gpu_toggled, ctx, move |on| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().set_gpu_fusion(on);
+        if let Some(app) = ctx.app.upgrade() {
+            push_performance_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Other);
+        }
+    });
+    forward!(shell.on_performance_host_cap_edited, ctx, move |text| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().edit_host_memory_cap(text.as_str());
+        direct_publication_scope(InputSurface::Other);
+    });
+    forward!(shell.on_performance_vram_cap_edited, ctx, move |text| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().edit_vram_cap(text.as_str());
+        direct_publication_scope(InputSurface::Other);
+    });
+    forward!(shell.on_performance_cap_committed, ctx, move || {
+        performance_change(&ctx.app, &ctx.controller, |c| c.commit_cap_drafts())
+    });
+    forward!(shell.on_performance_host_unit_toggled, ctx, move || {
+        performance_change(&ctx.app, &ctx.controller, |c| c.toggle_host_unit_list())
+    });
+    forward!(shell.on_performance_vram_unit_toggled, ctx, move || {
+        performance_change(&ctx.app, &ctx.controller, |c| c.toggle_vram_unit_list())
+    });
+    forward!(shell.on_performance_host_unit_selected, ctx, move |unit| {
+        performance_change(&ctx.app, &ctx.controller, |c| c.set_host_cap_unit(&unit))
+    });
+    forward!(shell.on_performance_vram_unit_selected, ctx, move |unit| {
+        performance_change(&ctx.app, &ctx.controller, |c| c.set_vram_cap_unit(&unit))
+    });
+    forward!(shell.on_performance_unit_dismissed, ctx, move || {
+        performance_change(&ctx.app, &ctx.controller, |c| c.close_unit_lists())
+    });
+    forward!(
+        shell.on_diagnostics_minidumps_toggled,
+        ctx,
         move |include| {
             record_surface_input(InputSurface::Other);
             // Detached: the rescan's own outcome reaches the window through
             // the sink, the same way `on_diagnostics_primary_clicked`'s
             // write does below.
-            let _ = controller.lock().unwrap().set_include_minidumps(include);
-            if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_view(&app, &controller);
+            let _ = ctx.lock().set_include_minidumps(include);
+            if let Some(app) = ctx.app.upgrade() {
+                push_diagnostics_view(&app, &ctx.controller);
                 direct_publication_scope(InputSurface::Other);
             }
         }
-    });
-    app.on_diagnostics_destination_edited({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |text| {
-            record_surface_input(InputSurface::Other);
-            // Detached: the existence check's answer reaches the window
-            // through the sink.
-            let _ = controller.lock().unwrap().set_destination(text.as_str());
-            if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_destination(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
+    );
+    forward!(shell.on_diagnostics_destination_edited, ctx, move |text| {
+        record_surface_input(InputSurface::Other);
+        // Detached: the existence check's answer reaches the window
+        // through the sink.
+        let _ = ctx.lock().set_destination(text.as_str());
+        if let Some(app) = ctx.app.upgrade() {
+            push_diagnostics_destination(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Other);
         }
     });
-    app.on_diagnostics_destination_cursor_moved({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |cursor_x, viewport_width| {
-            record_surface_input(InputSurface::Other);
-            controller
-                .lock()
-                .unwrap()
-                .diagnostics_destination_cursor_moved(cursor_x, viewport_width);
-            if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_destination(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
-        }
-    });
-    app.on_input_map_scrollbar_pointer({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    forward!(
+        shell.on_input_map_scrollbar_pointer,
+        ctx,
         move |kind, y, content_y, content_height, viewport_height| {
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
             record_settings_input();
-            let offset = controller.lock().unwrap().input_map_scrollbar_pointer(
-                kind,
+            let offset = ctx.lock().input_map_scrollbar_pointer(
+                pointer_kind(kind),
                 y,
                 content_y,
                 content_height,
                 viewport_height,
             );
-            if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
-                app.set_input_map_viewport_y(-offset);
+            if let (Some(offset), Some(app)) = (offset, ctx.app.upgrade()) {
+                app.global::<Shell>().set_input_map_viewport_y(-offset);
             }
         }
-    });
-    app.on_input_map_scrollbar_dragged({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |y, content_height, viewport_height| {
+    );
+    forward!(
+        shell.on_choice_list_scrollbar_pointer,
+        ctx,
+        move |kind, y, content_y, content_height, viewport_height| {
             record_settings_input();
-            let offset = controller.lock().unwrap().input_map_scrollbar_dragged(
+            let offset = ctx.lock().input_map_scrollbar_pointer(
+                pointer_kind(kind),
                 y,
+                content_y,
                 content_height,
                 viewport_height,
             );
-            if let (Some(offset), Some(app)) = (offset, app_weak.upgrade()) {
-                app.set_input_map_viewport_y(-offset);
+            if let (Some(offset), Some(app)) = (offset, ctx.app.upgrade()) {
+                app.global::<Shell>().set_choice_list_viewport_y(-offset);
             }
         }
-    });
-    app.on_diagnostics_manifest_scrollbar_pointer({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    );
+    let flickable_press = |scroll_to: fn(&AppWindow, f32)| {
+        let ctx = ctx.clone();
+        move |kind, y, content_y, content_height, viewport_height| {
+            record_settings_input();
+            let offset = ctx.lock().input_map_scrollbar_pointer(
+                pointer_kind(kind),
+                y,
+                content_y,
+                content_height,
+                viewport_height,
+            );
+            if let (Some(offset), Some(app)) = (offset, ctx.app.upgrade()) {
+                scroll_to(&app, -offset);
+            }
+        }
+    };
+    shell.on_live_settings_scrollbar_pointer(flickable_press(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_settings_viewport_y(v)
+    }));
+    shell.on_live_frames_scrollbar_pointer(flickable_press(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_frames_viewport_y(v)
+    }));
+    shell.on_live_run_gaps_scrollbar_pointer(flickable_press(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_run_gaps_viewport_y(v)
+    }));
+    shell.on_live_run_positions_scrollbar_pointer(flickable_press(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_run_positions_viewport_y(v)
+    }));
+    let flickable_drag = |scroll_to: fn(&AppWindow, f32)| {
+        let ctx = ctx.clone();
+        move |y, content_height, viewport_height| {
+            record_settings_input();
+            let offset = ctx
+                .lock()
+                .flickable_scrollbar_dragged(y, content_height, viewport_height);
+            if let (Some(offset), Some(app)) = (offset, ctx.app.upgrade()) {
+                scroll_to(&app, -offset);
+            }
+        }
+    };
+    shell.on_input_map_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_input_map_viewport_y(v)
+    }));
+    shell.on_live_settings_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_settings_viewport_y(v)
+    }));
+    shell.on_choice_list_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_choice_list_viewport_y(v)
+    }));
+    shell.on_live_frames_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_frames_viewport_y(v)
+    }));
+    shell.on_live_run_gaps_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_run_gaps_viewport_y(v)
+    }));
+    shell.on_live_run_positions_scrollbar_dragged(flickable_drag(|app: &AppWindow, v| {
+        app.global::<Shell>().set_live_run_positions_viewport_y(v)
+    }));
+    forward!(
+        shell.on_diagnostics_manifest_scrollbar_pointer,
+        ctx,
         move |kind, y| {
-            // `kind` is `ff_manifest_list.slint`'s fold of `PointerEventKind`,
-            // the same convention `canvas-pointer` uses: 0 = Down, 1 = Up or
-            // Cancel, 2 = Move.
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
+            let kind = pointer_kind(kind);
             record_surface_input(InputSurface::Other);
-            dispatch_manifest_scroll(&controller, &app_weak, |c| {
+            dispatch_manifest_scroll(&ctx.controller, &ctx.app, |c| {
                 c.manifest_scrollbar_pointer(kind, y)
             });
         }
-    });
-    app.on_diagnostics_manifest_scrollbar_dragged({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    );
+    forward!(
+        shell.on_diagnostics_manifest_scrollbar_dragged,
+        ctx,
         move |y| {
             record_surface_input(InputSurface::Other);
-            dispatch_manifest_scroll(&controller, &app_weak, |c| c.manifest_scrollbar_dragged(y));
+            dispatch_manifest_scroll(&ctx.controller, &ctx.app, |c| {
+                c.manifest_scrollbar_dragged(y)
+            });
         }
-    });
-    app.on_diagnostics_manifest_viewport_height_changed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    );
+    forward!(
+        shell.on_diagnostics_manifest_viewport_height_changed,
+        ctx,
         move |height| {
             record_layout_callback();
-            dispatch_manifest_scroll(&controller, &app_weak, |c| {
+            dispatch_manifest_scroll(&ctx.controller, &ctx.app, |c| {
                 c.set_manifest_viewport_height(height)
             });
         }
+    );
+    forward!(shell.on_diagnostics_manifest_scrolled, ctx, move |delta| {
+        record_surface_input(InputSurface::Other);
+        dispatch_manifest_scroll(&ctx.controller, &ctx.app, |c| c.manifest_scrolled(delta));
     });
-    app.on_diagnostics_manifest_scrolled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |delta| {
-            record_surface_input(InputSurface::Other);
-            dispatch_manifest_scroll(&controller, &app_weak, |c| c.manifest_scrolled(delta));
-        }
-    });
-    app.on_diagnostics_primary_clicked({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_surface_input(InputSurface::Other);
-            // Detached: the write's own outcome reaches the window through
-            // the sink, not through this handle. Every click starts a write
-            // -- a finished bundle re-derives a fresh timestamped
-            // destination first, so exporting again needs no extra click.
-            let _ = controller.lock().unwrap().start_bundle_write();
-            if let Some(app) = app_weak.upgrade() {
-                push_diagnostics_view(&app, &controller);
-                direct_publication_scope(InputSurface::Other);
-            }
+    forward!(shell.on_diagnostics_primary_clicked, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        // Detached: the write's own outcome reaches the window through
+        // the sink, not through this handle. Every click starts a write
+        // -- a finished bundle re-derives a fresh timestamped
+        // destination first, so exporting again needs no extra click.
+        let _ = ctx.lock().start_bundle_write();
+        if let Some(app) = ctx.app.upgrade() {
+            push_diagnostics_view(&app, &ctx.controller);
+            direct_publication_scope(InputSurface::Other);
         }
     });
 
     // The entry path: `open_paths`'s own sink pushes every property a load
     // raises (`ShellEvent::LoadReady` and friends); the load timer's repaint
     // feeds the canvas for whichever tab the open landed on.
-    app.on_open_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_open_requested({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_surface_input(InputSurface::Other);
             open_from_picker(
-                &controller,
-                &canvas,
-                &app_weak,
+                &ctx.controller,
+                &ctx.canvas,
+                &ctx.app,
                 &load_timer,
                 DialogRequest::Images,
             )
         }
     });
-    app.on_plus_clicked({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || dispatch(&controller, &canvas, &app_weak, AppController::select_plus)
+    forward!(shell.on_plus_clicked, ctx, move || ctx
+        .dispatch(AppController::select_plus));
+    forward!(shell.on_live_range_edited, ctx, move |field, text| {
+        let field = match field.as_str() {
+            "start" => RangeField::Start,
+            "end" => RangeField::End,
+            _ => RangeField::Step,
+        };
+        ctx.dispatch_gallery(|controller| {
+            controller.live_edit_range(field, text.as_str());
+        });
     });
-    app.on_tab_selected({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_project(i as usize);
-            })
-        }
+    forward!(shell.on_live_timing_edited, ctx, move |id, text| {
+        ctx.dispatch_gallery(|controller| {
+            controller.live_edit_timing(id.as_str(), text.as_str());
+        });
     });
-    app.on_tab_closed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.request_close(i as usize);
-            })
-        }
+    forward!(shell.on_live_second_axis_edited, ctx, move |id, text| {
+        ctx.dispatch_gallery(|controller| {
+            controller.live_edit_second_axis(id.as_str(), text.as_str());
+        });
     });
-    app.on_tab_scroll_left({
-        let controller = controller.clone();
+    forward!(shell.on_live_reshoot_stepped, ctx, move |delta| {
+        ctx.dispatch_gallery(|controller| {
+            controller.live_step_reshoot(i64::from(delta));
+        });
+    });
+    forward!(shell.on_live_align_frames_toggled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.live_toggle_align_frames();
+        });
+    });
+    forward!(shell.on_live_output_folder_edited, ctx, move |text| {
+        ctx.dispatch_gallery(|controller| {
+            controller.live_set_output_folder(PathBuf::from(text.as_str()));
+        });
+    });
+    forward!(shell.on_live_output_folder_requested, ctx, move || {
+        let folder = ctx.lock().live_output_folder();
+        let Some(folder) = folder else {
+            return;
+        };
+        let ctx = ctx.clone();
+        picker::request(DialogRequest::FolderAt(folder), move |answer| {
+            if let Some(folder) = chosen_path(answer) {
+                ctx.lock().live_set_output_folder(folder);
+            }
+        });
+    });
+    let rig_command = |mutate: fn(&mut AppController)| {
+        let ctx = ctx.clone();
         move || {
-            record_gallery_input();
-            controller.lock().unwrap().scroll_tabs(-1)
+            ctx.dispatch(mutate);
+            settle_rig_input(&ctx.app, &ctx.controller);
         }
+    };
+    shell.on_rig_menu_toggled(rig_command(AppController::toggle_rig_menu));
+    shell.on_jog_back_pressed(rig_command(|c| c.jog(-1)));
+    shell.on_jog_forward_pressed(rig_command(|c| c.jog(1)));
+    shell.on_jog_mode_menu_toggled(rig_command(AppController::toggle_jog_mode_menu));
+    shell.on_jog_start_pressed(rig_command(|c| c.press_jog_end(RangeField::Start)));
+    shell.on_jog_end_pressed(rig_command(|c| c.press_jog_end(RangeField::End)));
+    shell.on_jog_stop_pressed(rig_command(|c| c.stop_jog()));
+    shell.on_start_capture_requested(rig_command(AppController::start_capture));
+    shell.on_capture_pause_requested(rig_command(AppController::pause_capture));
+    shell.on_capture_resume_requested(rig_command(AppController::resume_capture));
+    shell.on_capture_stop_requested(rig_command(AppController::stop_capture));
+    forward!(shell.on_resume_list_picked, ctx, move |key| {
+        ctx.dispatch(|c| c.resume_list_select(key.as_str()))
     });
-    app.on_tab_scroll_right({
-        let controller = controller.clone();
+    shell.on_resume_list_cancelled(rig_command(AppController::resume_list_cancel));
+    shell.on_resume_list_confirmed(rig_command(AppController::resume_list_confirm));
+    shell.on_series_stop_cancelled(rig_command(AppController::series_stop_cancelled));
+    shell.on_series_stop_confirmed(rig_command(AppController::series_stop_confirmed));
+    shell.on_live_close_cancelled(rig_command(AppController::live_close_cancelled));
+    shell.on_live_close_confirmed(rig_command(AppController::live_close_confirmed));
+    shell.on_jog_move_cancelled(rig_command(AppController::cancel_move));
+    shell.on_jog_move_confirmed(rig_command(|c| c.confirm_move(false)));
+    shell.on_jog_move_confirmed_for_session(rig_command(|c| c.confirm_move(true)));
+    shell.on_live_find_range_opened(rig_command(AppController::open_find_range));
+    shell.on_live_find_range_closed(rig_command(AppController::close_find_range));
+    shell.on_live_search_pressed({
+        let search = rig_command(AppController::search);
+        let stop = rig_command(AppController::stop_search);
+        move |stop_shown| if stop_shown { stop() } else { search() }
+    });
+    shell.on_live_use_range_pressed(rig_command(AppController::use_range));
+    forward!(shell.on_live_find_range_edited, ctx, move |field, text| {
+        let field = match field.as_str() {
+            "from" => RangeField::Start,
+            "to" => RangeField::End,
+            _ => RangeField::Step,
+        };
+        ctx.dispatch_gallery(|controller| {
+            controller.find_range_edit(field, text.as_str());
+        });
+    });
+    forward!(shell.on_jog_fine_chosen, ctx, move |fine| ctx
+        .dispatch(|c| c.set_jog_fine(fine)));
+    forward!(shell.on_jog_mode_chosen, ctx, move |id| {
+        ctx.dispatch(|c| c.set_jog_mode(id == "goto"))
+    });
+    shell.on_rig_action_pressed(rig_command(AppController::press_rig_action));
+    shell.on_rig_driver_confirmed(rig_command(AppController::confirm_rig_driver));
+    shell.on_rig_driver_declined(rig_command(AppController::decline_rig_driver));
+    shell.on_rig_test_pressed(rig_command(AppController::press_rig_menu_test));
+    shell.on_rig_test_closed(rig_command(AppController::close_rig_test));
+    shell.on_test_close_cancelled(rig_command(AppController::test_close_cancelled));
+    shell.on_test_close_confirmed(rig_command(AppController::test_close_confirmed));
+    // Opening the editor closes the overlays that share its place, which a
+    // rig input's own push does not show.
+    let rig_open_command = |mutate: fn(&mut AppController)| {
+        let command = rig_command(mutate);
+        let ctx = ctx.clone();
         move || {
-            record_gallery_input();
-            controller.lock().unwrap().scroll_tabs(1)
+            command();
+            if let Some(app) = ctx.app.upgrade() {
+                push_overlays(&app, &ctx.controller);
+            }
+        }
+    };
+    shell.on_rig_settings_requested(rig_open_command(AppController::open_rig_settings));
+    shell.on_rig_settings_closed(rig_command(AppController::close_rig_settings));
+    shell.on_rig_settings_saved(rig_command(AppController::save_rig_settings));
+    shell.on_rig_profile_deleted(rig_command(AppController::delete_rig_profile));
+    shell.on_rig_new_profile_requested(rig_open_command(AppController::open_new_rig_profile));
+    shell.on_rig_profile_delete_asked(rig_command(AppController::ask_rig_profile_delete));
+    shell.on_rig_profile_delete_cancelled(rig_command(AppController::cancel_rig_profile_delete));
+    let rig_edit = {
+        let ctx = ctx.clone();
+        move |mutate: &mut dyn FnMut(&mut AppController)| {
+            ctx.dispatch(|c| mutate(c));
+            settle_rig_input(&ctx.app, &ctx.controller);
+        }
+    };
+    shell.on_rig_name_edited({
+        let edit = rig_edit.clone();
+        move |name| edit(&mut |c| c.edit_rig_settings(|e| e.edit_name(&name)))
+    });
+    shell.on_rig_kind_chosen({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| {
+                edit_column(c, &column, |e, column| {
+                    e.choose_kind(column, Some(id.as_str()))
+                });
+            });
         }
     });
-    app.on_tab_region_width_changed({
-        let controller = controller.clone();
-        move |width| {
-            record_layout_callback();
-            controller.lock().unwrap().set_tab_region_width(width)
+    shell.on_rig_settings_menu_toggled({
+        let edit = rig_edit.clone();
+        move |menu| edit(&mut |c| c.toggle_rig_settings_menu(&menu))
+    });
+    shell.on_rig_field_edited({
+        let edit = rig_edit.clone();
+        move |column, id, text| {
+            edit(&mut |c| {
+                edit_column(c, &column, |e, column| {
+                    let segmented = e
+                        .fields(column)
+                        .iter()
+                        .any(|f| f.id() == id.as_str() && f.control() == Control::Segmented);
+                    if segmented {
+                        e.choose_segment(column, &id, &text);
+                    } else {
+                        e.edit_field(column, &id, &text);
+                    }
+                });
+            });
         }
+    });
+    shell.on_rig_field_removed({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| edit_column(c, &column, |e, column| e.remove_field(column, &id)));
+        }
+    });
+    shell.on_rig_folder_requested({
+        let ctx = ctx.clone();
+        let edit = rig_edit.clone();
+        move |column, id| {
+            let Some(column) = Column::named(&column) else {
+                return;
+            };
+            let start = ctx
+                .lock()
+                .rig()
+                .editor()
+                .and_then(|editor| editor.folder_start(column, &id));
+            let Some(start) = start else {
+                return;
+            };
+            let edit = edit.clone();
+            picker::request(DialogRequest::FolderAt(start), move |answer| {
+                if let Some(folder) = chosen_path(answer) {
+                    edit(&mut |c| {
+                        c.edit_rig_settings(|e| e.choose_folder(column, &id, &folder));
+                    });
+                }
+            });
+        }
+    });
+    shell.on_rig_device_auto_toggled({
+        let edit = rig_edit.clone();
+        move |column, id, on| {
+            edit(&mut |c| {
+                if let Some(column) = Column::named(&column) {
+                    c.toggle_rig_device_auto(column, &id, on);
+                }
+            });
+        }
+    });
+    shell.on_rig_device_search_pressed({
+        let edit = rig_edit.clone();
+        move |column, id| {
+            edit(&mut |c| {
+                if let Some(column) = Column::named(&column) {
+                    c.press_rig_device_search(column, &id);
+                }
+            });
+        }
+    });
+    shell.on_device_choice_picked({
+        let edit = rig_edit.clone();
+        move |value| edit(&mut |c| c.select_rig_device(&value))
+    });
+    shell.on_device_choice_cancelled(rig_command(AppController::cancel_rig_device_choice));
+    shell.on_device_choice_confirmed(rig_command(AppController::confirm_rig_device_choice));
+    shell.on_rig_row_added({
+        let edit = rig_edit.clone();
+        move |group| edit(&mut |c| edit_column(c, &group, |e, column| e.add_row(column)))
+    });
+    shell.on_rig_row_edited({
+        let edit = rig_edit.clone();
+        move |group, index, key, text| {
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            edit(&mut |c| {
+                edit_column(c, &group, |e, column| {
+                    e.edit_row(column, index, &key, &text)
+                });
+            });
+        }
+    });
+    shell.on_rig_row_removed({
+        let edit = rig_edit.clone();
+        move |group, index| {
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            edit(&mut |c| edit_column(c, &group, |e, column| e.remove_row(column, index)));
+        }
+    });
+    forward!(shell.on_rig_profile_chosen, ctx, move |name| {
+        ctx.dispatch(|controller| {
+            if let Err(err) = controller.select_rig_profile(&name) {
+                tracing::warn!("capture profile {name}: {err}");
+            }
+        });
+        settle_rig_input(&ctx.app, &ctx.controller);
+    });
+    forward!(shell.on_live_stack_requested, ctx, move || {
+        ctx.dispatch(AppController::take_live_stack)
+    });
+    forward!(shell.on_tab_selected, ctx, move |i| {
+        ctx.dispatch(|controller| {
+            controller.select_project(i as usize);
+        })
+    });
+    forward!(shell.on_tab_closed, ctx, move |i| {
+        ctx.dispatch(|controller| {
+            controller.request_close(i as usize);
+        })
+    });
+    forward!(shell.on_tab_scroll_left, ctx, move || {
+        record_gallery_input();
+        ctx.lock().scroll_tabs(-1)
+    });
+    forward!(shell.on_tab_scroll_right, ctx, move || {
+        record_gallery_input();
+        ctx.lock().scroll_tabs(1)
+    });
+    forward!(shell.on_tab_region_width_changed, ctx, move |width| {
+        record_layout_callback();
+        ctx.lock().set_tab_region_width(width)
     });
     // A `changed` handler never fires for the initial value, so the
     // viewport's first measurement is read here once.
@@ -5338,104 +6235,82 @@ pub fn install(
         .lock()
         .unwrap()
         .set_tab_region_width(app.get_tab_region_width());
-    app.on_question_open_as_one({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_question_open_as_one({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_gallery_input();
-            let _ = controller
-                .lock()
-                .unwrap()
-                .answer_question(OpenAs::OneProject);
+            let _ = ctx.lock().answer_question(OpenAs::OneProject);
             // The answer's decode runs on a worker, so nothing else pushes
             // `question_open` before it settles -- closed here instead.
             // When a load is already in flight, the question stays pending
             // and the next `push_projects` reopens the dialog.
-            if let Some(app) = app_weak.upgrade() {
-                app.set_question_open(false);
+            if let Some(app) = ctx.app.upgrade() {
+                app.global::<Shell>().set_question_open(false);
                 direct_publication_scope(InputSurface::Gallery);
-                repaint(&app, &controller, &canvas);
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
             start_load_timer(
-                app_weak.clone(),
-                controller.clone(),
-                canvas.clone(),
+                ctx.app.clone(),
+                ctx.controller.clone(),
+                ctx.canvas.clone(),
                 &load_timer,
                 Vec::new(),
             );
         }
     });
-    app.on_question_open_as_many({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_question_open_as_many({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_gallery_input();
-            let _ = controller
-                .lock()
-                .unwrap()
-                .answer_question(OpenAs::NProjects);
-            if let Some(app) = app_weak.upgrade() {
-                app.set_question_open(false);
+            let _ = ctx.lock().answer_question(OpenAs::NProjects);
+            if let Some(app) = ctx.app.upgrade() {
+                app.global::<Shell>().set_question_open(false);
                 direct_publication_scope(InputSurface::Gallery);
-                repaint(&app, &controller, &canvas);
+                repaint(&app, &ctx.controller, &ctx.canvas);
             }
             start_load_timer(
-                app_weak.clone(),
-                controller.clone(),
-                canvas.clone(),
+                ctx.app.clone(),
+                ctx.controller.clone(),
+                ctx.canvas.clone(),
                 &load_timer,
                 Vec::new(),
             );
         }
     });
-    app.on_question_cancelled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_gallery_input();
-            controller.lock().unwrap().cancel_question();
-            if let Some(app) = app_weak.upgrade() {
-                app.set_question_open(false);
-                direct_publication_scope(InputSurface::Gallery);
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(shell.on_question_cancelled, ctx, move || {
+        record_gallery_input();
+        ctx.lock().cancel_question();
+        if let Some(app) = ctx.app.upgrade() {
+            app.global::<Shell>().set_question_open(false);
+            direct_publication_scope(InputSurface::Gallery);
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_refusal_dismissed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            record_gallery_input();
-            controller.lock().unwrap().dismiss_refusal();
-            close_refusal_dialog(&app_weak, &controller, &canvas);
-        }
+    forward!(shell.on_refusal_dismissed, ctx, move || {
+        record_gallery_input();
+        ctx.lock().dismiss_refusal();
+        close_refusal_dialog(&ctx.app, &ctx.controller, &ctx.canvas);
     });
-    app.on_refusal_confirmed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_refusal_confirmed({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_gallery_input();
-            let action = controller.lock().unwrap().refusal_action();
-            controller.lock().unwrap().dismiss_refusal();
-            close_refusal_dialog(&app_weak, &controller, &canvas);
+            let action = ctx.lock().refusal_action();
+            ctx.lock().dismiss_refusal();
+            close_refusal_dialog(&ctx.app, &ctx.controller, &ctx.canvas);
             match action {
                 Some(RefusalAction::PickFolder) => open_from_picker(
-                    &controller,
-                    &canvas,
-                    &app_weak,
+                    &ctx.controller,
+                    &ctx.canvas,
+                    &ctx.app,
                     &load_timer,
                     DialogRequest::Entry,
                 ),
                 Some(RefusalAction::LocateTab(id)) => {
-                    locate_from_picker(&controller, move |c, folder| {
+                    locate_from_picker(&ctx.controller, move |c, folder| {
                         c.locate_frames(LocateTarget::Tab(id), folder);
                     });
                 }
@@ -5443,62 +6318,43 @@ pub fn install(
             }
         }
     });
-    app.on_mismatch_open_anyway({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            controller.lock().unwrap().open_anyway();
-            if let Some(app) = app_weak.upgrade() {
-                push_projects(&app, &controller);
-                push_project_dialogs(&app, &controller.lock().unwrap());
-            }
+    forward!(shell.on_mismatch_open_anyway, ctx, move || {
+        ctx.lock().open_anyway();
+        if let Some(app) = ctx.app.upgrade() {
+            push_projects(&app, &ctx.controller);
+            push_project_dialogs(&app, &ctx.lock());
         }
     });
-    app.on_mismatch_locate_frames({
-        let controller = controller.clone();
-        move || {
-            locate_from_picker(&controller, |c, folder| {
-                c.locate_frames(LocateTarget::Mismatch, folder);
-            })
+    forward!(shell.on_mismatch_locate_frames, ctx, move || {
+        locate_from_picker(&ctx.controller, |c, folder| {
+            c.locate_frames(LocateTarget::Mismatch, folder);
+        })
+    });
+    forward!(shell.on_mismatch_cancelled, ctx, move || {
+        ctx.lock().cancel_mismatch();
+        if let Some(app) = ctx.app.upgrade() {
+            push_project_dialogs(&app, &ctx.lock());
         }
     });
-    app.on_mismatch_cancelled({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            controller.lock().unwrap().cancel_mismatch();
-            if let Some(app) = app_weak.upgrade() {
-                push_project_dialogs(&app, &controller.lock().unwrap());
-            }
+    forward!(shell.on_sources_missing_locate_frames, ctx, move || {
+        locate_from_picker(&ctx.controller, |c, folder| {
+            c.locate_sources_notice(folder);
+        })
+    });
+    forward!(shell.on_sources_missing_closed, ctx, move || {
+        ctx.lock().close_sources_notice();
+        if let Some(app) = ctx.app.upgrade() {
+            push_project_dialogs(&app, &ctx.lock());
         }
     });
-    app.on_sources_missing_locate_frames({
-        let controller = controller.clone();
-        move || {
-            locate_from_picker(&controller, |c, folder| {
-                c.locate_sources_notice(folder);
-            })
-        }
-    });
-    app.on_sources_missing_closed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move || {
-            controller.lock().unwrap().close_sources_notice();
-            if let Some(app) = app_weak.upgrade() {
-                push_project_dialogs(&app, &controller.lock().unwrap());
-            }
-        }
-    });
-    app.on_toast_dismissed({
-        let controller = controller.clone();
+    shell.on_toast_dismissed({
+        let ctx = ctx.clone();
         let toast_timer = toast_timer.clone();
-        let app_weak = app.as_weak();
         move || {
             record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().dismiss_visible_toast();
-            if let Some(app) = app_weak.upgrade() {
-                push_toast(&app, &controller, &toast_timer);
+            ctx.lock().dismiss_visible_toast();
+            if let Some(app) = ctx.app.upgrade() {
+                push_toast(&app, &ctx.controller, &toast_timer);
                 direct_publication_scope(InputSurface::Other);
             }
         }
@@ -5507,455 +6363,304 @@ pub fn install(
     // The settings panel: every callback is a one-line forward,
     // `AppController` alone decides what a row's own kind, section and id
     // mean.
-    app.on_settings_param_changed({
-        let controller = controller.clone();
+    forward!(
+        shell.on_settings_param_changed,
+        ctx,
         move |section, id, fraction| {
             record_settings_input();
-            controller
-                .lock()
-                .unwrap()
+            ctx.lock()
                 .set_param_fraction(section.as_str(), id.as_str(), fraction);
         }
-    });
-    app.on_settings_param_stepped({
-        let controller = controller.clone();
+    );
+    forward!(
+        shell.on_settings_param_stepped,
+        ctx,
         move |section, id, direction| {
             record_settings_input();
-            controller
-                .lock()
-                .unwrap()
+            ctx.lock()
                 .step_param(section.as_str(), id.as_str(), direction);
         }
-    });
-    app.on_settings_param_text_edited({
-        let controller = controller.clone();
+    );
+    forward!(
+        shell.on_settings_param_text_edited,
+        ctx,
         move |section, id, text| {
             record_settings_input();
-            controller
-                .lock()
-                .unwrap()
+            ctx.lock()
                 .set_param_text(section.as_str(), id.as_str(), text.as_str());
         }
-    });
-    app.on_settings_algorithm_selected({
-        let controller = controller.clone();
+    );
+    forward!(
+        shell.on_settings_algorithm_selected,
+        ctx,
         move |section, id| {
             record_settings_input();
-            let mut controller = controller.lock().unwrap();
+            let mut controller = ctx.lock();
             if section.as_str() == "align" {
                 controller.set_align_algorithm(id.as_str());
             } else {
                 controller.set_fuse_algorithm(id.as_str());
             }
         }
+    );
+    forward!(shell.on_settings_reset_all, ctx, move || {
+        record_settings_input();
+        ctx.lock().reset_all_sections()
     });
-    app.on_settings_reset_all({
-        let controller = controller.clone();
-        move || {
-            record_settings_input();
-            controller.lock().unwrap().reset_all_sections()
-        }
+    forward!(shell.on_settings_menu_toggled, ctx, move |section, id| {
+        record_settings_input();
+        ctx.lock()
+            .toggle_param_menu_for(section.as_str(), id.as_str());
     });
-    app.on_settings_menu_toggled({
-        let controller = controller.clone();
-        move |section, id| {
-            record_settings_input();
-            controller
-                .lock()
-                .unwrap()
-                .toggle_param_menu_for(section.as_str(), id.as_str());
-        }
+    forward!(shell.on_settings_more_toggled, ctx, move |section| {
+        record_settings_input();
+        ctx.lock().toggle_section_more(section.as_str());
     });
-    app.on_settings_more_toggled({
-        let controller = controller.clone();
-        move |section| {
-            record_settings_input();
-            controller
-                .lock()
-                .unwrap()
-                .toggle_section_more(section.as_str());
-        }
+    forward!(shell.on_settings_scrolled, ctx, move |delta| {
+        record_settings_input();
+        ctx.lock().scroll_settings_panel(delta)
     });
-    app.on_settings_scrolled({
-        let controller = controller.clone();
-        move |delta| {
-            record_settings_input();
-            controller.lock().unwrap().scroll_settings_panel(delta)
-        }
+    forward!(shell.on_settings_scrollbar_pointer, ctx, move |kind, y| {
+        record_settings_input();
+        let kind = pointer_kind(kind);
+        ctx.lock().scrollbar_pointer(kind, y);
     });
-    app.on_settings_scrollbar_pointer({
-        let controller = controller.clone();
-        move |kind, y| {
-            record_settings_input();
-            // `crates/ui/ui/components/ff_scrollbar.slint`'s own fold of
-            // `PointerEventKind`, the same convention as `canvas.slint`'s:
-            // 0 = Down, 1 = Up or Cancel, 2 = Move.
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
-            controller.lock().unwrap().scrollbar_pointer(kind, y);
-        }
+    forward!(shell.on_settings_scrollbar_dragged, ctx, move |y| {
+        record_settings_input();
+        ctx.lock().scrollbar_dragged(y)
     });
-    app.on_settings_scrollbar_dragged({
-        let controller = controller.clone();
-        move |y| {
-            record_settings_input();
-            controller.lock().unwrap().scrollbar_dragged(y)
-        }
-    });
-    app.on_settings_viewport_height_changed({
-        let controller = controller.clone();
+    forward!(
+        shell.on_settings_viewport_height_changed,
+        ctx,
         move |height| {
             record_layout_callback();
-            controller
-                .lock()
-                .unwrap()
-                .set_settings_viewport_height(height);
+            ctx.lock().set_settings_viewport_height(height);
         }
-    });
+    );
 
     // The `Images` panel's own scroll -- `FFScrollbar`'s twin wiring above.
     // The list scrolls itself; the controller mirrors the offset. A move
     // the scrollbar path already caused is not counted as a second input.
-    app.on_images_viewport_scrolled({
-        let controller = controller.clone();
-        move |offset| {
-            if controller.lock().unwrap().images_viewport_scrolled(offset) {
-                record_images_input();
-                direct_publication_scope(InputSurface::Images);
-            }
+    forward!(shell.on_images_viewport_scrolled, ctx, move |offset| {
+        if ctx.lock().images_viewport_scrolled(offset) {
+            record_images_input();
+            direct_publication_scope(InputSurface::Images);
         }
     });
     // A plain wheel over an `Images` row steps the source row, which also
     // needs a repaint; a refused wheel is the list's own scroll and gets none.
-    app.on_images_frame_wheel({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |row, delta| {
-            let used = controller
-                .lock()
-                .unwrap()
-                .images_list_wheel(row as usize, delta);
-            if used {
-                dispatch(&controller, &canvas, &app_weak, |_| {});
-            }
-            used
+    forward!(shell.on_images_frame_wheel, ctx, move |row, delta| {
+        let used = ctx.lock().images_list_wheel(row as usize, delta);
+        if used {
+            ctx.dispatch(|_| {});
         }
+        used
     });
-    app.on_images_scrollbar_pointer({
-        let controller = controller.clone();
-        move |kind, y| {
-            record_images_input();
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
-            controller.lock().unwrap().images_scrollbar_pointer(kind, y);
-        }
+    forward!(shell.on_images_scrollbar_pointer, ctx, move |kind, y| {
+        record_images_input();
+        let kind = pointer_kind(kind);
+        ctx.lock().images_scrollbar_pointer(kind, y);
     });
-    app.on_images_scrollbar_dragged({
-        let controller = controller.clone();
-        move |y| {
-            record_images_input();
-            controller.lock().unwrap().images_scrollbar_dragged(y)
-        }
+    forward!(shell.on_images_scrollbar_dragged, ctx, move |y| {
+        record_images_input();
+        ctx.lock().images_scrollbar_dragged(y)
     });
-    app.on_images_viewport_height_changed({
-        let controller = controller.clone();
+    forward!(
+        shell.on_images_viewport_height_changed,
+        ctx,
         move |height| {
             record_layout_callback();
-            controller
-                .lock()
-                .unwrap()
-                .set_images_viewport_height(height)
+            ctx.lock().set_images_viewport_height(height)
         }
-    });
+    );
     // The `Checkpoints` panel's own scroll and selection -- `FFScrollbar`'s
     // twin wiring above.
-    app.on_checkpoint_scrolled({
-        let controller = controller.clone();
-        move |delta| {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().scroll_checkpoints_panel(delta)
-        }
+    forward!(shell.on_checkpoint_scrolled, ctx, move |delta| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().scroll_checkpoints_panel(delta)
     });
-    app.on_checkpoint_scrollbar_pointer({
-        let controller = controller.clone();
+    forward!(
+        shell.on_checkpoint_scrollbar_pointer,
+        ctx,
         move |kind, y| {
             record_surface_input(InputSurface::Other);
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
-            controller
-                .lock()
-                .unwrap()
-                .checkpoints_scrollbar_pointer(kind, y);
+            let kind = pointer_kind(kind);
+            ctx.lock().checkpoints_scrollbar_pointer(kind, y);
         }
+    );
+    forward!(shell.on_checkpoint_scrollbar_dragged, ctx, move |y| {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().checkpoints_scrollbar_dragged(y)
     });
-    app.on_checkpoint_scrollbar_dragged({
-        let controller = controller.clone();
-        move |y| {
-            record_surface_input(InputSurface::Other);
-            controller.lock().unwrap().checkpoints_scrollbar_dragged(y)
-        }
-    });
-    app.on_checkpoint_viewport_height_changed({
-        let controller = controller.clone();
-        move |height| {
-            controller
-                .lock()
-                .unwrap()
-                .set_checkpoints_viewport_height(height)
-        }
-    });
+    forward!(
+        shell.on_checkpoint_viewport_height_changed,
+        ctx,
+        move |height| { ctx.lock().set_checkpoints_viewport_height(height) }
+    );
     controller
         .lock()
         .unwrap()
         .set_checkpoints_viewport_height(app.get_checkpoint_viewport_height());
-    app.on_checkpoint_selected({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |c| {
-                c.select_checkpoint_row(i as usize)
-            })
-        }
+    forward!(shell.on_checkpoint_selected, ctx, move |i| {
+        ctx.dispatch(|c| c.select_checkpoint_row(i as usize))
     });
 
-    app.on_checkpoint_delete_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |c| {
-                c.request_checkpoint_delete(i as usize)
-            })
-        }
+    forward!(shell.on_checkpoint_delete_requested, ctx, move |i| {
+        ctx.dispatch(|c| c.request_checkpoint_delete(i as usize))
     });
-    app.on_checkpoint_delete_cancelled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |c| {
-                c.cancel_checkpoint_delete()
-            })
-        }
+    forward!(shell.on_checkpoint_delete_cancelled, ctx, move || {
+        ctx.dispatch_gallery(|c| c.cancel_checkpoint_delete())
     });
-    app.on_checkpoint_delete_confirmed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |c| {
-                c.confirm_checkpoint_delete()
-            })
-        }
+    forward!(shell.on_checkpoint_delete_confirmed, ctx, move || {
+        ctx.dispatch_gallery(|c| c.confirm_checkpoint_delete())
     });
 
-    app.on_images_add_frames_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_images_add_frames_requested({
+        let ctx = ctx.clone();
         let toast_timer = toast_timer.clone();
         move || {
             record_images_input();
-            let tab_id = active_tab_id(&controller);
-            let (controller, canvas) = (controller.clone(), canvas.clone());
-            let (app_weak, toast_timer) = (app_weak.clone(), toast_timer.clone());
+            let tab_id = active_tab_id(&ctx.controller);
+            let (ctx, toast_timer) = (ctx.clone(), toast_timer.clone());
             picker::request(DialogRequest::Frames, move |answer| {
                 // The frames belong to the tab that asked for them.
-                let Some(paths) = answer.filter(|_| active_tab_id(&controller) == tab_id) else {
+                let Some(paths) = answer.filter(|_| active_tab_id(&ctx.controller) == tab_id)
+                else {
                     return;
                 };
-                dispatch(&controller, &canvas, &app_weak, |controller| {
+                ctx.dispatch(|controller| {
                     let _ = controller.add_frames(&paths);
                 });
-                if let Some(app) = app_weak.upgrade() {
-                    push_toast(&app, &controller, &toast_timer);
+                if let Some(app) = ctx.app.upgrade() {
+                    push_toast(&app, &ctx.controller, &toast_timer);
                 }
             });
         }
     });
-    app.on_images_sort_menu_toggled({
-        let controller = controller.clone();
-        move || {
-            record_images_input();
-            controller.lock().unwrap().toggle_images_sort_menu()
+    forward!(shell.on_images_sort_menu_toggled, ctx, move || {
+        record_images_input();
+        ctx.lock().toggle_images_sort_menu()
+    });
+    forward!(shell.on_images_sort_selected, ctx, move |id| {
+        record_images_input();
+        let sort = match id.as_str() {
+            "capture-time" => crate::images::FrameSort::CaptureTime,
+            _ => crate::images::FrameSort::Name,
+        };
+        ctx.dispatch(|controller| {
+            controller.set_frame_sort(sort);
+        });
+    });
+    forward!(shell.on_images_frame_excluded_toggled, ctx, move |i| {
+        record_images_input();
+        let mut controller = ctx.lock();
+        if let Some(frame) = controller.image_row_frame(i as usize) {
+            controller.toggle_frame_excluded(frame);
         }
     });
-    app.on_images_sort_selected({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |id| {
-            record_images_input();
-            let sort = match id.as_str() {
-                "capture-time" => crate::images::FrameSort::CaptureTime,
-                _ => crate::images::FrameSort::Name,
-            };
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.set_frame_sort(sort);
-            });
-        }
+    forward!(shell.on_images_frame_selected, ctx, move |i| {
+        ctx.dispatch(|controller| {
+            controller.select_image_row(i as usize);
+        });
     });
-    app.on_images_frame_excluded_toggled({
-        let controller = controller.clone();
-        move |i| {
-            record_images_input();
-            let mut controller = controller.lock().unwrap();
+    forward!(shell.on_analytics_frame_chosen, ctx, move |i| {
+        let Ok(index) = usize::try_from(i) else {
+            return;
+        };
+        ctx.dispatch(|controller| {
+            controller.select_analytics_frame(index);
+        });
+    });
+    forward!(shell.on_images_frame_keyboard_moved, ctx, move |delta| {
+        record_images_input();
+        ctx.dispatch(|controller| {
+            controller.select_adjacent_image_row(delta);
+        });
+    });
+    forward!(shell.on_images_frame_remove_requested, ctx, move |i| {
+        ctx.dispatch(|controller| {
             if let Some(frame) = controller.image_row_frame(i as usize) {
-                controller.toggle_frame_excluded(frame);
+                controller.remove_frame(frame);
             }
-        }
+        });
     });
-    app.on_images_frame_selected({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_image_row(i as usize);
-            });
-        }
+    forward!(shell.on_frame_warning_cancelled, ctx, move || {
+        ctx.dispatch_shared(InputSurface::Images, |controller| {
+            controller.cancel_frame_change();
+        });
     });
-    app.on_analytics_frame_chosen({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            let Ok(index) = usize::try_from(i) else {
-                return;
-            };
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_analytics_frame(index);
-            });
-        }
-    });
-    app.on_images_frame_keyboard_moved({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |delta| {
-            record_images_input();
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                controller.select_adjacent_image_row(delta);
-            });
-        }
-    });
-    app.on_images_frame_remove_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
-                if let Some(frame) = controller.image_row_frame(i as usize) {
-                    controller.remove_frame(frame);
-                }
-            });
-        }
-    });
-    app.on_frame_warning_cancelled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_shared(
-                InputSurface::Images,
-                &controller,
-                &canvas,
-                &app_weak,
-                |controller| {
-                    controller.cancel_frame_change();
-                },
-            );
-        }
-    });
-    app.on_frame_warning_confirmed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_frame_warning_confirmed({
+        let ctx = ctx.clone();
         let job_timer = job_timer.clone();
         let toast_timer = toast_timer.clone();
         move || {
-            dispatch(&controller, &canvas, &app_weak, |controller| {
+            ctx.dispatch(|controller| {
                 controller.confirm_frame_change();
             });
-            poll_if_work_pending(&app_weak, &controller, &canvas, &job_timer, &toast_timer);
+            poll_if_work_pending(
+                &ctx.app,
+                &ctx.controller,
+                &ctx.canvas,
+                &job_timer,
+                &toast_timer,
+            );
         }
     });
-    app.on_frame_warning_secondary_pressed({
-        let controller = controller.clone();
-        move || {
-            let mut controller = controller.lock().unwrap();
-            let copy = controller.pending_frame_change();
-            if copy.as_ref().is_some_and(|c| c.keep_existing_button) {
-                record_images_input();
-                controller.keep_existing();
-            } else if copy.is_some_and(|c| c.exclude_instead_button) {
-                record_images_input();
-                controller.exclude_instead();
-            } else {
-                record_gallery_input();
-                controller.new_project_instead();
-            }
-        }
-    });
-    app.on_frame_warning_tertiary_pressed({
-        let controller = controller.clone();
-        move || {
+    forward!(shell.on_frame_warning_secondary_pressed, ctx, move || {
+        let mut controller = ctx.lock();
+        let copy = controller.pending_frame_change();
+        if copy.as_ref().is_some_and(|c| c.keep_existing_button) {
+            record_images_input();
+            controller.keep_existing();
+        } else if copy.is_some_and(|c| c.exclude_instead_button) {
+            record_images_input();
+            controller.exclude_instead();
+        } else {
             record_gallery_input();
-            controller.lock().unwrap().new_project_instead();
+            controller.new_project_instead();
         }
     });
-    app.on_divergence_discarded({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            controller.lock().unwrap().discard_fused();
-            if let Some(app) = app_weak.upgrade() {
-                push_projects(&app, &controller);
-                repaint(&app, &controller, &canvas);
-            }
+    forward!(shell.on_frame_warning_tertiary_pressed, ctx, move || {
+        record_gallery_input();
+        ctx.lock().new_project_instead();
+    });
+    forward!(shell.on_divergence_discarded, ctx, move || {
+        ctx.lock().discard_fused();
+        if let Some(app) = ctx.app.upgrade() {
+            push_projects(&app, &ctx.controller);
+            repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
-    app.on_divergence_kept({
+    shell.on_divergence_kept({
+        let ctx = ctx.clone();
         let toast_timer = toast_timer.clone();
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
         move || {
-            controller.lock().unwrap().keep_fused();
-            if let Some(app) = app_weak.upgrade() {
-                push_projects(&app, &controller);
-                repaint(&app, &controller, &canvas);
-                push_toast(&app, &controller, &toast_timer);
+            ctx.lock().keep_fused();
+            if let Some(app) = ctx.app.upgrade() {
+                push_projects(&app, &ctx.controller);
+                repaint(&app, &ctx.controller, &ctx.canvas);
+                push_toast(&app, &ctx.controller, &toast_timer);
             }
         }
     });
-    app.on_close_guard_cancelled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.close_guard_cancelled();
-            });
-        }
+    forward!(shell.on_rail_close_cancelled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.rail_close_cancelled();
+        });
     });
-    app.on_close_guard_secondary_pressed({
+    forward!(shell.on_rail_close_confirmed, ctx, move || {
+        ctx.dispatch_gallery(AppController::rail_close_confirmed);
+    });
+    forward!(shell.on_close_guard_cancelled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.close_guard_cancelled();
+        });
+    });
+    shell.on_close_guard_secondary_pressed({
         let guard = GuardSave {
-            controller: controller.clone(),
-            canvas: canvas.clone(),
-            app_weak: app.as_weak(),
+            controller: ctx.controller.clone(),
+            canvas: ctx.canvas.clone(),
+            app_weak: ctx.app.clone(),
             job_timer: job_timer.clone(),
             toast_timer: toast_timer.clone(),
         };
@@ -5964,195 +6669,152 @@ pub fn install(
             guard.clone().secondary();
         }
     });
-    app.on_close_guard_confirmed({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_close_guard_confirmed({
+        let ctx = ctx.clone();
         let job_timer = job_timer.clone();
         let toast_timer = toast_timer.clone();
         move || {
-            dispatch_gallery(
-                &controller,
-                &canvas,
-                &app_weak,
-                AppController::close_guard_confirmed,
+            ctx.dispatch_gallery(AppController::close_guard_confirmed);
+            poll_if_work_pending(
+                &ctx.app,
+                &ctx.controller,
+                &ctx.canvas,
+                &job_timer,
+                &toast_timer,
             );
-            poll_if_work_pending(&app_weak, &controller, &canvas, &job_timer, &toast_timer);
         }
     });
     push_calculator(app, &controller.lock().unwrap());
     push_analytics(app, &controller.lock().unwrap());
-    app.on_analytics_toggled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.toggle_analytics();
-            });
-        }
+    forward!(shell.on_analytics_toggled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.toggle_analytics();
+        });
     });
-    app.on_calculator_toggled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.toggle_calculator();
-            });
-        }
+    forward!(shell.on_calculator_toggled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.toggle_calculator();
+        });
     });
-    app.on_calculator_optics_chosen({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |label| {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.calculator_set_optics(label.as_str());
-            });
-        }
+    forward!(shell.on_calculator_optics_chosen, ctx, move |label| {
+        ctx.dispatch_gallery(|controller| {
+            controller.calculator_set_optics(label.as_str());
+        });
     });
-    app.on_calculator_field_edited({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |slot, text| {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller
-                    .calculator_edit(usize::try_from(slot).unwrap_or_default(), text.as_str());
-            });
-        }
+    forward!(shell.on_calculator_field_edited, ctx, move |slot, text| {
+        ctx.dispatch_gallery(|controller| {
+            controller.calculator_edit(usize::try_from(slot).unwrap_or_default(), text.as_str());
+        });
+    });
+    forward!(shell.on_calculator_apply_requested, ctx, move || {
+        ctx.dispatch_gallery(AppController::calculator_apply);
     });
     // The projects overlay: the tab strip's own toggle, the gallery's
     // scroll -- `FFScrollbar`'s twin wiring above -- and its cards' own
     // click-through.
-    app.on_projects_overlay_toggled({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.toggle_projects_overlay();
-            });
-        }
+    forward!(shell.on_projects_overlay_toggled, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            controller.toggle_projects_overlay();
+        });
     });
     // The rail's own actions: New/Open reuse the picker any other open path
     // uses; Close closes whichever tab is active, the same as `Ctrl+W` would.
-    app.on_projects_new_project_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_projects_new_project_requested({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_gallery_input();
             open_from_picker(
-                &controller,
-                &canvas,
-                &app_weak,
+                &ctx.controller,
+                &ctx.canvas,
+                &ctx.app,
                 &load_timer,
                 DialogRequest::Entry,
             )
         }
     });
-    app.on_projects_open_project_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_projects_open_project_requested({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move || {
             record_gallery_input();
             open_from_picker(
-                &controller,
-                &canvas,
-                &app_weak,
+                &ctx.controller,
+                &ctx.canvas,
+                &ctx.app,
                 &load_timer,
                 DialogRequest::Project,
             )
         }
     });
-    app.on_projects_save_project_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_projects_save_project_requested({
+        let ctx = ctx.clone();
         let toast_timer = toast_timer.clone();
         move || {
             record_gallery_input();
-            save_active_project(&controller, &canvas, &app_weak, &toast_timer)
+            save_active_project(&ctx.controller, &ctx.canvas, &ctx.app, &toast_timer)
         }
     });
-    app.on_projects_close_project_requested({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move || {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                if let Some(i) = controller.active_project() {
-                    controller.request_close(i);
-                }
-            });
-        }
+    forward!(shell.on_projects_close_project_requested, ctx, move || {
+        ctx.dispatch_gallery(|controller| {
+            if let Some(i) = controller.active_project() {
+                controller.request_close(i);
+            }
+        });
     });
-    app.on_projects_card_clicked({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.select_gallery_card(i as usize);
-            })
-        }
+    forward!(shell.on_projects_card_clicked, ctx, move |i| {
+        ctx.dispatch_gallery(|controller| {
+            controller.select_gallery_card(i as usize);
+        })
     });
-    app.on_projects_recent_clicked({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
+    shell.on_projects_recent_clicked({
+        let ctx = ctx.clone();
         let load_timer = load_timer.clone();
         move |i| {
             record_gallery_input();
-            open_recent(&controller, &canvas, &app_weak, &load_timer, i as usize);
+            open_recent(
+                &ctx.controller,
+                &ctx.canvas,
+                &ctx.app,
+                &load_timer,
+                i as usize,
+            );
         }
     });
-    app.on_projects_card_close_clicked({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
-        let app_weak = app.as_weak();
-        move |i| {
-            dispatch_gallery(&controller, &canvas, &app_weak, |controller| {
-                controller.request_close(i as usize);
-            })
-        }
+    forward!(shell.on_projects_card_close_clicked, ctx, move |i| {
+        ctx.dispatch_gallery(|controller| {
+            controller.request_close(i as usize);
+        })
     });
     // `Run again` re-runs that one card's own kept request off the worker
     // thread the same way `fuse-requested`/`retry-requested` do; `Locate
     // frames…` needs the folder picker, which only this event-loop-thread
     // callback can call.
-    app.on_projects_card_action_clicked({
-        let controller = controller.clone();
-        let canvas = canvas.clone();
+    shell.on_projects_card_action_clicked({
+        let ctx = ctx.clone();
         let job_timer = job_timer.clone();
         let toast_timer = toast_timer.clone();
-        let app_weak = app.as_weak();
         move |i| {
             let i = i as usize;
-            let kind = controller.lock().unwrap().gallery_failure_kind(i);
+            let kind = ctx.lock().gallery_failure_kind(i);
             match kind {
                 Some("sources-missing") => {
                     record_gallery_input();
-                    let tab_id = controller.lock().unwrap().tab_id_at(i);
+                    let tab_id = ctx.lock().tab_id_at(i);
                     if let Some(tab_id) = tab_id {
-                        locate_from_picker(&controller, move |c, folder| {
+                        locate_from_picker(&ctx.controller, move |c, folder| {
                             c.locate_frames(LocateTarget::Tab(tab_id), folder);
                         });
                     }
                 }
                 Some("failed") | Some("cancelled") => {
                     record_surface_input(InputSurface::Other);
-                    let started = controller.lock().unwrap().run_gallery_action(i);
+                    let started = ctx.lock().run_gallery_action(i);
                     if started {
                         start_job_timer(
-                            app_weak.clone(),
-                            controller.clone(),
-                            canvas.clone(),
+                            ctx.app.clone(),
+                            ctx.controller.clone(),
+                            ctx.canvas.clone(),
                             job_timer.clone(),
                             toast_timer.clone(),
                         );
@@ -6162,54 +6824,32 @@ pub fn install(
             }
         }
     });
-    app.on_gallery_scrolled({
-        let controller = controller.clone();
-        move |delta| {
-            record_gallery_input();
-            controller.lock().unwrap().scroll_gallery(delta)
-        }
+    forward!(shell.on_gallery_scrolled, ctx, move |delta| {
+        record_gallery_input();
+        ctx.lock().scroll_gallery(delta)
     });
-    app.on_gallery_scrollbar_pointer({
-        let controller = controller.clone();
-        move |kind, y| {
-            record_gallery_input();
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
-            controller
-                .lock()
-                .unwrap()
-                .gallery_scrollbar_pointer(kind, y);
-        }
+    forward!(shell.on_gallery_scrollbar_pointer, ctx, move |kind, y| {
+        record_gallery_input();
+        let kind = pointer_kind(kind);
+        ctx.lock().gallery_scrollbar_pointer(kind, y);
     });
-    app.on_gallery_scrollbar_dragged({
-        let controller = controller.clone();
-        move |y| {
-            record_gallery_input();
-            controller.lock().unwrap().gallery_scrollbar_dragged(y)
-        }
+    forward!(shell.on_gallery_scrollbar_dragged, ctx, move |y| {
+        record_gallery_input();
+        ctx.lock().gallery_scrollbar_dragged(y)
     });
-    app.on_gallery_viewport_height_changed({
-        let controller = controller.clone();
+    forward!(
+        shell.on_gallery_viewport_height_changed,
+        ctx,
         move |height| {
             record_layout_callback();
-            controller
-                .lock()
-                .unwrap()
-                .set_gallery_viewport_height(height)
+            ctx.lock().set_gallery_viewport_height(height)
         }
-    });
-    app.on_gallery_width_changed({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
-        move |width| {
-            record_layout_callback();
-            controller.lock().unwrap().set_gallery_width(width);
-            if let Some(app) = app_weak.upgrade() {
-                push_projects_overlay(&app, &controller.lock().unwrap());
-            }
+    );
+    forward!(shell.on_gallery_width_changed, ctx, move |width| {
+        record_layout_callback();
+        ctx.lock().set_gallery_width(width);
+        if let Some(app) = ctx.app.upgrade() {
+            push_projects_overlay(&app, &ctx.lock());
         }
     });
     // A `changed` handler never fires for the initial value -- the
@@ -6220,19 +6860,14 @@ pub fn install(
         .unwrap()
         .set_gallery_width(app.get_gallery_width());
 
-    app.on_images_frame_drag_pointer({
-        let controller = controller.clone();
-        let app_weak = app.as_weak();
+    shell.on_images_frame_drag_pointer({
+        let ctx = ctx.clone();
         let preview_timer = preview_timer.clone();
         move |i, kind, y| {
             record_images_input();
-            let kind = match kind {
-                0 => PointerKind::Down,
-                2 => PointerKind::Move,
-                _ => PointerKind::Up,
-            };
+            let kind = pointer_kind(kind);
             let captured = {
-                let mut controller = controller.lock().unwrap();
+                let mut controller = ctx.lock();
                 if let Some(frame) = controller.image_row_frame(i as usize) {
                     controller.frame_drag_pointer(frame, kind, y);
                 }
@@ -6241,10 +6876,10 @@ pub fn install(
             if !captured {
                 preview_timer.stop();
             } else if !preview_timer.running() {
-                start_drag_autoscroll(&preview_timer, &app_weak, &controller);
+                start_drag_autoscroll(&preview_timer, &ctx.app, &ctx.controller);
             }
-            if let Some(app) = app_weak.upgrade() {
-                push_images_panel(&app, &controller.lock().unwrap());
+            if let Some(app) = ctx.app.upgrade() {
+                push_images_panel(&app, &ctx.lock());
             }
         }
     });
@@ -6266,6 +6901,20 @@ pub fn install(
         toast_timer,
         preview_timer,
     }
+}
+
+/// Edits the rig settings column called `name`. An unknown name edits nothing
+/// but still counts as a settings edit.
+fn edit_column(
+    controller: &mut AppController,
+    name: &str,
+    edit: impl FnOnce(&mut RigEditor, Column),
+) {
+    controller.edit_rig_settings(|editor| {
+        if let Some(column) = Column::named(name) {
+            edit(editor, column);
+        }
+    });
 }
 
 /// Starts `timer` on the frame-drag autoscroll cadence. It stops itself once
@@ -6316,53 +6965,73 @@ pub fn settle_source_previews(app: &AppWindow, controller: &Arc<Mutex<AppControl
     }
 }
 
+/// Pushes Resume's list of unfinished runs.
+fn push_resume_list(app: &AppWindow, controller: &AppController) {
+    let rows = controller.resume_list();
+    let [titles, keys, notes] = columns(&rows);
+    app.global::<Shell>().set_resume_list_titles(titles);
+    app.global::<Shell>().set_resume_list_keys(keys);
+    app.global::<Shell>().set_resume_list_notes(notes);
+    app.global::<Shell>()
+        .set_resume_list_selected(controller.resume_list_selected().into());
+    app.global::<Shell>()
+        .set_resume_list_open(controller.resume_list_open());
+}
+
 /// Pushes the refusal, fingerprint-mismatch and missing-sources dialogs'
 /// own state -- every place any of the three can newly show or close.
 fn push_project_dialogs(app: &AppWindow, controller: &AppController) {
     match controller.mismatch_copy() {
         Some((_, body, file_name)) => {
-            app.set_mismatch_context(file_name.into());
-            app.set_mismatch_body(body.into());
-            app.set_mismatch_open(true);
+            app.global::<Shell>().set_mismatch_context(file_name.into());
+            app.global::<Shell>().set_mismatch_body(body.into());
+            app.global::<Shell>().set_mismatch_open(true);
         }
-        None => app.set_mismatch_open(false),
+        None => app.global::<Shell>().set_mismatch_open(false),
     }
     match controller.sources_notice() {
         Some((_, body, file_name)) => {
-            app.set_sources_missing_context(file_name.into());
-            app.set_sources_missing_body(body.into());
-            app.set_sources_missing_open(true);
+            app.global::<Shell>()
+                .set_sources_missing_context(file_name.into());
+            app.global::<Shell>().set_sources_missing_body(body.into());
+            app.global::<Shell>().set_sources_missing_open(true);
         }
-        None => app.set_sources_missing_open(false),
+        None => app.global::<Shell>().set_sources_missing_open(false),
     }
-    app.set_refusal_title(controller.refusal_title().unwrap_or_default().into());
-    app.set_refusal_body(controller.last_refusal().unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_refusal_title(controller.refusal_title().unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_refusal_body(controller.last_refusal().unwrap_or_default().into());
     let (dismiss, confirm) = match controller.refusal_action() {
-        Some(RefusalAction::PickFolder) => ("Cancel", "Pick another folder…"),
-        Some(RefusalAction::LocateTab(_)) => ("Cancel", "Locate frames…"),
+        Some(RefusalAction::PickFolder) => ("Cancel", "Choose another folder…"),
+        Some(RefusalAction::LocateTab(_)) => ("Cancel", "Find frames…"),
         Some(RefusalAction::Close) | None => ("Close", ""),
     };
-    app.set_refusal_dismiss_label(dismiss.into());
-    app.set_refusal_confirm_label(confirm.into());
+    app.global::<Shell>()
+        .set_refusal_dismiss_label(dismiss.into());
+    app.global::<Shell>()
+        .set_refusal_confirm_label(confirm.into());
 }
 
 /// Pushes the export modal's own state -- every place it can newly open,
 /// change stage or close. `pub` so a test can call it directly, the same
 /// reason [`push_projects`] is.
 pub fn push_export_dialog(app: &AppWindow, controller: &AppController) {
-    app.set_export_open(controller.export_open());
-    let (context, what) = controller.export_copy().unwrap_or(("", ""));
-    app.set_export_context(context.into());
-    app.set_export_what(what.into());
-    app.set_export_stage(controller.export_stage().into());
-    app.set_export_can_locate(controller.export_can_locate());
-    app.set_export_writing_file_name(controller.export_destination_name().into());
+    app.global::<Shell>()
+        .set_export_open(controller.export_open());
+    app.global::<Shell>()
+        .set_export_context(controller.export_copy().unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_export_stage(controller.export_stage().into());
+    app.global::<Shell>()
+        .set_export_can_locate(controller.export_can_locate());
     let lines: Vec<slint::SharedString> = controller
         .export_refusal_lines()
         .iter()
         .map(|line| line.as_str().into())
         .collect();
-    app.set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
+    app.global::<Shell>()
+        .set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
     if let Some(view) = controller.export_view() {
         push_export_view(app, &view);
     }
@@ -6384,14 +7053,18 @@ fn export_edit(
 /// switch. `pub` so the startup preview shares it.
 pub fn push_export_view(app: &AppWindow, view: &crate::export_settings::ExportView) {
     let _scope = measurement_scope("gui_export_view");
-    app.set_export_format_segments(retained_strings(
-        Some(app.get_export_format_segments()),
-        &view.segments,
-    ));
-    app.set_export_format_selected(view.selected.as_str().into());
-    app.set_export_settings_heading(view.heading.as_str().into());
-    app.set_export_settings_note(view.note.as_str().into());
-    let existing = app.get_export_rows();
+    app.global::<Shell>()
+        .set_export_format_segments(retained_strings(
+            Some(app.global::<Shell>().get_export_format_segments()),
+            &view.segments,
+        ));
+    app.global::<Shell>()
+        .set_export_format_selected(view.selected.as_str().into());
+    app.global::<Shell>()
+        .set_export_settings_heading(view.heading.as_str().into());
+    app.global::<Shell>()
+        .set_export_settings_note(view.note.as_str().into());
+    let existing = app.global::<Shell>().get_export_rows();
     let rows: Vec<ExportRowView> = view
         .rows
         .iter()
@@ -6410,17 +7083,20 @@ pub fn push_export_view(app: &AppWindow, view: &crate::export_settings::ExportVi
             }
         })
         .collect();
-    let updates = sync_rows(existing, rows, |model| app.set_export_rows(model));
+    let updates = sync_rows(existing, rows, |model| {
+        app.global::<Shell>().set_export_rows(model)
+    });
     record_timing(TimingCounter::RowUpdates, updates as u64);
-    app.set_export_open_menu(
+    app.global::<Shell>().set_export_open_menu(
         view.rows
             .iter()
             .find(|row| row.menu_open)
             .map_or("", |row| row.id.as_str())
             .into(),
     );
-    app.set_export_slider_group(view.slider_group);
-    app.set_export_metadata_on(view.metadata);
+    app.global::<Shell>()
+        .set_export_slider_group(view.slider_group);
+    app.global::<Shell>().set_export_metadata_on(view.metadata);
 }
 
 /// Performs one [`ShellEvent`] against the window.
@@ -6457,7 +7133,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
                 ShellMode::Stacking => "stacking",
                 ShellMode::Editor => "editor",
             };
-            app.set_mode(mode.into());
+            app.global::<Shell>().set_mode(mode.into());
             if shell_mode == ShellMode::Editor {
                 push_editor_toolbar(app, &controller.lock().unwrap());
             }
@@ -6472,7 +7148,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
                 DockTab::Images => "images",
                 DockTab::Settings => "settings",
             };
-            app.set_dock_tab(tab.into());
+            app.global::<Shell>().set_dock_tab(tab.into());
         }
         // Every place the export modal opens, changes stage or closes.
         ShellEvent::CheckpointExportRequested => {
@@ -6532,7 +7208,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::QuestionRaised(question) => push_question(app, &question),
         ShellEvent::MismatchRaised => push_project_dialogs(app, &controller.lock().unwrap()),
         ShellEvent::EntryRefused(_) => {
-            app.set_refusal_open(true);
+            app.global::<Shell>().set_refusal_open(true);
             push_project_dialogs(app, &controller.lock().unwrap());
         }
         ShellEvent::SettingsChanged => push_settings_panel(app, &controller.lock().unwrap()),
@@ -6542,6 +7218,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::JobChanged => {
             let controller = controller.lock().unwrap();
             push_job(app, &controller.job_view());
+            push_resume_list(app, &controller);
             // A tab's own run mark changes at the same moments: it starts,
             // queues, is promoted, or settles.
             push_tab_rows(app, &controller);
@@ -6565,14 +7242,16 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::CheckpointsChanged => {
             let mut controller = controller.lock().unwrap();
             push_checkpoint_panel(app, &mut controller);
-            app.set_projects_save_enabled(controller.save_enabled());
+            app.global::<Shell>()
+                .set_projects_save_enabled(controller.save_enabled());
             push_images_panel(app, &controller);
             push_analytics_selection(app, &controller);
         }
         ShellEvent::EditorChanged => {
             let controller = controller.lock().unwrap();
             push_editor_toolbar(app, &controller);
-            app.set_projects_save_enabled(controller.save_enabled());
+            app.global::<Shell>()
+                .set_projects_save_enabled(controller.save_enabled());
         }
         ShellEvent::OverlayChanged | ShellEvent::AnalyticsChanged => push_overlays(app, controller),
         ShellEvent::CalculatorChanged => {
@@ -6581,8 +7260,11 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             push_calculator(app, &controller);
             push_analytics(app, &controller);
         }
+        // Wait before shot shows in the open calculator too.
+        ShellEvent::LiveStackChanged => push_calculator(app, &controller.lock().unwrap()),
         ShellEvent::GalleryScrolled => {
-            app.set_gallery_scroll_y(controller.lock().unwrap().gallery_scroll_y());
+            app.global::<Shell>()
+                .set_gallery_scroll_y(controller.lock().unwrap().gallery_scroll_y());
         }
         // A background load's own three events (`AppController::open_paths`).
         // The indicator's threshold and fade are the Slint region's own
@@ -6610,7 +7292,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
                     push_brush_cursor(app, &controller);
                 }
                 Some(OpenOutcome::Refused(_)) => {
-                    app.set_refusal_open(true);
+                    app.global::<Shell>().set_refusal_open(true);
                     let controller = controller.lock().unwrap();
                     push_project_dialogs(app, &controller);
                     push_brush_cursor(app, &controller);
@@ -6619,28 +7301,29 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             }
             push_busy(app, &controller.lock().unwrap());
         }
-        // A save worker's result is ready; the handler installed with the
-        // window settles it, since only it reaches the canvas and the toast.
+        // A save worker's result is ready: settle it, then show its toast and
+        // the busy indicator, tabs and canvas it changed.
         ShellEvent::SaveReady => {
-            if let Some(handler) = SAVE_HANDLER.with(|slot| slot.borrow().clone()) {
-                handler();
+            if let Some(canvas) = window_canvas()
+                && let Some(toast_timer) = TOAST_SLOT.with(|slot| slot.borrow().upgrade())
+            {
+                publish_saved(app, controller, &canvas, &toast_timer);
             }
         }
-        // A region-render worker parked its regions; the handler installed with
-        // the window settles them and repaints.
+        // A region-render worker parked its regions: install them and repaint.
         ShellEvent::RegionRenderReady => {
-            if let Some(handler) = REGION_RENDER_HANDLER.with(|slot| slot.borrow().clone()) {
-                handler();
+            if let Some(canvas) = window_canvas() {
+                settle_region_renders(app, controller, &canvas);
             }
         }
-        // A checkpoint-render, edit-session or origin-readers worker parked its
-        // result; the handler installed with the window settles it and
-        // repaints.
+        // A checkpoint-render, edit-session, origin-readers or focus peaking
+        // worker parked its result: settle it and repaint.
         ShellEvent::EditSessionReady
         | ShellEvent::OriginReadersReady
+        | ShellEvent::FocusPeakingReady
         | ShellEvent::CheckpointRenderReady => {
-            if let Some(handler) = COMPLETION_HANDLER.with(|slot| slot.borrow().clone()) {
-                handler(event);
+            if let Some(canvas) = window_canvas() {
+                settle_completion(app, controller, &canvas, &event);
             }
         }
         // The settle emits `OverlayChanged` itself, which pushes the cards.
@@ -6668,7 +7351,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             controller.settle_import();
             push_images_panel(app, &controller);
         }
-        // A `Locate frames…` verification (`AppController::locate_frames`)
+        // A `Find frames…` verification (`AppController::locate_frames`)
         // is ready to settle -- relocates the target's frames, or raises
         // the refusal dialog through `settle_locate`'s own
         // `refuse_message`, which raises its own `EntryRefused` event.
@@ -6686,6 +7369,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
 
 #[cfg(test)]
 mod tests {
+    use focusforge_ui::Shell;
     use slint::ComponentHandle as _;
     use std::cell::RefCell;
     use std::path::Path;
@@ -6703,6 +7387,26 @@ mod tests {
         InputSurface, finish_input_batches, record_coalesced_input, record_destroyed_window,
         record_input, take_published_input,
     };
+
+    #[test]
+    fn window_stop_key_reads_the_key_text_slint_gives() {
+        use super::winit::keyboard::{Key, NamedKey};
+        let character = |c: &str| Key::Character(c.into());
+        for (key, text, expected) in [
+            (Key::Named(NamedKey::F8), None, "\u{f70b}"),
+            (Key::Named(NamedKey::Escape), Some("\u{1b}"), "\u{1b}"),
+            (Key::Named(NamedKey::ArrowLeft), None, "\u{f702}"),
+            (Key::Named(NamedKey::ArrowRight), None, "\u{f703}"),
+            (character("p"), Some("p"), "p"),
+            (character("P"), Some("P"), "P"),
+            (character("\u{e9}"), None, "\u{e9}"),
+            (Key::Named(NamedKey::Space), Some(" "), " "),
+            (Key::Named(NamedKey::F5), None, ""),
+            (Key::Named(NamedKey::Tab), Some("\t"), "\t"),
+        ] {
+            assert_eq!(super::slint_key_text(&key, text), expected, "{key:?}");
+        }
+    }
 
     #[test]
     fn source_preview_cache_releases_expired_images_on_an_empty_publication() {
@@ -7066,8 +7770,9 @@ mod tests {
             std::rc::Rc::new(std::cell::RefCell::new(None)),
         );
 
-        app.invoke_images_frame_excluded_toggled(0);
-        app.invoke_frame_warning_cancelled();
+        app.global::<Shell>()
+            .invoke_images_frame_excluded_toggled(0);
+        app.global::<Shell>().invoke_frame_warning_cancelled();
 
         let batches = finish_input_batches();
         let images = batches[2].expect("both real callbacks must record under the Images surface");
@@ -7082,9 +7787,12 @@ mod tests {
 
         // A list scroll that moved is one Images input, published at once;
         // the offset the controller already holds is no input at all.
-        app.invoke_images_viewport_scrolled(crate::images::ROW_HEIGHT);
-        app.invoke_images_viewport_scrolled(crate::images::ROW_HEIGHT);
-        app.invoke_images_frame_excluded_toggled(0);
+        app.global::<Shell>()
+            .invoke_images_viewport_scrolled(crate::images::ROW_HEIGHT);
+        app.global::<Shell>()
+            .invoke_images_viewport_scrolled(crate::images::ROW_HEIGHT);
+        app.global::<Shell>()
+            .invoke_images_frame_excluded_toggled(0);
         let batches = finish_input_batches();
         let toggle = batches[2].expect("the toggle records under the Images surface");
         assert_eq!(
@@ -7147,9 +7855,11 @@ mod tests {
         );
         let _ = finish_input_batches();
 
-        app.invoke_checkpoint_scrolled(40.0);
-        app.invoke_checkpoint_scrollbar_pointer(0, 5.0);
-        app.invoke_checkpoint_scrollbar_dragged(9.0);
+        app.global::<Shell>().invoke_checkpoint_scrolled(40.0);
+        app.global::<Shell>()
+            .invoke_checkpoint_scrollbar_pointer(0, 5.0);
+        app.global::<Shell>()
+            .invoke_checkpoint_scrollbar_dragged(9.0);
 
         let batches = finish_input_batches();
         let other = batches[4].expect("every checkpoint scroll callback records an Other input");
@@ -7314,12 +8024,15 @@ mod tests {
             press_cycle(window, &rig.calls, empty(), Middle, &[]);
         }
 
-        rig.app.set_project_tabs(
+        rig.app.global::<Shell>().set_project_tabs(
             Rc::new(slint::VecModel::from(vec![ProjectTabView {
                 title: "tab".into(),
                 unsaved: false,
                 selected: true,
                 run_mark_icon: "".into(),
+                leading_icon: "".into(),
+                badge: "".into(),
+                badge_live: false,
             }]))
             .into(),
         );
@@ -7437,6 +8150,82 @@ mod tests {
     }
 
     #[test]
+    fn detached_window_shows_the_live_stack_card_and_docks_back() {
+        use i_slint_backend_testing::{ElementHandle, ElementQuery};
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        const NAME: &str =
+            "bridge::tests::detached_window_shows_the_live_stack_card_and_docks_back";
+        if runs_in_child(NAME) {
+            return;
+        }
+        let rig = DragRig::new();
+        let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames");
+        {
+            let mut controller = rig.controller.lock().unwrap();
+            if let Some(load) = controller.open_paths(&[frames]) {
+                load.join().expect("the load worker did not panic");
+            }
+            controller.settle_open().expect("the fixture load settles");
+        }
+        let repaint = || super::repaint(&rig.app, &rig.controller, &rig.canvas);
+        for pane in [PaneSource::Frame, PaneSource::Composite] {
+            rig.controller.lock().unwrap().take_live_stack();
+            match pane {
+                PaneSource::Frame => rig.app.global::<Shell>().invoke_frame_undock_requested(),
+                PaneSource::Composite => rig
+                    .app
+                    .global::<Shell>()
+                    .invoke_composite_undock_requested(),
+            }
+            let window = super::COMPARISON_WINDOW
+                .with(|slot| slot.borrow().as_ref().cloned())
+                .expect("the detached window is kept");
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(820.0, 600.0));
+            let shows_card = || {
+                ElementHandle::find_by_accessible_label(&*window, "No frames yet")
+                    .next()
+                    .is_some()
+            };
+            let dock_controls = || {
+                ElementQuery::from_root(&*window)
+                    .match_id("FFPane::pane-undock")
+                    .find_all()
+                    .len()
+            };
+
+            assert!(shows_card(), "{pane:?}: on the Live stack tab");
+            assert_eq!(dock_controls(), 1, "{pane:?}: without a project");
+
+            rig.controller.lock().unwrap().select_project(0);
+            repaint();
+            assert!(!shows_card(), "{pane:?}: on a project tab");
+
+            rig.controller.lock().unwrap().take_live_stack();
+            repaint();
+            assert!(shows_card(), "{pane:?}: back on the Live stack tab");
+
+            let (x, y) = centre_of(&*window, "FFPane::pane-undock");
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            for event in [
+                WindowEvent::PointerMoved { position },
+                WindowEvent::PointerPressed { position, button },
+                WindowEvent::PointerReleased { position, button },
+            ] {
+                window.window().dispatch_event(event);
+            }
+            assert_eq!(rig.controller.lock().unwrap().detached_pane(), None);
+            assert!(
+                super::COMPARISON_WINDOW.with(|slot| slot.borrow().is_none()),
+                "{pane:?}: docking drops the window and its card"
+            );
+        }
+    }
+
+    #[test]
     fn detached_window_follows_reduced_motion() {
         const NAME: &str = "bridge::tests::detached_window_follows_reduced_motion";
         if runs_in_child(NAME) {
@@ -7471,7 +8260,9 @@ mod tests {
         );
         assert_eq!(fade(), 0);
 
-        rig.app.invoke_appearance_reduce_motion_toggled(false);
+        rig.app
+            .global::<Shell>()
+            .invoke_appearance_reduce_motion_toggled(false);
         assert!(
             !detached
                 .global::<super::comparison::Theme>()
@@ -7479,7 +8270,9 @@ mod tests {
         );
         assert_eq!(fade(), 150);
 
-        rig.app.invoke_appearance_reduce_motion_toggled(true);
+        rig.app
+            .global::<Shell>()
+            .invoke_appearance_reduce_motion_toggled(true);
         assert!(
             detached
                 .global::<super::comparison::Theme>()
@@ -7488,5 +8281,258 @@ mod tests {
         assert!(rig.app.global::<super::Theme>().get_reduce_motion());
         assert!(rig.controller.lock().unwrap().reduce_motion());
         super::hide_comparison();
+    }
+
+    /// The editor's footer over a rig that a stand-in capture holds (an idle
+    /// run control, no worker behind it): the refusal of a rename reaches the
+    /// view as a notice, not as a failure.
+    #[test]
+    fn rig_editor_footer_shows_why_a_rename_is_refused_while_a_capture_holds_the_rig() {
+        const NAME: &str = "bridge::tests::rig_editor_footer_shows_why_a_rename_is_refused_while_a_capture_holds_the_rig";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        focusforge_capture::profile::save(&dir, "p", &stored).expect("the profile saves");
+        let mut controller =
+            AppController::with_capture_config_dir(Some(config.path().to_path_buf()));
+        controller.select_rig_profile("p").expect("p loads");
+        controller.open_rig_settings();
+        controller.hold_idle_rig_capture_for_test();
+
+        super::push_rig(&app, &controller);
+        let untouched = app.global::<Shell>().get_rig_editor();
+        assert_eq!((untouched.footer.as_str(), untouched.can_save), ("", true));
+
+        controller.edit_rig_settings(|editor| editor.edit_name("renamed"));
+        super::push_rig(&app, &controller);
+        let renamed = app.global::<Shell>().get_rig_editor();
+        let reason = controller
+            .rig()
+            .save_refusal()
+            .expect("a rename is refused during a capture");
+        assert!(reason.starts_with("Capture running."), "{reason}");
+        assert_eq!(renamed.footer.as_str(), reason);
+        assert!(!renamed.footer_failed, "a refusal is no save failure");
+        assert!(!renamed.can_save);
+    }
+
+    /// Choosing a saved profile in the popover shows it in the header at
+    /// once, without another input to trigger a push.
+    #[test]
+    fn choosing_a_rig_profile_updates_the_header_immediately() {
+        const NAME: &str = "bridge::tests::choosing_a_rig_profile_updates_the_header_immediately";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        for name in ["first", "second"] {
+            focusforge_capture::profile::save(&dir, name, &stored).expect("the profile saves");
+        }
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("first".into());
+        assert_eq!(app.global::<Shell>().get_rig().name.as_str(), "first");
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("second".into());
+        assert_eq!(app.global::<Shell>().get_rig().name.as_str(), "second");
+        assert!(
+            !app.global::<Shell>().get_rig().menu_open,
+            "choosing closes the popover"
+        );
+    }
+
+    /// Opening the Rig settings overlay closes every other overlay, and the
+    /// view shows them closed without another input.
+    #[test]
+    fn opening_the_rig_settings_overlay_closes_the_other_overlays() {
+        const NAME: &str =
+            "bridge::tests::opening_the_rig_settings_overlay_closes_the_other_overlays";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        focusforge_capture::profile::save(&dir, "first", &stored).expect("the profile saves");
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("first".into());
+
+        type Open = fn(&mut AppController);
+        let openers: [(&str, Open); 4] = [
+            ("calculator", |c| c.toggle_calculator()),
+            ("analytics", |c| {
+                c.toggle_analytics();
+            }),
+            ("projects", |c| c.toggle_projects_overlay()),
+            ("notification center", |c| c.open_center()),
+        ];
+        for (overlay, open) in openers {
+            {
+                let mut controller = controller.lock().unwrap();
+                open(&mut controller);
+                super::push_calculator(&app, &controller);
+                super::push_analytics(&app, &controller);
+                super::push_projects_overlay(&app, &controller);
+            }
+            let shown = (
+                app.global::<Shell>().get_calculator_open(),
+                app.global::<Shell>().get_analytics_open(),
+                app.global::<Shell>().get_projects_overlay_open(),
+                controller.lock().unwrap().notification_center_open(),
+            );
+            assert_ne!(shown, (false, false, false, false), "{overlay} opens");
+
+            app.global::<Shell>().invoke_rig_settings_requested();
+
+            assert!(
+                app.global::<Shell>().get_rig_editor().open,
+                "the editor opens over {overlay}"
+            );
+            assert!(
+                !app.global::<Shell>().get_calculator_open(),
+                "{overlay}: calculator"
+            );
+            assert!(
+                !app.global::<Shell>().get_analytics_open(),
+                "{overlay}: analytics"
+            );
+            assert!(
+                !app.global::<Shell>().get_projects_overlay_open(),
+                "{overlay}: projects"
+            );
+            assert!(
+                !controller.lock().unwrap().notification_center_open(),
+                "{overlay}: notification center"
+            );
+            app.global::<Shell>().invoke_rig_settings_closed();
+        }
+    }
+
+    /// Choosing another profile in the popover while the editor is open makes
+    /// the editor show the chosen profile, a saved one or a new one.
+    #[test]
+    fn choosing_a_rig_profile_while_the_editor_is_open_shows_it_in_the_editor() {
+        const NAME: &str =
+            "bridge::tests::choosing_a_rig_profile_while_the_editor_is_open_shows_it_in_the_editor";
+        if runs_in_child(NAME) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let app = super::AppWindow::new().unwrap();
+        let config = tempfile::tempdir().expect("temporary folder");
+        let stored = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: toml::Table::new(),
+            trigger: None,
+            frames: None,
+            mechanics: focusforge_core::params::ParamValues::new(),
+        };
+        let dir = focusforge_capture_backends::rig::profile_dir(Some(config.path()))
+            .expect("a configuration folder is given");
+        for name in ["first", "second"] {
+            focusforge_capture::profile::save(&dir, name, &stored).expect("the profile saves");
+        }
+        let controller = Arc::new(Mutex::new(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        ))));
+        let canvas = Rc::new(RefCell::new(super::Canvas::default()));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            canvas,
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().set_sink(Arc::new(|_| {}));
+
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("first".into());
+        app.global::<Shell>().invoke_rig_settings_requested();
+        assert_eq!(
+            app.global::<Shell>().get_rig_editor().name.as_str(),
+            "first"
+        );
+
+        // An unsaved edit is discarded, as Cancel discards it.
+        app.global::<Shell>()
+            .invoke_rig_name_edited("edited".into());
+        assert_eq!(
+            app.global::<Shell>().get_rig_editor().name.as_str(),
+            "edited"
+        );
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("second".into());
+        let shown = app.global::<Shell>().get_rig_editor();
+        assert!(
+            shown.open && !shown.new,
+            "the editor stays open on a saved profile"
+        );
+        assert_eq!(shown.name.as_str(), "second");
+        assert_eq!(app.global::<Shell>().get_rig().name.as_str(), "second");
+
+        // A new profile's draft is replaced the same way.
+        app.global::<Shell>().invoke_rig_new_profile_requested();
+        assert!(app.global::<Shell>().get_rig_editor().new);
+        app.global::<Shell>()
+            .invoke_rig_profile_chosen("first".into());
+        let shown = app.global::<Shell>().get_rig_editor();
+        assert!(
+            shown.open && !shown.new,
+            "the draft gives way to the chosen profile"
+        );
+        assert_eq!(shown.name.as_str(), "first");
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The pure tiling arithmetic over a frame extent: no I/O, unit-testable on
 //! its own. [`TilePlan::new`] partitions `width x height` into interior
@@ -374,22 +374,12 @@ impl TilePlan {
         let mut index = 0usize;
         for &(y, h) in &ys {
             for &(x, w) in &xs {
-                let interior = Rect {
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                };
+                let interior = Rect::new(x, y, w, h);
                 let read_x = x.saturating_sub(margin);
                 let read_y = y.saturating_sub(margin);
                 let read_x_end = x.saturating_add(w).saturating_add(margin).min(width);
                 let read_y_end = y.saturating_add(h).saturating_add(margin).min(height);
-                let read = Rect {
-                    x: read_x,
-                    y: read_y,
-                    width: read_x_end - read_x,
-                    height: read_y_end - read_y,
-                };
+                let read = Rect::new(read_x, read_y, read_x_end - read_x, read_y_end - read_y);
                 tiles.push(PlannedTile {
                     index,
                     interior,
@@ -747,39 +737,15 @@ mod tests {
         let plan = TilePlan::new(100, 100, 200, 0).unwrap();
         assert_eq!(plan.len(), 1);
         let tile = &plan.tiles()[0];
-        assert_eq!(
-            tile.interior(),
-            Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100
-            }
-        );
-        assert_eq!(
-            tile.read(),
-            Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100
-            }
-        );
+        assert_eq!(tile.interior(), Rect::new(0, 0, 100, 100));
+        assert_eq!(tile.read(), Rect::new(0, 0, 100, 100));
     }
 
     #[test]
     fn one_pixel_frame_yields_one_tile() {
         let plan = TilePlan::new(1, 1, 512, 0).unwrap();
         assert_eq!(plan.len(), 1);
-        assert_eq!(
-            plan.tiles()[0].interior(),
-            Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1
-            }
-        );
+        assert_eq!(plan.tiles()[0].interior(), Rect::new(0, 0, 1, 1));
     }
 
     #[test]

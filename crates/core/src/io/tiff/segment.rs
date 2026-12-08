@@ -1,9 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Decode one classic-TIFF strip or tile at a time.
 
 use std::borrow::Cow;
+#[cfg(feature = "test-algorithms")]
 use std::fs;
+#[cfg(feature = "test-algorithms")]
 use std::path::Path;
 
 use flate2::{Decompress, FlushDecompress, Status};
@@ -52,6 +54,7 @@ pub(crate) struct SegmentInfo {
 }
 
 /// Validated view over borrowed TIFF bytes for one-segment decoding.
+#[cfg(feature = "test-algorithms")]
 #[derive(Debug)]
 pub struct TiffSegmentDecoder<'a> {
     header: &'a TiffHeader,
@@ -59,6 +62,7 @@ pub struct TiffSegmentDecoder<'a> {
     segments: Vec<SegmentInfo>,
 }
 
+#[cfg(feature = "test-algorithms")]
 impl<'a> TiffSegmentDecoder<'a> {
     /// Validate a parsed TIFF header and its complete file bytes.
     pub fn new(header: &'a TiffHeader, bytes: &'a [u8]) -> Result<Self, TiffError> {
@@ -90,6 +94,7 @@ impl<'a> TiffSegmentDecoder<'a> {
 }
 
 /// File-backed convenience wrapper around [`TiffSegmentDecoder`].
+#[cfg(feature = "test-algorithms")]
 #[derive(Debug)]
 pub struct TiffSegmentReader {
     header: TiffHeader,
@@ -97,6 +102,7 @@ pub struct TiffSegmentReader {
     segments: Vec<SegmentInfo>,
 }
 
+#[cfg(feature = "test-algorithms")]
 impl TiffSegmentReader {
     /// Open and validate a classic TIFF file for one-segment decoding.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TiffError> {

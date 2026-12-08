@@ -1,12 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary: a counting `#[global_allocator]` is process-wide,
 //! so it must never share a binary with a sibling test that would inflate
 //! its reading. Measuring live heap bytes requires implementing the
-//! `unsafe` `GlobalAlloc` trait below.
+//! `unsafe` `GlobalAlloc` trait in `common/counting_alloc.rs`.
 #![allow(unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,51 +24,14 @@ use focusforge_core::project::{
 use focusforge_core::tile::Rect;
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::{LIVE, PEAK};
 
-struct CountingAllocator;
-
-// SAFETY: delegates every operation straight to `System`, the platform
-// allocator that is already sound; the only addition is byte-counting
-// bookkeeping around each call, which touches no allocation itself.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: `layout` is exactly what the caller of `GlobalAlloc::alloc`
-        // must already guarantee is valid; forwarded unchanged to `System`.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            let cur = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-            PEAK.fetch_max(cur, Ordering::SeqCst);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: same contract as `alloc` above, forwarded unchanged.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            if new_size >= layout.size() {
-                let delta = new_size - layout.size();
-                let cur = LIVE.fetch_add(delta, Ordering::SeqCst) + delta;
-                PEAK.fetch_max(cur, Ordering::SeqCst);
-            } else {
-                let delta = layout.size() - new_size;
-                LIVE.fetch_sub(delta, Ordering::SeqCst);
-            }
-        }
-        new_ptr
-    }
-}
+use common::tmp_dir;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: counting_alloc::ProcessWide = counting_alloc::ProcessWide;
 
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
 
@@ -88,26 +52,14 @@ const WIDTH: u32 = 1024;
 const SPP: u32 = 3;
 const FRAMES: u32 = 2;
 
-fn tmp_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn full(width: u32, height: u32) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }
-}
+/// A sealed project of [`seal_op_bearing`]: its path, the root's id and the
+/// op-bearing child's id.
+type Sealed = (PathBuf, String, String);
 
 /// A fused root at `height` plus one small edit on top. Returns the project,
 /// the root's id and the op-bearing child's id, whose view render takes the
 /// blend path rather than the fused path's plain plane stream.
-fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
+fn seal_op_bearing(name: &str, height: u32) -> Sealed {
     let dir = tmp_dir(name);
     let staging = dir.join("staging");
     std::fs::create_dir_all(&staging).unwrap();
@@ -125,7 +77,7 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
     .unwrap();
     writer
         .write_tile(
-            full(WIDTH, height),
+            Rect::new(0, 0, WIDTH, height),
             &vec![100u16; (WIDTH * height * SPP) as usize],
         )
         .unwrap();
@@ -134,8 +86,11 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
     let zmap_path = staging.join("zmap.tif");
     let mut map =
         ZMapWriter::create(&zmap_path, ZMapInfo::new(WIDTH, height, FRAMES).unwrap()).unwrap();
-    map.write_tile(full(WIDTH, height), &vec![0u16; (WIDTH * height) as usize])
-        .unwrap();
+    map.write_tile(
+        Rect::new(0, 0, WIDTH, height),
+        &vec![0u16; (WIDTH * height) as usize],
+    )
+    .unwrap();
     map.finish().unwrap();
 
     let sources: Vec<PathBuf> = (0..FRAMES)
@@ -152,7 +107,7 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
             )
             .unwrap();
             w.write_tile(
-                full(WIDTH, height),
+                Rect::new(0, 0, WIDTH, height),
                 &vec![i as u16 * 10; (WIDTH * height * SPP) as usize],
             )
             .unwrap();
@@ -179,7 +134,7 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
 
     let child = project::append_ops_onto(
         &project_path,
-        &sealed.checkpoint,
+        Some(&sealed.checkpoint),
         vec![Op::frame_stroke(1, vec![Point { x: 4, y: 4 }], 6.0, 0.5)],
         None,
         1,
@@ -190,18 +145,17 @@ fn seal_op_bearing(name: &str, height: u32) -> (PathBuf, String, String) {
 }
 
 /// Peak live-heap growth across [`CheckpointImage::prepare`] plus
-/// [`CheckpointImage::render`] of the whole image into a discarding sink, at
-/// `height`, of the root (`fused`) or its op-bearing child. Asserts the image
-/// spans more than one band, the case that exercises band-bounded memory
-/// rather than a single-shot allocation.
-fn peak_growth_for(height: u32, fused: bool) -> usize {
-    let (project_path, root_id, child_id) =
-        seal_op_bearing(&format!("checkpoint_render_memory_{height}"), height);
+/// [`CheckpointImage::render`] of the whole image into a discarding sink, of
+/// `sealed`'s root (`fused`) or its op-bearing child. Asserts the image spans
+/// more than one band, the case that exercises band-bounded memory rather
+/// than a single-shot allocation.
+fn peak_growth_for(sealed: &Sealed, fused: bool) -> usize {
+    let (project_path, root_id, child_id) = sealed;
     let checkpoint_id = if fused { root_id } else { child_id };
-    let mut project = Project::open(&project_path).unwrap();
+    let mut project = Project::open(project_path).unwrap();
 
     reset_peak();
-    let image = CheckpointImage::prepare(&project, &checkpoint_id).expect("prepare must succeed");
+    let image = CheckpointImage::prepare(&project, checkpoint_id).expect("prepare must succeed");
     let mut bands = 0u32;
     image
         .render(Some(&mut project), image.full(), &mut |_samples, _rect| {
@@ -209,16 +163,14 @@ fn peak_growth_for(height: u32, fused: bool) -> usize {
             Ok(())
         })
         .expect("render must succeed");
-    assert!(
-        bands > 1,
-        "the image at height {height} must span more than one band"
-    );
+    assert!(bands > 1, "the image must span more than one band");
     peak_growth_since_reset()
 }
 
-fn assert_independent_of_height(label: &str, fused: bool) {
-    let short = peak_growth_for(2800, fused);
-    let tall = peak_growth_for(5600, fused);
+/// `short` and `tall` are the projects at heights 2800 and 5600.
+fn assert_independent_of_height(label: &str, fused: bool, short: &Sealed, tall: &Sealed) {
+    let short = peak_growth_for(short, fused);
+    let tall = peak_growth_for(tall, fused);
     let diff = short.abs_diff(tall);
     assert!(
         diff < 1 << 20,
@@ -296,14 +248,13 @@ fn export_peak_growth(
     growth
 }
 
-/// One sealed fused project per height, every format's every option
-/// exported from it in turn: peak growth for each must stay independent of
-/// height, the same band-bounded claim [`assert_independent_of_height`]
-/// checks for the plain render.
-fn export_growths_at(height: u32) -> Vec<(String, usize)> {
-    let (project_path, root_id, _child_id) =
-        seal_op_bearing(&format!("checkpoint_render_memory_export_{height}"), height);
-    let mut project = Project::open(&project_path).unwrap();
+/// Every format's every option exported in turn from `sealed`'s fused root
+/// at `height`: peak growth for each must stay independent of height, the
+/// same band-bounded claim [`assert_independent_of_height`] checks for the
+/// plain render.
+fn export_growths_at(sealed: &Sealed, height: u32) -> Vec<(String, usize)> {
+    let (project_path, root_id, _child_id) = sealed;
+    let mut project = Project::open(project_path).unwrap();
     let dir = tmp_dir(&format!("checkpoint_render_memory_export_out_{height}"));
     every_export_option()
         .into_iter()
@@ -311,7 +262,7 @@ fn export_growths_at(height: u32) -> Vec<(String, usize)> {
             let name = format!("{label}.out");
             (
                 label,
-                export_peak_growth(&mut project, &root_id, &dir, &name, &options),
+                export_peak_growth(&mut project, root_id, &dir, &name, &options),
             )
         })
         .collect()
@@ -325,11 +276,13 @@ fn export_growths_at(height: u32) -> Vec<(String, usize)> {
 const EXPORT_BUDGET: usize = 3 << 20;
 
 // One test, so the two measurements never overlap under the process-wide
-// allocator count.
+// allocator count. Each measurement opens the project afresh.
 #[test]
 fn peak_growth_is_independent_of_height() {
-    assert_independent_of_height("op-bearing render", false);
-    assert_independent_of_height("fused render", true);
+    let short = seal_op_bearing("checkpoint_render_memory_2800", 2800);
+    let tall = seal_op_bearing("checkpoint_render_memory_5600", 5600);
+    assert_independent_of_height("op-bearing render", false, &short, &tall);
+    assert_independent_of_height("fused render", true, &short, &tall);
 
     // A compressed export holds up to one 1 MiB strip per rayon thread. On
     // a pool larger than the strip count of the short image the short export
@@ -338,8 +291,8 @@ fn peak_growth_is_independent_of_height() {
         .num_threads(2)
         .build()
         .unwrap();
-    let short = pool.install(|| export_growths_at(2800));
-    let tall = pool.install(|| export_growths_at(5600));
+    let short = pool.install(|| export_growths_at(&short, 2800));
+    let tall = pool.install(|| export_growths_at(&tall, 5600));
     for ((label, short_growth), (_, tall_growth)) in short.iter().zip(tall.iter()) {
         let diff = short_growth.abs_diff(*tall_growth);
         assert!(
@@ -376,7 +329,7 @@ fn seal_fused(name: &str, width: u32, height: u32, spp: u32, frames: u32) -> (Pa
     .unwrap();
     writer
         .write_tile(
-            full(width, height),
+            Rect::new(0, 0, width, height),
             &vec![100u16; (width * height * spp) as usize],
         )
         .unwrap();
@@ -385,8 +338,11 @@ fn seal_fused(name: &str, width: u32, height: u32, spp: u32, frames: u32) -> (Pa
     let zmap_path = staging.join("zmap.tif");
     let mut map =
         ZMapWriter::create(&zmap_path, ZMapInfo::new(width, height, frames).unwrap()).unwrap();
-    map.write_tile(full(width, height), &vec![0u16; (width * height) as usize])
-        .unwrap();
+    map.write_tile(
+        Rect::new(0, 0, width, height),
+        &vec![0u16; (width * height) as usize],
+    )
+    .unwrap();
     map.finish().unwrap();
 
     let sources: Vec<PathBuf> = (0..frames)
@@ -403,7 +359,7 @@ fn seal_fused(name: &str, width: u32, height: u32, spp: u32, frames: u32) -> (Pa
             )
             .unwrap();
             w.write_tile(
-                full(width, height),
+                Rect::new(0, 0, width, height),
                 &vec![i as u16 * 10; (width * height * spp) as usize],
             )
             .unwrap();

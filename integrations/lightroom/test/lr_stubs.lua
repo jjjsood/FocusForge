@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Stand-ins for the Lightroom Classic modules and globals the plug-in uses, for the
 -- headless suite only. Each stub carries a line naming the SDK entry it mirrors; only
 -- what the plug-in calls is implemented. Everything the plug-in does to Lightroom is

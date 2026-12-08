@@ -1,14 +1,16 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A labelled button with an optional leading glyph or icon, in two heights
 // and six tones.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFPressRipple } from "ff_press_ripple.slint";
 
 export component FFButton inherits Rectangle {
     // "primary" | "default" | "quiet" | "danger" | "outlined" | "secondary" (the
-    // default fill, label in `Theme.text-secondary`, dimmed to 40 % when disabled).
+    // default fill, label in `Theme.text-secondary`). Disabled, every kind draws
+    // its fill at half alpha and its label in `Theme.text-disabled`.
     in property <string> kind: "default";
     // The bar height (`ShellGeometry.toolbar-button-height`); the taller,
     // 34 px default otherwise.
@@ -19,19 +21,31 @@ export component FFButton inherits Rectangle {
     // A leading icon image, 16 px, shown instead of `glyph` when set.
     in property <image> icon-source;
     in property <bool> has-icon: false;
+    // The icon takes the failure colour; the label keeps the kind's own.
+    in property <bool> failure-icon: false;
     in property <bool> enabled: true;
-    // While true, a disabled button keeps its normal fill at full opacity
-    // and dims only the label to `Theme.text-disabled`, instead of halving
-    // the whole button's opacity.
+    // While true, a disabled button keeps its full fill and dims only the label.
     in property <bool> dim-label-only: false;
+    // The control's value is where it already stands: accent label on the
+    // subtle accent fill.
+    in property <bool> current: false;
+    // A 1 px strong border over the kind's own fill.
+    in property <bool> bordered: false;
     callback clicked();
 
-    property <color> label-color: !root.enabled && root.dim-label-only
-        ? Theme.text-disabled
-        : (root.kind == "primary" || root.kind == "danger")
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+    // `current` fades too, as it can drop in the same step as `enabled`.
+    property <float> current-mix: root.current ? 1.0 : 0.0;
+    animate current-mix { duration: Theme.motion-fast; easing: ease-out; }
+
+    property <color> kind-ink: (root.kind == "primary" || root.kind == "danger")
         ? Theme.text-on-accent
         : root.kind == "quiet" ? Theme.text-muted
         : root.kind == "secondary" ? Theme.text-secondary : Theme.text-primary;
+    property <color> label-color: Theme.text-disabled.mix(
+        Theme.accent-default.mix(root.kind-ink, root.current-mix), root.disabled-mix);
 
     accessible-role: button;
     accessible-enabled: root.enabled;
@@ -39,22 +53,36 @@ export component FFButton inherits Rectangle {
 
     height: root.compact ? ShellGeometry.toolbar-button-height : 34px;
 
+    property <color> kind-fill: root.kind == "primary" ? Theme.accent-default
+        : root.kind == "danger" ? Theme.status-failure
+        : root.kind == "quiet" ? transparent
+        : root.kind == "outlined" ? Theme.surface-raised
+        : Theme.surface-overlay;
+    property <color> fill: Theme.accent-subtle.mix(root.kind-fill, root.current-mix);
+
     Rectangle {
         border-radius: Theme.radius-sm;
-        background: root.kind == "primary" ? Theme.accent-default
-            : root.kind == "danger" ? Theme.status-failure
-            : root.kind == "quiet" ? transparent
-            : root.kind == "outlined" ? Theme.surface-raised
-            : Theme.surface-overlay;
-        border-width: root.kind == "outlined" ? 1px : 0px;
+        // `transparentize` keeps the quiet kind's transparent fill transparent.
+        background: root.fill.transparentize(root.dim-label-only ? 0.0 : 0.5 * root.disabled-mix);
+        border-width: root.bordered || root.kind == "outlined" ? 1px : 0px;
         border-color: Theme.border-strong;
-        opacity: root.dim-label-only ? 1.0 : (root.enabled ? 1.0 : root.kind == "secondary" ? 0.4 : 0.5);
 
         area := TouchArea {
             enabled: root.enabled;
             width: 100%;
             height: 100%;
-            clicked => { root.clicked(); }
+            clicked => {
+                ripple.click();
+                root.clicked();
+            }
+        }
+
+        ripple := FFPressRipple {
+            pressed: area.pressed;
+            pressed-x: area.pressed-x;
+            pressed-y: area.pressed-y;
+            enabled: root.enabled;
+            radius: Theme.radius-sm;
         }
 
         HorizontalLayout {
@@ -66,7 +94,9 @@ export component FFButton inherits Rectangle {
 
             if root.has-icon: Image {
                 source: root.icon-source;
-                colorize: root.label-color;
+                colorize: root.failure-icon
+                    ? Theme.text-disabled.mix(Theme.status-failure, root.disabled-mix)
+                    : root.label-color;
                 width: Theme.icon-md;
                 height: Theme.icon-md;
                 y: (parent.height - self.height) / 2;

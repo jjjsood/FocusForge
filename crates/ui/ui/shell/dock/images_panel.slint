@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The `Images` panel: a header (count, add, sort) and the scrolling frame
 // list.
@@ -6,6 +6,8 @@
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFImageRow } from "../../components/ff_image_row.slint";
+import { GapTag } from "../../components/ff_gap_cell.slint";
+import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFSectionHeading } from "../../components/ff_section_heading.slint";
 import { FFDragLandingMarker } from "../../components/ff_drag_landing_marker.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
@@ -13,34 +15,8 @@ import { FFMenuList } from "../../components/ff_menu_list.slint";
 import { FFIconButton } from "../../components/ff_icon_button.slint";
 import { FFPanePlaceholder } from "../../components/ff_pane_placeholder.slint";
 import { FFDisabledScrim } from "../../components/ff_disabled_scrim.slint";
-
-/// One row of the panel's flat list -- the `.slint` twin of
-/// `crate::images::ImageRow`. `kind` is "frame", "checkpoint", "hidden" or
-/// "heading"; a heading carries its count in `time-text`. `index` is the
-/// row's place in the whole list and `top` its offset from the list's top.
-export struct ImageRowView {
-    kind: string,
-    method: string,
-    strokes: string,
-    badges: [string],
-    collapsed: bool,
-    top: length,
-    height: length,
-    index: int,
-    chip: color,
-    name: string,
-    full-name: string,
-    time-text: string,
-    capture-stamp: string,
-    excluded: bool,
-    unresolved: bool,
-    selected: bool,
-    hovered: bool,
-    focused: bool,
-    job-disabled: bool,
-    preview: image,
-    preview-state: string,
-}
+import { FFUnfold } from "../../components/ff_unfold.slint";
+import { ImageRowView } from "../../shell_state.slint";
 
 export component FFImagesPanel inherits Rectangle {
     // The rows near the viewport only; each sits at its own `top` inside the
@@ -48,11 +24,36 @@ export component FFImagesPanel inherits Rectangle {
     in property <[ImageRowView]> rows: [];
     in property <length> content-height: 0px;
     in property <string> header-text: "";
+    // A short note at the header's trailing edge; a read-only list only.
+    in property <string> header-note: "";
+    // A read-only list's flags, by row index.
+    in property <[[GapTag]]> row-flags: [];
+    out property <length> viewport-height: list.height;
     in property <string> presentation: "list";
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
     // The list's own `content-y` (zero or negative), written directly when
     // the scrollbar or a content change moves it.
     in-out property <length> list-viewport-y <=> list.content-y;
+    // A following list keeps its end in view as it grows, until it is scrolled
+    // away from the end, and again once scrolled back to it.
+    in property <bool> follows-end: false;
+    in-out property <bool> at-end: true;
+    function list-resized(height: length) {
+        root.viewport-height-changed(height);
+        root.show-end();
+    }
+    function list-scrolled(offset: length, height: length) {
+        root.at-end = offset >= root.content-height - height - 1px;
+        root.viewport-scrolled(offset);
+    }
+
+    function show-end() {
+        if root.follows-end && root.at-end {
+            list.content-y = min(0px, list.height - root.content-height);
+        }
+    }
+    init => { root.show-end(); }
+    changed content-height => { root.show-end(); }
     // Whether the mutating chrome (add, sort, per-row hover controls) shows
     // at all.
     in property <bool> mutable: true;
@@ -112,19 +113,22 @@ export component FFImagesPanel inherits Rectangle {
     forward-focus: keyboard;
 
     VerticalLayout {
-        spacing: root.legend ? 0px : Theme.space-2;
+        spacing: root.legend ? 0px : root.mutable ? Theme.space-2 : Theme.space-1;
 
         header-row := HorizontalLayout {
             visible: !root.legend;
             height: root.legend ? 0px : ShellGeometry.image-header-height;
             alignment: space-between;
+            padding-left: root.header-note != "" ? Theme.space-1 : 0px;
+            padding-right: root.header-note != "" ? Theme.space-1 : 0px;
 
-            Text {
+            FFStatusText {
                 text: root.header-text;
-                color: Theme.text-secondary;
-                font-size: Theme.text-body.size;
-                font-weight: Theme.text-body.weight;
-                vertical-alignment: center;
+                tone: root.mutable ? "secondary" : "none";
+            }
+
+            if !root.mutable && root.header-note != "": header-note-text := FFStatusText {
+                text: root.header-note;
             }
 
             if root.mutable && !root.job-disabled: HorizontalLayout {
@@ -152,8 +156,8 @@ export component FFImagesPanel inherits Rectangle {
             content-height: root.content-height;
             interactive: false;
 
-            changed height => { root.viewport-height-changed(self.height); }
-            changed content-y => { root.viewport-scrolled(-self.content-y); }
+            changed height => { root.list-resized(self.height); }
+            changed content-y => { root.list-scrolled(-self.content-y, self.height); }
 
             for row in root.rows: Rectangle {
                 y: row.top;
@@ -182,6 +186,7 @@ export component FFImagesPanel inherits Rectangle {
                     name: row.name;
                     full-name: row.full-name;
                     time-text: row.time-text;
+                    warning: row.warning;
                     capture-stamp: row.capture-stamp;
                     presentation: root.presentation;
                     tooltip-max-width: root.tooltip-max-width;
@@ -195,6 +200,7 @@ export component FFImagesPanel inherits Rectangle {
                     job-disabled: row.job-disabled || root.job-disabled;
                     mutable: root.mutable;
                     legend: root.legend;
+                    flags: root.row-flags[row.index];
                     dragging: root.mutable && !root.job-disabled && row.index == root.dragging-row;
                     clicked => {
                         keyboard.focus();
@@ -215,8 +221,8 @@ export component FFImagesPanel inherits Rectangle {
         x: 0px;
         y: list.y;
         width: ShellGeometry.image-row-band-width;
-        title: "No source images";
-        body: "Add images to begin.";
+        title: "No images";
+        body: "";
         action-label: root.mutable && !root.job-disabled ? "Add images" : "";
         action-requested => { root.add-frames-requested(); }
     }
@@ -309,15 +315,19 @@ export component FFImagesPanel inherits Rectangle {
     // Drawn last, over the row list -- the sort button's own two-entry
     // menu. `selected: ""` (no sort yet, or a manual drag) leaves both
     // entries unchecked.
-    if root.sort-menu-open: FFMenuList {
+    FFUnfold {
         x: parent.width - ShellGeometry.scrollbar-width - self.width;
         y: header-row.y + header-row.height + Theme.space-1;
         width: ShellGeometry.image-row-content-width;
-        choices: ["Name", "Capture time"];
-        choice-ids: ["name", "capture-time"];
-        show-choice-ids: false;
-        selected: root.sort;
-        option-selected(picked) => { root.sort-selected(picked); }
+        shown: root.sort-menu-open;
+
+        FFMenuList {
+            choices: ["Name", "Capture time"];
+            choice-ids: ["name", "capture-time"];
+            show-choice-ids: false;
+            selected: root.sort;
+            option-selected(picked) => { root.sort-selected(picked); }
+        }
     }
 
     if !root.enabled: disabled-scrim := FFDisabledScrim {

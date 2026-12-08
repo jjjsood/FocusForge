@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The wgpu half of the canvas: texture creation and
 //! `slint::Image::try_from`, the only module in the crate naming `wgpu` or
@@ -56,7 +56,7 @@ fn visible_draw_fits(source_size: (u32, u32), draw: &PaneDraw) -> bool {
     crate::canvas::draw_rect_fits(source_size, draw.src)
 }
 
-/// Which pair of textures answered [`CanvasRenderer::brush_preview_grids`].
+/// Which pair of textures answered a brush-preview read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewTier {
     /// The frame and composite panes at the current view.
@@ -95,6 +95,9 @@ pub struct PaneTexture {
     /// The overlay colour of each texel of `coverage` when it was drawn with
     /// the overlay; empty otherwise.
     retained_colors: Vec<[u8; 3]>,
+    /// The alpha weight per texel beside `retained_colors`; empty for a
+    /// uniform alpha.
+    retained_weights: Vec<u8>,
     /// The content last requested for a backdrop texture, so one still in
     /// flight is not requested again; unused by exact textures.
     requested: Option<Coverage>,
@@ -135,6 +138,16 @@ fn shift_texels<T: Copy>(
     }
 }
 
+/// Writes `rows`, the texels of `target` at `spp` samples each, into `grid`,
+/// which is `width` texels wide.
+fn blit_texels<T: Copy>(grid: &mut [T], width: u32, target: Rect, spp: usize, rows: &[T]) {
+    let row = target.width as usize * spp;
+    for (line, source) in rows.chunks_exact(row).enumerate() {
+        let start = ((target.y as usize + line) * width as usize + target.x as usize) * spp;
+        grid[start..start + row].copy_from_slice(source);
+    }
+}
+
 impl PaneTexture {
     /// An empty pane that refuses every stamp up to `stamp`.
     fn fresh(stamp: u64) -> Self {
@@ -148,6 +161,7 @@ impl PaneTexture {
     fn retire(&mut self, stamp: u64) {
         self.retained.clear();
         self.retained_colors.clear();
+        self.retained_weights.clear();
         self.requested = None;
         self.pending_pan = None;
         self.floor.reset(stamp);
@@ -274,11 +288,13 @@ impl PaneTexture {
         let at = |origin: u32, texel: i64| origin + texel as u32 * step.get();
         let rects = bands
             .into_iter()
-            .map(|(x0, x1, y0, y1)| Rect {
-                x: at(draw.src.0, x0),
-                y: at(draw.src.1, y0),
-                width: (x1 - x0 - 1) as u32 * step.get() + 1,
-                height: (y1 - y0 - 1) as u32 * step.get() + 1,
+            .map(|(x0, x1, y0, y1)| {
+                Rect::new(
+                    at(draw.src.0, x0),
+                    at(draw.src.1, y0),
+                    (x1 - x0 - 1) as u32 * step.get() + 1,
+                    (y1 - y0 - 1) as u32 * step.get() + 1,
+                )
             })
             .collect();
         Some(Patch {
@@ -356,22 +372,31 @@ impl PaneTexture {
         height: u32,
         composite: &[u16],
         colors: &[[u8; 3]],
+        weights: &[u8],
         alpha: u8,
     ) {
         let Some(texture) = self.ensure_texture(device, width, height) else {
             return;
         };
-        renderer.render_overlay(device, queue, texture, composite, colors, alpha);
+        renderer.render_overlay(device, queue, texture, composite, colors, weights, alpha);
     }
 
     /// Keeps the samples this texture is drawn from by swapping them with the
     /// previously retained allocation, which `samples` then holds. `colors`
     /// is the overlay colour per texel, empty for a draw without an overlay.
-    fn retain(&mut self, samples: &mut Vec<u16>, samples_per_pixel: u32, colors: &[[u8; 3]]) {
+    fn retain(
+        &mut self,
+        samples: &mut Vec<u16>,
+        samples_per_pixel: u32,
+        colors: &[[u8; 3]],
+        weights: &[u8],
+    ) {
         std::mem::swap(&mut self.retained, samples);
         self.retained_spp = samples_per_pixel;
         self.retained_colors.clear();
         self.retained_colors.extend_from_slice(colors);
+        self.retained_weights.clear();
+        self.retained_weights.extend_from_slice(weights);
     }
 
     /// The retained samples as a preview grid over the pane's covered source
@@ -382,12 +407,7 @@ impl PaneTexture {
             return None;
         }
         Some(BrushPreviewGrid {
-            rect: Rect {
-                x: *x,
-                y: *y,
-                width: *width,
-                height: *height,
-            },
+            rect: Rect::new(*x, *y, *width, *height),
             step: *step,
             samples_per_pixel: self.retained_spp,
             samples: &self.retained,
@@ -552,6 +572,7 @@ mod tests {
             ops: Arc::from([]),
             checkpoint_colors: Arc::default(),
             alpha: focusforge_core::display::alpha_from_opacity(0.65),
+            peaking: None,
             origin: None,
             checkpoint_sources: Default::default(),
             ops_key: Default::default(),
@@ -866,7 +887,7 @@ mod tests {
         let before = accounting_snapshot();
         assert!(
             panning
-                .publish_edited(&strip.job, &mut strip.samples, &[], None)
+                .publish_edited(&strip.job, &mut strip.samples, &[], &[], None)
                 .is_none(),
             "no pan publish on a lost device"
         );
@@ -948,7 +969,9 @@ mod tests {
             seed,
         );
         assert!(
-            renderer.publish(job, &samples).is_some(),
+            renderer
+                .publish_edited(job, &mut samples.to_vec(), &[], &[], None)
+                .is_some(),
             "the job publishes"
         );
         samples
@@ -1008,12 +1031,7 @@ mod tests {
             },
         )
         .expect("the frame file is created");
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: SIDE,
-            height: SIDE,
-        };
+        let rect = Rect::new(0, 0, SIDE, SIDE);
         writer
             .write_tile(rect, &pattern((SIDE * SIDE) as usize, 9))
             .expect("the frame tile is written");
@@ -1096,12 +1114,7 @@ mod tests {
         // Under an edit generation the result is the merged composite.
         let mut renderer = renderer_with(shared, &fixture_512_frame());
         let mut tiles = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
-        let region = Rect {
-            x: 224,
-            y: 224,
-            width: 8,
-            height: 8,
-        };
+        let region = Rect::new(224, 224, 8, 8);
         tiles.install(region, &vec![65_000u16; 8 * 8 * 3]);
         let view = EditedView { tiles: &tiles };
         let visible = draw_of((200, 200, 64, 64), 1);
@@ -1114,19 +1127,14 @@ mod tests {
         let sealed = pattern(width as usize * height as usize * 3, 2);
         assert!(
             renderer
-                .publish_edited(&job, &mut sealed.clone(), &[], Some(&view))
+                .publish_edited(&job, &mut sealed.clone(), &[], &[], Some(&view))
                 .is_some()
         );
         let mut merged = sealed.clone();
         let (x, y, w, h) = job.draw.src;
         crate::canvas::overlay_edited(
             &mut merged,
-            Rect {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
+            Rect::new(x, y, w, h),
             job.draw.step,
             3,
             &tiles,
@@ -1168,12 +1176,7 @@ mod tests {
                     .as_ref()
                     .expect("covered")
                     .0;
-                let region = Rect {
-                    x: x + 7,
-                    y: y + 10,
-                    width: 21,
-                    height: 17,
-                };
+                let region = Rect::new(x + 7, y + 10, 21, 17);
                 let mut before = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
                 before.capture(&tiles, region);
                 install_pattern(
@@ -1228,6 +1231,7 @@ mod tests {
                     &prepared.job,
                     &mut prepared.samples,
                     &prepared.colors,
+                    &prepared.weights,
                     Some(&view)
                 )
                 .is_some(),
@@ -1263,6 +1267,7 @@ mod tests {
                         &prepared.job,
                         &mut prepared.samples,
                         &prepared.colors,
+                        &prepared.weights,
                         Some(&view)
                     ),
                     Some(generation),
@@ -1295,7 +1300,7 @@ mod tests {
             let pane = renderer.texture_mut(job.pane, job.backdrop);
             (pane.retained.as_ptr(), pane.retained.capacity())
         };
-        renderer.publish_for_generation(job, &mut prepared, colors, edited);
+        renderer.publish_for_generation(job, &mut prepared, colors, &[], edited);
         let pane = renderer.texture_mut(job.pane, job.backdrop);
         assert_eq!(
             pane.retained.as_ptr(),
@@ -1322,15 +1327,7 @@ mod tests {
         let one_spp = one_spp_frame(scratch.path());
         let overlay = crate::canvas::OverlayDraw::for_opacity(8, 0.5);
         let mut tiles = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
-        tiles.install(
-            Rect {
-                x: 224,
-                y: 224,
-                width: 8,
-                height: 8,
-            },
-            &vec![65_000u16; 8 * 8 * 3],
-        );
+        tiles.install(Rect::new(224, 224, 8, 8), &vec![65_000u16; 8 * 8 * 3]);
         let view = EditedView { tiles: &tiles };
         let generation = Some(tiles.generation());
         for (frame, step) in [
@@ -1375,12 +1372,7 @@ mod tests {
                 let (x, y, w, h) = job.draw.src;
                 crate::canvas::overlay_edited(
                     &mut merged,
-                    Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
+                    Rect::new(x, y, w, h),
                     job.draw.step,
                     3,
                     &tiles,
@@ -1451,7 +1443,7 @@ mod tests {
                     (pane.retained.as_ptr(), pane.retained.clone())
                 };
                 let pane = held(renderer);
-                renderer.publish_for_generation(job, &mut prepared, colors, None);
+                renderer.publish_for_generation(job, &mut prepared, colors, &[], None);
                 assert!(
                     (prepared.as_ptr(), prepared.clone()) == read,
                     "{label}: read"
@@ -1512,7 +1504,7 @@ mod tests {
                 width as usize * height as usize * job.reader.samples_per_pixel() as usize,
                 3,
             );
-            renderer.publish_for_generation(job, &mut samples, &[], None)
+            renderer.publish_for_generation(job, &mut samples, &[], &[], None)
         };
 
         // A composite from an earlier session carries a high generation.
@@ -1973,7 +1965,9 @@ mod tests {
             "the previous images stay where they were"
         );
         assert!(
-            renderer.publish(&in_flight, &[]).is_none(),
+            renderer
+                .publish_edited(&in_flight, &mut Vec::new(), &[], &[], None)
+                .is_none(),
             "a job issued before the change is refused"
         );
         assert!(
@@ -2104,7 +2098,13 @@ mod tests {
         for job in [&frame_job, &frame_backdrop_job, &composite_job] {
             let (width, height) = job.draw.extent();
             let samples = pattern(width as usize * height as usize * 3, 5);
-            assert!(renderer.publish(job, &samples).is_none(), "{:?}", job.pane);
+            assert!(
+                renderer
+                    .publish_edited(job, &mut samples.to_vec(), &[], &[], None)
+                    .is_none(),
+                "{:?}",
+                job.pane
+            );
         }
         assert_eq!(retained_lengths(&renderer), [0; 4]);
 
@@ -2119,7 +2119,11 @@ mod tests {
             old.draw.extent().0 as usize * old.draw.extent().1 as usize * 3,
             7,
         );
-        assert!(renderer.publish(&old, &stale).is_none());
+        assert!(
+            renderer
+                .publish_edited(&old, &mut stale.to_vec(), &[], &[], None)
+                .is_none()
+        );
         assert_eq!(renderer.frame_pane.retained, kept);
     }
 
@@ -2167,7 +2171,11 @@ mod tests {
             .request_frame(&draw_of((200, 200, 64, 64), 1))
             .expect("frame job");
         let samples = pattern(192 * 192 * 3, 8);
-        assert!(no_device.publish(&job, &samples).is_none());
+        assert!(
+            no_device
+                .publish_edited(&job, &mut samples.to_vec(), &[], &[], None)
+                .is_none()
+        );
         assert_eq!(retained_lengths(&no_device), [0; 4]);
         assert!(
             with_device.brush_preview_grids(&spec).is_none(),
@@ -2196,19 +2204,14 @@ mod tests {
             let view = EditedView { tiles };
             assert!(
                 renderer
-                    .publish_edited(&job, &mut sealed.clone(), &colors, Some(&view))
+                    .publish_edited(&job, &mut sealed.clone(), &colors, &[], Some(&view))
                     .is_some()
             );
             let (x, y, w, h) = job.draw.src;
             let mut merged = sealed.clone();
             crate::canvas::overlay_edited(
                 &mut merged,
-                Rect {
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                },
+                Rect::new(x, y, w, h),
                 job.draw.step,
                 3,
                 tiles,
@@ -2217,28 +2220,12 @@ mod tests {
             (sealed, merged, renderer.composite_pane.retained.clone())
         };
 
-        tiles.install(
-            Rect {
-                x: 224,
-                y: 224,
-                width: 8,
-                height: 8,
-            },
-            &vec![65_000u16; 8 * 8 * 3],
-        );
+        tiles.install(Rect::new(224, 224, 8, 8), &vec![65_000u16; 8 * 8 * 3]);
         let (sealed, merged, retained) = publish(&tiles, 1);
         assert_ne!(merged, sealed);
         assert_eq!(retained, merged, "the merged samples, not overlay colours");
 
-        tiles.install(
-            Rect {
-                x: 240,
-                y: 240,
-                width: 8,
-                height: 8,
-            },
-            &vec![1_000u16; 8 * 8 * 3],
-        );
+        tiles.install(Rect::new(240, 240, 8, 8), &vec![1_000u16; 8 * 8 * 3]);
         let (_, newer, retained) = publish(&tiles, 1);
         assert_ne!(newer, merged);
         assert_eq!(retained, newer, "a newer generation replaces the copy");
@@ -2266,7 +2253,7 @@ mod tests {
         let view = EditedView { tiles };
         assert!(
             renderer
-                .publish_edited(&job, &mut sealed.clone(), &colors, Some(&view))
+                .publish_edited(&job, &mut sealed.clone(), &colors, &[], Some(&view))
                 .is_some(),
             "the job publishes"
         );
@@ -2279,12 +2266,7 @@ mod tests {
         seed: u32,
     ) {
         tiles.install(
-            Rect {
-                x,
-                y,
-                width,
-                height,
-            },
+            Rect::new(x, y, width, height),
             &pattern((width * height * 3) as usize, seed),
         );
     }
@@ -2769,6 +2751,7 @@ mod tests {
                         &prepared.job,
                         &mut prepared.samples,
                         &prepared.colors,
+                        &prepared.weights,
                         Some(&view)
                     ),
                     Some(generation),
@@ -2823,6 +2806,130 @@ mod tests {
                 composite_bytes(shared, &plain) != composite_bytes(shared, &full),
                 "step {step}: the Darken stroke shows"
             );
+        }
+    }
+
+    /// A focus peaking overlay over a map whose weight differs between
+    /// neighbouring texels on both axes, so a misplaced weight shows.
+    fn peaking_overlay(dir: &Path) -> OverlayDraw {
+        let scratch =
+            focusforge_core::tile::ScratchDir::create_in(dir).expect("a scratch directory");
+        let path = scratch.path().join("weights.tif");
+        let mut writer = TiffWriter::create(
+            &path,
+            TiffSpec {
+                width: SIDE,
+                height: SIDE,
+                samples_per_pixel: 1,
+                description: None,
+            },
+        )
+        .expect("the map is created");
+        let weights: Vec<u16> = (0..SIDE * SIDE)
+            .map(|i| ((i % SIDE * 7 + i / SIDE * 13) % 256) as u16)
+            .collect();
+        writer
+            .write_tile(Rect::new(0, 0, SIDE, SIDE), &weights)
+            .expect("the map is written");
+        writer.finish().expect("the map is finished");
+        let weights = focusforge_core::io::TiffStack::open_files(std::slice::from_ref(&path))
+            .expect("the map opens");
+        let mut draw = OverlayDraw::for_opacity(2, 0.8);
+        draw.peaking = Some(crate::canvas::SharedPeaking {
+            map: Arc::new(crate::canvas::PeakingFile {
+                weights,
+                _scratch: scratch,
+            }),
+            tint: AMBER,
+        });
+        draw
+    }
+
+    #[test]
+    fn peaking_partial_publishes_match_a_cold_publish() {
+        let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let overlay = peaking_overlay(dir.path());
+        let renderer = || renderer_with(shared, &fixture_512_frame());
+        let matches = |shown: &CanvasRenderer,
+                       draw: &PaneDraw,
+                       tiles: &crate::canvas::ResidentTiles,
+                       what: &str| {
+            assert_matches_cold(
+                renderer(),
+                shown,
+                Pane::Composite,
+                draw,
+                Some(tiles),
+                Some(&overlay),
+                what,
+            );
+        };
+
+        for step in [1u32, 3] {
+            let draw = corner_draw(step);
+            let mut shown = renderer();
+            let mut tiles = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
+            publish_view(&mut shown, &draw, &tiles, Some(&overlay));
+            let weights = &shown.composite_pane.retained_weights;
+            assert!(weights.windows(2).any(|pair| pair[0] != pair[1]));
+            let (x, y, ..) = shown.composite_pane.coverage.as_ref().expect("covered").0;
+            let region = (x + 7, y + 10, 21, 17);
+            let rect = Rect::new(region.0, region.1, region.2, region.3);
+
+            install_pattern(&mut tiles, region, 9);
+            let generation = tiles.generation();
+            let regions = tiles.take_rendered_regions();
+            let view = EditedView { tiles: &tiles };
+            assert!(
+                matches!(
+                    shown.publish_installed(&regions, generation, Some(&overlay), &view),
+                    Some(InstallResult::Shown(_))
+                ),
+                "step {step}: an install recolours in place"
+            );
+            matches(&shown, &draw, &tiles, &format!("step {step}, in place"));
+
+            for (label, restored) in [
+                ("a patch in the view", rect),
+                ("a patch outside the view", Rect::new(0, 0, 8, 8)),
+            ] {
+                let what = format!("step {step}, {label}");
+                let mut before = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
+                before.capture(&tiles, restored);
+                tiles.restore(&before, restored);
+                publish_pending(&mut shown, &draw, &mut tiles, Some(&overlay), &what);
+                matches(&shown, &draw, &tiles, &what);
+            }
+
+            install_pattern(&mut tiles, region, 11);
+            let what = format!("step {step}, in place after the patches");
+            publish_pending(&mut shown, &draw, &mut tiles, Some(&overlay), &what);
+            matches(&shown, &draw, &tiles, &what);
+        }
+
+        // Two exposed bands per pan; a step-3 view of a 512 px image reads whole.
+        let tiles = crate::canvas::ResidentTiles::new(16, SIDE, SIDE, 3);
+        let at = |x: u32, y: u32| draw_of((x, y, 64, 64), 1);
+        for (label, draw) in [
+            ("diagonal down right", at(270, 330)),
+            ("diagonal up left", at(120, 100)),
+        ] {
+            let mut shown = renderer();
+            publish_view(&mut shown, &at(200, 200), &tiles, Some(&overlay));
+            let job = ask(
+                &mut shown,
+                Pane::Composite,
+                &draw,
+                Some(&tiles),
+                Some(&overlay),
+            )
+            .expect("the pan reads");
+            assert!(job.patch.is_some(), "{label}: only the exposed bands read");
+            assert!(land(&mut shown, job, Some(&tiles)), "{label}: publishes");
+            matches(&shown, &draw, &tiles, label);
         }
     }
 
@@ -2973,6 +3080,7 @@ mod tests {
                     &prepared.job,
                     &mut prepared.samples,
                     &prepared.colors,
+                    &prepared.weights,
                     Some(&view),
                 )
             };
@@ -3142,6 +3250,7 @@ mod tests {
                         &prepared.job,
                         &mut prepared.samples,
                         &prepared.colors,
+                        &prepared.weights,
                         Some(&view)
                     )
                     .is_some(),
@@ -3175,6 +3284,7 @@ mod tests {
                 &prepared.job,
                 &mut prepared.samples,
                 &prepared.colors,
+                &prepared.weights,
                 Some(&view)
             ),
             Some(generation),
@@ -3338,6 +3448,7 @@ mod tests {
                 &late.job,
                 &mut late.samples,
                 &late.colors,
+                &late.weights,
                 Some(&view)
             ),
             None,
@@ -3384,6 +3495,7 @@ mod tests {
                 &late.job,
                 &mut late.samples,
                 &late.colors,
+                &late.weights,
                 Some(&view)
             ),
             None,
@@ -3416,6 +3528,7 @@ mod tests {
                 &short.job,
                 &mut short.samples,
                 &short.colors,
+                &short.weights,
                 Some(&view)
             ),
             None,
@@ -3519,7 +3632,13 @@ mod tests {
             let before = accounting_snapshot();
             assert!(
                 renderer
-                    .publish_for_generation(&read.job, &mut read.samples, &read.colors, Some(&view))
+                    .publish_for_generation(
+                        &read.job,
+                        &mut read.samples,
+                        &read.colors,
+                        &read.weights,
+                        Some(&view)
+                    )
                     .is_some()
             );
             let after = accounting_snapshot();
@@ -3627,6 +3746,7 @@ mod tests {
                 &prepared.job,
                 &mut prepared.samples,
                 &prepared.colors,
+                &prepared.weights,
                 view.as_ref(),
             )
             .is_some()
@@ -3658,6 +3778,10 @@ mod tests {
         assert!(
             got.retained_colors == want.retained_colors,
             "{what}: the retained colours"
+        );
+        assert!(
+            got.retained_weights == want.retained_weights,
+            "{what}: the retained weights"
         );
         assert!(
             pane_bytes(panned, pane) == pane_bytes(&cold, pane),
@@ -3873,6 +3997,80 @@ mod tests {
     }
 
     #[test]
+    fn live_planes_keep_the_picture_only_within_one_preview() {
+        let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+            return;
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let (composite, zmap) = golden_plane_files(&fixtures);
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let pair = |folder: &str, n: u32| {
+            let folder = scratch.path().join(folder);
+            std::fs::create_dir_all(&folder).expect("the folder is made");
+            let to = (
+                folder.join(format!("composite-{n}.tif")),
+                folder.join(format!("zmap-{n}.tif")),
+            );
+            std::fs::copy(&composite, &to.0).expect("the composite copies");
+            std::fs::copy(&zmap, &to.1).expect("the Z-Map copies");
+            to
+        };
+        let draw = draw_of((0, 0, 64, 64), 1);
+        let mut renderer = CanvasRenderer::new();
+        renderer.attach_device(shared.device().clone(), shared.queue().clone());
+        let draws = |renderer: &mut CanvasRenderer| {
+            assert!(renderer.redraw_planes(&draw, None, None).is_some());
+        };
+        let shown = |renderer: &CanvasRenderer| renderer.composite_pane.image.is_some();
+        let live = |renderer: &mut CanvasRenderer, (composite, zmap): &(PathBuf, PathBuf)| {
+            renderer
+                .set_live_planes(composite, zmap)
+                .expect("the pair opens");
+        };
+        let project = pair("project", 1);
+
+        live(&mut renderer, &pair("run", 1));
+        draws(&mut renderer);
+        live(&mut renderer, &pair("run", 2));
+        assert!(shown(&renderer), "the next write of one preview");
+        assert!(renderer.composite_pane.stale);
+        draws(&mut renderer);
+        assert!(!renderer.composite_pane.stale, "the new pair is drawn");
+
+        live(&mut renderer, &pair("next-run", 1));
+        assert!(!shown(&renderer), "another run's preview");
+        draws(&mut renderer);
+        renderer
+            .set_planes(&project.0, Some(&project.1))
+            .expect("the project's planes open");
+        assert!(!shown(&renderer), "a project after a preview");
+        draws(&mut renderer);
+        live(&mut renderer, &pair("next-run", 2));
+        assert!(!shown(&renderer), "a preview after a project");
+
+        draws(&mut renderer);
+        let other = pair("other-project", 1);
+        renderer
+            .set_planes(&project.0, Some(&project.1))
+            .expect("the project's planes open");
+        draws(&mut renderer);
+        renderer
+            .set_planes(&other.0, Some(&other.1))
+            .expect("the other project's planes open");
+        assert!(!shown(&renderer), "one project after another");
+
+        draws(&mut renderer);
+        let gone = scratch.path().join("gone/composite-1.tif");
+        assert!(renderer.set_live_planes(&gone, &gone).is_err());
+        assert!(!shown(&renderer), "a preview whose pair does not open");
+        live(&mut renderer, &pair("run", 3));
+        draws(&mut renderer);
+        let missing = scratch.path().join("run/composite-4.tif");
+        assert!(renderer.set_live_planes(&missing, &missing).is_err());
+        assert!(shown(&renderer), "the same preview keeps its picture");
+    }
+
+    #[test]
     fn pan_reads_only_the_exposed_strip() {
         let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
             return;
@@ -4008,7 +4206,13 @@ mod tests {
         );
         assert!(
             renderer
-                .publish_edited(&prepared.job, &mut prepared.samples, &prepared.colors, None)
+                .publish_edited(
+                    &prepared.job,
+                    &mut prepared.samples,
+                    &prepared.colors,
+                    &prepared.weights,
+                    None
+                )
                 .is_none(),
             "a strip whose base moved publishes nothing"
         );
@@ -4028,7 +4232,13 @@ mod tests {
         prepared.colors.pop();
         assert!(
             renderer
-                .publish_edited(&prepared.job, &mut prepared.samples, &prepared.colors, None)
+                .publish_edited(
+                    &prepared.job,
+                    &mut prepared.samples,
+                    &prepared.colors,
+                    &prepared.weights,
+                    None
+                )
                 .is_none(),
             "a read short of a colour publishes nothing"
         );
@@ -4048,12 +4258,7 @@ mod tests {
             },
         )
         .expect("the frame file is created");
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 1024,
-            height: 1024,
-        };
+        let rect = Rect::new(0, 0, 1024, 1024);
         writer
             .write_tile(rect, &pattern(1024 * 1024 * 3, 11))
             .expect("the frame tile is written");
@@ -4094,7 +4299,7 @@ mod tests {
             let before = accounting_snapshot();
             assert!(
                 renderer
-                    .publish_edited(&prepared.job, &mut prepared.samples, &[], None)
+                    .publish_edited(&prepared.job, &mut prepared.samples, &[], &[], None)
                     .is_some()
             );
             let after = accounting_snapshot();
@@ -4137,7 +4342,13 @@ mod tests {
         let before = accounting_snapshot();
         assert!(
             renderer
-                .publish_edited(&prepared.job, &mut prepared.samples, &prepared.colors, None)
+                .publish_edited(
+                    &prepared.job,
+                    &mut prepared.samples,
+                    &prepared.colors,
+                    &prepared.weights,
+                    None
+                )
                 .is_some()
         );
         let texels = texels_of(&rects);
@@ -4246,7 +4457,7 @@ struct PreviewMemo {
 /// The composite pane's GPU-owned state, the frame pane's own, the one
 /// [`DisplayRenderer`] every pane renders through, and the CPU scratch the
 /// synchronous redraws read into. A pane's read is a [`PaneJob`] (none when
-/// its [`PaneTexture`] already covers the draw) that [`Self::publish`] renders
+/// its [`PaneTexture`] already covers the draw) that [`Self::publish_edited`] renders
 /// once its samples exist; the `redraw_*` methods do both in place. The
 /// sealed composite and Z-Map are optional: a tab with nothing sealed still
 /// gets a frame pane. The Z-Map is the index source for the overlay and the
@@ -4268,6 +4479,9 @@ pub struct CanvasRenderer {
     zmap: Option<Arc<ZMapReader>>,
     /// The files [`Self::set_planes`] last opened.
     planes: Option<(PlaneFile, Option<PlaneFile>)>,
+    /// The folder of the open planes when [`Self::set_live_planes`] opened
+    /// them.
+    live_folder: Option<PathBuf>,
     /// What [`Self::set_clip_source`] last built `clip` from.
     clip_source: Option<(PathBuf, Vec<u32>)>,
     /// The highlight clip the open composite narrows with, for a RAW document.
@@ -4312,6 +4526,7 @@ impl CanvasRenderer {
             composite: None,
             zmap: None,
             planes: None,
+            live_folder: None,
             clip_source: None,
             clip: None,
             composite_pane: PaneTexture::default(),
@@ -4339,6 +4554,17 @@ impl CanvasRenderer {
         let stamp = self.next_stamp();
         self.composite_pane = PaneTexture::fresh(stamp);
         self.composite_backdrop = PaneTexture::fresh(stamp);
+    }
+
+    /// Keeps the composite pane and its backdrop on screen as stale and
+    /// refuses every job issued so far for them.
+    fn retire_planes(&mut self) {
+        self.preview_inputs += 1;
+        self.pending_installs.clear();
+        self.patch_tail = None;
+        let stamp = self.next_stamp();
+        self.composite_pane.retire(stamp);
+        self.composite_backdrop.retire(stamp);
     }
 
     /// Empties the frame pane and refuses every job issued so far for it.
@@ -4417,6 +4643,33 @@ impl CanvasRenderer {
         Some((self.device.as_ref()?.clone(), self.queue.as_ref()?.clone()))
     }
 
+    /// [`Self::set_planes`] for a pair a live preview wrote into its own
+    /// folder: a composite of the size of the one open from that folder leaves
+    /// the pane's picture up until the new one is drawn. Planes from anywhere
+    /// else are dropped first.
+    pub(crate) fn set_live_planes(
+        &mut self,
+        composite: &Path,
+        zmap: &Path,
+    ) -> Result<(), CanvasRendererError> {
+        let folder = composite.parent().map(Path::to_path_buf);
+        if self.live_folder != folder {
+            self.clear_planes();
+        }
+        let before = self.source_size(Pane::Composite);
+        let opened = self.open_planes(composite, Some(zmap))?;
+        self.live_folder = folder;
+        if !opened {
+            return Ok(());
+        }
+        if self.source_size(Pane::Composite) == before {
+            self.retire_planes();
+        } else {
+            self.reset_planes();
+        }
+        Ok(())
+    }
+
     /// Opens `composite`, and `zmap` when given, as this renderer's planes,
     /// replacing whichever were open before. Files already open (same paths,
     /// sizes and write times) stay as they are, with the reads in flight for
@@ -4429,10 +4682,23 @@ impl CanvasRenderer {
         composite_path: &Path,
         zmap_path: Option<&Path>,
     ) -> Result<(), CanvasRendererError> {
+        if self.open_planes(composite_path, zmap_path)? {
+            self.reset_planes();
+        }
+        Ok(())
+    }
+
+    /// Opens the plane files; false when they are the ones already open. The
+    /// caller then empties or retires the composite pane.
+    fn open_planes(
+        &mut self,
+        composite_path: &Path,
+        zmap_path: Option<&Path>,
+    ) -> Result<bool, CanvasRendererError> {
         let files = PlaneFile::of(composite_path)
             .map(|composite| (composite, zmap_path.and_then(PlaneFile::of)));
         if files.is_some() && files == self.planes {
-            return Ok(());
+            return Ok(false);
         }
         let composite = TiffStack::open_staged(composite_path).map_err(|source| {
             CanvasRendererError::Composite {
@@ -4449,9 +4715,9 @@ impl CanvasRenderer {
         });
         self.composite = Some(Arc::new(composite));
         self.planes = files;
+        self.live_folder = None;
         self.forget_clip();
-        self.reset_planes();
-        Ok(())
+        Ok(true)
     }
 
     /// Sets the first source frame and equalization gains the open
@@ -4489,6 +4755,7 @@ impl CanvasRenderer {
         self.composite = None;
         self.zmap = None;
         self.planes = None;
+        self.live_folder = None;
         self.forget_clip();
         self.reset_planes();
     }
@@ -4581,12 +4848,7 @@ impl CanvasRenderer {
     /// `draw` rests on ([`crate::canvas::FrameSource::advise_neighbours`]).
     pub fn advise_frame_neighbours(&mut self, draw: &PaneDraw) -> bool {
         let (x, y, width, height) = draw.src;
-        self.frame.advise_neighbours(Rect {
-            x,
-            y,
-            width,
-            height,
-        })
+        self.frame.advise_neighbours(Rect::new(x, y, width, height))
     }
 
     /// Drops the open frame, if any.
@@ -4784,6 +5046,7 @@ impl CanvasRenderer {
         job: &PaneJob,
         samples: &[u16],
         colors: &[[u8; 3]],
+        weights: &[u8],
         edited: Option<&EditedView>,
     ) -> Option<slint::Image> {
         let patch = job.patch.as_ref()?;
@@ -4797,7 +5060,7 @@ impl CanvasRenderer {
             .iter()
             .map(|rect| rect.width.div_ceil(step) as usize * rect.height.div_ceil(step) as usize)
             .sum();
-        let wants_colors = job.state.overlay.is_some() && job.indices.is_some();
+        let wants_colors = job.overlaid();
         let pane = match job.pane {
             Pane::Composite => &mut self.composite_pane,
             Pane::Frame => &mut self.frame_pane,
@@ -4813,7 +5076,8 @@ impl CanvasRenderer {
             && pane.retained_spp as usize == spp
             && pane.retained.len() == width as usize * height as usize * spp
             && samples.len() == texels * spp
-            && colors.len() == if wants_colors { texels } else { 0 };
+            && colors.len() == if wants_colors { texels } else { 0 }
+            && (weights.is_empty() || weights.len() == colors.len());
         let (true, Some(renderer), Some(texture)) = (
             intact,
             self.display_renderer.as_mut(),
@@ -4845,6 +5109,19 @@ impl CanvasRenderer {
         } else {
             pane.retained_colors.clear();
         }
+        let keeps_weights = keeps_colors
+            && !weights.is_empty()
+            && pane.retained_weights.len() == width as usize * height as usize;
+        if keeps_weights {
+            shift_texels(
+                &mut pane.retained_weights,
+                (width as usize, height as usize),
+                1,
+                shift,
+            );
+        } else {
+            pane.retained_weights.clear();
+        }
         let edited =
             edited.filter(|_| job.pane == Pane::Composite && job.state.generation.is_some());
         let alpha = job.state.overlay.as_ref().map(|overlay| overlay.alpha);
@@ -4870,26 +5147,26 @@ impl CanvasRenderer {
                     self.clip.as_ref(),
                 );
             }
-            let row = rect_w as usize * spp;
-            for (line, merged_row) in merged.chunks_exact(row).enumerate() {
-                let start = ((ty0 as usize + line) * width as usize + tx0 as usize) * spp;
-                pane.retained[start..start + row].copy_from_slice(merged_row);
-            }
+            let target = Rect::new(tx0, ty0, rect_w, rect_h);
+            blit_texels(&mut pane.retained, width, target, spp, merged);
             if keeps_colors {
-                for (line, band_row) in colors[at..at + count]
-                    .chunks_exact(rect_w as usize)
-                    .enumerate()
-                {
-                    let start = (ty0 as usize + line) * width as usize + tx0 as usize;
-                    pane.retained_colors[start..start + band_row.len()].copy_from_slice(band_row);
-                }
+                blit_texels(
+                    &mut pane.retained_colors,
+                    width,
+                    target,
+                    1,
+                    &colors[at..at + count],
+                );
             }
-            let target = Rect {
-                x: tx0,
-                y: ty0,
-                width: rect_w,
-                height: rect_h,
-            };
+            if keeps_weights {
+                blit_texels(
+                    &mut pane.retained_weights,
+                    width,
+                    target,
+                    1,
+                    &weights[at..at + count],
+                );
+            }
             let _upload = measurement_scope("gui_publish_upload");
             match alpha.filter(|_| wants_colors) {
                 Some(alpha) => renderer.render_overlay_rect(
@@ -4899,6 +5176,7 @@ impl CanvasRenderer {
                     target,
                     merged,
                     &colors[at..at + count],
+                    weights.get(at..at + count).unwrap_or_default(),
                     alpha,
                 ),
                 None => {
@@ -4917,12 +5195,6 @@ impl CanvasRenderer {
     }
 
     /// Renders `samples` (read for `job`) into the job's pane and returns
-    /// the pane's image, as [`Self::publish_edited`] with no edit session.
-    pub fn publish(&mut self, job: &PaneJob, samples: &[u16]) -> Option<slint::Image> {
-        self.publish_edited(job, &mut samples.to_vec(), &[], None)
-    }
-
-    /// Renders `samples` (read for `job`) into the job's pane and returns
     /// the pane's image. `colors` is the overlay's colour per texel (empty
     /// when the job has no overlay). `edited`, present on a job
     /// issued under an edit generation, overlays the composite with the
@@ -4938,6 +5210,7 @@ impl CanvasRenderer {
         job: &PaneJob,
         samples: &mut Vec<u16>,
         colors: &[[u8; 3]],
+        weights: &[u8],
         edited: Option<&EditedView>,
     ) -> Option<slint::Image> {
         let (device, queue) = self.device_queue()?;
@@ -4949,15 +5222,14 @@ impl CanvasRenderer {
             return None;
         }
         if job.patch.is_some() {
-            return self.publish_pan(job, samples, colors, edited);
+            return self.publish_pan(job, samples, colors, weights, edited);
         }
         let (width, height) = job.draw.extent();
         // A whole read of an overlay's colours that came back short would draw
         // without it and still claim the overlay.
         if job.pane == Pane::Composite
             && !job.backdrop
-            && job.state.overlay.is_some()
-            && job.indices.is_some()
+            && job.overlaid()
             && colors.len() != width as usize * height as usize
         {
             return None;
@@ -4974,12 +5246,7 @@ impl CanvasRenderer {
         }
         let samples_per_pixel = job.reader.samples_per_pixel();
         let (x, y, src_width, src_height) = job.draw.src;
-        let rect = Rect {
-            x,
-            y,
-            width: src_width,
-            height: src_height,
-        };
+        let rect = Rect::new(x, y, src_width, src_height);
         let step = job.draw.step;
         let edited = edited.filter(|_| job.state.generation.is_some());
         match job.pane {
@@ -5007,6 +5274,7 @@ impl CanvasRenderer {
                             height,
                             composite,
                             colors,
+                            weights,
                             overlay.alpha,
                         );
                     }
@@ -5034,13 +5302,13 @@ impl CanvasRenderer {
                 );
             }
         }
-        let drawn_colors =
+        let (drawn_colors, drawn_weights): (&[[u8; 3]], &[u8]) =
             if job.pane == Pane::Composite && !job.backdrop && job.state.overlay.is_some() {
-                colors
+                (colors, weights)
             } else {
-                &[]
+                (&[], &[])
             };
-        texture.retain(samples, samples_per_pixel, drawn_colors);
+        texture.retain(samples, samples_per_pixel, drawn_colors, drawn_weights);
         self.preview_inputs += 1;
         texture.mark_covered(job.draw.src, job.draw.step, job.state.clone());
         let image = texture.image();
@@ -5167,12 +5435,12 @@ impl CanvasRenderer {
         let (tx0, tx1) = lattice(src_x, x0, x1, width);
         let (ty0, ty1) = lattice(src_y, y0, y1, height);
         let changed = tx0 < tx1 && ty0 < ty1;
-        let patch_rect = Rect {
-            x: src_x + tx0 * step,
-            y: src_y + ty0 * step,
-            width: tx1.saturating_sub(tx0).saturating_sub(1) * step + 1,
-            height: ty1.saturating_sub(ty0).saturating_sub(1) * step + 1,
-        };
+        let patch_rect = Rect::new(
+            src_x + tx0 * step,
+            src_y + ty0 * step,
+            tx1.saturating_sub(tx0).saturating_sub(1) * step + 1,
+            ty1.saturating_sub(ty0).saturating_sub(1) * step + 1,
+        );
         // The colours need no reads when the pane holds the colours it shows
         // and the appended segments are a Normal or Detail stroke's.
         let recolour_here = patching
@@ -5204,8 +5472,8 @@ impl CanvasRenderer {
             };
             let reader = self.composite_reader()?;
             let indices = match overlay {
-                Some(_) => Some(self.zmap.clone()?),
-                None => None,
+                Some(overlay) if overlay.peaking.is_none() => Some(self.zmap.clone()?),
+                _ => None,
             };
             let before = self.stamp;
             let stamp = self.next_stamp();
@@ -5264,12 +5532,7 @@ impl CanvasRenderer {
                     pane.retained[at * spp..at * spp + row].copy_from_slice(patched);
                 }
             }
-            let target = Rect {
-                x: tx0,
-                y: ty0,
-                width: rect_w,
-                height: rect_h,
-            };
+            let target = Rect::new(tx0, ty0, rect_w, rect_h);
             match overlay.filter(|_| recolour_here) {
                 Some(now) => {
                     let colors = &mut self.color_scratch;
@@ -5295,8 +5558,13 @@ impl CanvasRenderer {
                         pane.retained_colors[at..at + painted.len()].copy_from_slice(painted);
                     }
                     let _upload = measurement_scope("gui_publish_upload");
+                    let weights: Vec<u8> = texels()
+                        .filter_map(|at| pane.retained_weights.get(at..at + rect_w as usize))
+                        .flatten()
+                        .copied()
+                        .collect();
                     renderer.render_overlay_rect(
-                        &device, &queue, texture, target, rect, colors, now.alpha,
+                        &device, &queue, texture, target, rect, colors, &weights, now.alpha,
                     );
                 }
                 None => {
@@ -5340,6 +5608,7 @@ impl CanvasRenderer {
         job: &PaneJob,
         samples: &[u16],
         colors: &[[u8; 3]],
+        weights: &[u8],
         edited: Option<&EditedView>,
     ) -> Option<u64> {
         let patch = job.patch.as_ref()?;
@@ -5352,7 +5621,7 @@ impl CanvasRenderer {
             .iter()
             .map(|rect| rect.width.div_ceil(step) as usize * rect.height.div_ceil(step) as usize)
             .sum();
-        let wants_colors = job.state.overlay.is_some() && job.indices.is_some();
+        let wants_colors = job.overlaid();
         let pane = &mut self.composite_pane;
         let spp = pane.retained_spp as usize;
         let intact = !pane.stale
@@ -5364,7 +5633,8 @@ impl CanvasRenderer {
                 .is_some_and(|texture| (texture.width(), texture.height()) == (width, height))
             && pane.retained.len() == width as usize * height as usize * spp
             && samples.len() == texels * spp
-            && colors.len() == if wants_colors { texels } else { 0 };
+            && colors.len() == if wants_colors { texels } else { 0 }
+            && (weights.is_empty() || weights.len() == colors.len());
         let alpha = job.state.overlay.as_ref().map(|overlay| overlay.alpha);
         let (true, Some(renderer), Some(texture)) = (
             intact,
@@ -5377,6 +5647,13 @@ impl CanvasRenderer {
             wants_colors && pane.retained_colors.len() == width as usize * height as usize;
         if !keeps_colors {
             pane.retained_colors.clear();
+        }
+        // A patch with no rects reads no weights and leaves the retained ones.
+        let keeps_weights = keeps_colors
+            && weights.len() == colors.len()
+            && pane.retained_weights.len() == width as usize * height as usize;
+        if !keeps_weights {
+            pane.retained_weights.clear();
         }
         let mut at = 0;
         for &rect in &patch.rects {
@@ -5397,26 +5674,26 @@ impl CanvasRenderer {
                     self.clip.as_ref(),
                 );
             }
-            let row = rect_w as usize * spp;
-            for (line, merged_row) in merged.chunks_exact(row).enumerate() {
-                let start = ((ty0 as usize + line) * width as usize + tx0 as usize) * spp;
-                pane.retained[start..start + row].copy_from_slice(merged_row);
-            }
+            let target = Rect::new(tx0, ty0, rect_w, rect_h);
+            blit_texels(&mut pane.retained, width, target, spp, merged);
             if keeps_colors {
-                for (line, patch_row) in colors[at..at + count]
-                    .chunks_exact(rect_w as usize)
-                    .enumerate()
-                {
-                    let start = (ty0 as usize + line) * width as usize + tx0 as usize;
-                    pane.retained_colors[start..start + patch_row.len()].copy_from_slice(patch_row);
-                }
+                blit_texels(
+                    &mut pane.retained_colors,
+                    width,
+                    target,
+                    1,
+                    &colors[at..at + count],
+                );
             }
-            let target = Rect {
-                x: tx0,
-                y: ty0,
-                width: rect_w,
-                height: rect_h,
-            };
+            if keeps_weights {
+                blit_texels(
+                    &mut pane.retained_weights,
+                    width,
+                    target,
+                    1,
+                    &weights[at..at + count],
+                );
+            }
             let _upload = measurement_scope("gui_publish_upload");
             match alpha.filter(|_| wants_colors) {
                 Some(alpha) => renderer.render_overlay_rect(
@@ -5426,6 +5703,7 @@ impl CanvasRenderer {
                     target,
                     merged,
                     &colors[at..at + count],
+                    weights.get(at..at + count).unwrap_or_default(),
                     alpha,
                 ),
                 None => {
@@ -5452,6 +5730,7 @@ impl CanvasRenderer {
         job: &PaneJob,
         samples: &mut Vec<u16>,
         colors: &[[u8; 3]],
+        weights: &[u8],
         edited: Option<&EditedView>,
     ) -> Option<u64> {
         if job
@@ -5459,17 +5738,20 @@ impl CanvasRenderer {
             .as_ref()
             .is_some_and(|patch| patch.base.0 == job.draw.src)
         {
-            let shown = self.publish_patch(job, samples, colors, edited);
+            let shown = self.publish_patch(job, samples, colors, weights, edited);
             if shown.is_none() {
                 self.patch_tail = None;
             }
             return shown;
         }
         let exact_composite = job.pane == Pane::Composite && !job.backdrop;
-        let taken = self.publish_edited(job, samples, colors, edited).is_some();
+        let taken = self
+            .publish_edited(job, samples, colors, weights, edited)
+            .is_some();
         job.state.generation.filter(|_| exact_composite && taken)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// The result and source samples behind a brush preview at `spec`: the
     /// pixels the panes last published, read on the calling thread with no new
     /// file read and no allocation. The exact panes answer when both retained
@@ -5489,8 +5771,8 @@ impl CanvasRenderer {
         )
     }
 
-    /// [`Self::brush_preview_grids`] over the four panes: the composite and
-    /// frame panes, then their backdrops.
+    /// The brush-preview grids over the four panes: the composite and frame
+    /// panes, then their backdrops.
     fn preview_grids<'a>(
         image_size: (u32, u32),
         [composite, frame, composite_backdrop, frame_backdrop]: [&'a PaneTexture; 4],
@@ -5660,6 +5942,7 @@ impl CanvasRenderer {
     }
 
     /// Reads a job's samples into the shared scratch and publishes them.
+    #[cfg(feature = "test-hooks")]
     fn read_and_publish(
         &mut self,
         job: PaneJob,
@@ -5672,13 +5955,14 @@ impl CanvasRenderer {
             .and_then(|()| job.read_sealed_indices(&mut indices, &|| true))
             .ok()
             .and_then(|()| {
-                let colors = job.overlay_colors(&indices);
-                self.publish_edited(&job, &mut scratch, &colors, edited)
+                let (colors, weights) = job.overlay_colors(&indices);
+                self.publish_edited(&job, &mut scratch, &colors, &weights, edited)
             });
         self.sample_scratch = scratch;
         image
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Re-reads and re-uploads `draw.src` for the composite pane, returning
     /// its `slint::Image`. A no-op when that pane already covers
     /// `draw.src`/`draw.step` under the same edit generation and overlay,
@@ -5705,6 +5989,7 @@ impl CanvasRenderer {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Re-reads and re-uploads `draw.src` for the frame pane, decimated as in
     /// [`Self::redraw_planes`], returning the
     /// `slint::Image` to bind to `FFPane::source`. `None` with no frame
@@ -5726,6 +6011,7 @@ impl CanvasRenderer {
     }
 
     /// The pane's image when it already covers `draw`, `None` otherwise.
+    #[cfg(feature = "test-hooks")]
     fn covered_image(&self, pane: Pane, draw: &PaneDraw) -> Option<slint::Image> {
         let texture = self.pane_ref(pane);
         texture

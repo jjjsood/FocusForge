@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // The GPU twins of the coverage rule in `focusforge_core::fuse::laplacian::
 // Laplacian::fuse`; `per_pixel` is one `u32` per pixel, `data` `spp` `f32`.

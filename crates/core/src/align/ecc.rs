@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The single-level inverse-compositional ECC (Enhanced Correlation
 //! Coefficient) solver: recovers a [`Transform`] between a template and a
@@ -1403,6 +1403,7 @@ pub struct CpuMomentSession {
 }
 
 impl CpuMomentSession {
+    #[cfg(feature = "test-algorithms")]
     pub fn new(request: &EccSessionRequest<'_>) -> Self {
         let (width, height) = request.moving_dims;
         Self {
@@ -1555,12 +1556,7 @@ mod tests {
     fn singular_hessian_is_reported() {
         let template = constant_template(20, 20, 1000.0);
         let moving = constant_template(20, 20, 1000.0);
-        let region = Rect {
-            x: 4,
-            y: 4,
-            width: 10,
-            height: 10,
-        };
+        let region = Rect::new(4, 4, 10, 10);
         let result = solve_level(
             &template,
             region,
@@ -1834,12 +1830,7 @@ mod tests {
         let w_true = Transform::translation(16.0, 0.0);
         let (template, moving) = sinusoid_pair(width, height, &w_true);
 
-        let region = Rect {
-            x: 4,
-            y: 4,
-            width: 120,
-            height: 30,
-        };
+        let region = Rect::new(4, 4, 120, 30);
         let params = EccParams {
             max_iterations: 50,
             epsilon_px: 1e-4,
@@ -1925,12 +1916,7 @@ mod tests {
         let (width, height) = (SINUSOID_WIDTH, SINUSOID_HEIGHT);
         let w_true = Transform::translation(9.0, 3.0);
         let (template, moving) = sinusoid_pair(width, height, &w_true);
-        let region = Rect {
-            x: 4,
-            y: 4,
-            width: 120,
-            height: 30,
-        };
+        let region = Rect::new(4, 4, 120, 30);
         (template, moving, region, w_true)
     }
 
@@ -2449,12 +2435,7 @@ mod tests {
         // The pre-loop singular case: a flat template makes `C` the zero
         // matrix before any iteration runs.
         let flat = constant_template(20, 20, 1000.0);
-        let singular_region = Rect {
-            x: 4,
-            y: 4,
-            width: 10,
-            height: 10,
-        };
+        let singular_region = Rect::new(4, 4, 10, 10);
         let mut trace = Vec::new();
         let singular = solve_level_traced(
             &flat,
@@ -2541,12 +2522,7 @@ mod tests {
         // A translation shifting the region ~40% out of the moving plane's
         // domain, so the tap-window validity rule drops a large fraction
         // of the region's samples.
-        let region = Rect {
-            x: 4,
-            y: 4,
-            width: 30,
-            height: 30,
-        };
+        let region = Rect::new(4, 4, 30, 30);
         let shift = Transform::translation(12.0, 0.0);
         let result = solve_level(
             &template,
@@ -2573,12 +2549,7 @@ mod tests {
     fn invalid_params_are_rejected() {
         let template = constant_template(20, 20, 500.0);
         let moving = template.clone();
-        let region = Rect {
-            x: 4,
-            y: 4,
-            width: 10,
-            height: 10,
-        };
+        let region = Rect::new(4, 4, 10, 10);
         let bad = EccParams {
             max_iterations: 0,
             epsilon_px: 1e-4,
@@ -2601,12 +2572,7 @@ mod tests {
     fn region_outside_valid_interior_is_rejected() {
         let template = constant_template(10, 10, 500.0);
         let moving = template.clone();
-        let region = Rect {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
+        let region = Rect::new(0, 0, 10, 10);
         match solve_level(
             &template,
             region,
@@ -2646,12 +2612,7 @@ mod tests {
         // (added to every sample's coordinate before building the
         // Jacobian row) does, exactly the one variable the original repro
         // held everything else fixed against.
-        let region = Rect {
-            x: 0,
-            y: 0,
-            width: 32,
-            height: 32,
-        };
+        let region = Rect::new(0, 0, 32, 32);
         let mut rng = XorShift32(0x5A11_EE5D);
         let gradients: Vec<(f32, f32)> = (0..region.width * region.height)
             .map(|_| {
@@ -2718,12 +2679,7 @@ mod tests {
         let template =
             Plane::from_f32(&vec![1.0f32; 10 * 10 * 3], 10, 10, 3).expect("3-channel plane");
         let moving = constant_template(10, 10, 500.0);
-        let region = Rect {
-            x: 2,
-            y: 2,
-            width: 5,
-            height: 5,
-        };
+        let region = Rect::new(2, 2, 5, 5);
         match solve_level(
             &template,
             region,
@@ -2834,12 +2790,7 @@ mod tests {
     fn backend_moments_reproduce_the_cpu_reduction() {
         let template = textured(48, 36, 0.0);
         let moving = window(&textured(48, 36, 0.9), (4, 3), (40, 30));
-        let region = Rect {
-            x: 8,
-            y: 6,
-            width: 25,
-            height: 17,
-        };
+        let region = Rect::new(8, 6, 25, 17);
         let moving = (&moving, (4, 3));
         for mode in [EccMode::Translation, EccMode::Similarity] {
             let prepared = EccTemplate::prepare(&template, (0, 0), region, mode)
@@ -2855,12 +2806,7 @@ mod tests {
     fn cpu_session_samples_follow_region_order_and_the_moment_count() {
         let template = textured(48, 36, 0.0);
         let moving = window(&textured(48, 36, 0.9), (4, 3), (40, 30));
-        let region = Rect {
-            x: 8,
-            y: 6,
-            width: 25,
-            height: 17,
-        };
+        let region = Rect::new(8, 6, 25, 17);
         let prepared = EccTemplate::prepare(&template, (0, 0), region, EccMode::Translation)
             .expect("region inside the plane");
         let TemplateKind::Translation(data) = &prepared.kind else {

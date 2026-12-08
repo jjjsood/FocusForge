@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Format-neutral facts and tile access for an opened set of frames.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +49,6 @@ pub struct RawIdentity {
 
 /// Everything that can go wrong reading a tile through a [`FrameReader`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum FrameError {
     /// RAW, JPEG and TIFF frames cannot share one development path.
     #[error("{} is {found}, but first frame {} is {first}", path.display(), first_path.display())]
@@ -82,6 +81,14 @@ pub enum DevelopStore {
     Memory,
     /// Files under the scratch root.
     ScratchFile,
+}
+
+/// The current value of each frame's develop counter, in frame order.
+pub(crate) fn develop_counts_of(counts: &[AtomicU64]) -> Vec<u64> {
+    counts
+        .iter()
+        .map(|count| count.load(Ordering::Relaxed))
+        .collect()
 }
 
 /// An opened set of frames and its tile-shaped pixel source.

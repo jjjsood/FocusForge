@@ -1,16 +1,26 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// A dialog header's small status indicator: a neutral rounded swatch, or a
-// filled circle for an alert state.
+// A small status indicator: a dialog header's neutral swatch or alert
+// circle, or a rig's connection dot.
 
 import { Theme } from "../theme.slint";
 
 export component FFStatusGlyph inherits Rectangle {
-    // "swatch" (a neutral rounded square) | "circle" (a filled alert dot).
+    // "swatch" (a neutral rounded square) | "circle" (a filled alert dot) |
+    // "connected" (a filled success dot) | "not-connected" (an open ring) |
+    // "error" (a filled failure dot).
     in property <string> kind: "swatch";
 
-    width: Theme.icon-lg;
-    height: Theme.icon-lg;
-    border-radius: root.kind == "circle" ? self.height / 2 : Theme.radius-sm;
-    background: root.kind == "circle" ? Theme.status-failure : Theme.text-disabled;
+    private property <bool> dot: root.kind == "connected" || root.kind == "not-connected" || root.kind == "error";
+    private property <length> dot-size: 8px;
+
+    width: root.dot ? root.dot-size : Theme.icon-lg;
+    height: root.dot ? root.dot-size : Theme.icon-lg;
+    border-radius: root.kind == "swatch" ? Theme.radius-sm : self.height / 2;
+    border-width: root.kind == "not-connected" ? 1px : 0px;
+    border-color: Theme.text-muted;
+    background: root.kind == "swatch" ? Theme.text-disabled
+        : root.kind == "connected" ? Theme.status-success
+        : root.kind == "not-connected" ? transparent
+        : Theme.status-failure;
 }

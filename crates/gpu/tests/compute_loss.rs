@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own binary because it destroys the shared device
 //! (`SharedDevice::force_loss`): `tests/harness.rs` shares one process-wide

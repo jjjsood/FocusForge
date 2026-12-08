@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A TIFF frame reader backed by a bounded decoded-segment cache.
 
@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use memmap2::Mmap;
 
 use super::super::error::TiffError;
-use super::super::frame::{DevelopStore, FrameDesc, FrameError, FrameReader};
+use super::super::frame::{DevelopStore, FrameDesc, FrameError, FrameReader, develop_counts_of};
 use super::super::orientation::Orientation;
 use super::super::raw::{
     DecodedStore, FrameBytes, HeldFile, RawError, RawPrecision, SCRATCH_BLOCK, StoredFrame,
@@ -19,9 +19,13 @@ use super::super::raw::{
 };
 use super::header::TiffHeader;
 use super::segment::{DecodedSegment, SegmentInfo, SegmentOrigin, decode_segment, segment_layout};
-use super::stack::{check_uniform, frame_paths, map_file};
+#[cfg(feature = "test-algorithms")]
+use super::stack::frame_paths;
+use super::stack::{check_uniform, map_file};
 use crate::algorithm::{AlgorithmError, TileReader};
-use crate::tile::{HostBudget, MemoryBound, Rect, ScratchDir, Tile, TileError};
+#[cfg(feature = "test-algorithms")]
+use crate::tile::Tile;
+use crate::tile::{HostBudget, MemoryBound, Rect, ScratchDir, TileError};
 use crate::timing::{TimingCounter, measurement_scope, record_timing};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -311,6 +315,7 @@ impl SegmentCache {
         }
     }
 
+    #[cfg(feature = "test-algorithms")]
     fn stats(&self) -> CacheStats {
         self.state
             .lock()
@@ -695,6 +700,7 @@ pub struct DecodedTiffStack {
 impl DecodedTiffStack {
     /// Opens TIFF frames from `dir` with decoded samples bounded by
     /// `cache_bytes`.
+    #[cfg(feature = "test-algorithms")]
     pub fn open(dir: impl AsRef<Path>, cache_bytes: u64) -> Result<Self, TiffError> {
         let paths = frame_paths(dir.as_ref())?;
         Self::open_files(&paths, cache_bytes)
@@ -702,6 +708,7 @@ impl DecodedTiffStack {
 
     /// Opens exactly `paths`, retaining their supplied order. `cache_bytes`
     /// is a fixed limit.
+    #[cfg(feature = "test-algorithms")]
     pub fn open_files(paths: &[PathBuf], cache_bytes: u64) -> Result<Self, TiffError> {
         Self::open_files_bounded(paths, cache_bytes, MemoryBound::Limit { divisor: 1 })
     }
@@ -772,6 +779,7 @@ impl DecodedTiffStack {
 
     /// Opens exactly `paths` with the cache share of an already-capped host
     /// budget.
+    #[cfg(feature = "test-algorithms")]
     pub fn open_files_with_budget(
         paths: &[PathBuf],
         budget: HostBudget,
@@ -796,11 +804,13 @@ impl DecodedTiffStack {
     }
 
     /// Current decoded-segment cache counters.
+    #[cfg(feature = "test-algorithms")]
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }
 
     /// Reads a rectangle into a new tile allocation.
+    #[cfg(feature = "test-algorithms")]
     pub fn read_tile(&self, frame: usize, rect: Rect) -> Result<Tile, TiffError> {
         let header = self.frame(frame)?;
         let len = expected_len(rect, header.header.samples_per_pixel)?;
@@ -946,12 +956,7 @@ impl DecodedTiffStack {
     fn store_frame(&self, index: usize, dir: Option<&Path>) -> Result<StoredFrame, TiffError> {
         let header = &self.frames[index].header;
         let (width, height) = header.upright_dimensions();
-        let whole = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
+        let whole = Rect::new(0, 0, width, height);
         let spp = header.samples_per_pixel as usize;
         let mut samples = vec![0u16; expected_len(whole, header.samples_per_pixel)?];
         self.read_tile_into(index, whole, &mut samples)?;
@@ -1039,12 +1044,7 @@ impl FrameReader for DecodedTiffStack {
     }
 
     fn develop_counts(&self) -> Option<Vec<u64>> {
-        Some(
-            self.develops
-                .iter()
-                .map(|count| count.load(Ordering::Relaxed))
-                .collect(),
-        )
+        Some(develop_counts_of(&self.develops))
     }
 
     fn develop_scratch_bytes(&self) -> Result<u64, AlgorithmError> {
@@ -1148,12 +1148,7 @@ impl TileReader for DecodedTiffStack {
         self.decode_scratch_bytes
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         DecodedTiffStack::read_tile_into(self, frame, rect, out)
             .map_err(crate::io::FrameError::from)
             .map_err(AlgorithmError::from)
@@ -1268,12 +1263,12 @@ fn copy_oriented(
     spp: usize,
     out: &mut [u16],
 ) {
-    let segment_rect = Rect {
-        x: origin.0,
-        y: origin.1,
-        width: segment.valid_width,
-        height: segment.valid_height,
-    };
+    let segment_rect = Rect::new(
+        origin.0,
+        origin.1,
+        segment.valid_width,
+        segment.valid_height,
+    );
     orientation.fill_upright(
         &segment.samples,
         segment_rect,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli export`: a project in, an image file out.
 //!
@@ -25,11 +25,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Args;
-use focusforge_core::algorithm::TileReader;
+use focusforge_core::algorithm::{ReadBuf, ReadReq, TileReader};
 use focusforge_core::align::WarpingReader;
 use focusforge_core::equalize::GainReader;
 use focusforge_core::host;
-use focusforge_core::io::{Rect, TiffSpec, TiffWriter, open_frame_set_at};
+use focusforge_core::io::{Rect, TiffSpec, TiffWriter, open_frame_set_with};
 use focusforge_core::params::{ParamValue, ParamValues};
 use focusforge_core::project::export::{
     ExportFormat, ExportOptions, IccStatus, METADATA_PARAMS, MetadataOptions, MetadataOutcome,
@@ -40,6 +40,7 @@ use focusforge_core::tile::HostBudget;
 use focusforge_diagnostics::MIRRORED_OUTPUT_TARGET;
 use serde::Serialize;
 
+use crate::fail;
 use crate::retouch::would_replace;
 
 /// Rows per streamed band, `export_frame`'s own band-wise write.
@@ -468,9 +469,8 @@ pub fn run(
         wall_seconds: start.elapsed().as_secs_f64(),
     };
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return fail(message);
         }
     } else {
         println!("{}", render(&report));
@@ -522,12 +522,6 @@ fn render(report: &ExportReport) -> String {
     lines.join("\n")
 }
 
-fn fail(message: impl std::fmt::Display) -> ExitCode {
-    eprintln!("error: {message}");
-    tracing::error!(target: MIRRORED_OUTPUT_TARGET, "error: {message}");
-    ExitCode::FAILURE
-}
-
 /// Writes source frame `index` "as fused" to `path`: warped by its recorded
 /// transform and offset by the applied crop, at the resolved checkpoint's
 /// own composite width and height -- never the project's head unless that
@@ -549,7 +543,7 @@ fn export_frame(
         .collect();
 
     let budget = HostBudget::host_derived(&host::snapshot());
-    let frame_set = open_frame_set_at(&paths, budget, project.manifest().raw_precision())
+    let frame_set = open_frame_set_with(&paths, budget, Some(project.manifest().raw_precision()))
         .map_err(|err| err.to_string())?;
     let frame_dims = frame_set.reader.dimensions();
     let transforms = registration.transforms(frame_set.reader.len());
@@ -574,21 +568,19 @@ fn export_frame(
     let mut y = 0u32;
     while y < composite.height {
         let rows = FRAME_BAND_ROWS.min(composite.height - y);
-        let rect = Rect {
-            x: 0,
-            y,
-            width: composite.width,
-            height: rows,
-        };
-        let source_rect = Rect {
-            x: rect.x + origin.0,
-            y: rect.y + origin.1,
-            width: rect.width,
-            height: rect.height,
-        };
+        let rect = Rect::new(0, y, composite.width, rows);
+        let source_rect = Rect::new(
+            rect.x + origin.0,
+            rect.y + origin.1,
+            rect.width,
+            rect.height,
+        );
         let len = (rect.width * rows * spp) as usize;
         reader
-            .read_tile_into(index, source_rect, &mut buf[..len])
+            .read(
+                ReadReq::plain(index, source_rect),
+                ReadBuf::U16(&mut buf[..len]),
+            )
             .map_err(|err| err.to_string())?;
         writer
             .write_tile(rect, &buf[..len])

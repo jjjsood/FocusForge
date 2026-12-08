@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `laplacian`: the first real [`StackAlgorithm`], selecting per pyramid
 //! level and per pixel by Laplacian magnitude across frames, and emitting
@@ -21,7 +21,7 @@
 //! described below, and no state carries from one pixel to the next.
 //!
 //! A frame takes part in level `k` at pixel `p` only if its coverage mask
-//! ([`crate::algorithm::TileCtx::for_each_frame`]), eroded by that level's reach
+//! ([`crate::algorithm::TileCtx::for_each_frame_as`]), eroded by that level's reach
 //! `2*(2^(k+1) - 1) + 2^k * r_k` (`sharpness::eligible`), is
 //! true at level-0 position `(2^k x, 2^k y)`. An ineligible frame's score is
 //! `-inf`: it never wins and never seeds the running best, so the first
@@ -142,7 +142,6 @@ use crate::fuse::pyramid::build_reusing;
 use crate::fuse::sharpness::eligible;
 use crate::fuse::{Plane, Pyramid, max_levels};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues, StackContext};
-use crate::registry::StackRegistration;
 use crate::tile::plan::{
     DEFAULT_TILE_SIZE, MAX_LEVELS, TileSupport, margin_for_levels, max_levels_for_tile,
 };
@@ -166,7 +165,7 @@ fn auto_levels(ctx: &StackContext) -> ParamValue {
 static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     vec![ParamDesc {
         id: "levels".to_string(),
-        label: "Levels".to_string(),
+        label: "Detail levels".to_string(),
         help: "How many layers of detail are compared and blended; the automatic \
                value suits the image size."
             .to_string(),
@@ -710,12 +709,12 @@ impl Laplacian {
     }
 }
 
-inventory::submit! { StackRegistration::new(&Laplacian) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fuse::build;
+    use crate::fuse::test_support::{checkerboard, tile_of};
+    use crate::tile::Rect;
     use crate::tile::plan::TilePlan;
 
     fn cfg_with_levels(levels: i64) -> ParamValues {
@@ -724,38 +723,8 @@ mod tests {
         cfg
     }
 
-    fn rect(width: u32, height: u32) -> crate::tile::Rect {
-        crate::tile::Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        }
-    }
-
-    fn tile_of(width: u32, height: u32, spp: u32, samples: Vec<u16>) -> Tile {
-        Tile {
-            rect: rect(width, height),
-            samples_per_pixel: spp,
-            samples,
-        }
-    }
-
     fn flat(width: u32, height: u32, spp: u32, value: u16) -> Vec<u16> {
         vec![value; width as usize * height as usize * spp as usize]
-    }
-
-    fn checkerboard(width: u32, height: u32, spp: u32) -> Vec<u16> {
-        let mut out = vec![0u16; width as usize * height as usize * spp as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let v = if (x + y) % 2 == 0 { 40000 } else { 20000 };
-                for c in 0..spp {
-                    out[((y * width + x) * spp + c) as usize] = v;
-                }
-            }
-        }
-        out
     }
 
     #[test]
@@ -839,7 +808,10 @@ mod tests {
         let algo = Laplacian;
         let (rect_, tiles) = {
             let (w, h, spp) = (8u32, 8u32, 3u32);
-            (rect(w, h), vec![tile_of(w, h, spp, flat(w, h, spp, 100))])
+            (
+                Rect::new(0, 0, w, h),
+                vec![tile_of(w, h, spp, flat(w, h, spp, 100))],
+            )
         };
         let ctx = TileCtx::new(rect_, &tiles);
         let err = algo.fuse(&ctx, &ParamValues::new()).unwrap_err();
@@ -858,7 +830,7 @@ mod tests {
         let (w, h, spp) = (8u32, 8u32, 3u32);
         // max_levels(8, 8) == 1, so levels=3 must be refused by name.
         let tiles = vec![tile_of(w, h, spp, flat(w, h, spp, 100))];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let err = algo.fuse(&ctx, &cfg_with_levels(3)).unwrap_err();
         match err {
             AlgorithmError::Failed { algorithm, detail } => {
@@ -883,7 +855,7 @@ mod tests {
             tile_of(w, h, spp, content.clone()),
             tile_of(w, h, spp, content),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg_with_levels(1)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 0),
@@ -897,7 +869,7 @@ mod tests {
         let (w, h, spp) = (16u32, 16u32, 3u32);
         let content = checkerboard(w, h, spp);
         let tiles = vec![tile_of(w, h, spp, content.clone())];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg_with_levels(2)).unwrap();
         assert!(out.zmap.iter().all(|&index| index == 0));
         assert_eq!(
@@ -918,7 +890,7 @@ mod tests {
             tile_of(w, h, spp, sharp),
             tile_of(w, h, spp, flat_c),
         ];
-        let ctx = TileCtx::new(rect(w, h), &tiles);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
         let out = algo.fuse(&ctx, &cfg_with_levels(1)).unwrap();
         assert!(
             out.zmap.iter().all(|&index| index == 1),
@@ -1002,7 +974,7 @@ mod tests {
         w: u32,
         h: u32,
     ) -> TileOutput {
-        let ctx = TileCtx::new(rect(w, h), tiles).with_coverage(coverage);
+        let ctx = TileCtx::new(Rect::new(0, 0, w, h), tiles).with_coverage(coverage);
         Laplacian.fuse(&ctx, &cfg_with_levels(levels)).unwrap()
     }
 
@@ -1139,7 +1111,7 @@ mod tests {
         for triple in CONSTANT_TRIPLES {
             for (n, side, levels) in CONSTANT_CASES {
                 let tiles = constant_tiles(triple, n, side, side);
-                let ctx = TileCtx::new(rect(side, side), &tiles);
+                let ctx = TileCtx::new(Rect::new(0, 0, side, side), &tiles);
                 let out = Laplacian.fuse(&ctx, &cfg_with_levels(levels)).unwrap();
                 assert_every_sample_is(&out, triple, &format!("{triple:?} at {n} frames"));
             }
@@ -1202,7 +1174,10 @@ mod tests {
             tile_of(w, h, spp, checkerboard(w, h, spp)),
         ];
         let plain = Laplacian
-            .fuse(&TileCtx::new(rect(w, h), &tiles), &cfg_with_levels(3))
+            .fuse(
+                &TileCtx::new(Rect::new(0, 0, w, h), &tiles),
+                &cfg_with_levels(3),
+            )
             .unwrap();
         let full = Some(vec![true; (w * h) as usize]);
         let masked = fuse_masked(&tiles, &[full.clone(), full.clone(), full], 3, w, h);
@@ -1272,7 +1247,7 @@ mod tests {
             let tiles: Vec<Tile> = (1..=3)
                 .map(|seed| tile_of(w, h, spp, textured(w, h, spp, seed)))
                 .collect();
-            let ctx = TileCtx::new(rect(w, h), &tiles);
+            let ctx = TileCtx::new(Rect::new(0, 0, w, h), &tiles);
             let out = Laplacian
                 .fuse(&ctx, &cfg_with_levels(i64::from(levels)))
                 .unwrap();
@@ -1321,7 +1296,10 @@ mod tests {
 
         let tiles = constant_tiles([30000; 3], 3, 32, 32);
         let out = Laplacian
-            .fuse(&TileCtx::new(rect(32, 32), &tiles), &cfg_with_levels(3))
+            .fuse(
+                &TileCtx::new(Rect::new(0, 0, 32, 32), &tiles),
+                &cfg_with_levels(3),
+            )
             .unwrap();
         let sharpness = out.sharpness.as_ref().unwrap();
         let hottest = (0..32 * 32)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Failures a [`super::StackAlgorithm`] or [`super::AlignAlgorithm`] work
 //! method can return.
@@ -11,7 +11,6 @@
 /// Everything that can go wrong running a [`super::StackAlgorithm::fuse`] or
 /// [`super::AlignAlgorithm::align_frame`] work method.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum AlgorithmError {
     /// A read through the context's pixel source failed.
     #[error(transparent)]

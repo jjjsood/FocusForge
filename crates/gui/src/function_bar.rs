@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! What a function chip and its flyout show, built from a registry entry, its
 //! availability and its current values. Plain Rust, no `use slint::`.
@@ -69,13 +69,9 @@ pub fn pin_enabled<T: Copy + PartialEq>(pins: &[T], id: T) -> bool {
     toggle_pin(pins, id).is_some()
 }
 
-/// The search list's footer: the pin count and, at the limit, how to pin
-/// another function.
-pub fn pin_footer(count: usize) -> (String, Option<&'static str>) {
-    (
-        format!("{count} of {PIN_LIMIT} pinned"),
-        (count >= PIN_LIMIT).then_some("unpin one to pin another"),
-    )
+/// The search list's footer: the pin count.
+pub fn pin_footer(count: usize) -> String {
+    format!("{count} of {PIN_LIMIT} pinned")
 }
 
 /// Whether the bar holds a temporary chip beside a full set of pins, the
@@ -147,8 +143,8 @@ pub struct FlyoutModel {
     pub title: &'static str,
     pub key_caps: Vec<String>,
     pub how_to: Option<&'static str>,
-    /// The reason a function is unavailable and what to do about it.
-    pub notice: Option<(&'static str, &'static str)>,
+    /// The reason a function is unavailable.
+    pub notice: Option<&'static str>,
     pub rows: Vec<FlyoutRow>,
     /// Every row is dimmed and refuses edits.
     pub locked: bool,
@@ -261,7 +257,7 @@ pub fn flyout_model(
 ) -> FlyoutModel {
     let notice = match availability {
         Availability::Available => None,
-        Availability::Unavailable { reason, remedy } => Some((reason, remedy)),
+        Availability::Unavailable { reason } => Some(reason),
     };
     let locked = notice.is_some();
     FlyoutModel {
@@ -438,17 +434,10 @@ mod tests {
     }
 
     #[test]
-    fn pin_rules_footer_counts_and_notes_the_limit() {
-        for count in 0..PIN_LIMIT {
-            assert_eq!(pin_footer(count), (format!("{count} of 3 pinned"), None));
+    fn pin_rules_footer_counts_the_pins() {
+        for count in 0..=PIN_LIMIT {
+            assert_eq!(pin_footer(count), format!("{count} of 3 pinned"));
         }
-        assert_eq!(
-            pin_footer(PIN_LIMIT),
-            (
-                "3 of 3 pinned".to_string(),
-                Some("unpin one to pin another")
-            )
-        );
     }
 
     #[test]

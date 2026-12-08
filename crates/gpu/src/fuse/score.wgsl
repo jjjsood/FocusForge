@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The GPU twin of the two-pass windowed sharpness score, `score_plane`, summed
 // in `f32` (`score_plane` sums in fixed point; the two agree to a few ulps).
@@ -17,10 +17,6 @@ struct Params {
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
-
-fn clamp_index(v: i32, dim: u32) -> u32 {
-    return u32(clamp(v, 0, i32(dim) - 1));
-}
 
 // Row pass: reads the `width*height*spp` Laplacian level, writes one `f32`
 // per pixel (row sums) into `dst`.

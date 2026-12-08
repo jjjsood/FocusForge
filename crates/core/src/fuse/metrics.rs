@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The four similarity/sharpness measurements this crate pins, all in
 //! `f64`, all over interleaved `&[u16]` plus `(width, height,
@@ -7,7 +7,7 @@
 //! all callable with no conversion.
 //!
 //! **Definitions, pinned because they decide the calibration floors tests
-//! are stated against** (`crates/core/tests/laplacian_fusion.rs`'s
+//! are stated against** (`crates/core/tests/it/laplacian_fusion.rs`'s
 //! `metrics_reproduce_the_measured_baselines`):
 //!
 //! - [`luma`]: the arithmetic mean of a pixel's samples, in `f64` -- for
@@ -20,10 +20,10 @@
 //!   of those valid-region values. This is the definition that reproduces
 //!   the fixture's measured 3.24x exactly; a sample-variance or a
 //!   border-extended kernel does not.
-//! - [`psnr`]: `10 * log10(65535^2 / mse)`, MSE over **every sample**
+//! - `psnr`: `10 * log10(65535^2 / mse)`, MSE over **every sample**
 //!   (never just luma). Two identical buffers report `f64::INFINITY`
 //!   rather than dividing by zero.
-//! - [`block_mean_ssim`]: non-overlapping 8x8 blocks over luma,
+//! - `block_mean_ssim`: non-overlapping 8x8 blocks over luma,
 //!   `C1 = (0.01 * 65535)^2`, `C2 = (0.03 * 65535)^2`, the arithmetic mean
 //!   of the per-block SSIM over **complete blocks only** -- a
 //!   `width`/`height` not a multiple of 8 drops the remainder rather than
@@ -112,6 +112,7 @@ pub fn laplacian_variance(samples: &[u16], width: u32, height: u32, spp: u32) ->
 /// buffers: `10 * log10(65535^2 / mse)`, MSE over every sample (never just
 /// luma). `f64::INFINITY` when `mse == 0.0` (identical buffers), reported
 /// rather than produced by a division by zero.
+#[cfg(feature = "test-algorithms")]
 pub fn psnr(a: &[u16], b: &[u16], width: u32, height: u32, spp: u32) -> f64 {
     let n = width as usize * height as usize * spp as usize;
     debug_assert_eq!(a.len(), n, "a must be exactly width*height*spp long");
@@ -132,7 +133,9 @@ pub fn psnr(a: &[u16], b: &[u16], width: u32, height: u32, spp: u32) -> f64 {
     }
 }
 
+#[cfg(feature = "test-algorithms")]
 const SSIM_C1: f64 = 0.01 * 65535.0 * (0.01 * 65535.0);
+#[cfg(feature = "test-algorithms")]
 const SSIM_C2: f64 = 0.03 * 65535.0 * (0.03 * 65535.0);
 
 /// The arithmetic mean, over non-overlapping 8x8 luma blocks, of the
@@ -140,6 +143,7 @@ const SSIM_C2: f64 = 0.03 * 65535.0 * (0.03 * 65535.0);
 /// Complete blocks only: `width % 8` and `height % 8` remainders are
 /// dropped, never padded. `0.0` when neither buffer has a single complete
 /// block.
+#[cfg(feature = "test-algorithms")]
 pub fn block_mean_ssim(a: &[u16], b: &[u16], width: u32, height: u32, spp: u32) -> f64 {
     let luma_a = luma_plane(a, width, height, spp);
     let luma_b = luma_plane(b, width, height, spp);
@@ -190,22 +194,10 @@ pub fn block_mean_ssim(a: &[u16], b: &[u16], width: u32, height: u32, spp: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::test_support::checkerboard_amplitude;
 
     fn flat(width: u32, height: u32, spp: u32, value: u16) -> Vec<u16> {
         vec![value; width as usize * height as usize * spp as usize]
-    }
-
-    fn checkerboard(width: u32, height: u32, spp: u32) -> Vec<u16> {
-        let mut out = vec![0u16; width as usize * height as usize * spp as usize];
-        for y in 0..height {
-            for x in 0..width {
-                let v = if (x + y) % 2 == 0 { 65535 } else { 0 };
-                for c in 0..spp {
-                    out[((y * width + x) * spp + c) as usize] = v;
-                }
-            }
-        }
-        out
     }
 
     #[test]
@@ -231,14 +223,14 @@ mod tests {
     #[test]
     fn checkerboard_has_nonzero_laplacian_variance() {
         let (w, h, spp) = (16u32, 16u32, 3u32);
-        let samples = checkerboard(w, h, spp);
+        let samples = checkerboard_amplitude(w, h, spp, 0, 65535);
         assert!(laplacian_variance(&samples, w, h, spp) > 0.0);
     }
 
     #[test]
     fn psnr_of_a_buffer_against_itself_is_infinite() {
         let (w, h, spp) = (16u32, 16u32, 3u32);
-        let samples = checkerboard(w, h, spp);
+        let samples = checkerboard_amplitude(w, h, spp, 0, 65535);
         assert_eq!(psnr(&samples, &samples, w, h, spp), f64::INFINITY);
     }
 
@@ -258,7 +250,7 @@ mod tests {
     #[test]
     fn metrics_are_pinned() {
         let (w, h, spp) = (32u32, 32u32, 3u32);
-        let a = checkerboard(w, h, spp);
+        let a = checkerboard_amplitude(w, h, spp, 0, 65535);
         assert_eq!(block_mean_ssim(&a, &a, w, h, spp), 1.0);
 
         // A one-pixel horizontal shift: row-major, so shifting by one
@@ -288,7 +280,7 @@ mod tests {
         // remainder on each -- the remainder must never panic and never
         // contribute.
         let (w, h, spp) = (20u32, 20u32, 3u32);
-        let a = checkerboard(w, h, spp);
+        let a = checkerboard_amplitude(w, h, spp, 0, 65535);
         let value = block_mean_ssim(&a, &a, w, h, spp);
         assert_eq!(value, 1.0);
     }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Small progress images of a running stack: the frame whose registration
 //! just finished, the composite growing tile by tile and its sharpness
@@ -238,15 +238,7 @@ impl Gray {
             .map(|&v| v.round().clamp(0.0, f32::from(u16::MAX)) as u16)
             .collect();
         let mut reducer = Downsampler::new_full_source(width, height, 1, tw, th);
-        reducer.add_band(
-            &samples,
-            Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-        );
+        reducer.add_band(&samples, Rect::new(0, 0, width, height));
         let data = reducer
             .finish()
             .iter()
@@ -384,12 +376,7 @@ impl AlignedFrameSink {
             width,
             height,
             rgba: gray.warp(self.frame_size, (width, height), &transform),
-            extent: Rect {
-                x: 0,
-                y: 0,
-                width: self.frame_size.0,
-                height: self.frame_size.1,
-            },
+            extent: Rect::new(0, 0, self.frame_size.0, self.frame_size.1),
             tiles: Arc::from([]),
         })
     }
@@ -519,12 +506,7 @@ mod tests {
     use super::*;
 
     fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
+        Rect::new(x, y, width, height)
     }
 
     #[test]

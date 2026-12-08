@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The editor-mode toolbar: one chip per editor function, each with its open flyout
 // below the band, then the search field, undo/redo and the checkpoint button.
@@ -12,47 +12,11 @@ import { FFFunctionChip } from "../components/ff_function_chip.slint";
 import { FFSearchField } from "../components/ff_search_field.slint";
 import { FFDivider } from "../components/ff_divider.slint";
 import { FFFunctionFlyout, FlyoutRow } from "../components/ff_function_flyout.slint";
+import { FFUnfold } from "../components/ff_unfold.slint";
+import { Shell } from "../shell_state.slint";
 export { FlyoutRow }
 
-export struct FunctionChipView {
-    id: string,
-    label: string,
-    icon: image,
-    show-dot: bool,
-    dot-diameter: length,
-    value-text: string,
-    active: bool,
-    muted: bool,
-    open: bool,
-    temporary: bool,
-}
-
 export component FFEditorToolbar inherits FFAppear {
-    in property <[FunctionChipView]> chips: [];
-    // The open flyout's content; read by the one chip whose `open` is set.
-    in property <string> flyout-title;
-    in property <[string]> flyout-key-caps: [];
-    in property <string> flyout-how-to: "";
-    in property <string> flyout-notice-reason: "";
-    in property <string> flyout-notice-remedy: "";
-    in property <bool> flyout-locked: false;
-    in property <[FlyoutRow]> flyout-rows: [];
-    in property <bool> can-undo: false;
-    in property <bool> can-redo: false;
-    in property <bool> can-save-checkpoint: false;
-    // Draws the search field and the divider after it.
-    in property <bool> search-available: true;
-    in property <[string]> search-key-caps: ["Ctrl", "K"];
-    callback function-selected(string);
-    callback function-flyout-toggled(string);
-    callback flyout-fraction-changed(string, float);
-    callback flyout-committed(string);
-    callback flyout-choice-selected(string, string);
-    callback flyout-setting-toggled(string);
-    callback function-search-requested();
-    callback undo-requested();
-    callback redo-requested();
-    callback save-checkpoint-requested();
     callback other-key-pressed(KeyEvent) -> EventResult;
     callback other-key-released(KeyEvent) -> EventResult;
 
@@ -75,7 +39,7 @@ export component FFEditorToolbar inherits FFAppear {
 
             HorizontalLayout {
                 spacing: ShellGeometry.editor-toolbar-chip-spacing;
-                for view in root.chips: Rectangle {
+                for view in Shell.function-chips: Rectangle {
                     width: chip.width;
                     chip := FFFunctionChip {
                         label: view.label;
@@ -87,30 +51,38 @@ export component FFEditorToolbar inherits FFAppear {
                         muted: view.muted;
                         open: view.open;
                         temporary: view.temporary;
-                        selected => { root.function-selected(view.id); }
-                        flyout-toggled => { root.function-flyout-toggled(view.id); }
+                        selected => { Shell.function-selected(view.id); }
+                        flyout-toggled => { Shell.function-flyout-toggled(view.id); }
                     }
                     // The flyout hangs from the band's lower edge; the inert
                     // `TouchArea` keeps a press on its padding from reaching
                     // what lies below.
-                    if view.open: Rectangle {
+                    flyout-fold := FFUnfold {
                         x: 0px;
                         y: root.height - (root.height - ShellGeometry.toolbar-button-height) / 2;
-                        width: flyout.width;
-                        height: flyout.height;
-                        TouchArea { }
-                        flyout := FFFunctionFlyout {
-                            title: root.flyout-title;
-                            key-caps: root.flyout-key-caps;
-                            how-to: root.flyout-how-to;
-                            notice-reason: root.flyout-notice-reason;
-                            notice-remedy: root.flyout-notice-remedy;
-                            locked: root.flyout-locked;
-                            rows: root.flyout-rows;
-                            fraction-changed(setting, f) => { root.flyout-fraction-changed(setting, f); }
-                            committed(setting) => { root.flyout-committed(setting); }
-                            choice-selected(setting, label) => { root.flyout-choice-selected(setting, label); }
-                            toggled(setting) => { root.flyout-setting-toggled(setting); }
+                        width: ShellGeometry.function-flyout-width;
+                        shown: view.open;
+                        // The content is the open flyout's, so another chip's
+                        // flyout never folds back.
+                        cut: Shell.function-flyout-open && !view.open;
+
+                        // Gone once folded, so none of its controls keeps the
+                        // keyboard.
+                        if flyout-fold.drawn: Rectangle {
+                            height: flyout.height;
+                            TouchArea { }
+                            flyout := FFFunctionFlyout {
+                                title: Shell.flyout-title;
+                                key-caps: Shell.flyout-key-caps;
+                                how-to: Shell.flyout-how-to;
+                                notice-reason: Shell.flyout-notice-reason;
+                                locked: Shell.flyout-locked;
+                                rows: Shell.flyout-rows;
+                                fraction-changed(setting, f) => { Shell.flyout-fraction-changed(setting, f); }
+                                committed(setting) => { Shell.flyout-committed(setting); }
+                                choice-selected(setting, label) => { Shell.flyout-choice-selected(setting, label); }
+                                toggled(setting) => { Shell.flyout-setting-toggled(setting); }
+                            }
                         }
                     }
                 }
@@ -120,11 +92,11 @@ export component FFEditorToolbar inherits FFAppear {
             }
             HorizontalLayout {
                 spacing: ShellGeometry.editor-toolbar-tail-gap;
-                if root.search-available: FFSearchField {
-                    key-caps: root.search-key-caps;
-                    clicked => { root.function-search-requested(); }
+                if Shell.function-search-available: FFSearchField {
+                    key-caps: Shell.function-search-key-caps;
+                    clicked => { Shell.function-search-requested(); }
                 }
-                if root.search-available: Rectangle {
+                if Shell.function-search-available: Rectangle {
                     width: 1px;
                     FFDivider {
                         y: (parent.height - self.height) / 2;
@@ -139,16 +111,16 @@ export component FFEditorToolbar inherits FFAppear {
                         width: ShellGeometry.editor-toolbar-icon-width;
                         icon: @image-url("../../../../assets/icons/undo-2.svg");
                         filled: true;
-                        enabled: root.can-undo;
-                        triggered => { root.undo-requested(); }
+                        enabled: Shell.can-undo;
+                        triggered => { Shell.undo-requested(); }
                     }
                     redo := FFIconButton {
                         name: "Redo";
                         width: ShellGeometry.editor-toolbar-icon-width;
                         icon: @image-url("../../../../assets/icons/redo-2.svg");
                         filled: true;
-                        enabled: root.can-redo;
-                        triggered => { root.redo-requested(); }
+                        enabled: Shell.can-redo;
+                        triggered => { Shell.redo-requested(); }
                     }
                 }
                 FFButton {
@@ -157,9 +129,9 @@ export component FFEditorToolbar inherits FFAppear {
                         : ShellGeometry.editor-toolbar-save-checkpoint-width;
                     compact: true;
                     text: "Save checkpoint";
-                    enabled: root.can-save-checkpoint;
+                    enabled: Shell.can-save-checkpoint;
                     dim-label-only: true;
-                    clicked => { root.save-checkpoint-requested(); }
+                    clicked => { Shell.save-checkpoint-requested(); }
                 }
             }
         }

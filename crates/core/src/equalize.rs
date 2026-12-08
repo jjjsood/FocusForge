@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Opt-in brightness equalization: one gain per source, the same on every
 //! channel. The gains bring every source's whole-image mean to one shared
@@ -7,13 +7,12 @@
 //! gained in that linear light; any other reader on its encoded code values,
 //! in integer arithmetic.
 
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::algorithm::{AlgorithmError, TileReader};
+use crate::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader, derived_read};
 use crate::tile::{Rect, SampleFormat};
 
 /// Gain 1.0 in Q16 fixed point.
@@ -170,7 +169,7 @@ pub(crate) fn apply_gain(samples: &mut [u16], gain: u32) {
 }
 
 /// A [`TileReader`] that multiplies every sample of frame `i` by
-/// `gains[i]` (Q16) through [`TileReader::read_tile_gained_into`]: encoded
+/// `gains[i]` (Q16) through a gained [`TileReader::read`]: encoded
 /// samples saturate at 65535. A frame at unit gain, or past the end of
 /// `gains`, is read straight through.
 pub struct GainReader<'a> {
@@ -199,57 +198,27 @@ impl TileReader for GainReader<'_> {
         self.inner.sample_format()
     }
 
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         self.inner
-            .read_tile_gained_into(frame, rect, self.gain(frame), out)
+            .read(
+                ReadReq::plain(frame, rect).gained(self.gain(frame)),
+                ReadBuf::U16(out),
+            )
+            .map(drop)
     }
 
-    fn read_tile_f32_into(
+    fn read_plain_f32(
         &self,
         frame: usize,
         rect: Rect,
         out: &mut [f32],
     ) -> Result<(), AlgorithmError> {
         self.inner
-            .read_tile_gained_f32_into(frame, rect, self.gain(frame), out)
-    }
-
-    fn read_tile_coverage_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        if self.gains_linear_light(frame)? {
-            self.read_tile_into(frame, rect, out)?;
-            return Ok(None);
-        }
-        let coverage = self.inner.read_tile_coverage_into(frame, rect, out)?;
-        apply_gain(out, self.gain(frame));
-        Ok(coverage)
-    }
-
-    fn read_tile_coverage_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [f32],
-    ) -> Result<Option<Vec<bool>>, AlgorithmError> {
-        if self.inner.sample_format() == SampleFormat::U16 {
-            return crate::algorithm::widened(out, |scratch| {
-                self.read_tile_coverage_into(frame, rect, scratch)
-            });
-        }
-        if self.gain(frame) == UNIT_GAIN {
-            return self.inner.read_tile_coverage_f32_into(frame, rect, out);
-        }
-        self.read_tile_f32_into(frame, rect, out)?;
-        Ok(None)
+            .read(
+                ReadReq::plain(frame, rect).gained(self.gain(frame)),
+                ReadBuf::F32(out),
+            )
+            .map(drop)
     }
 
     fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
@@ -260,40 +229,41 @@ impl TileReader for GainReader<'_> {
         self.inner.read_page_cache_bytes(width, height)
     }
 
-    fn read_tile_step_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        self.inner.read_tile_gained_step_into(
-            frame,
-            rect,
-            step,
-            samples_per_pixel,
-            self.gain(frame),
-            out,
-        )
-    }
-
-    fn read_tile_step_f32_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        step: NonZeroU32,
-        samples_per_pixel: u32,
-        out: &mut [f32],
-    ) -> Result<(), AlgorithmError> {
-        self.inner.read_tile_gained_step_f32_into(
-            frame,
-            rect,
-            step,
-            samples_per_pixel,
-            self.gain(frame),
-            out,
-        )
+    /// A plain or stepped read is the inner reader's gained one. A coverage
+    /// read reports the inner mask, and none where the gain lands on linear
+    /// light. A request that carries its own gain is [`derived_read`]'s.
+    fn read(&self, req: ReadReq, out: ReadBuf<'_>) -> Result<Option<Vec<bool>>, AlgorithmError> {
+        req.check()?;
+        if req.gain.is_some() {
+            return derived_read(self, req, out);
+        }
+        let ReadReq { frame, rect, .. } = req;
+        if !req.coverage {
+            return self.inner.read(req.gained(self.gain(frame)), out);
+        }
+        match out {
+            ReadBuf::U16(out) => {
+                if self.gains_linear_light(frame)? {
+                    self.read(ReadReq::plain(frame, rect), ReadBuf::U16(out))?;
+                    return Ok(None);
+                }
+                let coverage = self.inner.read(req, ReadBuf::U16(out))?;
+                apply_gain(out, self.gain(frame));
+                Ok(coverage)
+            }
+            ReadBuf::F32(out) => {
+                if self.inner.sample_format() == SampleFormat::U16 {
+                    return crate::algorithm::widened(out, |scratch| {
+                        self.read(req, ReadBuf::U16(scratch))
+                    });
+                }
+                if self.gain(frame) == UNIT_GAIN {
+                    return self.inner.read(req, ReadBuf::F32(out));
+                }
+                self.read(ReadReq::plain(frame, rect), ReadBuf::F32(out))?;
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -418,13 +388,8 @@ fn frame_histogram(
         }
         let rows = strip_rows.min(height - y);
         let samples = &mut strip[..row_samples * rows as usize];
-        let rect = Rect {
-            x: 0,
-            y,
-            width,
-            height: rows,
-        };
-        reader.read_tile_into(index, rect, samples)?;
+        let rect = Rect::new(0, y, width, rows);
+        reader.read(ReadReq::plain(index, rect), ReadBuf::U16(samples))?;
         strips_done.fetch_add(1, Ordering::SeqCst);
         for &s in samples.iter() {
             histogram[usize::from(s)] += 1;
@@ -633,21 +598,28 @@ mod tests {
     }
 
     impl TileReader for Stack {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
-            self.read_tile_coverage_into(frame, rect, out).map(drop)
+            self.read(ReadReq::plain(frame, rect).covered(), ReadBuf::U16(out))
+                .map(drop)
         }
 
-        fn read_tile_coverage_into(
+        fn read(
             &self,
-            frame: usize,
-            rect: Rect,
-            out: &mut [u16],
+            req: ReadReq,
+            out: ReadBuf<'_>,
         ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+            let ReadBuf::U16(out) = out else {
+                return derived_read(self, req, out);
+            };
+            if !req.coverage || req.step.get() > 1 || req.gain.is_some() {
+                return derived_read(self, req, ReadBuf::U16(out));
+            }
+            let ReadReq { frame, rect, .. } = req;
             let spp = self.spp as usize;
             let mut at = 0;
             let mut mask = Vec::new();
@@ -727,13 +699,10 @@ mod tests {
 
     fn read_whole(reader: &dyn TileReader, frame: usize, w: u32, h: u32, spp: u32) -> Vec<u16> {
         let mut out = vec![0u16; (w * h * spp) as usize];
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
-        reader.read_tile_into(frame, rect, &mut out).unwrap();
+        let rect = Rect::new(0, 0, w, h);
+        reader
+            .read(ReadReq::plain(frame, rect), ReadBuf::U16(&mut out))
+            .unwrap();
         out
     }
 
@@ -977,13 +946,15 @@ mod tests {
     struct LinearLight<'a>(&'a Stack);
 
     impl TileReader for LinearLight<'_> {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
-            self.0.read_tile_into(frame, rect, out)
+            self.0
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
 
         fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
@@ -1077,7 +1048,7 @@ mod tests {
     }
 
     impl TileReader for FailingFrame<'_> {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
@@ -1089,7 +1060,9 @@ mod tests {
                     detail: "frame is unreadable".to_string(),
                 });
             }
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
 
         fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
@@ -1402,15 +1375,14 @@ mod tests {
         stack.masks[1] = Some(vec![true; 64 * 32]);
         let gains = [UNIT_GAIN, UNIT_GAIN];
         let reader = GainReader::new(&stack, &gains);
-        let rect = Rect {
-            x: 3,
-            y: 2,
-            width: 20,
-            height: 5,
-        };
+        let rect = Rect::new(3, 2, 20, 5);
         let (mut a, mut b) = (vec![0u16; 100], vec![0u16; 100]);
-        let cov = reader.read_tile_coverage_into(1, rect, &mut a).unwrap();
-        let want = stack.read_tile_coverage_into(1, rect, &mut b).unwrap();
+        let cov = reader
+            .read(ReadReq::plain(1, rect).covered(), ReadBuf::U16(&mut a))
+            .unwrap();
+        let want = stack
+            .read(ReadReq::plain(1, rect).covered(), ReadBuf::U16(&mut b))
+            .unwrap();
         assert_eq!((a, cov), (b, want));
         assert_eq!(
             reader.read_scratch_bytes(8, 8),
@@ -1418,10 +1390,14 @@ mod tests {
         );
         let short = GainReader::new(&stack, &gains[..1]);
         let mut c = vec![0u16; 100];
-        short.read_tile_into(1, rect, &mut c).unwrap();
+        short
+            .read(ReadReq::plain(1, rect), ReadBuf::U16(&mut c))
+            .unwrap();
         assert_eq!(c, {
             let mut d = vec![0u16; 100];
-            stack.read_tile_into(1, rect, &mut d).unwrap();
+            stack
+                .read(ReadReq::plain(1, rect), ReadBuf::U16(&mut d))
+                .unwrap();
             d
         });
     }
@@ -1447,13 +1423,10 @@ mod tests {
         let gains = [gain];
         let reader = GainReader::new(&stack, &gains);
         let mut out = vec![0u16; ramp.len()];
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 256,
-            height: 256,
-        };
-        reader.read_tile_into(0, rect, &mut out).unwrap();
+        let rect = Rect::new(0, 0, 256, 256);
+        reader
+            .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut out))
+            .unwrap();
         for (i, (&got, &s)) in out.iter().zip(&ramp).enumerate() {
             let want = ((u64::from(s) * u64::from(gain) + 32_768) >> 16).min(65_535) as u16;
             assert_eq!(got, want, "sample {i}");
@@ -1470,15 +1443,13 @@ mod tests {
         let stack = Stack::new(vec![vec![40_000u16; 64 * 64]], 64, 1);
         let gains = [32_768];
         let reader = GainReader::new(&stack, &gains);
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-        };
+        let rect = Rect::new(0, 0, 64, 64);
         let mut out = vec![0u16; 16 * 16];
         reader
-            .read_tile_step_into(0, rect, NonZeroU32::new(4).unwrap(), 1, &mut out)
+            .read(
+                ReadReq::plain(0, rect).stepped(NonZeroU32::new(4).unwrap(), 1),
+                ReadBuf::U16(&mut out),
+            )
             .unwrap();
         assert!(out.iter().all(|&s| s == 20_000));
     }
@@ -1488,26 +1459,33 @@ mod tests {
     struct LookAfterGain<'a>(&'a Stack);
 
     impl TileReader for LookAfterGain<'_> {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
-            self.0.read_tile_into(frame, rect, out)
+            self.0
+                .read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                .map(drop)
         }
 
-        fn read_tile_gained_into(
+        fn read(
             &self,
-            frame: usize,
-            rect: Rect,
-            gain: u32,
-            out: &mut [u16],
-        ) -> Result<(), AlgorithmError> {
-            self.0.read_tile_into(frame, rect, out)?;
+            req: ReadReq,
+            out: ReadBuf<'_>,
+        ) -> Result<Option<Vec<bool>>, AlgorithmError> {
+            let ReadBuf::U16(out) = out else {
+                return derived_read(self, req, out);
+            };
+            let (Some(gain), 1, false) = (req.gain, req.step.get(), req.coverage) else {
+                return derived_read(self, req, ReadBuf::U16(out));
+            };
+            self.0
+                .read(ReadReq::plain(req.frame, req.rect), ReadBuf::U16(out))?;
             apply_gain(out, gain);
             out.iter_mut().for_each(|s| *s = u16::MAX - *s);
-            Ok(())
+            Ok(None)
         }
 
         fn read_scratch_bytes(&self, width: u32, height: u32) -> u64 {
@@ -1526,15 +1504,12 @@ mod tests {
         let inner = LookAfterGain(&stack);
         let gains = [UNIT_GAIN + UNIT_GAIN / 2];
         let reader = GainReader::new(&inner, &gains);
-        let rect = Rect {
-            x: 3,
-            y: 2,
-            width: 30,
-            height: 19,
-        };
+        let rect = Rect::new(3, 2, 30, 19);
         let spp = spp as usize;
         let mut full = vec![0u16; 30 * 19 * spp];
-        reader.read_tile_into(0, rect, &mut full).unwrap();
+        reader
+            .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut full))
+            .unwrap();
         for step in [1u32, 2, 3, 4] {
             let n = NonZeroU32::new(step).unwrap();
             let (cols, rows) = (
@@ -1543,7 +1518,10 @@ mod tests {
             );
             let mut got = vec![0u16; cols * rows * spp];
             reader
-                .read_tile_step_into(0, rect, n, spp as u32, &mut got)
+                .read(
+                    ReadReq::plain(0, rect).stepped(n, spp as u32),
+                    ReadBuf::U16(&mut got),
+                )
                 .unwrap();
             let want: Vec<u16> = (0..rows)
                 .flat_map(|r| (0..cols).map(move |c| (r, c)))

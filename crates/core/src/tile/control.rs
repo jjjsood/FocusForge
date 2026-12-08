@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The per-unit control seam [`super::scheduler::TileScheduler`] consults at
-//! the top of every work unit. Same shape as `FramePreprocess` /
-//! `NoopPreprocess`, for the same reason: the scheduler stays typed on a
-//! trait object, and the *policy* -- what "stop" means, who requested it --
-//! lives in `core::job`, which `core::tile` never names.
+//! the top of every work unit. The scheduler stays typed on a trait object,
+//! and the *policy* -- what "stop" means, who requested it -- lives in
+//! `core::job`, which `core::tile` never names.
 
 use super::plan::PlannedTile;
 
@@ -46,8 +45,7 @@ pub trait TileControl: Send + Sync {
     }
 }
 
-/// The control [`super::scheduler::TileScheduler::run`] and
-/// `run_tiles` use: never stops.
+/// The control [`super::scheduler::TileScheduler::run`] uses: never stops.
 pub struct NoControl;
 
 impl TileControl for NoControl {

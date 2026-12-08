@@ -1,10 +1,39 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFIconButton } from "ff_icon_button.slint";
 import { FFTooltip } from "ff_tooltip.slint";
 import { FFBadge } from "ff_badge.slint";
+import { GapTag } from "ff_gap_cell.slint";
+
+// A row's name, elided at the end, with the full text in a tooltip when it is cut off.
+component RowName inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip-text;
+    in property <length> tooltip-max-width;
+    in property <color> text-color;
+    in property <bool> dragging;
+    in property <TextHorizontalAlignment> alignment: left;
+
+    property <bool> show-tooltip: !root.dragging && root.text != ""
+        && (root.tooltip-text != root.text || label.preferred-width > label.width);
+
+    label := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        horizontal-alignment: root.alignment;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.show-tooltip: Tooltip {
+        FFTooltip { text: root.tooltip-text; tooltip-max-width: root.tooltip-max-width; }
+    }
+}
 
 // A checkpoint's one-line identity: layers icon, text elided at the end and
 // the role pills at the trailing edge.
@@ -85,6 +114,12 @@ export component FFImageRow inherits Rectangle {
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
     in property <bool> floating: false;
     in property <bool> legend: false;
+    // Tints a read-only list row and draws one numbered flag per entry, at
+    // most two, at its trailing edge.
+    in property <[GapTag]> flags: [];
+    // A read-only list row with a non-empty value draws a warning triangle
+    // before its flags; the value is the triangle's tooltip.
+    in property <string> warning;
 
     callback exclude-toggled();
     callback remove-requested();
@@ -99,7 +134,7 @@ export component FFImageRow inherits Rectangle {
     property <bool> is-checkpoint: root.kind == "checkpoint";
     property <bool> is-hidden: root.kind == "hidden";
     property <bool> is-frame: root.kind == "frame";
-    property <string> hint: root.legend ? "Use as brush source" : "Show on the left";
+    property <string> hint: root.legend ? "Paint from this image" : "Show on the left";
     property <string> line-text: (root.name != "" ? root.name + " · " : "") + root.method + " " + root.time-text
         + (root.strokes != "" ? " " + root.strokes : "");
     property <color> checkpoint-color: root.unresolved || root.job-disabled ? Theme.text-disabled
@@ -110,6 +145,13 @@ export component FFImageRow inherits Rectangle {
     property <bool> interactive: !root.unresolved && !root.is-hidden
         && (root.mutable || root.legend || root.is-checkpoint);
     property <bool> drag-pressed: false;
+    // A read-only list row keeps room for two one-digit flags, so its time
+    // text lines up with none, one or two; longer numbers widen the room.
+    property <bool> flag-column: root.is-list && !root.mutable && !root.legend && !root.floating;
+    property <bool> show-flag: root.flag-column && (root.flags.length > 0 || root.warning != "");
+    property <length> flag-inset: 6px;
+    // An icon and a one-digit number.
+    property <length> flag-width: 21px;
     timestamp-measure := Text {
         visible: false;
         text: root.time-text == "" ? "—" : root.time-text;
@@ -132,7 +174,8 @@ export component FFImageRow inherits Rectangle {
         drop-shadow-color: root.floating ? Theme.surface-canvas.with-alpha(0.5) : transparent;
         drop-shadow-offset-y: Theme.space-1;
         drop-shadow-blur: Theme.space-2;
-        background: root.dragging ? Theme.surface-hover
+        border-radius: root.show-flag ? Theme.radius-sm : 0px;
+        background: root.dragging || root.show-flag ? Theme.surface-hover
             : root.is-checkpoint && root.selected ? Theme.text-primary.with-alpha(0.12)
             : root.interactive && (area.has-hover || root.hovered) ? Theme.surface-hover
             : root.selected ? root.chip.with-alpha(0.3) : transparent;
@@ -226,7 +269,8 @@ export component FFImageRow inherits Rectangle {
 
         if root.is-list && root.is-frame: list-content := HorizontalLayout {
             x: ShellGeometry.image-row-content-inset;
-            width: parent.width - ShellGeometry.image-row-content-inset - ShellGeometry.image-row-action-inset;
+            width: parent.width - ShellGeometry.image-row-content-inset
+                - (root.flag-column ? root.flag-inset : ShellGeometry.image-row-action-inset);
             height: 100%;
             spacing: Theme.space-2;
 
@@ -240,38 +284,72 @@ export component FFImageRow inherits Rectangle {
                     opacity: root.excluded || root.unresolved ? 0.4 : 1.0;
                 }
             }
-            list-name-slot := Rectangle {
+            list-name-slot := RowName {
                 horizontal-stretch: 1;
-                property <bool> show-tooltip: !root.dragging && root.name != ""
-                    && (root.tooltip-text != root.name || list-name.preferred-width > list-name.width);
-                list-name := Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.name;
-                    color: root.label-color;
-                    font-size: Theme.text-body.size;
-                    font-weight: Theme.text-body.weight;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if self.show-tooltip: Tooltip {
-                    FFTooltip { text: root.tooltip-text; tooltip-max-width: root.tooltip-max-width; }
-                }
+                text: root.name;
+                tooltip-text: root.tooltip-text;
+                tooltip-max-width: root.tooltip-max-width;
+                text-color: root.label-color;
+                dragging: root.dragging;
             }
-            list-timestamp-slot := Rectangle {
-                width: root.timestamp-width;
-                height: 100%;
-                list-time := Text {
-                    width: 100%;
+            HorizontalLayout {
+                spacing: Theme.space-1;
+
+                list-timestamp-slot := Rectangle {
+                    width: root.timestamp-width;
                     height: 100%;
-                    text: root.time-text == "" ? "—" : root.time-text;
-                    color: root.time-color;
-                    font-size: Theme.text-body.size;
-                    font-weight: Theme.text-body.weight;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                    overflow: elide;
-                    opacity: root.show-controls ? 0 : 1;
+                    list-time := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: root.time-text == "" ? "—" : root.time-text;
+                        color: root.time-color;
+                        font-size: Theme.text-body.size;
+                        font-weight: Theme.text-body.weight;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                        opacity: root.show-controls ? 0 : 1;
+                    }
+                }
+                if root.flag-column: HorizontalLayout {
+                    width: max(self.preferred-width, 2 * root.flag-width);
+                    alignment: end;
+
+                    if root.warning != "": Rectangle {
+                        min-width: root.flag-width;
+
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: Theme.icon-sm;
+                            height: Theme.icon-sm;
+                            source: @image-url("../../../../assets/icons/triangle-alert.svg");
+                            colorize: Theme.status-warning;
+                        }
+                        Tooltip {
+                            FFTooltip { text: root.warning; tooltip-max-width: root.tooltip-max-width; }
+                        }
+                    }
+                    for flag in root.flags: HorizontalLayout {
+                        min-width: root.flag-width;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                width: Theme.icon-sm;
+                                height: Theme.icon-sm;
+                                source: @image-url("../../../../assets/icons/flag.svg");
+                                colorize: flag.color;
+                            }
+                        }
+                        Text {
+                            text: flag.number;
+                            color: Theme.text-primary;
+                            font-size: Theme.text-key-cap.size;
+                            font-weight: Theme.text-key-cap.weight;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
         }
@@ -293,7 +371,7 @@ export component FFImageRow inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: root.preview-state == "loading" ? "Loading…"
-                    : root.preview-state == "missing" ? "Source missing" : "Preview unavailable";
+                    : root.preview-state == "missing" ? "File missing" : "No preview";
                 color: root.preview-state == "missing" ? Theme.text-muted : Theme.text-secondary;
                 font-size: Theme.text-body.size;
                 horizontal-alignment: center;
@@ -310,26 +388,16 @@ export component FFImageRow inherits Rectangle {
             x: ShellGeometry.image-list-details-x;
             width: ShellGeometry.image-list-details-width;
             height: 100%;
-            image-list-name-slot := Rectangle {
+            image-list-name-slot := RowName {
                 y: ShellGeometry.image-list-name-y;
                 width: 100%;
                 height: ShellGeometry.image-list-name-height;
-                property <bool> show-tooltip: !root.dragging && root.name != ""
-                    && (root.tooltip-text != root.name || image-list-name.preferred-width > image-list-name.width);
-                image-list-name := Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.name;
-                    color: root.label-color;
-                    font-size: Theme.text-body.size;
-                    font-weight: Theme.text-body.weight;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if self.show-tooltip: Tooltip {
-                    FFTooltip { text: root.tooltip-text; tooltip-max-width: root.tooltip-max-width; }
-                }
+                alignment: right;
+                text: root.name;
+                tooltip-text: root.tooltip-text;
+                tooltip-max-width: root.tooltip-max-width;
+                text-color: root.label-color;
+                dragging: root.dragging;
             }
             Text {
                 y: parent.height - ShellGeometry.image-preview-inset - ShellGeometry.image-list-time-height;
@@ -372,7 +440,7 @@ export component FFImageRow inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: root.preview-state == "loading" ? "Loading preview…"
-                    : root.preview-state == "missing" ? "Source missing" : "Preview unavailable";
+                    : root.preview-state == "missing" ? "File missing" : "No preview";
                 color: root.preview-state == "missing" ? Theme.text-muted : Theme.text-secondary;
                 font-size: Theme.text-body.size;
                 horizontal-alignment: center;
@@ -414,25 +482,15 @@ export component FFImageRow inherits Rectangle {
                     opacity: root.show-controls ? 0 : 1;
                 }
             }
-            large-name-slot := Rectangle {
+            large-name-slot := RowName {
                 x: ShellGeometry.image-chip-size + Theme.space-2;
                 width: large-timestamp-slot.x - self.x - Theme.space-2;
                 height: 100%;
-                property <bool> show-tooltip: !root.dragging && root.name != ""
-                    && (root.tooltip-text != root.name || large-name.preferred-width > large-name.width);
-                large-name := Text {
-                    width: 100%;
-                    height: 100%;
-                    text: root.name;
-                    color: root.label-color;
-                    font-size: Theme.text-body.size;
-                    font-weight: Theme.text-body.weight;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if self.show-tooltip: Tooltip {
-                    FFTooltip { text: root.tooltip-text; tooltip-max-width: root.tooltip-max-width; }
-                }
+                text: root.name;
+                tooltip-text: root.tooltip-text;
+                tooltip-max-width: root.tooltip-max-width;
+                text-color: root.label-color;
+                dragging: root.dragging;
             }
         }
 

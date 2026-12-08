@@ -1,16 +1,15 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Pyramid math errors, and the helpers that wrap errors as an algorithm's own
-//! failure. The pyramid errors carry no path fields. `AlgorithmError` is
-//! `#[non_exhaustive]` with a `Failed { algorithm, detail }` shape, so a
-//! caller wraps a `PyramidError` into that without a breaking change.
+//! failure. The pyramid errors carry no path fields. `AlgorithmError` has a
+//! `Failed { algorithm, detail }` shape, which a caller wraps a `PyramidError`
+//! into.
 
 use crate::algorithm::AlgorithmError;
 
 /// Everything that can go wrong building a [`super::pyramid::Plane`] or a
 /// [`super::pyramid::Pyramid`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PyramidError {
     /// A [`super::pyramid::Plane`] was requested over a zero-area extent.
     #[error("extent {width}x{height} is empty")]

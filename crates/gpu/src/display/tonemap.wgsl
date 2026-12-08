@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The display kernel: a 16-to-8-bit reduction with ordered dither and no
 // tone curve, one invocation per output pixel. Reproduces
@@ -30,7 +30,7 @@ struct Params {
 @group(0) @binding(1) var<uniform> params: Params;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba8unorm, write>;
 // Only bound for `overlay`: the host-composed overlay colour of each pixel,
-// one packed-RGB `u32` (`0x00BBGGRR`) per pixel.
+// one `u32` per pixel, `0xWWBBGGRR`, `WW` the pixel's weight on `params.alpha`.
 @group(0) @binding(3) var<storage, read> overlay_colors: array<u32>;
 
 // `focusforge_core::zmap::NO_SOURCE`'s WGSL twin: the reserved "no single
@@ -89,7 +89,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 // The overlay entry point: `overlay_colors`' colour for each pixel, blended
-// over `src`'s composite at `params.alpha`, reusing the same
+// over `src`'s composite at `params.alpha` times the pixel's weight, reusing the same
 // reduction and packed-sample addressing as `main`. `focusforge_core`'s
 // `overlay_cpu` is this kernel's twin, operator for operator.
 @compute @workgroup_size(8, 8)
@@ -112,7 +112,7 @@ fn overlay(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let over_g = (color_word >> 8u) & 0xffu;
     let over_b = (color_word >> 16u) & 0xffu;
 
-    let alpha = params.alpha;
+    let alpha = (params.alpha * (color_word >> 24u) + 127u) / 255u;
     let r = (base_r * (255u - alpha) + over_r * alpha + 127u) / 255u;
     let g = (base_g * (255u - alpha) + over_g * alpha + 127u) / 255u;
     let b = (base_b * (255u - alpha) + over_b * alpha + 127u) / 255u;

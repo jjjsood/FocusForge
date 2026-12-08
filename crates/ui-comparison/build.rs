@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 fn main() {
     // Element lookup by id (tests, the inspection endpoint) needs the compiler's

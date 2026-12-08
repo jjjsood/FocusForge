@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Symbolicate one minidump using only a verified local symbol archive."""
 from __future__ import annotations
 

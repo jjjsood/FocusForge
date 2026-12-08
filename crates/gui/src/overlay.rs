@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The projects overlay's own plain-Rust vocabulary: what a card that never
 //! opened stands for, and the arithmetic laying every card out on a grid.
@@ -41,9 +41,9 @@ impl FailureKind {
 
     pub fn headline(self) -> &'static str {
         match self {
-            FailureKind::Failed => "Did not stack",
+            FailureKind::Failed => "Stacking failed",
             FailureKind::Cancelled => "Cancelled",
-            FailureKind::SourcesMissing => "Sources missing",
+            FailureKind::SourcesMissing => "Frames missing",
             FailureKind::NotAProject => "Not a project",
         }
     }
@@ -52,18 +52,16 @@ impl FailureKind {
     pub fn action_label(self) -> &'static str {
         match self {
             FailureKind::Failed | FailureKind::Cancelled => "Run again",
-            FailureKind::SourcesMissing => "Locate frames…",
+            FailureKind::SourcesMissing => "Find frames…",
             FailureKind::NotAProject => "",
         }
     }
 }
 
-/// The `Sources missing` card's reason and the missing-sources dialog's
+/// The `Frames missing` card's reason and the missing-sources dialog's
 /// first body sentence -- one counted string, built once, read by both.
 pub fn sources_missing_sentence(missing: usize, total: usize) -> String {
-    format!(
-        "A project remembers its frames by path. {missing} of {total} cannot be found in this location."
-    )
+    format!("{missing} of {total} frames are missing.")
 }
 
 /// The missing-sources dialog's own title.
@@ -75,8 +73,7 @@ pub const SOURCES_MISSING_TITLE: &str = "The frames are no longer there";
 /// is nothing to show.
 pub fn sources_missing_body(missing: usize, total: usize) -> String {
     format!(
-        "{}\n\nHistory and Z-Map are complete. Fused results still show; edited checkpoints and \
-         re-fusing need the frames.",
+        "{}\n\nResults still show. Retouching and fusing again need the frames.",
         sources_missing_sentence(missing, total)
     )
 }
@@ -103,16 +100,14 @@ pub fn grouping_body(stack_sizes: &[usize]) -> String {
 }
 
 /// The fingerprint-mismatch dialog's own title.
-pub const MISMATCH_TITLE: &str = "The source frames are not the same";
+pub const MISMATCH_TITLE: &str = "These frames have changed";
 
 /// The fingerprint-mismatch dialog's full body: the recorded frame count
-/// plus the fixed Z-Map-consequence paragraph.
+/// and what opening anyway risks.
 pub fn mismatch_body(frame_count: usize) -> String {
     format!(
-        "The project was made over {frame_count} frames. The frames in this location give a \
-         different fingerprint.\n\nThe Z-Map records, for every pixel, which frame it came from \
-         — by that frame's place in the row. If the row is wrong, every retouch points at the \
-         wrong frame."
+        "These are not the {frame_count} frames this project was made from. Opening anyway can \
+         make the brush paint from the wrong frames."
     )
 }
 
@@ -162,9 +157,6 @@ pub struct CardView {
 pub const CARD_WIDTH: f32 = 330.0;
 pub const CARD_HEIGHT: f32 = 252.0;
 pub const CARD_GAP: f32 = 24.0;
-/// The gallery's own left inset, read back off the live document alongside
-/// the card geometry above.
-pub const GALLERY_INSET: f32 = 32.0;
 
 /// How many cards fit side by side in `width` -- the gallery's own measured
 /// content width, insets already subtracted by the caller's own layout.
@@ -301,12 +293,7 @@ pub fn render_thumbnail_from_frame(
     let mut y = crop.y;
     while y < crop.y + crop.height {
         let rows = BAND_ROWS.min(crop.y + crop.height - y);
-        let rect = Rect {
-            x: crop.x,
-            y,
-            width: crop.width,
-            height: rows,
-        };
+        let rect = Rect::new(crop.x, y, crop.width, rows);
         let len = rect.width as usize * rect.height as usize * samples_per_pixel as usize;
         match &clip {
             Some(clip) => {
@@ -337,10 +324,11 @@ pub fn render_thumbnail(project: &mut GuiProject, frames: &[PathBuf]) -> Option<
 mod tests {
     use super::*;
     use focusforge_core::io::{TiffSpec, TiffWriter};
-    use focusforge_core::tile::Sample;
+    use focusforge_core::tile::{Sample, SampleFormat};
 
     const WIDTH: u32 = 48;
     const HEIGHT: u32 = 32;
+    const WHOLE: Rect = Rect::new(0, 0, WIDTH, HEIGHT);
 
     fn spec() -> TiffSpec {
         TiffSpec {
@@ -348,15 +336,6 @@ mod tests {
             height: HEIGHT,
             samples_per_pixel: 3,
             description: None,
-        }
-    }
-
-    fn whole() -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: WIDTH,
-            height: HEIGHT,
         }
     }
 
@@ -369,13 +348,13 @@ mod tests {
             .collect();
         assert!(stored.iter().any(|&v| v < 0.0) && stored.iter().any(|&v| v > 65535.0));
         let float_path = dir.path().join("float.tif");
-        let mut writer = TiffWriter::create_f32(&float_path, spec()).unwrap();
-        writer.write_tile_f32(whole(), &stored).unwrap();
+        let mut writer = TiffWriter::create_as(&float_path, spec(), SampleFormat::F32).unwrap();
+        writer.write_tile(WHOLE, &stored).unwrap();
         writer.finish().unwrap();
         let clipped_path = dir.path().join("clipped.tif");
         let clipped: Vec<u16> = stored.iter().map(|&v| u16::narrow(v)).collect();
         let mut writer = TiffWriter::create(&clipped_path, spec()).unwrap();
-        writer.write_tile(whole(), &clipped).unwrap();
+        writer.write_tile(WHOLE, &clipped).unwrap();
         writer.finish().unwrap();
 
         let from_float = render_thumbnail_from_frame(&float_path, None)

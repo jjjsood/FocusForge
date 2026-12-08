@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A raised card telling the viewer a canvas pane has nothing to show yet.
 
@@ -6,10 +6,22 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFButton } from "ff_button.slint";
 
+// What a Live stack pane without a frame says, in whichever window shows it.
+export global LivePaneCopy {
+    out property <string> title: "No frames yet";
+    // Both panes' title when no preview runs, over the reason why.
+    out property <string> no-preview-title: "No live preview";
+    out property <string> caption: "Preview, not aligned";
+    out property <string> caption-aligned: "Preview, aligned";
+    out property <string> caption-stopped: "Preview stopped";
+}
+
 export component FFPanePlaceholder inherits Rectangle {
     in property <string> title: "Not fused yet";
-    in property <string> body: "Fuse stack builds the composite here.";
+    in property <string> body: "Press Fuse stack.";
     in property <string> action-label: "";
+    // Body-size title, for a placeholder inside the dock.
+    in property <bool> compact: false;
     in property <length> content-inset: Theme.space-4;
     in property <length> corner-radius: Theme.radius-lg;
     callback action-requested();
@@ -26,11 +38,11 @@ export component FFPanePlaceholder inherits Rectangle {
         Text {
             text: root.title;
             color: Theme.text-primary;
-            font-size: Theme.text-title.size;
+            font-size: root.compact ? Theme.text-body.size : Theme.text-title.size;
             font-weight: Theme.text-title.weight;
             horizontal-alignment: center;
         }
-        Text {
+        if root.body != "": Text {
             text: root.body;
             color: Theme.text-muted;
             font-size: Theme.text-value.size;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Starts darktable on a throwaway config directory and an in-memory library with
 # the mantis-512 frames imported, and loads host_probe.lua from the config's luarc.
 

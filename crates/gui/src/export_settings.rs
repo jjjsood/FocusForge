@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The export modal's remembered choice: `[export]` in
 //! `<config_dir>/settings.toml`. Every option, default and range comes from
@@ -115,7 +115,7 @@ impl ExportChoice {
             selected: label(self.format),
             heading: format!("{} SETTINGS", label(self.format)),
             note: if self.format == ExportFormat::Dng {
-                "No settings: 16-bit, uncompressed, in the camera's own colour.".into()
+                "16-bit, uncompressed, camera colour.".into()
             } else {
                 String::new()
             },

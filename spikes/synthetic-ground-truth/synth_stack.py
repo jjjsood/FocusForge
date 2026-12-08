@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Renders a focus stack whose true Z-Map is known, then scores the fusion against it.
 
 With `--warp`, it renders a known misregistration instead; that path is used
 by `tools/synth-align.sh` (a workspace gate stage) and
-`crates/cli/tests/synthetic_ground_truth.rs`.
+`crates/cli/tests/it/synthetic_ground_truth.rs`.
 
 Frame `k` is the source image defocused by `sigma = --sigma-step * |D - k|`, where
 `D` is a continuous synthetic depth map. The true Z-Map is therefore `round(D)`,

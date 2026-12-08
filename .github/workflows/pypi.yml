@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Builds the three Python wheels and tests each one installed; a version tag publishes
+# them to TestPyPI, and a final version after approval to PyPI.
+name: PyPI
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+# Every job states the rights it needs.
+permissions: {}
+
+concurrency:
+  group: pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The version comes from Cargo.toml, so no workflow file names it.
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The gate lists the check workflow's runs.
+      actions: read
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ -n "$version" ] || { echo "missing workspace version" >&2; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match workspace version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
+      - name: Require exact check run
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          refuse() { echo "release gate refused: $1" >&2; exit 1; }
+          latest=$(gh run list --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --workflow check.yml --event push --limit 1 --json databaseId,attempt,status,conclusion \
+            --jq '.[0] // empty | [.databaseId, .attempt, .status, .conclusion] | @tsv')
+          [ -n "$latest" ] || refuse "no check.yml push run for $GITHUB_SHA"
+          read -r id attempt run_status conclusion <<< "$latest"
+          [ "$run_status" = completed ] && [ "$conclusion" = success ] || refuse "check run $id is $run_status/$conclusion"
+          jobs=$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --attempt "$attempt" --json jobs \
+            --jq '.jobs[] | "\(.name) \(.conclusion)"')
+          for name in ubuntu-24.04 macos-15 windows-2022; do
+            [ "$(awk -v name="$name" '$1 == name { print $2 }' <<< "$jobs")" = success ] \
+              || refuse "check run $id attempt $attempt lacks exactly one successful $name job"
+          done
+          echo "release gate accepted: $GITHUB_SHA"
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-gnu}
+          - {os: macos-15, platform: macos, target: aarch64-apple-darwin}
+          - {os: windows-2022, platform: windows, target: x86_64-pc-windows-msvc}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select Xcode 16.2
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app
+          xcodebuild -version | grep -Fx 'Xcode 16.2'
+      # The features, strip and lock settings come from pyproject.toml.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          args: --release --out dist
+          target: ${{ matrix.target }}
+          manylinux: 2_28
+          rust-toolchain: 1.95.0
+          maturin-version: v1.16.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          # A publish job can wait this long for its approval.
+          retention-days: 30
+          if-no-files-found: error
+
+  wheels:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Require exactly the three wheels
+        run: |
+          python3 - <<'EOF'
+          import sys
+          from fnmatch import fnmatch
+          from pathlib import Path
+
+          names = sorted(path.name for path in Path("dist").iterdir())
+          print(*names, sep="\n")
+          patterns = [
+              "focusforge-*-py3-none-manylinux_2_28_x86_64.whl",
+              "focusforge-*-py3-none-macosx_*_arm64.whl",
+              "focusforge-*-py3-none-win_amd64.whl",
+          ]
+          if len(names) != 3 or not all(any(fnmatch(n, p) for n in names) for p in patterns):
+              sys.exit(f"expected one file for each of {patterns} and nothing else")
+          EOF
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux}
+          - {os: macos-15, platform: macos}
+          - {os: windows-2022, platform: windows}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.10'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: ${{ runner.temp }}/wheel
+      - name: Install the wheel into a fresh environment
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m venv venv
+          case "$RUNNER_OS" in Windows) python=venv/Scripts/python.exe ;; *) python=venv/bin/python ;; esac
+          "$python" -m pip install wheel/*.whl pytest==9.2.0
+          echo "VENV_PYTHON=$RUNNER_TEMP/$python" >> "$GITHUB_ENV"
+      - name: Check the installed package and its CLI
+        run: |
+          cd "$RUNNER_TEMP"
+          "$VENV_PYTHON" -I -X utf8 -c '
+          import re, subprocess, sys
+          from pathlib import Path
+
+          import focusforge
+          from focusforge._cli import find_cli
+
+          prefix = Path(sys.prefix).resolve()
+          module, cli = Path(focusforge.__file__).resolve(), find_cli().resolve()
+          print(module, cli, sep="\n")
+          if not (module.is_relative_to(prefix) and cli.is_relative_to(prefix)):
+              sys.exit(f"not installed under {prefix}")
+          usage = subprocess.run([cli, "--help"], check=True, capture_output=True, encoding="utf-8").stdout
+          print(usage)
+          if re.search(r"^\s+capture\b", usage, re.MULTILINE):
+              sys.exit("this focusforge-cli was built with camera capture")
+          '
+      # -I keeps the working directory off sys.path: the tests import the installed wheel.
+      - name: Test the installed wheel
+        run: '"$VENV_PYTHON" -I -m pytest python/tests -p no:cacheprovider -rs'
+
+  testpypi:
+    if: github.ref_type == 'tag'
+    needs: [meta, wheels, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/focusforge/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  pypi:
+    if: github.ref_type == 'tag' && needs.meta.outputs.prerelease == 'false'
+    needs: [meta, wheels, smoke, testpypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/focusforge/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

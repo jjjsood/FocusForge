@@ -59,7 +59,7 @@ Start: --open fixtures/mantis-64/frames --open fixtures/mantis-512/frames
 26. Click **Projects** (`FFTabStrip::projects-button`).
     Expect: the overlay is gone; the canvas shows the title "No project open" and a button "Open…" (within 1 s).
 27. Click **Fuse stack** (`FFToolbar::fuse-button`) with no project open.
-    Expect: Must not: a job starts; the bottom bar status reads "No project open" and **Fuse stack** is greyed out (read with `buttons AppWindow::toolbar`: its line starts with `x`).
+    Expect: Must not: a job starts; the bottom bar shows no status text and **Fuse stack** is greyed out (read with `buttons AppWindow::toolbar`: its line starts with `x`).
 28. Click **Export image** (`FFCheckpointPanel::checkpoint-export`) with no project open.
     Expect: Must not: an "Export image" dialog opens; **Export image** is greyed out (read with `buttons FFDock::checkpoint-panel`: its line starts with `x`).
 29. Click **Projects** (`FFTabStrip::projects-button`).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Gaussian reduce, Laplacian expand and the elementwise combine -- the GPU
 //! twins of `focusforge_core::fuse::pyramid::{reduce, expand}` and the
@@ -8,20 +8,15 @@
 //! submitted and the next frame's requests reuse it.
 
 use crate::fuse::{FusionPipelines, Pipeline, TileBatch};
+use crate::pipeline::{entry, words_to_bytes};
 
 /// Byte layout shared by `reduce.wgsl` and `expand.wgsl`'s `Params`
 /// structs: both declare `(dim0, dim1, spp, out_width, out_height)` in that
 /// order (named `width, height, ...` in one file and `src_width,
 /// src_height, ...` in the other, but the same five `u32`s at the same
 /// offsets).
-fn dims_params(dim0: u32, dim1: u32, spp: u32, out_width: u32, out_height: u32) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    bytes[0..4].copy_from_slice(&dim0.to_le_bytes());
-    bytes[4..8].copy_from_slice(&dim1.to_le_bytes());
-    bytes[8..12].copy_from_slice(&spp.to_le_bytes());
-    bytes[12..16].copy_from_slice(&out_width.to_le_bytes());
-    bytes[16..20].copy_from_slice(&out_height.to_le_bytes());
-    bytes
+fn dims_params(dim0: u32, dim1: u32, spp: u32, out_width: u32, out_height: u32) -> Vec<u8> {
+    words_to_bytes(&[dim0, dim1, spp, out_width, out_height, 0, 0, 0])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35,20 +30,7 @@ fn dispatch(
     label: &str,
 ) {
     let params_buffer = batch.params(params_bytes);
-    let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: src.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: dst.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: params_buffer.as_entire_binding(),
-        },
-    ];
+    let entries = [entry(0, src), entry(1, dst), entry(2, &params_buffer)];
     batch.record(pipeline, &entries, invocation_count, label);
 }
 
@@ -149,10 +131,8 @@ pub fn expand(
     v_dst
 }
 
-fn combine_params(len: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&len.to_le_bytes());
-    bytes
+fn combine_params(len: u32) -> Vec<u8> {
+    words_to_bytes(&[len, 0, 0, 0])
 }
 
 fn combine_dispatch(
@@ -166,22 +146,10 @@ fn combine_dispatch(
     let out = batch.scratch((len as u64) * 4, "focusforge-gpu-fuse-combine-out");
     let params_buffer = batch.params(&combine_params(len));
     let entries = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: a.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: b.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: out.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: params_buffer.as_entire_binding(),
-        },
+        entry(0, a),
+        entry(1, b),
+        entry(2, &out),
+        entry(3, &params_buffer),
     ];
     batch.record(pipeline, &entries, len, label);
     out

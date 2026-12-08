@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `init` installs the process-wide subscriber exactly once per process, so
 //! this file carries a single test exercising both directions the file sink

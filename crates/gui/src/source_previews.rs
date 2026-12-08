@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Bounded, full-source reductions for source-image views.
 
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use focusforge_core::algorithm::{ReadBuf, ReadReq};
 use focusforge_core::display::{self, Downsampler};
 use focusforge_core::io::open_frame_set;
 use focusforge_core::project::{
@@ -1112,18 +1113,13 @@ fn render_with_max_step(
         }
         let rows = reservation.band_rows.min(grid_height - grid_row);
         let source_y = grid_row * step;
-        let source = Rect {
-            x: 0,
-            y: source_y,
-            width: source_width,
-            height: (rows * step).min(source_height - source_y),
-        };
-        let grid = Rect {
-            x: 0,
-            y: grid_row,
-            width: grid_width,
-            height: rows,
-        };
+        let source = Rect::new(
+            0,
+            source_y,
+            source_width,
+            (rows * step).min(source_height - source_y),
+        );
+        let grid = Rect::new(0, grid_row, grid_width, rows);
         let samples = grid.width as usize * grid.height as usize * spp as usize;
         match (&input, &clip) {
             (Samples::Binned { frame, .. }, clip) => {
@@ -1147,13 +1143,19 @@ fn render_with_max_step(
             }
             (Samples::Reader { reader, .. }, Some(clip)) => {
                 reader
-                    .read_tile_step_f32_into(0, source, nz_step, spp, &mut wide[..samples])
+                    .read(
+                        ReadReq::plain(0, source).stepped(nz_step, spp),
+                        ReadBuf::F32(&mut wide[..samples]),
+                    )
                     .map_err(|error| PreviewError::Read(error.to_string()))?;
                 clip.narrow_band(&wide[..samples], &mut band[..samples]);
             }
             (Samples::Reader { reader, .. }, None) => {
                 reader
-                    .read_tile_step_into(0, source, nz_step, spp, &mut band[..samples])
+                    .read(
+                        ReadReq::plain(0, source).stepped(nz_step, spp),
+                        ReadBuf::U16(&mut band[..samples]),
+                    )
                     .map_err(|error| PreviewError::Read(error.to_string()))?;
             }
         }
@@ -1592,14 +1594,10 @@ mod tests {
         )
         .unwrap()
         .reader;
-        let whole = focusforge_core::tile::Rect {
-            x: 0,
-            y: 0,
-            width: 32,
-            height: 16,
-        };
+        let whole = focusforge_core::tile::Rect::new(0, 0, 32, 16);
         let mut plain = vec![0u16; 32 * 16 * 3];
-        reader.read_tile_into(0, whole, &mut plain).unwrap();
+        let req = focusforge_core::algorithm::ReadReq::plain(0, whole);
+        reader.read(req, (&mut plain[..]).into()).unwrap();
         let mut reducer = focusforge_core::display::Downsampler::new_full_source(32, 16, 3, 32, 16);
         reducer.add_band(&plain, whole);
         let mut expected = vec![0u8; 32 * 16 * 4];
@@ -1643,13 +1641,9 @@ mod tests {
             .unwrap()
             .expect("a three-channel RAW frame has a highlight clip");
         let mut wide = [0f32; 3];
-        let centre = focusforge_core::tile::Rect {
-            x: 300,
-            y: 150,
-            width: 1,
-            height: 1,
-        };
-        reader.read_tile_f32_into(0, centre, &mut wide).unwrap();
+        let centre = focusforge_core::tile::Rect::new(300, 150, 1, 1);
+        let req = focusforge_core::algorithm::ReadReq::plain(0, centre);
+        reader.read(req, (&mut wide[..]).into()).unwrap();
         let mut expected = [0u8; 4];
         tonemap_source(&clip.narrow(wide), 1, 1, 3, &mut expected);
         assert!(

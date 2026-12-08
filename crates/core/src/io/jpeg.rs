@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! 8-bit JPEG frames (greyscale or 3-component) widened to the 16-bit sample
 //! range. A JPEG has no random access, so a whole frame is decoded once into
@@ -161,6 +161,7 @@ pub struct JpegStack {
 impl JpegStack {
     /// The indices of the decoded frames the cache currently retains,
     /// ascending.
+    #[cfg(feature = "test-algorithms")]
     pub fn resident_frames(&self) -> Vec<usize> {
         self.cache.resident()
     }
@@ -337,12 +338,7 @@ impl FrameReader for JpegStack {
 }
 
 impl TileReader for JpegStack {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
+    fn read_plain(&self, frame: usize, rect: Rect, out: &mut [u16]) -> Result<(), AlgorithmError> {
         Ok(self.read_tile(frame, rect, out).map_err(FrameError::from)?)
     }
 }
@@ -377,12 +373,7 @@ impl JpegStack {
         if frame.orientation == Orientation::Upright {
             return decoded.copy_tile(rect, out).map_err(tile_fault);
         }
-        let whole = Rect {
-            x: 0,
-            y: 0,
-            width: decoded.width,
-            height: decoded.height,
-        };
+        let whole = Rect::new(0, 0, decoded.width, decoded.height);
         frame
             .orientation
             .fill_upright(&decoded.samples, whole, rect, frame.stored, spp, out);
@@ -496,12 +487,12 @@ fn read_stored(
             for (sample, &code) in run.iter_mut().zip(bytes) {
                 *sample = widen_8bit(code);
             }
-            let run_rect = Rect {
-                x: source.x + column as u32,
-                y: source.y + row as u32,
-                width: (bytes.len() / spp) as u32,
-                height: 1,
-            };
+            let run_rect = Rect::new(
+                source.x + column as u32,
+                source.y + row as u32,
+                (bytes.len() / spp) as u32,
+                1,
+            );
             frame
                 .orientation
                 .fill_upright(run, run_rect, rect, frame.stored, spp, out);

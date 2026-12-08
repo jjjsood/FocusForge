@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The brush-preview kernel (`preview.wgsl`, the WGSL twin of
 //! [`focusforge_core::retouch::preview::brush_preview`]) and its host side: the
@@ -19,12 +19,11 @@ use focusforge_core::zmap::ZMapInfo;
 use super::{DisplayTexture, Retained};
 use crate::blend::box_params_bytes;
 use crate::blend::{
-    BlendError, COORD_LIMIT, DETAIL_WGSL_SRC, RADIUS_LIMIT_16, blur_chain, entry, mode_code,
-    refused, words_to_bytes,
+    BlendError, COORD_LIMIT, RADIUS_LIMIT_16, blur_chain, detail_pipelines, mode_code, refused,
 };
 use crate::pipeline::{
-    Pipeline, build_pipeline, create_uniform_buffer, record_pass_2d, storage_entry,
-    storage_texture_entry, submit, uniform_entry,
+    Pipeline, build_pipeline, create_uniform_buffer, entry, grid_groups, record_dispatch,
+    storage_entry, storage_texture_entry, submit, uniform_entry, words_to_bytes,
 };
 use crate::transfer::{create_storage_buffer, write_counted};
 
@@ -123,12 +122,7 @@ pub fn plan(
 
     let upload = match layout.detail {
         Some((window, _)) => window,
-        None => Rect {
-            x: layout.column,
-            y: layout.row,
-            width: layout.width,
-            height: layout.height,
-        },
+        None => Rect::new(layout.column, layout.row, layout.width, layout.height),
     };
     let step = result.step.get();
     let limit = COORD_LIMIT as u32;
@@ -260,30 +254,7 @@ impl BrushPreviewRenderer {
                 storage_texture_entry(4),
             ],
         );
-        let box_pass = build_pipeline(
-            device,
-            DETAIL_WGSL_SRC,
-            "focusforge-gpu-detail-box",
-            "box_pass",
-            &[
-                storage_entry(0, true),
-                storage_entry(1, false),
-                uniform_entry(2),
-            ],
-        );
-        let detail_target = build_pipeline(
-            device,
-            DETAIL_WGSL_SRC,
-            "focusforge-gpu-detail-target",
-            "detail_target",
-            &[
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(6, false),
-                uniform_entry(7),
-            ],
-        );
+        let (box_pass, detail_target) = detail_pipelines(device);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("focusforge-gpu-brush-preview-params"),
             size: PARAM_WORDS * 4,
@@ -437,7 +408,7 @@ impl BrushPreviewRenderer {
                     0,
                 ]),
             );
-            record_pass_2d(
+            record_dispatch(
                 device,
                 &mut encoder,
                 &self.detail_target,
@@ -448,7 +419,7 @@ impl BrushPreviewRenderer {
                     entry(6, self.target.buffer()),
                     entry(7, &self.target_params),
                 ],
-                (fp.width, fp.height),
+                grid_groups((fp.width, fp.height)),
                 "focusforge-gpu-detail-target",
             );
         }
@@ -488,7 +459,7 @@ impl BrushPreviewRenderer {
         } else {
             &self.placeholder
         };
-        record_pass_2d(
+        record_dispatch(
             device,
             &mut encoder,
             &self.pipeline,
@@ -502,7 +473,7 @@ impl BrushPreviewRenderer {
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
             ],
-            (layout.width, layout.height),
+            grid_groups((layout.width, layout.height)),
             "focusforge-gpu-brush-preview",
         );
         submit(queue, encoder);
@@ -527,12 +498,7 @@ mod tests {
     const STRENGTHS: [u32; 2] = [52429, 65536];
 
     fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
-        Rect {
-            x,
-            y,
-            width,
-            height,
-        }
+        Rect::new(x, y, width, height)
     }
 
     fn spec(

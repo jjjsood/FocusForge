@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A directory of TIFF frames opened as one stack, and the mmap-backed
 //! tile reader over it. No API here takes or returns a whole frame: a tile
@@ -13,10 +13,13 @@ use memmap2::Mmap;
 
 use super::super::error::TiffError;
 use super::super::frame::{FrameDesc, FrameReader};
+#[cfg(feature = "test-algorithms")]
 use super::super::paths::scan_frames;
 use super::super::{TIFF_EXTENSIONS, has_extension};
 use super::header::{ByteOrder, TAG_STRIP_OFFSETS, TiffHeader};
-use crate::tile::{Rect, Sample, SampleFormat, Tile};
+#[cfg(feature = "test-algorithms")]
+use crate::tile::Tile;
+use crate::tile::{Rect, Sample, SampleFormat};
 use crate::timing::{TimingCounter, measurement_scope, record_timing};
 
 /// A directory of TIFF frames, opened once, mapped lazily per frame.
@@ -50,6 +53,7 @@ impl TiffStack {
     /// source frames and a reference result separately must use
     /// [`Self::open_files`] with an explicit list, never `open` on a
     /// directory that holds both.
+    #[cfg(feature = "test-algorithms")]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, TiffError> {
         let paths = frame_paths(dir.as_ref())?;
         Self::open_files(&paths)
@@ -139,12 +143,13 @@ impl TiffStack {
         // Benign race: if two threads lose this race simultaneously, each
         // maps the file once and the loser's mapping is simply dropped. A
         // mutex would serialize every first-touch of every frame for no
-        // benefit `read_tile` needs.
+        // benefit a read needs.
         Ok(self.maps[index].get_or_init(|| m))
     }
 
     /// Read the pixels of `rect` from `frame` into a freshly allocated
     /// [`Tile`].
+    #[cfg(feature = "test-algorithms")]
     pub fn read_tile(&self, frame: usize, rect: Rect) -> Result<Tile, TiffError> {
         let spp = self.headers[frame].samples_per_pixel;
         let len = rect.width as usize * rect.height as usize * spp as usize;
@@ -404,9 +409,7 @@ fn past_eof(path: &Path) -> TiffError {
 /// Enumerate the TIFF frames of `dir`: non-recursive, `*.tif`/`*.tiff`
 /// case-insensitively, bytewise-sorted by file name, descending into
 /// `dir/frames` when that subdirectory exists. Zero matches is `NoFrames`.
-/// Shared by [`TiffStack::open`] and `focusforge-cli info` so a directory is
-/// enumerated the same way by both, by construction rather than by a second
-/// copy of the rule.
+#[cfg(feature = "test-algorithms")]
 pub fn frame_paths(dir: &Path) -> Result<Vec<PathBuf>, TiffError> {
     scan_frames(dir, TIFF_EXTENSIONS, is_frame_path)
 }
@@ -419,9 +422,8 @@ pub const ZMAP_FILENAME: &str = "zmap.tif";
 /// Whether `path` is a TIFF frame: `.tif`/`.tiff` by extension,
 /// case-insensitively, and not one of a project's own output files sitting
 /// beside its sources from an earlier fuse. The one place that filter is
-/// spelled -- [`frame_paths`] calls it, and so does the GUI's classification
-/// of a multi-file drop, rather than a second copy of the same check in
-/// `crates/gui`.
+/// spelled: directory scans and the GUI's classification of a multi-file drop
+/// share it.
 pub fn is_frame_path(path: &Path) -> bool {
     if !has_extension(path, TIFF_EXTENSIONS) {
         return false;

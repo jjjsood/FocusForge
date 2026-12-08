@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Canvas state as plain Rust: no `use slint::` and no `use wgpu::`
 //! anywhere in this file. The `AppController` methods this state backs
@@ -17,17 +17,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use focusforge_core::TiffError;
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::align::{Transform, WarpingReader};
-use focusforge_core::display::alpha_from_opacity;
+use focusforge_core::display::{alpha_from_opacity, peaking_weight};
 use focusforge_core::equalize::GainReader;
+use focusforge_core::gpu::SharpnessBackend;
 use focusforge_core::io::raw::HighlightClip;
 use focusforge_core::io::{
     FrameError, FrameReader, JPEG_EXTENSIONS, JpegStack, RAW_EXTENSIONS, RawError, RawPrecision,
-    TiffStack, has_extension, open_frame_set_at,
+    TiffSpec, TiffStack, TiffWriter, has_extension, open_frame_set_with,
 };
+use focusforge_core::job::JobControl;
 use focusforge_core::project::Op;
 use focusforge_core::retouch::{needs_mode_conditions, overlay_colors};
+use focusforge_core::sharp_areas::SharpAreasError;
+use focusforge_core::sharpness_map::{
+    sharpness_maps_on_workers, stack_sharpness_scale_with_backend,
+};
+use focusforge_core::tile::ScratchDir;
+use focusforge_core::tile::plan::DEFAULT_TILE_SIZE;
 use focusforge_core::tile::{HostBudget, Rect, Sample};
 use focusforge_core::timing::{
     MeasurementScope, TimingCounter, measurement_scope, measurement_scope_with_fields,
@@ -102,6 +110,7 @@ pub enum CanvasError {
     },
 }
 
+#[cfg(feature = "test-hooks")]
 /// Refuses any format name other than [`DISPLAY_FORMAT`], by name, rather
 /// than leaving that to `slint::Image::try_from`'s
 /// `TextureImportError::InvalidFormat`.
@@ -115,6 +124,7 @@ pub fn validate_display_format(name: &str) -> Result<(), CanvasError> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 /// Refuses a composite/Z-Map size mismatch by name -- one viewport over
 /// two panes is enforced, not assumed.
 pub fn check_pane_dimensions(composite: (u32, u32), zmap: (u32, u32)) -> Result<(), CanvasError> {
@@ -157,12 +167,7 @@ pub fn neighbour_order(index: usize, len: usize, forward: bool) -> Vec<usize> {
 /// caches the whole frame, and re-reads `index` after each so the shown frame
 /// stays the most recently used. Stops once `stop` says so.
 fn warm(reader: &dyn FrameReader, index: usize, order: &[usize], stop: impl Fn() -> bool) {
-    let one = Rect {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
+    let one = Rect::new(0, 0, 1, 1);
     let mut sample = [0u16; 3];
     for &frame in order {
         if stop() {
@@ -171,7 +176,7 @@ fn warm(reader: &dyn FrameReader, index: usize, order: &[usize], stop: impl Fn()
         for read in [frame, index] {
             let spp = reader.frame(read).samples_per_pixel as usize;
             if reader
-                .read_tile_into(read, one, &mut sample[..spp])
+                .read(ReadReq::plain(read, one), ReadBuf::U16(&mut sample[..spp]))
                 .is_err()
             {
                 break;
@@ -309,10 +314,10 @@ impl FrameSource {
             None => {
                 let single = {
                     let _scope = measurement_scope("gui_frame_open_header");
-                    open_frame_set_at(
+                    open_frame_set_with(
                         std::slice::from_ref(&path.to_path_buf()),
                         budget,
-                        self.precision,
+                        Some(self.precision),
                     )?
                 };
                 let single: Arc<dyn FrameReader> = Arc::from(single.reader);
@@ -399,12 +404,14 @@ impl FrameSource {
         self.open.as_ref().and_then(|open| open.view)
     }
 
+    #[cfg(feature = "test-hooks")]
     /// The frames behind the open handle: one for a single frame, the list's
     /// length for a JPEG stack or a shared reader.
     pub fn stack_len(&self) -> Option<usize> {
         self.open.as_ref().map(|open| open.reader.len())
     }
 
+    #[cfg(feature = "test-hooks")]
     /// The indices of the JPEG stack's decoded frames, ascending; `None` when
     /// the open frame is not read through a stack.
     pub fn resident_frames(&self) -> Option<Vec<usize>> {
@@ -533,10 +540,12 @@ fn read_warped(
 ) -> Result<(), AlgorithmError> {
     let samples_per_pixel = reader.frame(index).samples_per_pixel;
     let Some(view) = view else {
-        return reader.read_tile_step_into(index, rect, step, samples_per_pixel, out);
+        let req = ReadReq::plain(index, rect).stepped(step, samples_per_pixel);
+        return reader.read(req, out.into()).map(drop);
     };
     through_view(reader, index, view, rect, |warped, shifted| {
-        warped.read_tile_step_into(index, shifted, step, samples_per_pixel, out)
+        let req = ReadReq::plain(index, shifted).stepped(step, samples_per_pixel);
+        warped.read(req, out.into()).map(drop)
     })
 }
 
@@ -549,12 +558,14 @@ fn read_warped_f32(
     step: NonZeroU32,
     out: &mut [f32],
 ) -> Result<(), AlgorithmError> {
+    let samples_per_pixel = reader.frame(index).samples_per_pixel;
     let Some(view) = view else {
-        let samples_per_pixel = reader.frame(index).samples_per_pixel;
-        return reader.read_tile_step_f32_into(index, rect, step, samples_per_pixel, out);
+        let req = ReadReq::plain(index, rect).stepped(step, samples_per_pixel);
+        return reader.read(req, out.into()).map(drop);
     };
     through_view(reader, index, view, rect, |warped, shifted| {
-        warped.read_tile_step_f32_into(index, shifted, step, out)
+        let req = ReadReq::plain(index, shifted).stepped(step, samples_per_pixel);
+        warped.read(req, out.into()).map(drop)
     })
 }
 
@@ -897,12 +908,7 @@ impl PaneJob {
             Some(patch) => std::borrow::Cow::Borrowed(&patch.rects),
             None => {
                 let (x, y, width, height) = self.draw.src;
-                std::borrow::Cow::Owned(vec![Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                }])
+                std::borrow::Cow::Owned(vec![Rect::new(x, y, width, height)])
             }
         }
     }
@@ -972,33 +978,58 @@ impl PaneJob {
         self.read_runs(&*self.reader, per_texel, out, keep_going)
     }
 
-    /// Sizes `indices` to the job's texels and reads the sealed Z-Map into
-    /// it; empties it when the job carries no index source.
+    /// The focus peaking source the job draws, if it draws one.
+    fn peaking(&self) -> Option<&SharedPeaking> {
+        self.state.overlay.as_ref()?.peaking.as_ref()
+    }
+
+    /// Whether the job's result carries overlay colours: an overlay with a
+    /// source to colour from.
+    pub(crate) fn overlaid(&self) -> bool {
+        self.state.overlay.is_some() && (self.peaking().is_some() || self.indices.is_some())
+    }
+
+    /// Sizes `indices` to the job's texels and reads the overlay's source
+    /// into it, the focus peaking weights or else the sealed Z-Map; empties
+    /// it when the job carries neither.
     pub(crate) fn read_sealed_indices(
         &self,
         indices: &mut Vec<u16>,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<(), PaneReadError> {
-        let Some(reader) = &self.indices else {
-            indices.clear();
-            return Ok(());
+        let reader: &dyn PaneReader = match (self.peaking(), &self.indices) {
+            (Some(peaking), _) => &peaking.map.weights,
+            (None, Some(zmap)) => &**zmap,
+            (None, None) => {
+                indices.clear();
+                return Ok(());
+            }
         };
         let out = grow_scratch(indices, self.texels());
-        self.read_runs(&**reader, 1, out, keep_going)
+        self.read_runs(reader, 1, out, keep_going)
     }
 
-    /// The overlay's colour per texel over `indices`, read for this job's
-    /// view; empty without an overlay or an index source.
-    pub(crate) fn overlay_colors(&self, indices: &[u16]) -> Vec<[u8; 3]> {
+    /// The overlay's colour and weight per texel over `indices`, read for
+    /// this job's view; both empty without an overlay or a source, and the
+    /// weights empty for the Z-Map's colours.
+    pub(crate) fn overlay_colors(&self, indices: &[u16]) -> (Vec<[u8; 3]>, Vec<u8>) {
+        if let Some(peaking) = self.peaking() {
+            let weights: Vec<u8> = indices
+                .iter()
+                .take(self.texels())
+                .map(|&weight| weight.min(255) as u8)
+                .collect();
+            return (vec![peaking.tint; weights.len()], weights);
+        }
         let (Some(overlay), Some(zmap)) = (&self.state.overlay, &self.indices) else {
-            return Vec::new();
+            return Default::default();
         };
         let mut colors = Vec::new();
         let mut at = 0;
         for &rect in self.rects().iter() {
             let len = lattice_len(rect, self.draw.step);
             let Some(run) = indices.get(at..at + len) else {
-                return Vec::new();
+                return Default::default();
             };
             let part = overlay.colors(zmap.info(), rect, self.draw.step, run);
             if colors.is_empty() {
@@ -1008,7 +1039,7 @@ impl PaneJob {
             }
             at += len;
         }
-        colors
+        (colors, Vec::new())
     }
 }
 
@@ -1020,6 +1051,8 @@ pub struct Prepared {
     pub indices: Vec<u16>,
     /// The overlay's colour per texel; empty when the job has no overlay.
     pub colors: Vec<[u8; 3]>,
+    /// The overlay's alpha weight per texel; empty for a uniform alpha.
+    pub weights: Vec<u8>,
 }
 
 /// Accepts only stamps above the newest one it has seen or been reset to,
@@ -1455,12 +1488,7 @@ fn bounding_rect(rects: impl Iterator<Item = Rect>) -> Vec<Rect> {
             )
         },
     );
-    vec![Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }]
+    vec![Rect::new(x0, y0, x1 - x0, y1 - y0)]
 }
 
 /// `job` with the live patches at the front of `queue` that chain onto it
@@ -1491,12 +1519,7 @@ fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
     if x1 <= x0 || y1 <= y0 {
         None
     } else {
-        Some(Rect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        })
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
 }
 
@@ -1602,12 +1625,12 @@ impl ResidentTiles {
         let mut out = Vec::new();
         for ty in region.y / ts..=y1 {
             for tx in region.x / ts..=x1 {
-                let rect = Rect {
-                    x: tx * ts,
-                    y: ty * ts,
-                    width: ts.min(self.width.saturating_sub(tx * ts)),
-                    height: ts.min(self.height.saturating_sub(ty * ts)),
-                };
+                let rect = Rect::new(
+                    tx * ts,
+                    ty * ts,
+                    ts.min(self.width.saturating_sub(tx * ts)),
+                    ts.min(self.height.saturating_sub(ty * ts)),
+                );
                 out.push(((tx, ty), rect));
             }
         }
@@ -1659,6 +1682,7 @@ impl ResidentTiles {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
     /// Whether every tile this cache holds is the very allocation `other`
     /// holds under the same key, not a copy of it.
     pub fn shares_tiles_with(&self, other: &Self) -> bool {
@@ -1799,6 +1823,112 @@ pub struct OverlayDraw {
     pub checkpoint_sources: SharedCheckpointSources,
     /// What `ops` was built from; not part of equality.
     pub ops_key: OpsKey,
+    /// Set for focus peaking, which colours from its own map in place of the
+    /// Z-Map, `table` and `ops`.
+    pub peaking: Option<SharedPeaking>,
+}
+
+/// A focus peaking map in its own scratch directory, which goes with it.
+pub struct PeakingFile {
+    /// One 16-bit sample per composite pixel: the pixel's alpha weight,
+    /// `0..=255`. Declared first, so the file is unmapped before its
+    /// directory is removed.
+    pub(crate) weights: TiffStack,
+    pub(crate) _scratch: ScratchDir,
+}
+
+pub(crate) struct PeakingFailed(pub(crate) String);
+
+impl From<SharpAreasError> for PeakingFailed {
+    fn from(error: SharpAreasError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Writes the focus peaking weights of `composite`, from its sharpness map on
+/// its own scale, into a scratch file under `dir` and maps it.
+pub(crate) fn peaking_map<B: SharpnessBackend>(
+    composite: &Path,
+    dir: &Path,
+    control: &JobControl,
+    backend: Option<&B>,
+) -> Result<PeakingFile, PeakingFailed> {
+    let backend = backend.map(|backend| backend as &dyn SharpnessBackend);
+    let failed = |error: &dyn std::fmt::Display| PeakingFailed(error.to_string());
+    // The staged reader takes a float composite as well as a 16-bit one.
+    let reader = &TiffStack::open_staged(composite).map_err(|err| failed(&err))?;
+    let (extent, spp) = (reader.dimensions(), reader.header(0).samples_per_pixel);
+    let scale = stack_sharpness_scale_with_backend(
+        reader,
+        1,
+        extent,
+        spp,
+        DEFAULT_TILE_SIZE,
+        control,
+        backend,
+    )?
+    .value;
+    let scratch = ScratchDir::create_in(dir).map_err(|err| failed(&err))?;
+    let path = scratch.path().join("weights.tif");
+    let writer = Mutex::new(
+        TiffWriter::create(
+            &path,
+            TiffSpec {
+                width: extent.0,
+                height: extent.1,
+                samples_per_pixel: 1,
+                description: None,
+            },
+        )
+        .map_err(|err| failed(&err))?,
+    );
+    sharpness_maps_on_workers(
+        reader,
+        1,
+        extent,
+        spp,
+        scale,
+        DEFAULT_TILE_SIZE,
+        control,
+        backend,
+        |_, tile, map: &[f32]| {
+            let weights: Vec<u16> = map.iter().map(|&v| peaking_weight(v).into()).collect();
+            writer
+                .lock()
+                .expect("no thread panics while it writes a map tile")
+                .write_tile(tile, &weights)
+                .map_err(|err| failed(&err))
+        },
+    )?;
+    writer
+        .into_inner()
+        .expect("no thread panics while it writes a map tile")
+        .finish()
+        .map_err(|err| failed(&err))?;
+    let weights = TiffStack::open_files(std::slice::from_ref(&path)).map_err(|err| failed(&err))?;
+    Ok(PeakingFile {
+        weights,
+        _scratch: scratch,
+    })
+}
+
+/// A focus peaking source, its map compared by identity.
+#[derive(Clone)]
+pub struct SharedPeaking {
+    pub map: Arc<PeakingFile>,
+    pub tint: [u8; 3],
+}
+
+impl PartialEq for SharedPeaking {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.map, &other.map) && self.tint == other.tint
+    }
+}
+
+impl std::fmt::Debug for SharedPeaking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedPeaking")
+    }
 }
 
 /// What an overlay draw's op list was built from, so that two draws are told
@@ -1836,6 +1966,7 @@ impl PartialEq for OverlayDraw {
             && self.alpha == other.alpha
             && self.origin == other.origin
             && self.checkpoint_sources == other.checkpoint_sources
+            && self.peaking == other.peaking
     }
 }
 
@@ -1891,6 +2022,7 @@ impl OverlayDraw {
             origin: None,
             checkpoint_sources: SharedCheckpointSources::default(),
             ops_key: OpsKey::default(),
+            peaking: None,
         }
     }
 
@@ -1915,6 +2047,7 @@ impl OverlayDraw {
             && self.alpha == earlier.alpha
             && self.origin == earlier.origin
             && self.checkpoint_sources == earlier.checkpoint_sources
+            && self.peaking == earlier.peaking
     }
 
     /// Whether this draw is `earlier` with its dragged stroke landed on the
@@ -2022,7 +2155,7 @@ pub(crate) fn read_job(
         .and_then(|()| job.read_sealed_indices(&mut indices, keep_going))
     {
         Ok(()) => {
-            let colors = {
+            let (colors, weights) = {
                 let _scope = job
                     .patch
                     .is_some()
@@ -2034,6 +2167,7 @@ pub(crate) fn read_job(
                 samples,
                 indices,
                 colors,
+                weights,
             })
         }
         Err(error) => {
@@ -2198,14 +2332,16 @@ mod tests {
     }
 
     impl TileReader for Recorder {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             rect: Rect,
             out: &mut [u16],
         ) -> Result<(), AlgorithmError> {
             self.seen.lock().unwrap().push(Seen::Read);
-            self.inner.read_tile_into(frame, rect, out)
+            self.inner
+                .read(ReadReq::plain(frame, rect), out.into())
+                .map(drop)
         }
     }
 
@@ -2233,12 +2369,7 @@ mod tests {
     #[test]
     fn a_frame_advises_the_frames_ahead_of_the_step() {
         let (_dir, list) = jpeg_list();
-        let rect = Rect {
-            x: 2,
-            y: 3,
-            width: 8,
-            height: 8,
-        };
+        let rect = Rect::new(2, 3, 8, 8);
         let advised = |index: usize, back: bool, view: Option<FrameView>| {
             let mut frame = FrameSource::default();
             frame.set_stack(&list);
@@ -2304,20 +2435,7 @@ mod tests {
     #[test]
     fn a_rested_view_advises_the_frames_beside_it_once_per_rect() {
         let (_dir, list) = jpeg_list();
-        let (first, second) = (
-            Rect {
-                x: 2,
-                y: 3,
-                width: 8,
-                height: 8,
-            },
-            Rect {
-                x: 4,
-                y: 3,
-                width: 6,
-                height: 8,
-            },
-        );
+        let (first, second) = (Rect::new(2, 3, 8, 8), Rect::new(4, 3, 6, 8));
         let mut frame = FrameSource::default();
         frame.set_stack(&list);
         frame
@@ -2403,12 +2521,7 @@ mod tests {
                 .expect("the job reads");
             reader
         };
-        let rect = |y, height| Rect {
-            x: 3,
-            y,
-            width: 8,
-            height,
-        };
+        let rect = |y, height| Rect::new(3, y, 8, height);
 
         let exact = job(false, None);
         assert_eq!(exact.reads.load(Ordering::SeqCst), 4, "four bands");

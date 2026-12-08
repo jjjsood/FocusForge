@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`JobControl`]: the `Arc`-shared handle a different thread uses to
 //! request pause, resume or cancel, and that a caller polls for progress.
@@ -296,7 +296,7 @@ impl JobControl {
         }
     }
 
-    /// Seeds the whole job's totals -- called once, by [`super::Job::new`].
+    /// Seeds the whole job's totals -- called once, by [`super::Job::with_control`].
     /// `unit_total` never resets to a remaining count across segments:
     /// progress reads `done/total` of the *whole* job.
     pub(crate) fn set_unit_total(&self, total: usize) {

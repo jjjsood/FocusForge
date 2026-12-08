@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // Doc links to `pub(crate)` items resolve: this crate's docs are always
 // built with `--document-private-items`.
@@ -18,8 +18,7 @@
 //! **WGSL loading convention.** Every kernel in this crate is an
 //! `include_str!` of a sibling `.wgsl` file passed to
 //! `wgpu::ShaderSource::Wgsl`, never a string literal -- see
-//! \[harness_gain.wgsl\] via \[harness\], and \[warp_bicubic.wgsl\] via
-//! \[warp\].
+//! \[warp_bicubic.wgsl\] via \[warp\].
 //!
 //! `wgpu` is optional (`gpu = ["dep:wgpu", "dep:thiserror"]`): [`pack`],
 //! [`warp_coords`], [`budget`] and [`limits`] compile without it;

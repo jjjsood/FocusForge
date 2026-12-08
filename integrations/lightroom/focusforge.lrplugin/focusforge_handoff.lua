@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Builds the files and command lines that hand a selection of frames to
 -- focusforge-cli and focusforge-gui, and reads what they leave behind. No host
 -- API is used; it runs unchanged under Lua 5.1 and 5.4.

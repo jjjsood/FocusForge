@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Hashing and the content-addressed blob store.
 //!
@@ -119,12 +119,13 @@ pub struct PlaneBlob {
 #[derive(Debug, Clone)]
 pub struct StagedBlob {
     pub blob: PlaneBlob,
-    /// The compressed file. Removed by [`StagedBlob::remove`].
+    /// The compressed file.
     pub path: PathBuf,
 }
 
 impl StagedBlob {
     /// Best-effort removal of the compressed file.
+    #[cfg(feature = "test-algorithms")]
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -384,12 +385,7 @@ pub(super) fn stream_plane<W: Write>(
     while y < height {
         let band_rows = rows.min(height - y);
         let len = row_samples * band_rows as usize;
-        let rect = Rect {
-            x: 0,
-            y,
-            width,
-            height: band_rows,
-        };
+        let rect = Rect::new(0, y, width, band_rows);
         let band = &mut bytes[..len * sample_bytes];
         let read_hash = seal_read_hash_scope();
         match format {
@@ -563,6 +559,7 @@ mod tests {
             bytes: 1,
             modified_ns: 0,
             file_id: None,
+            capture: None,
         }
     }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The `[function-bar]` table in `settings.toml`: the functions pinned to
 //! the editor bar. No `use slint::` in this file.

@@ -66,7 +66,10 @@ same steps from a terminal, and batch runs from the command line.
 
 > **Warning:** something that can cost you work if you miss it.
 
-FocusForge is free software under the GNU General Public License, version 3.
+FocusForge is free software under the GNU General Public License, version 3
+only, with
+[additional terms](https://github.com/jjjsood/FocusForge/blob/main/NOTICE)
+under section 7 of that license.
 Building it from source and contributing are described in
 [`CONTRIBUTING.md`](https://github.com/jjjsood/FocusForge/blob/main/CONTRIBUTING.md)
 in the repository; this manual is about using it.

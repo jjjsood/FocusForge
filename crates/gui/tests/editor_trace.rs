@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The editor spans a `trace` build records: each brush segment from the UI
 //! thread through the worker to the published, rendered frame, plus release,
@@ -10,6 +10,7 @@
 
 mod common;
 
+use focusforge_gui::Shell;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -58,15 +59,21 @@ struct Session<'a> {
 type Step = Box<dyn Fn(&AppWindow)>;
 
 fn pointer(button: PointerEventButton, kind: i32, x: f32, y: f32) -> Step {
-    Box::new(move |app| app.invoke_canvas_pointer(button, kind, x, y, false, false, false))
+    Box::new(move |app| {
+        app.global::<Shell>()
+            .invoke_canvas_pointer(button, kind, x, y, false, false, false)
+    })
 }
 
 fn dragged(x: f32, y: f32) -> Step {
-    Box::new(move |app| app.invoke_canvas_dragged(x, y))
+    Box::new(move |app| app.global::<Shell>().invoke_canvas_dragged(x, y))
 }
 
 fn wheel(delta: f32, x: f32, y: f32, ctrl: bool) -> Step {
-    Box::new(move |app| app.invoke_canvas_scrolled(0.0, delta, x, y, ctrl, false, false))
+    Box::new(move |app| {
+        app.global::<Shell>()
+            .invoke_canvas_scrolled(0.0, delta, x, y, ctrl, false, false)
+    })
 }
 
 /// The generation of the edited image's resident tiles, which every install
@@ -116,7 +123,8 @@ fn run_session(session: Session) -> Vec<f32> {
     }
     common::enter_editor(&mut opened);
     if session.device_blend {
-        opened.set_brush_size_fraction(1.0);
+        let ceiling = opened.brush_toolbar_view().size_ceiling;
+        common::set_brush_through_flyout(&mut opened, "size", f64::from(ceiling));
     }
     opened.select_frame(1);
     opened.take_session_started();
@@ -269,15 +277,7 @@ fn run_session(session: Session) -> Vec<f32> {
         .edited_view()
         .expect("the editor holds resident tiles")
         .tiles
-        .overlay_into(
-            Rect {
-                x: 0,
-                y: 0,
-                width: image_side,
-                height: image_side,
-            },
-            &mut samples,
-        );
+        .overlay_into(Rect::new(0, 0, image_side, image_side), &mut samples);
     assert!(
         samples.iter().any(|sample| *sample >= 0.0),
         "the stroke painted resident samples"
@@ -816,15 +816,7 @@ fn run_editor_state(device: Option<&SharedDevice>) -> Vec<f32> {
                     .edited_view()
                     .expect("the editor holds resident tiles")
                     .tiles
-                    .overlay_into(
-                        Rect {
-                            x: 0,
-                            y: 0,
-                            width: side as u32,
-                            height: side as u32,
-                        },
-                        &mut read,
-                    );
+                    .overlay_into(Rect::new(0, 0, side as u32, side as u32), &mut read);
                 *capture.borrow_mut() = read;
             },
             |_| true,
@@ -996,7 +988,8 @@ fn idle_step(
 fn click_result(canvas: &CanvasCell, place: usize) -> StateStep {
     idle_step(canvas, move |app, controller| {
         let at = result_rows(&controller.lock().unwrap())[place];
-        app.invoke_images_frame_selected(at as i32);
+        app.global::<Shell>()
+            .invoke_images_frame_selected(at as i32);
     })
 }
 
@@ -1119,10 +1112,20 @@ fn run_result_choices(device: &SharedDevice, screen_edge: Option<u32>) {
             for choice in [
                 click_result(canvas, 0),
                 click_result(canvas, 1),
-                idle_step(canvas, |app, _| app.invoke_images_frame_keyboard_moved(-1)),
+                idle_step(canvas, |app, _| {
+                    app.global::<Shell>().invoke_images_frame_keyboard_moved(-1)
+                }),
                 // One detent down: 60 px.
                 idle_step(canvas, |app, _| {
-                    app.invoke_canvas_scrolled(0.0, -NOTCH / 2.0, 776.0, 256.0, true, false, false);
+                    app.global::<Shell>().invoke_canvas_scrolled(
+                        0.0,
+                        -NOTCH / 2.0,
+                        776.0,
+                        256.0,
+                        true,
+                        false,
+                        false,
+                    );
                 }),
             ] {
                 if held {
@@ -1140,7 +1143,8 @@ fn run_result_choices(device: &SharedDevice, screen_edge: Option<u32>) {
                     .iter()
                     .position(|row| matches!(row.kind, focusforge_gui::images::RowKind::Frame))
                     .expect("a frame row is listed");
-                app.invoke_images_frame_selected(frame as i32);
+                app.global::<Shell>()
+                    .invoke_images_frame_selected(frame as i32);
             }));
             steps
         };
@@ -1654,12 +1658,7 @@ fn sealed_mantis_project(name: &str, count: usize) -> (PathBuf, PathBuf) {
     let staging = common::tree(&format!("{name}_staging"));
     let composite = staging.join("composite.tif");
     let zmap = staging.join("zmap.tif");
-    let full = focusforge_core::io::Rect {
-        x: 0,
-        y: 0,
-        width: 4,
-        height: 4,
-    };
+    let full = focusforge_core::io::Rect::new(0, 0, 4, 4);
     let mut writer = TiffWriter::create(
         &composite,
         TiffSpec {

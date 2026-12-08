@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A folder becomes projects: classifying what a picker, a drop or `--open`
 //! handed in, and turning it into one or more per-tab projects.
@@ -91,7 +91,7 @@ pub struct PendingOpen {
     pub path: PathBuf,
     pub file_name: String,
     /// The manifest's own recorded sources -- `PendingProject` exposes none
-    /// of its manifest, only its mismatch, so `Locate frames…` on this
+    /// of its manifest, only its mismatch, so `Find frames…` on this
     /// dialog verifies against this copy instead ([`verify_folder`]).
     pub sources: Vec<SourceRef>,
 }
@@ -163,12 +163,10 @@ pub enum OpenOutcome {
 pub enum EntryError {
     /// Names the formats read. This `Display` is the refusal dialog's whole
     /// body; the dialog's button offers the way out.
-    #[error(
-        "FocusForge reads TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) and camera RAW files. This folder holds none."
-    )]
+    #[error("No TIFF, JPEG or RAW images in this folder.")]
     NoReadableFrames { path: PathBuf },
     /// Any other failure reading the folder's frames.
-    #[error("{}: {source}", path.display())]
+    #[error("{source}")]
     Read {
         path: PathBuf,
         // Boxed: `TiffError` is larger on Windows, where an `OsString` is 32 bytes.
@@ -186,7 +184,7 @@ pub enum EntryError {
     },
     /// Nothing this entry path recognises: not a folder, not a `.ffp`, not
     /// TIFF, JPEG or camera RAW frames.
-    #[error("{}: not a folder of frames or a FocusForge project", path.display())]
+    #[error("Not a stack folder or a FocusForge project.")]
     Unreadable { path: PathBuf },
     /// A file set holding more than one kind of frame; `kinds` names them.
     #[error("These files mix {kinds}. A stack is one kind of file.")]
@@ -205,21 +203,14 @@ pub enum EntryError {
 /// [`EntryError::ProjectRefused`]'s own cause text: one sentence per group
 /// of [`ProjectError`] causes, none naming a zip entry, a blob, a delta or a
 /// snapshot -- the user is told what is wrong, not how the container is
-/// laid out. `ProjectError` is `#[non_exhaustive]`, so every cause this
-/// match does not name falls back to the damaged-history sentence, the
-/// safest thing to say about an unrecognised failure.
+/// laid out. Every cause this match does not name falls back to the
+/// damaged-history sentence.
 fn refusal_message(source: &ProjectError) -> String {
     match source {
         ProjectError::NotAProject { .. } => "This file is not a FocusForge project.".to_string(),
-        ProjectError::Truncated { .. } => {
-            "The file was cut short — it ends before the project does.".to_string()
-        }
-        ProjectError::Io { source, .. } => {
-            format!("The file could not be read: {source}")
-        }
-        _ => "The project file is damaged: part of its saved history no longer reads back as it \
-              was written."
-            .to_string(),
+        ProjectError::Truncated { .. } => "The project file is incomplete.".to_string(),
+        ProjectError::Io { source, .. } => format!("The project file can't be read: {source}"),
+        _ => "The project file is damaged.".to_string(),
     }
 }
 
@@ -242,7 +233,7 @@ fn unreadable_frame_message(file: &Path, err: &TiffError) -> String {
             format!("{name} is not a TIFF file, though its name says so.")
         }
         TiffError::Io { source, .. } => format!("{name} could not be read: {source}."),
-        _ => format!("{name} is damaged: its TIFF header does not read."),
+        _ => format!("{name} is damaged."),
     }
 }
 
@@ -274,7 +265,7 @@ fn probe_tiff_frames<'a>(
 pub enum ImportRefused {
     /// Nothing in the import resolves to a folder or a TIFF, JPEG or camera
     /// RAW frame.
-    #[error("No TIFF (.tif, .tiff), JPEG (.jpg, .jpeg) or camera RAW images to add")]
+    #[error("No TIFF, JPEG or RAW images to add")]
     NoFrames { path: PathBuf },
     /// The import and the active tab's frames hold more than one kind of
     /// frame; `kinds` names them.
@@ -582,12 +573,13 @@ fn first_frame_geometry(path: &Path) -> Option<(u32, u32, u32)> {
 }
 
 /// The first frame's upright width, height and samples per pixel, from
-/// [`project_frames`]: the one read behind both [`tab_stack_context`] and
-/// [`tab_image_size`]. `None` for a frame-less project or an unreadable frame.
+/// [`project_frames`]: the one read behind a tab's stack context and image
+/// size. `None` for a frame-less project or an unreadable frame.
 pub(crate) fn tab_geometry(project: &GuiProject) -> Option<(u32, u32, u32)> {
     first_frame_geometry(project_frames(project).first()?)
 }
 
+#[cfg(feature = "test-hooks")]
 /// A tab's [`StackContext`], without a composite: an [`GuiProject::Unsaved`]
 /// tab reads its first frame's geometry (`tab_geometry`) plus the
 /// group's own frame count; a reopened [`GuiProject::Opened`] reads its first
@@ -600,7 +592,7 @@ pub fn tab_stack_context(project: &GuiProject) -> Option<StackContext> {
     stack_context_from(project, tab_geometry(project))
 }
 
-/// [`tab_stack_context`] over a `geometry` [`tab_geometry`] already read.
+/// A tab's [`StackContext`] over a `geometry` [`tab_geometry`] already read.
 pub(crate) fn stack_context_from(
     project: &GuiProject,
     geometry: Option<(u32, u32, u32)>,
@@ -650,6 +642,7 @@ pub fn project_frames(project: &GuiProject) -> Vec<PathBuf> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 /// A tab's own source-frame size, upright, read from the first frame
 /// (`first_frame_geometry`, any frame kind) -- always the frames' own
 /// extent, never the sealed composite's (possibly cropped) one, for a fresh
@@ -726,19 +719,19 @@ impl LocateRefused {
     pub fn message(&self) -> String {
         if self.changed > 0 {
             format!(
-                "{} of {} frames in this folder differ from the ones this project was made over",
+                "{} of {} images here are not this project's frames",
                 self.changed, self.total
             )
         } else {
             format!(
-                "{} of {} cannot be found in this folder",
+                "{} of {} frames are not in this folder",
                 self.missing, self.total
             )
         }
     }
 }
 
-/// What a `Locate frames…` resolution verifies against: the pending
+/// What a `Find frames…` resolution verifies against: the pending
 /// mismatch's own recorded sources, or an already-open tab's -- named by
 /// its own stable id, never a strip index that a close or reorder can
 /// shift out from under a verification still running on its own thread.
@@ -749,7 +742,7 @@ pub enum LocateTarget {
 }
 
 /// Reopens `path` without hashing its head's Z-Map and relocates its
-/// sources to `folder` -- what a verified `Locate frames…` resolution
+/// sources to `folder` -- what a verified `Find frames…` resolution
 /// applies to a pending mismatch: a folder [`verify_folder`] accepted
 /// matches the project's own recorded content, only at a different
 /// location, so nothing is recorded as a mismatch.

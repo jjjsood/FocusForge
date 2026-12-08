@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli stack`: groups the input frames, resolves a registered
 //! `StackAlgorithm` and hands each group to `focusforge_core::pipeline::run`,
@@ -19,7 +19,7 @@ use focusforge_core::defect_repair::{DefectReport, DefectSettings};
 use focusforge_core::equalize::{EqualizationReport, EqualizeSettings};
 use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
-    DevelopStore, FrameReader, Group, Proposal, Rect, open_frame_set_at, propose,
+    DevelopStore, FrameReader, Group, Proposal, Rect, open_frame_set_with, propose,
 };
 use focusforge_core::job::{JobControl, JobStage, StageCache};
 use focusforge_core::params::{self, ParamValue, ParamValues, Provenance};
@@ -29,6 +29,7 @@ use focusforge_core::registry;
 use focusforge_core::tile::{InFlightBound, TileScheduler, TileSchedulerOptions};
 use focusforge_core::timing::{TimingSnapshot, timing_snapshot};
 use focusforge_diagnostics::MIRRORED_OUTPUT_TARGET;
+use focusforge_gpu::budget::VramBudget;
 use serde::Serialize;
 
 use crate::align::{AlignOptions, AlignmentEntry, resolve_align_algo};
@@ -67,7 +68,8 @@ pub struct StackReport {
     /// ties the thread count) or `thread_cap` (the pool's thread count).
     pub in_flight_bound: InFlightBound,
     /// The width, in tile columns, of the vertical bands tiles were admitted
-    /// in; `null` when they were admitted in plan order.
+    /// in. Tiles start at the image centre instead when this is `null` or
+    /// covers every column.
     pub band_columns: Option<usize>,
     /// The file-cache bytes one tile's reads kept hot across all frames,
     /// which sized `band_columns`; `null` when the reader reported none
@@ -189,18 +191,6 @@ pub struct StackReport {
     pub align_backend: Option<String>,
 }
 
-/// A narrow, `crates/gpu`-free handle on a `GpuBackend`'s realized tile
-/// concurrency, scoped to exactly one group: [`Self::reset_peak`] before the
-/// group's drive, [`Self::peak_in_flight`] read only after it returns. Not a
-/// `TileBackend` method, because `crates/core` never learns what VRAM is;
-/// not a field on `DeviceBudgetReport`, because that number does not exist
-/// until the scheduler has run.
-pub trait DevicePeak {
-    /// Restarts the high-water interval [`Self::peak_in_flight`] reads back.
-    fn reset_peak(&self);
-    fn peak_in_flight(&self) -> usize;
-}
-
 /// The settled device (VRAM) budget and its provenance. Lives in the CLI
 /// because `core` has no concept of VRAM.
 #[derive(Clone, Copy)]
@@ -210,13 +200,13 @@ pub struct DeviceBudgetReport {
 }
 
 /// `resolve_backend`'s return value: a named struct rather than a growing
-/// tuple of `Option`s. `backend` and `device_peak` coerce from the *same*
+/// tuple of `Option`s. `backend` and `device_peak` come from the *same*
 /// `&'static GpuBackend` binding on the GPU path, so nothing re-enters the
 /// `GPU_BACKEND` `OnceLock` and no second probe or ceiling is observed.
 pub struct BackendChoice {
     pub backend: Option<&'static dyn TileBackend>,
     pub device_budget: Option<DeviceBudgetReport>,
-    pub device_peak: Option<&'static dyn DevicePeak>,
+    pub device_peak: Option<&'static VramBudget>,
 }
 
 impl BackendChoice {
@@ -710,10 +700,10 @@ struct RunSetup<'a> {
     /// The device (VRAM) budget settled on when `backend` was resolved --
     /// `None` on the CPU path, or when the GPU probe itself never ran.
     device_budget_report: Option<DeviceBudgetReport>,
-    /// The same `&'static GpuBackend` as `backend`, coerced to its narrow
-    /// `DevicePeak` handle -- `None` on the CPU path, mirroring
-    /// `device_budget_report`.
-    device_peak: Option<&'static dyn DevicePeak>,
+    /// The budget `backend`'s tiles are admitted by: its peak is reset before
+    /// a group's drive and read after it returns. `None` on the CPU path,
+    /// mirroring `device_budget_report`.
+    device_peak: Option<&'static VramBudget>,
     /// The align stage's accelerator, resolved once beside `backend`.
     align_choice: AlignBackendChoice,
     explicit: ParamValues,
@@ -975,15 +965,8 @@ fn report_results(results: &[GroupResult], json: bool) {
             })
             .collect();
         let wrapped = serde_json::json!({ "groups": documents });
-        match serde_json::to_string_pretty(&wrapped) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("error: failed to serialize JSON: {err}");
-                tracing::error!(
-                    target: MIRRORED_OUTPUT_TARGET,
-                    "error: failed to serialize JSON: {err}"
-                );
-            }
+        if let Err(message) = crate::print_pretty_json(&wrapped) {
+            crate::fail(message);
         }
         return;
     }
@@ -1004,15 +987,8 @@ fn report_results(results: &[GroupResult], json: bool) {
 
 fn print_document<T: Serialize>(value: &T, json: bool, human: fn(&T) -> String) {
     if json {
-        match serde_json::to_string_pretty(value) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("error: failed to serialize JSON: {err}");
-                tracing::error!(
-                    target: MIRRORED_OUTPUT_TARGET,
-                    "error: failed to serialize JSON: {err}"
-                );
-            }
+        if let Err(message) = crate::print_pretty_json(value) {
+            crate::fail(message);
         }
     } else {
         println!("{}", human(value));
@@ -1023,7 +999,7 @@ fn print_document<T: Serialize>(value: &T, json: bool, human: fn(&T) -> String) 
 /// frames arrive as a slice instead of being enumerated here.
 ///
 /// Everything downstream receives this path slice in order, so a one-group
-/// proposal is equivalent to opening `frame_paths(dir)` directly.
+/// proposal is equivalent to opening the directory directly.
 ///
 /// The per-group state lives here on purpose: one `StatusSink` (whose `Drop`
 /// assertion is per instance, so one record per group), one
@@ -1099,7 +1075,7 @@ fn run_group(
     let preflight_budget = TileSchedulerOptions::new(".scratch")
         .budget
         .capped_to(max_host_memory);
-    let opened = match open_frame_set_at(&paths, preflight_budget, job_opts.raw_precision) {
+    let opened = match open_frame_set_with(&paths, preflight_budget, Some(job_opts.raw_precision)) {
         Ok(opened) => opened,
         Err(err) => return failed(&status, start, err),
     };
@@ -1387,11 +1363,9 @@ fn run_group(
         control: Arc::clone(&control),
     };
 
-    // Reset here, not earlier: the only `VramBudget::acquire` call site in
-    // the tree is inside `GpuBackend::warp_fuse_tile`, reached only through
-    // the driver's own `BackendFusionConsumer` below -- so this is the last
-    // point before any permit for this group can be taken, making the read
-    // at the end of the group a genuine per-group high-water mark.
+    // Reset right before the driver: every VRAM permit this group takes is
+    // acquired inside `run_with_frames`, so the read at the end of the group
+    // is a per-group high-water mark.
     if let Some(peak) = device_peak {
         peak.reset_peak();
     }
@@ -1427,6 +1401,12 @@ fn run_group(
         }
         Ok(focusforge_core::pipeline::FuseOutcome::Completed(report)) => {
             let outputs = vec![sealed_path(&report)];
+            if let focusforge_core::pipeline::FuseProduct::Sealed(sealed) = &report.product {
+                for warning in &sealed.capture_warnings {
+                    eprintln!("warning: {warning}");
+                    tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "warning: {warning}");
+                }
+            }
             status.completed(&outputs);
             let stack_report = build_stack_report(
                 dir,
@@ -1619,7 +1599,7 @@ fn build_stack_report(
     algo: &'static dyn StackAlgorithm,
     backend_id: String,
     device_budget_report: Option<DeviceBudgetReport>,
-    device_peak: Option<&'static dyn DevicePeak>,
+    device_peak: Option<&'static VramBudget>,
     align_opts: &AlignOptions<'_>,
     align_choice: &AlignBackendChoice,
     report: focusforge_core::pipeline::FuseReport,

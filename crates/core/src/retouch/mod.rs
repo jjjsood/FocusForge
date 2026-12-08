@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The soft brush stroke blended over an image from a source frame.
 
@@ -15,7 +15,6 @@ pub use blend::{
 
 /// Failures validating a stroke against the fused map's extent and frame count.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum RetouchError {
     /// `source_id` names no frame the map claims to have -- including
     /// [`crate::zmap::NO_SOURCE`], which is no frame to blend from.
@@ -41,10 +40,6 @@ pub enum RetouchError {
     /// A stroke is painted from a checkpoint, which this path cannot read.
     #[error("a stroke painted from checkpoint {checkpoint} cannot be rendered here")]
     CheckpointSource { checkpoint: String },
-
-    /// An op other than a brush stroke was handed to this apply path.
-    #[error("this op is not supported here")]
-    Unsupported,
 
     /// The tile handed to `apply` is not fully inside the map's extent.
     #[error("tile {tile:?} lies outside the map's extent")]

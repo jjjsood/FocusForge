@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: GPL-3.0-or-later
+-- SPDX-License-Identifier: GPL-3.0-only
 -- Plug-in Manager section: where FocusForge is installed and how results are handed back.
 
 local LrDialogs = import 'LrDialogs'

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Parity between the ECC alignment kernel and its CPU twin
 //! (`CpuMomentSession`, which runs the solver's own `f64` sampler and sums),
@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use focusforge_core::algorithm::{AlgorithmError, AlignAlgorithm, AlignStatus, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, AlignAlgorithm, AlignStatus};
 use focusforge_core::align::{
     AlignDriverOptions, CpuMomentSession, FailurePolicy, PyramidalEcc, StackAlignment, Transform,
     align_stack_with,
@@ -16,6 +16,7 @@ use focusforge_core::gpu::{
     AlignBackend, ECC_MOMENTS, EccMomentSession, EccRetain, EccSessionRequest,
 };
 use focusforge_core::params::{ParamValue, StackContext, resolve, resolved_values};
+use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::{HostBudget, Rect};
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 use focusforge_gpu::device::shared_device_or_skip;
@@ -45,12 +46,7 @@ const PAD: u32 = 40;
 fn level(region_size: (u32, u32), columns: usize) -> Level {
     let (rw, rh) = region_size;
     let window = (rw + 2 * PAD, rh + 2 * PAD);
-    let region = Rect {
-        x: ORIGIN.0 + PAD,
-        y: ORIGIN.1 + PAD,
-        width: rw,
-        height: rh,
-    };
+    let region = Rect::new(ORIGIN.0 + PAD, ORIGIN.1 + PAD, rw, rh);
     let moving = (0..window.1)
         .flat_map(|j| (0..window.0).map(move |i| (i, j)))
         .map(|(i, j)| texture(f64::from(ORIGIN.0 + i), f64::from(ORIGIN.1 + j), 0.4))
@@ -417,12 +413,7 @@ fn ecc_open_declines_a_window_over_the_buffer_limit() {
     let limit = shared.limits().max_storage_buffer_binding_size;
     let side = ((limit / 4) as f64).sqrt().ceil() as u32 + 1;
     assert!(u64::from(side) * u64::from(side) * 4 > limit);
-    let region = Rect {
-        x: 4,
-        y: 4,
-        width: 8,
-        height: 8,
-    };
+    let region = Rect::new(4, 4, 8, 8);
     let template = vec![1.0f32; 64];
     let jacobian = vec![1.0f64; 64 * 4];
     let moving = vec![0.5f32; side as usize * side as usize];
@@ -449,28 +440,6 @@ fn ecc_open_declines_a_window_over_the_buffer_limit() {
     assert_eq!(after.upload_bytes, before.upload_bytes);
 }
 
-/// Frames in memory, one `u16` sample per pixel.
-struct MemReader {
-    width: u32,
-    frames: Vec<Vec<u16>>,
-}
-
-impl TileReader for MemReader {
-    fn read_tile_into(
-        &self,
-        frame: usize,
-        rect: Rect,
-        out: &mut [u16],
-    ) -> Result<(), AlgorithmError> {
-        for row in 0..rect.height as usize {
-            let src = (rect.y as usize + row) * self.width as usize + rect.x as usize;
-            out[row * rect.width as usize..][..rect.width as usize]
-                .copy_from_slice(&self.frames[frame][src..src + rect.width as usize]);
-        }
-        Ok(())
-    }
-}
-
 /// Sinusoids of 17 to 751 px wavelength: textured at every scale of the
 /// alignment pyramid, with enough long-range structure to pull in a shift of
 /// a couple of hundred pixels, and never periodic over a frame.
@@ -495,10 +464,13 @@ fn scene(x: f64, y: f64) -> f64 {
         .sum()
 }
 
-fn mem_reader(width: u32, height: u32, shifts: &[(f64, f64)]) -> MemReader {
-    MemReader {
+/// Frames in memory, one `u16` sample per pixel.
+fn mem_reader(width: u32, height: u32, shifts: &[(f64, f64)]) -> MemStack<u16> {
+    MemStack::new(
         width,
-        frames: shifts
+        height,
+        1,
+        shifts
             .iter()
             .map(|&(dx, dy)| {
                 (0..height)
@@ -510,7 +482,7 @@ fn mem_reader(width: u32, height: u32, shifts: &[(f64, f64)]) -> MemReader {
                     .collect()
             })
             .collect(),
-    }
+    )
 }
 
 /// Forwards to the device and counts the iterations whose valid count fell

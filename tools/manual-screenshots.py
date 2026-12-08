@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Regenerate the manual's window screenshots by driving the FocusForge window over Slint's MCP server.
 
 Every launch runs under its own Xvfb display with a fixed window size, scale factor 1,

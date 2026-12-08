@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Records the GPU per-level ECC step series of the stack named by
 //! `FOCUSFORGE_REFERENCE_STACK` into `crates/core/tests/data/`.

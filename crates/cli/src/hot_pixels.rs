@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `hot-pixels`: the pixels of a directory's frames that differ from their
 //! neighbours at the same sensor position in more than half the frames,
@@ -88,9 +88,8 @@ pub(crate) fn run(dir: &Path, set: &SetArgs, json: bool) -> ExitCode {
                 .map(|(x, y)| serde_json::json!({ "x": x, "y": y }))
                 .collect::<Vec<_>>(),
         });
-        match serde_json::to_string_pretty(&document) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&document) {
+            return crate::fail(message);
         }
     } else {
         println!("hot pixels: {}", mask.count());

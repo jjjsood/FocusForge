@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! What every thread pool this crate builds does with a panic rayon cannot
 //! hand back to a caller, and the loop that never fans out over a pool from
@@ -35,14 +35,14 @@ pub(crate) fn for_each_chunk_mut<T: Send, E: Send>(
 pub(crate) fn log_worker_panic(payload: Box<dyn Any + Send>) {
     tracing::error!(
         target: "focusforge_core",
-        payload = %payload_text(&*payload),
+        payload = %panic_payload(&*payload),
         "a worker thread panicked"
     );
 }
 
 /// A panic payload as text: the `&str` and `String` forms a `panic!`
 /// produces, and a fixed stand-in for anything else.
-fn payload_text(payload: &(dyn Any + Send)) -> String {
+pub fn panic_payload(payload: &(dyn Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -57,9 +57,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn payload_text_reads_both_panic_payload_shapes() {
-        assert_eq!(payload_text(&"literal message"), "literal message");
-        assert_eq!(payload_text(&format!("formatted {}", 7)), "formatted 7");
-        assert_eq!(payload_text(&7_u32), "unknown panic payload");
+    fn panic_payload_reads_every_payload_shape() {
+        assert_eq!(panic_payload(&"literal message"), "literal message");
+        assert_eq!(panic_payload(&format!("formatted {}", 7)), "formatted 7");
+        assert_eq!(panic_payload(&7_u32), "unknown panic payload");
     }
 }

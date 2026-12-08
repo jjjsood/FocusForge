@@ -10,6 +10,14 @@ publish = false
 workspace = true
 
 [features]
+default = ["capture-wemacro", "capture-grbl", "capture-process", "capture-ccapi", "capture-folder"]
+capture-wemacro = ["focusforge-capture-backends/wemacro"]
+capture-grbl = ["focusforge-capture-backends/grbl"]
+capture-process = ["focusforge-capture-backends/process"]
+capture-ccapi = ["focusforge-capture-backends/ccapi"]
+capture-folder = ["focusforge-capture-backends/folder"]
+# The simulated rig, for the tests that open a rig without hardware.
+capture-simulator = ["focusforge-capture-backends/simulator"]
 trace = ["focusforge-diagnostics/trace"]
 # A timed trigger that destroys the graphics device mid-session, for the
 # lost-device response's own tests.
@@ -24,6 +32,8 @@ mcp = [
 # The design-token specimen sheet behind `--theme-sheet`, generated only when
 # this feature is on.
 theme-sheet = ["dep:focusforge-ui-theme-sheet", "focusforge-ui-theme-sheet/generate"]
+# Exposes the window's test entry points to its own test targets.
+test-hooks = []
 
 [dependencies]
 slint = { version = "~1.19", default-features = false, features = [
@@ -33,6 +43,8 @@ slint = { version = "~1.19", default-features = false, features = [
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 thiserror = "2.0.20"
+focusforge-capture = { path = "../capture" }
+focusforge-capture-backends = { path = "../capture-backends" }
 focusforge-core = { path = "../core" }
 focusforge-ui = { path = "../ui" }
 focusforge-ui-comparison = { path = "../ui-comparison" }
@@ -66,6 +78,8 @@ windows-sys = { version = "0.61", features = [
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+# Turns `test-hooks` on for the window's own test targets.
+focusforge-gui = { path = ".", features = ["test-hooks"] }
 focusforge-core = { path = "../core", features = ["test-algorithms"] }
 # The tests look elements up by id.
 focusforge-ui = { path = "../ui", features = ["element-debug-info"] }
@@ -80,3 +94,16 @@ tempfile = "3"
 zip = { version = "9.0.4", default-features = false }
 # Corrupting a blob's compressed bytes without breaking its zstd framing.
 zstd = "0.14"
+
+# Opens the simulated rig, so it builds only with that backend.
+[[test]]
+name = "capture_rig"
+required-features = ["capture-simulator"]
+
+[[test]]
+name = "capture_motion"
+required-features = ["capture-simulator"]
+
+[[test]]
+name = "capture_run"
+required-features = ["capture-simulator"]

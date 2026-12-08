@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! One `wgpu::Device` and its `Queue`, created once per process and shared
 //! -- no test module and no pipeline stage creates a second one. `init`,

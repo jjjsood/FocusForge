@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/check-licenses.sh [--advisories]
 #
 # The GPLv3 compatibility gate. FocusForge links Slint under its GPLv3 option,

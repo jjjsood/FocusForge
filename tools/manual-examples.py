@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Regenerate the example images of the manual's focus-stacking chapters.
 
 Usage:
@@ -22,8 +22,7 @@ focus order) and from FocusForge's own fusion:
      geometry, as 16-bit TIFF; `focusforge-cli retouch` applies the one brush
      stroke the halo repair example shows.
   4. This script crops the declared window, places panels side by side, and
-     encodes a baseline JPEG itself (standard tables, no metadata segment
-     beyond the JFIF header), so the bytes depend only on the pixels.
+     encodes a 4:4:4 JPEG at quality 85 through Pillow.
   5. Finished images are moved into `docs/assets/manual/<chapter>/`:
        depth-of-field/source-frames.jpg   depth-of-field/composite.jpg
        failure-images/halo-methods.jpg    failure-images/halo-retouch.jpg
@@ -35,24 +34,27 @@ alignment runs dominate); pass `--cli target/release/focusforge-cli` to use a
 release build instead, and `--check` to confirm that it reproduces the
 committed images.
 
-`--check` does steps 1-4 and compares the result with the committed images
-instead of moving anything; it exits 1 on any difference. `--cli` names the
+`--check` does steps 1-4 and compares the decoded pixels of each result with
+the committed image instead of moving anything; it exits 1 on any difference.
+The installed libjpeg affects both the encoded bytes and the decoded pixels, so
+a check holds on the machine that wrote the images. `--cli` names the
 `focusforge-cli` binary (default `target/debug/focusforge-cli`).
 
-Python standard library only. The image rights notice in
-`docs/assets/README.md` covers everything this script writes.
+Needs Pillow. The image rights notice in `docs/assets/README.md` covers
+everything this script writes.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import shutil
 import subprocess
 import sys
 from array import array
+
+from PIL import Image as PILImage
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import rawtiff  # noqa: E402
@@ -129,208 +131,6 @@ def side_by_side(panels: list[Image]) -> Image:
             line += panel.pixels[start : start + panel.width * 3]
         out.pixels[row * width * 3 : (row + 1) * width * 3] = line
     return out
-
-
-# ---------------------------------------------------------------------------
-# Baseline JPEG encoder (ITU T.81): 4:4:4, standard Annex K tables scaled to
-# a quality the way libjpeg does. Deterministic: the bytes depend only on the
-# pixels and the quality.
-# ---------------------------------------------------------------------------
-
-_ZIGZAG = (
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-)  # fmt: skip
-
-_LUMA_Q = (
-    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
-    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
-    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
-    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
-)  # fmt: skip
-
-_CHROMA_Q = (
-    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
-    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
-) + (99,) * 32  # fmt: skip
-
-_DC_LUMA = ((0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0), tuple(range(12)))
-_DC_CHROMA = ((0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0), tuple(range(12)))
-_AC_LUMA = (
-    (0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D),
-    bytes.fromhex(
-        "01020300041105122131410613516107227114328191a1082342b1c11552d1f0"
-        "2433627282090a161718191a25262728292a3435363738393a43444546474849"
-        "4a535455565758595a636465666768696a737475767778797a83848586878889"
-        "8a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5"
-        "c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8"
-        "f9fa"
-    ),
-)
-_AC_CHROMA = (
-    (0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77),
-    bytes.fromhex(
-        "000102031104052131061241510761711322328108144291a1b1c109233352f0"
-        "156272d10a162434e125f11718191a262728292a35363738393a434445464748"
-        "494a535455565758595a636465666768696a737475767778797a828384858687"
-        "88898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3"
-        "c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8"
-        "f9fa"
-    ),
-)
-
-_COS = [
-    [(math.sqrt(0.5) if u == 0 else 1.0) * 0.5 * math.cos((2 * x + 1) * u * math.pi / 16) for x in range(8)]
-    for u in range(8)
-]
-
-
-def _scaled_table(base: tuple, quality: int) -> list[int]:
-    scale = 5000 // quality if quality < 50 else 200 - 2 * quality
-    return [min(255, max(1, (q * scale + 50) // 100)) for q in base]
-
-
-def _huffman_codes(table: tuple) -> dict[int, tuple[int, int]]:
-    bits, values = table
-    if sum(bits) != len(values):
-        raise AssertionError("Huffman table counts and values disagree")
-    codes: dict[int, tuple[int, int]] = {}
-    code = 0
-    k = 0
-    for length in range(1, 17):
-        for _ in range(bits[length - 1]):
-            codes[values[k]] = (code, length)
-            code += 1
-            k += 1
-        code <<= 1
-    return codes
-
-
-class _BitWriter:
-    def __init__(self) -> None:
-        self.out = bytearray()
-        self.acc = 0
-        self.nbits = 0
-
-    def write(self, value: int, length: int) -> None:
-        self.acc = (self.acc << length) | (value & ((1 << length) - 1))
-        self.nbits += length
-        while self.nbits >= 8:
-            self.nbits -= 8
-            byte = (self.acc >> self.nbits) & 0xFF
-            self.out.append(byte)
-            if byte == 0xFF:
-                self.out.append(0x00)
-        self.acc &= (1 << self.nbits) - 1
-
-    def flush(self) -> bytes:
-        if self.nbits:
-            self.write((1 << (8 - self.nbits)) - 1, 8 - self.nbits)
-        return bytes(self.out)
-
-
-def _dct_quantize(block: list[float], qtable: list[int]) -> list[int]:
-    """Forward 8x8 DCT of a level-shifted block, quantized, in zigzag order."""
-    rows = []
-    for y in range(8):
-        r = block[y * 8 : y * 8 + 8]
-        rows.append([sum(c[x] * r[x] for x in range(8)) for c in _COS])
-    coef = [0.0] * 64
-    for u in range(8):
-        column = [rows[y][u] for y in range(8)]
-        for v, c in enumerate(_COS):
-            coef[v * 8 + u] = sum(c[y] * column[y] for y in range(8))
-    out = []
-    for k in range(64):
-        value = coef[_ZIGZAG[k]] / qtable[_ZIGZAG[k]]
-        out.append(int(value + 0.5) if value >= 0 else -int(-value + 0.5))
-    return out
-
-
-def _magnitude(value: int) -> tuple[int, int]:
-    size = abs(value).bit_length()
-    return size, (value if value >= 0 else value + (1 << size) - 1)
-
-
-def encode_jpeg(image: Image, quality: int = JPEG_QUALITY) -> bytes:
-    w, h = image.width, image.height
-    px = image.pixels
-    planes: list[list[float]] = [[], [], []]
-    for i in range(0, w * h * 3, 3):
-        r, g, b = px[i], px[i + 1], px[i + 2]
-        planes[0].append(0.299 * r + 0.587 * g + 0.114 * b - 128.0)
-        planes[1].append(-0.168736 * r - 0.331264 * g + 0.5 * b)
-        planes[2].append(0.5 * r - 0.418688 * g - 0.081312 * b)
-    luma_q = _scaled_table(_LUMA_Q, quality)
-    chroma_q = _scaled_table(_CHROMA_Q, quality)
-    tables = (
-        (luma_q, _huffman_codes(_DC_LUMA), _huffman_codes(_AC_LUMA)),
-        (chroma_q, _huffman_codes(_DC_CHROMA), _huffman_codes(_AC_CHROMA)),
-        (chroma_q, _huffman_codes(_DC_CHROMA), _huffman_codes(_AC_CHROMA)),
-    )
-    bw = _BitWriter()
-    previous_dc = [0, 0, 0]
-    for by in range(0, h, 8):
-        for bx in range(0, w, 8):
-            for comp in range(3):
-                plane = planes[comp]
-                block = [
-                    plane[min(by + y, h - 1) * w + min(bx + x, w - 1)] for y in range(8) for x in range(8)
-                ]
-                qtable, dc_codes, ac_codes = tables[comp]
-                coefs = _dct_quantize(block, qtable)
-                diff = coefs[0] - previous_dc[comp]
-                previous_dc[comp] = coefs[0]
-                size, bits = _magnitude(diff)
-                code, length = dc_codes[size]
-                bw.write(code, length)
-                if size:
-                    bw.write(bits, size)
-                run = 0
-                for k in range(1, 64):
-                    value = coefs[k]
-                    if value == 0:
-                        run += 1
-                        continue
-                    while run > 15:
-                        code, length = ac_codes[0xF0]
-                        bw.write(code, length)
-                        run -= 16
-                    size, bits = _magnitude(value)
-                    code, length = ac_codes[(run << 4) | size]
-                    bw.write(code, length)
-                    bw.write(bits, size)
-                    run = 0
-                if run:
-                    code, length = ac_codes[0x00]
-                    bw.write(code, length)
-    scan = bw.flush()
-
-    def segment(marker: int, payload: bytes) -> bytes:
-        return bytes((0xFF, marker)) + (len(payload) + 2).to_bytes(2, "big") + payload
-
-    def dht(cls_id: int, table: tuple) -> bytes:
-        bits, values = table
-        return bytes((cls_id,)) + bytes(bits) + bytes(values)
-
-    out = bytearray(b"\xff\xd8")
-    out += segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
-    out += segment(0xDB, bytes((0,)) + bytes(luma_q[_ZIGZAG[k]] for k in range(64)))
-    out += segment(0xDB, bytes((1,)) + bytes(chroma_q[_ZIGZAG[k]] for k in range(64)))
-    out += segment(
-        0xC0,
-        bytes((8,)) + h.to_bytes(2, "big") + w.to_bytes(2, "big") + bytes((3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1)),
-    )
-    out += segment(
-        0xC4,
-        dht(0x00, _DC_LUMA) + dht(0x10, _AC_LUMA) + dht(0x01, _DC_CHROMA) + dht(0x11, _AC_CHROMA),
-    )
-    out += segment(0xDA, bytes((3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0)))
-    out += scan
-    out += b"\xff\xd9"
-    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +366,11 @@ GROUPS = {
 }
 
 
+def decoded(path: str) -> tuple[tuple[int, int], bytes]:
+    with PILImage.open(path) as image:
+        return image.size, image.convert("RGB").tobytes()
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Regenerate the manual's focus-stacking example images.")
     parser.add_argument("groups", nargs="*", metavar="GROUP", help="one of: " + ", ".join(GROUPS) + " (default: all)")
@@ -589,11 +394,11 @@ def main(argv: list[str]) -> int:
     def emit(relative: str, image: Image) -> None:
         path = os.path.join(out, relative)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = encode_jpeg(image)
-        with open(path, "wb") as fh:
-            fh.write(data)
+        PILImage.frombytes("RGB", (image.width, image.height), bytes(image.pixels)).save(
+            path, "JPEG", quality=JPEG_QUALITY, subsampling=0
+        )
         written.append(relative)
-        print(f"  {relative}: {image.width}x{image.height}, {len(data) // 1024} KB")
+        print(f"  {relative}: {image.width}x{image.height}, {os.path.getsize(path) // 1024} KB")
 
     runner = Runner(os.path.abspath(args.cli), work)
     for group in args.groups or list(GROUPS):
@@ -605,9 +410,7 @@ def main(argv: list[str]) -> int:
         source = os.path.join(out, relative)
         target = os.path.join(ASSETS, relative)
         if args.check:
-            with open(source, "rb") as a:
-                same = os.path.isfile(target) and a.read() == open(target, "rb").read()
-            if not same:
+            if not os.path.isfile(target) or decoded(source) != decoded(target):
                 differ.append(relative)
         else:
             os.makedirs(os.path.dirname(target), exist_ok=True)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // One retained notification in the center: kind icon, title and context line;
 // selected it takes the overlay fill, expanded it shows the full message and,
@@ -102,8 +102,8 @@ export component FFNotificationRow inherits Rectangle {
 
                     Text {
                         text: root.crash-state == "failed"
-                            ? "Could not acknowledge report. Evidence remains unreported. Try the explicit action again."
-                            : "Crash report folder unavailable. Notifications remain usable; Diagnostics is still reachable.";
+                            ? "Couldn't mark it as seen. Try again."
+                            : "Crash reports can't be read.";
                         color: Theme.status-failure;
                         font-size: Theme.text-body.size;
                         wrap: word-wrap;
@@ -116,14 +116,14 @@ export component FFNotificationRow inherits Rectangle {
                     }
                 }
                 if root.expanded && root.crash-state == "acknowledged": FFRowText {
-                    text: "Acknowledged";
+                    text: "Seen";
                     muted: true;
                     height: 20px;
                 }
                 if root.expanded && root.crash-state != "": HorizontalLayout {
                     FFButton {
                         kind: "secondary";
-                        text: "Acknowledge";
+                        text: "Mark as seen";
                         enabled: root.crash-state == "unacknowledged" || root.crash-state == "failed";
                         clicked => { root.acknowledge(); }
                     }

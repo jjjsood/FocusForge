@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: tools/run-acceptance.sh              -- the unlimited run
 #        tools/run-acceptance.sh --limit 8G   -- the same run under an
 #                                                 enforced cgroup v2 memory
@@ -279,7 +279,7 @@ build_farm() {
 }
 
 # --- the run itself: identical command, different OUT ----------------------
-# `--no-crop` keeps the full extent `crates/cli/tests/acceptance.rs` compares.
+# `--no-crop` keeps the full extent `crates/cli/tests/it/acceptance.rs` compares.
 # Tolerant registration is the default because a 61-frame sweep has divergent
 # frames.
 # `ACCEPTANCE_ALIGN=0` measures the scheduler without alignment.
@@ -306,7 +306,7 @@ run_stack() {
       > "$out/stack.json" 2> "$out/time-v.txt"
 
   # A stacking run writes a project, not an image. The two TIFFs
-  # `crates/cli/tests/acceptance.rs` looks for by name come out of that
+  # `crates/cli/tests/it/acceptance.rs` looks for by name come out of that
   # project through `export`, which is a seconds-long read of two blobs
   # rather than a second fusion.
   local project

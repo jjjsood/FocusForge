@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The legend colour a source index maps to: an undivided hue wheel at
 //! fixed saturation and lightness, with a defined swatch for

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // A text field: `tone` colours the outline for the two states a caller
 // reports (warning, failure); otherwise it is the neutral border. Focus
@@ -7,7 +7,10 @@
 // text drawn only while the input itself is empty; typing replaces it.
 // `input-type` restricts the accepted characters (`InputType.number`: digits
 // only). `takes-pushed-text-on-commit` re-applies `text` after each commit, so
-// a value the caller pushes back replaces what the user typed.
+// a value the caller pushes back replaces what the user typed. `large` is the
+// taller, display-sized variant for a profile name. Text longer than the
+// field scrolls by the least amount that keeps the cursor inside the field,
+// 4 px (at most half the width) from either edge.
 
 import { Theme } from "../theme.slint";
 
@@ -17,18 +20,12 @@ export component FFTextField inherits Rectangle {
     in property <bool> enabled: true;
     in property <InputType> input-type: InputType.text;
     in property <bool> takes-pushed-text-on-commit: false;
+    in property <bool> large: false;
     in property <string> tone: "neutral"; // "neutral" | "warning" | "failure"
     in property <length> field-width: 110px;
-    // Pushed back by the caller in response to `cursor-moved`, so text
-    // longer than the field scrolls to keep the cursor visible instead of
-    // spilling past the border.
-    in property <length> scroll-offset: 0px;
     callback edited(string);
     // Enter, or the field losing focus.
     callback committed();
-    // The cursor's new x position and the field's visible text width, both
-    // measured from the field's own unscrolled left edge.
-    callback cursor-moved(length, length);
 
     property <bool> emphasised: input.has-focus || root.tone != "neutral";
     property <color> outline: root.tone == "warning"
@@ -37,20 +34,38 @@ export component FFTextField inherits Rectangle {
             ? Theme.status-failure
             : Theme.border-strong;
     property <length> viewport-width: max(0px, root.width - 2 * Theme.space-2);
+    // At most half the viewport, so a very narrow field keeps a margin.
+    property <length> scroll-margin: min(4px, root.viewport-width / 2);
+    // Never positive: the text does not move right of its origin.
+    property <length> scroll-offset: 0px;
+
+    // The offset that keeps a cursor at `cursor-x`, measured from the text's
+    // unscrolled left edge, inside the viewport.
+    function offset-keeping-cursor-visible(cursor-x: length) -> length {
+        if cursor-x + root.scroll-offset < root.scroll-margin {
+            return min(root.scroll-margin - cursor-x, 0px);
+        } else if cursor-x + root.scroll-offset > root.viewport-width - root.scroll-margin {
+            return root.viewport-width - root.scroll-margin - cursor-x;
+        }
+        return root.scroll-offset;
+    }
 
     // Shows `text` as the caller pushed it, over whatever was typed.
     public function take-pushed-text() {
         input.text = root.text;
     }
 
+    // 0 enabled, 1 disabled: the colours that differ fade along it.
+    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
+    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
+
     width: root.field-width + (root.emphasised ? 4px : 0px);
-    height: root.emphasised ? 32px : 28px;
+    height: root.large ? (root.emphasised ? 40px : 36px) : (root.emphasised ? 32px : 28px);
     forward-focus: input;
-    background: Theme.surface-raised;
+    background: Theme.surface-disabled.mix(Theme.surface-raised, root.disabled-mix);
     border-radius: Theme.radius-sm;
     border-width: root.emphasised ? 2px : 1px;
     border-color: root.outline;
-    opacity: root.enabled ? 1.0 : 0.5;
     clip: true;
 
     if input.text == "" && root.placeholder != "": Text {
@@ -58,8 +73,8 @@ export component FFTextField inherits Rectangle {
         width: root.viewport-width;
         height: parent.height;
         text: root.placeholder;
-        color: Theme.text-muted;
-        font-size: Theme.text-body.size;
+        color: Theme.text-disabled.mix(Theme.text-muted, root.disabled-mix);
+        font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -70,8 +85,9 @@ export component FFTextField inherits Rectangle {
         height: parent.height;
         text: root.text;
         enabled: root.enabled;
-        color: Theme.text-primary;
-        font-size: Theme.text-body.size;
+        color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
+        font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
+        font-weight: root.large ? Theme.text-display.weight : Theme.text-body.weight;
         vertical-alignment: center;
         single-line: true;
         input-type: root.input-type;
@@ -87,6 +103,8 @@ export component FFTextField inherits Rectangle {
                 if root.takes-pushed-text-on-commit { root.take-pushed-text(); }
             }
         }
-        cursor-position-changed(position) => { root.cursor-moved(position.x, root.viewport-width); }
+        cursor-position-changed(position) => {
+            root.scroll-offset = root.offset-keeping-cursor-visible(position.x);
+        }
     }
 }

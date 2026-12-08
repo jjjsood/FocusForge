@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Everything that can go wrong writing or reading a project container.
 //!
@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 /// A failure sealing, opening or streaming a project.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ProjectError {
     /// An I/O failure against a named file.
     #[error("{}: {source}", path.display())]

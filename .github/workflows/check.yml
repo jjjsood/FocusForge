@@ -1,9 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
 name: check
 
 on:
   push:
     # Branch pushes only. A release tag's commit already ran this check on its branch push, and the release gate
-    # waits on the latest push run of a commit. `tags-ignore` alone would stop branch pushes from running at all.
+    # requires the latest push run of a commit to have passed. `tags-ignore` alone would stop branch pushes from running at all.
     branches:
       - '**'
   pull_request:
@@ -86,7 +87,6 @@ jobs:
         env:
           CARGO_DENY_VERSION: 0.20.2
           NEXTEST_VERSION: 0.9.144
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
@@ -106,27 +106,14 @@ jobs:
           rm -rf "$tool_dir"
           mkdir -p "$tool_dir/deny" "$tool_dir/nextest" "$HOME/.cargo/bin"
           fetch_checked() {
-            local url="$1" checksum_url="$2" archive="$3" dir="$4"
-            python3 -I tools/lib/download.py "$url" "$archive"
-            python3 -I tools/lib/download.py "$checksum_url" "$archive.sha256"
-            python3 - "$archive" "$archive.sha256" <<'PY'
-          import hashlib
-          import pathlib
-          import sys
-          archive, checksum = map(pathlib.Path, sys.argv[1:])
-          lines = [line.split() for line in checksum.read_text().splitlines() if line.split()]
-          bare = [fields[0] for fields in lines if len(fields) == 1 and len(fields[0]) == 64]
-          named = [fields[0] for fields in lines if len(fields) == 2
-                   and fields[1].lstrip('*') == archive.name]
-          if any(len(fields) not in (1, 2) for fields in lines) or len(bare) > 1 or len(named) > 1:
-              raise SystemExit(f"ambiguous checksum file for {archive.name}")
-          expected = (bare[0] if bare else named[0] if named else "").lower()
-          if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
-              raise SystemExit(f"malformed checksum for {archive.name}")
-          actual = hashlib.sha256(archive.read_bytes()).hexdigest()
-          if expected != actual:
-              raise SystemExit(f"checksum mismatch for {archive.name}")
-          PY
+            local url="$1" checksum_url="$2" archive="$3" dir="$4" expected
+            curl --fail --location --proto '=https' --retry 8 --retry-all-errors --silent --show-error -o "$archive" "$url"
+            curl --fail --location --proto '=https' --retry 8 --retry-all-errors --silent --show-error -o "$archive.sha256" "$checksum_url"
+            # A checksum file holds a bare hash, or "hash  name" lines that may also list other archives.
+            expected=$(awk -v name="$(basename "$archive")" 'NF == 1 || $2 == name || $2 == "*" name { print tolower($1) }' "$archive.sha256")
+            [ "$(printf '%s\n' "$expected" | wc -l)" -eq 1 ] || { echo "ambiguous checksum file for $archive" >&2; return 1; }
+            # macOS's sha256sum takes no long options, so compare the digest here.
+            [ "$(sha256sum < "$archive" | awk '{ print $1 }')" = "$expected" ] || { echo "checksum mismatch for $archive" >&2; return 1; }
             # GNU tar on Windows reads "D:\..." as a remote host, so extract with Python.
             python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' "$archive" "$dir"
           }

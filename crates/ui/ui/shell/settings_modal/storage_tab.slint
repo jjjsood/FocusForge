@@ -1,34 +1,15 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
-// The Storage section's content: the four locations the app uses and the
-// stage cache clear.
+// The Storage section's content: the four locations the app uses, each with
+// a button opening its folder, and the stage cache clear.
 
 import { ShellGeometry } from "../../geometry.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFSettingsPathRow } from "../../components/ff_settings_path_row.slint";
 import { FFSettingsActionRow } from "../../components/ff_settings_action_row.slint";
-
-export struct StoragePathState {
-    path: string,
-    missing: bool,
-    available: bool,
-}
-
-export struct StorageState {
-    settings-file: StoragePathState,
-    logs: StoragePathState,
-    crashes: StoragePathState,
-    scratch: StoragePathState,
-    clear-enabled: bool,
-    status: string,
-    // "none" | "success" | "warning" | "failure".
-    status-tone: string,
-}
+import { Shell } from "../../shell_state.slint";
 
 export component FFStorageTab inherits Rectangle {
-    in property <StorageState> storage;
-    callback clear-requested();
-
     VerticalLayout {
         padding-left: ShellGeometry.settings-content-inset-left;
         padding-right: ShellGeometry.settings-content-inset-right;
@@ -42,27 +23,31 @@ export component FFStorageTab inherits Rectangle {
 
             FFSettingsPathRow {
                 label: "Settings file";
-                path: root.storage.settings-file.path;
-                missing: root.storage.settings-file.missing;
-                available: root.storage.settings-file.available;
+                path: Shell.storage.settings-file.path;
+                missing: Shell.storage.settings-file.missing;
+                available: Shell.storage.settings-file.available;
+                open-requested => { Shell.storage-open-requested("settings-file"); }
             }
             FFSettingsPathRow {
                 label: "Logs";
-                path: root.storage.logs.path;
-                missing: root.storage.logs.missing;
-                available: root.storage.logs.available;
+                path: Shell.storage.logs.path;
+                missing: Shell.storage.logs.missing;
+                available: Shell.storage.logs.available;
+                open-requested => { Shell.storage-open-requested("logs"); }
             }
             FFSettingsPathRow {
                 label: "Crash reports";
-                path: root.storage.crashes.path;
-                missing: root.storage.crashes.missing;
-                available: root.storage.crashes.available;
+                path: Shell.storage.crashes.path;
+                missing: Shell.storage.crashes.missing;
+                available: Shell.storage.crashes.available;
+                open-requested => { Shell.storage-open-requested("crashes"); }
             }
             FFSettingsPathRow {
-                label: "Scratch";
-                path: root.storage.scratch.path;
-                missing: root.storage.scratch.missing;
-                available: root.storage.scratch.available;
+                label: "Working files";
+                path: Shell.storage.scratch.path;
+                missing: Shell.storage.scratch.missing;
+                available: Shell.storage.scratch.available;
+                open-requested => { Shell.storage-open-requested("scratch"); }
             }
         }
 
@@ -70,13 +55,13 @@ export component FFStorageTab inherits Rectangle {
             heading: "CACHE";
 
             FFSettingsActionRow {
-                label: "Stage cache";
-                helper: "Deletes cached fuse stages.";
+                label: "Cache";
+                helper: "Speeds up fusing a stack again.";
                 button-text: "Clear cache";
-                enabled: root.storage.clear-enabled;
-                status-text: root.storage.status;
-                status-tone: root.storage.status-tone;
-                clicked => { root.clear-requested(); }
+                enabled: Shell.storage.clear-enabled;
+                status-text: Shell.storage.status;
+                status-tone: Shell.storage.status-tone;
+                clicked => { Shell.storage-clear-requested(); }
             }
         }
     }

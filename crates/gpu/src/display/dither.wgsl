@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 // The display kernels' ordered-dither reduction from 16 to 8 bits, declared
 // without bindings. Shaders include it ahead of their own source.

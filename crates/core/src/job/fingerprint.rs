@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The header-only stack fingerprint a resume compares against
 //! is **cheap, two-tier**. This

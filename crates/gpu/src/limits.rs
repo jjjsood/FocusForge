@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The required features and limits, named in exactly one place and checked
 //! against the adapter *before* the device is requested (`device.rs`), so a

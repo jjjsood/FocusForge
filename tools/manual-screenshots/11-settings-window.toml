@@ -47,7 +47,7 @@ name  = "settings-appearance"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "appearance"]
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
-  ["wait-text", "Previews show original source images."],
+  ["wait-text", "Show images as"],
   ["click-id", "FFMenu::area"],
   ["wait-text", "Large previews"],
   ["pause", "800"],

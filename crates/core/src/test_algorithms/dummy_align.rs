@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A test-only alignment algorithm, registered through the production path.
 //! See `crate::test_algorithms` for why this lives behind the
@@ -9,7 +9,6 @@ use std::sync::LazyLock;
 use crate::algorithm::{AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus};
 use crate::align::{DivergenceReason, Transform};
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
-use crate::registry::AlignRegistration;
 
 /// The `fail-frame` value that fails no frame.
 const NO_FAIL_FRAME: i64 = -1;
@@ -100,8 +99,6 @@ impl AlignAlgorithm for DummyAlign {
     }
 }
 
-inventory::submit! { AlignRegistration::new(&DummyAlign) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +111,7 @@ mod tests {
     struct NoPixels;
 
     impl TileReader for NoPixels {
-        fn read_tile_into(
+        fn read_plain(
             &self,
             frame: usize,
             _rect: Rect,

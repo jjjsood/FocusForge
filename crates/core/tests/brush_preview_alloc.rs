@@ -1,52 +1,23 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Its own test binary: a counting `#[global_allocator]` is process-wide, so it
 //! must not share a binary with other tests. The count is per thread, so the
 //! test runner's own threads cannot inflate it. Counting allocations requires the
-//! `unsafe` `GlobalAlloc` trait below.
+//! `unsafe` `GlobalAlloc` trait in `common/counting_alloc.rs`.
 #![allow(unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::num::NonZeroU32;
 
 use focusforge_core::project::{BrushMode, Point};
 use focusforge_core::retouch::preview::{BrushPreviewSpec, brush_preview_bounds};
 
-thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn count() {
-    ALLOCATIONS.with(|n| n.set(n.get() + 1));
-}
-
-// SAFETY: delegates every operation straight to `System`; the only addition is
-// a thread-local counter bump that itself allocates nothing.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: `layout` is what the caller of `GlobalAlloc::alloc` must
-        // already guarantee; forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as `alloc`, forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        // SAFETY: same contract as `alloc`, forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::ALLOCATIONS;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: counting_alloc::PerThread = counting_alloc::PerThread;
 
 #[test]
 fn brush_preview_bounds_allocates_nothing() {

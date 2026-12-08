@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! [`ProgressMode`] and [`ProgressRenderer`]: turns a polled
 //! [`focusforge_core::job::JobProgress`] into stderr text. Mode is chosen

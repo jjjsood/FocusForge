@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `focusforge-cli algorithms`: lists every registered algorithm, or prints
 //! one named algorithm's full parameter schema and validates `--set`
@@ -94,9 +94,8 @@ pub fn run(id: Option<&str>, json: bool, set: &SetArgs) -> ExitCode {
     };
 
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&report) {
+            return crate::fail(message);
         }
     } else if id.is_some() {
         println!("{}", render_schema(&report.algorithms[0]));
@@ -271,6 +270,9 @@ fn describe_kind(kind: &ParamKind) -> String {
         }
         ParamKind::Int { min, max } => format!("int [{min}, {max}]"),
         ParamKind::Bool => "bool".to_string(),
+        ParamKind::Text { .. } => "text".to_string(),
+        ParamKind::Folder { .. } => "folder".to_string(),
+        ParamKind::Device { .. } => "device".to_string(),
         ParamKind::Enum { variants } => format!(
             "enum {{{}}}",
             variants

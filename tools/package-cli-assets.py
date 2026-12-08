@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Stage and verify the parser-generated CLI resources shipped with packages."""
 
 from __future__ import annotations
@@ -18,6 +18,12 @@ MANUALS = (
     "focusforge-cli-cache.1", "focusforge-cli-diagnostics.1", "focusforge-cli-check-update.1",
     "focusforge-cli-history-list.1", "focusforge-cli-history-delete.1", "focusforge-cli-history-compact.1",
     "focusforge-cli-cache-clear.1",
+    "focusforge-cli-capture.1", "focusforge-cli-capture-plan.1", "focusforge-cli-capture-watch.1",
+    "focusforge-cli-capture-run.1", "focusforge-cli-capture-search.1", "focusforge-cli-capture-status.1",
+    "focusforge-cli-capture-devices.1", "focusforge-cli-capture-test.1",
+    "focusforge-cli-capture-jog.1", "focusforge-cli-capture-profile.1",
+    "focusforge-cli-capture-profile-save.1", "focusforge-cli-capture-profile-list.1",
+    "focusforge-cli-capture-profile-show.1", "focusforge-cli-capture-profile-remove.1",
 )
 COMPLETIONS = {
     "focusforge-cli.bash": "bash-completion/completions/focusforge-cli",

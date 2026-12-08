@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! The focus score of one frame tile on the device: detail level 0 as
 //! `base - expand(reduce(base))` through the fusion pyramid kernels, then the
@@ -9,7 +9,7 @@
 //! counts those peaks into a histogram, both without a readback; their CPU
 //! twins are `focusforge_core::sharpness_map::{fold_peaks, bin_peaks}`.
 
-use focusforge_core::algorithm::{AlgorithmError, TileReader};
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::sharp_areas::SCORE_RADIUS;
 use focusforge_core::tile::Rect;
 
@@ -19,6 +19,7 @@ use crate::fuse::pyramid::{expand, reduce, sub};
 use crate::fuse::select;
 use crate::fuse::{FusionPipelines, TileBatch};
 use crate::pack::packed_len;
+use crate::pipeline::{entry, words_to_bytes};
 use crate::transfer::{download_f32, upload_samples, wait_for_submission};
 
 /// Records the score of `frame` over `read` into a new batch and returns the
@@ -35,7 +36,7 @@ fn score_chain<'a>(
     let (width, height) = (read.width, read.height);
     let count = width as usize * height as usize * spp as usize;
     let mut samples = vec![0u16; count];
-    reader.read_tile_into(frame, read, &mut samples)?;
+    reader.read(ReadReq::plain(frame, read), ReadBuf::U16(&mut samples))?;
 
     let packed = upload_samples(gpu, queue, &samples, "focusforge-gpu-sharpness-upload");
     let mut batch = TileBatch::new(gpu, queue);
@@ -93,8 +94,8 @@ pub(crate) fn score_tile(
 
 /// Uniform contents of the peak kernels: the read rect's size and the
 /// interior's origin and size relative to it.
-fn peak_params(read: Rect, interior: Rect) -> [u8; 32] {
-    let words = [
+fn peak_params(read: Rect, interior: Rect) -> Vec<u8> {
+    words_to_bytes(&[
         read.width,
         read.height,
         interior.x - read.x,
@@ -103,19 +104,7 @@ fn peak_params(read: Rect, interior: Rect) -> [u8; 32] {
         interior.height,
         0,
         0,
-    ];
-    let mut bytes = [0u8; 32];
-    for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    bytes
-}
-
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
+    ])
 }
 
 /// Maxes the score of `frame` over `read` into `peaks` (one `u32` of `f32`
@@ -134,7 +123,7 @@ pub(crate) fn fold_tile(
     let params = batch.params(&peak_params(read, read));
     batch.record(
         pipelines.peak_fold(gpu),
-        &[bind(0, &scores), bind(1, peaks), bind(2, &params)],
+        &[entry(0, &scores), entry(1, peaks), entry(2, &params)],
         read.width * read.height,
         "focusforge-gpu-sharpness-peak-fold-pass",
     );
@@ -160,7 +149,7 @@ pub(crate) fn bin_tile(
     let params = batch.params(&peak_params(read, interior));
     batch.record(
         pipelines.peak_bin(batch.device()),
-        &[bind(1, peaks), bind(2, &params), bind(3, histogram)],
+        &[entry(1, peaks), entry(2, &params), entry(3, histogram)],
         interior.width * interior.height,
         "focusforge-gpu-sharpness-peak-bin-pass",
     );

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // The dock: from the tab strip to the bottom bar. Composes the mode switch,
 // the checkpoint panel and the dock tab row with the dock's own chrome.
@@ -6,101 +6,34 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
+import { FFRunSummary } from "../components/ff_run_summary.slint";
+import { FFPanePlaceholder } from "../components/ff_pane_placeholder.slint";
 import { FFModeSwitch } from "dock/mode_switch.slint";
-import { FFCheckpointPanel, CheckpointEntryView, CheckpointStickyView } from "dock/checkpoint_panel.slint";
-export { CheckpointEntryView, CheckpointStickyView }
+import { FFCheckpointPanel } from "dock/checkpoint_panel.slint";
 import { FFDockTabs } from "dock/dock_tabs.slint";
-import { FFSettingsPanel, SettingsRow, SectionHeadView } from "dock/settings_panel.slint";
-export { SettingsRow, SectionHeadView }
-import { FFImagesPanel, ImageRowView } from "dock/images_panel.slint";
-export { ImageRowView }
+import { FFSettingsPanel } from "dock/settings_panel.slint";
+import { FFImagesPanel } from "dock/images_panel.slint";
+import { FFLiveSettingsPanel } from "dock/live_settings_panel.slint";
+import { FFRigHeader } from "dock/rig_header.slint";
+import { FFLiveInfoPanel } from "dock/live_info_panel.slint";
+import { Shell } from "../shell_state.slint";
 
 export component FFDock inherits Rectangle {
-    callback mode-selected(string);
-    callback dock-tab-selected(string);
-    callback checkpoint-export-requested();
-    in property <bool> editor-enabled: false;
-    in property <string> mode: "stacking";
-    in property <string> dock-tab: "images";
-    // Whether the active tab holds a project. Without one the dock tab row
-    // has nothing to show, and draws the line `No project open.` in its
-    // place instead.
-    in property <bool> project-loaded: false;
-    // The checkpoints panel's own empty-state line, shown in place of the
-    // row list below while it is empty. Set from Rust in `src/bridge.rs`.
-    in property <string> checkpoint-line: "None yet — fuse a stack";
-    in property <bool> checkpoint-export-enabled: false;
-    // The checkpoints panel's own list, forwarded the same way as the
-    // `Images` panel's rows below.
-    in property <[CheckpointEntryView]> checkpoint-rows: [];
-    in property <CheckpointStickyView> checkpoint-sticky;
-    in property <length> checkpoint-scroll-y: 0px;
-    in property <length> checkpoint-content-height: 0px;
-    callback checkpoint-selected(int);
-    callback checkpoint-delete-requested(int);
-    callback checkpoint-scrolled(length);
-    callback checkpoint-scrollbar-pointer(int, length);
-    callback checkpoint-scrollbar-dragged(length);
-    callback checkpoint-viewport-height-changed(length);
     out property <length> checkpoint-viewport-height: checkpoint-panel.viewport-height;
 
-    // The settings panel: generated entirely from the row list Rust hands
-    // it, forwarded one line into `FFSettingsPanel`.
-    in property <[SettingsRow]> settings-rows: [];
-    in property <SectionHeadView> settings-sticky: { visible: false, section: "", label: "", provenance: "default", push: 0px };
-    in property <length> settings-scroll-y: 0px;
-    in property <length> settings-content-height: 0px;
-    in property <bool> settings-enabled: true;
-    callback settings-param-changed(string, string, float);
-    callback settings-param-stepped(string, string, int);
-    callback settings-param-text-edited(string, string, string);
-    callback settings-algorithm-selected(string, string);
-    callback settings-reset-all();
-    callback settings-menu-toggled(string, string);
-    callback settings-more-toggled(string);
-    callback settings-scrolled(length);
-    callback settings-scrollbar-pointer(int, length);
-    callback settings-scrollbar-dragged(length);
-    callback settings-viewport-height-changed(length);
     callback settings-other-key-pressed(KeyEvent) -> EventResult;
     callback settings-other-key-released(KeyEvent) -> EventResult;
 
-    // The `Images` panel: forwarded the same way, one line into
-    // `FFImagesPanel`.
-    in property <[ImageRowView]> images-rows: [];
-    in property <length> images-content-height: 0px;
-    in property <string> images-header-text: "";
-    in property <string> images-presentation: "list";
-    in-out property <length> images-list-viewport-y: 0px;
-    in property <string> images-sort: "";
-    in property <bool> images-sort-menu-open: false;
-    in property <int> images-dragging-row: -1;
-    in property <length> images-drag-offset: 0px;
-    in property <bool> images-drag-capture-active: false;
-    in property <int> images-drag-target-row: -1;
-    in property <bool> images-enabled: true;
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
-    callback images-add-frames-requested();
-    callback images-sort-menu-toggled();
-    callback images-sort-selected(string);
-    callback images-frame-selected(int);
-    callback images-frame-keyboard-moved(int);
     callback images-other-key-pressed(KeyEvent) -> EventResult;
     callback images-other-key-released(KeyEvent) -> EventResult;
-    callback images-frame-excluded-toggled(int);
-    callback images-frame-remove-requested(int);
-    callback images-frame-drag-pointer(int, int, length);
-    callback images-viewport-scrolled(length);
-    callback images-frame-wheel(int, length) -> bool;
-    callback images-scrollbar-pointer(int, length);
-    callback images-scrollbar-dragged(length);
-    callback images-viewport-height-changed(length);
 
     // Where the settings/images panel content starts: right under the tab
     // row in stacking mode, right under the checkpoint rule in editor mode
     // -- the dock tab row is hidden there (below), and the legend it
     // uncovers replaces it with no gap of its own.
-    property <length> content-top: root.mode == "stacking"
+    property <bool> live-list-shown: Shell.dock-tab == "images" && Shell.live-frames.length > 0;
+    property <length> content-top: Shell.mode == "stacking"
         ? dock-tabs.y + dock-tabs.height + Theme.space-2
         : dock-tabs.y;
 
@@ -114,32 +47,18 @@ export component FFDock inherits Rectangle {
         alignment: start;
 
         mode-switch := FFModeSwitch {
-            editor-enabled: root.editor-enabled;
-            mode: root.mode;
-            mode-selected(m) => { root.mode-selected(m); }
+            visible: !Shell.live-stack-selected;
         }
 
         checkpoint-panel := FFCheckpointPanel {
-            line: root.checkpoint-line;
-            export-enabled: root.checkpoint-export-enabled;
-            rows: root.checkpoint-rows;
-            sticky: root.checkpoint-sticky;
-            scroll-y: root.checkpoint-scroll-y;
-            content-height: root.checkpoint-content-height;
-            checkpoint-export-requested => { root.checkpoint-export-requested(); }
-            checkpoint-selected(i) => { root.checkpoint-selected(i); }
-            checkpoint-delete-requested(i) => { root.checkpoint-delete-requested(i); }
-            checkpoint-scrolled(delta) => { root.checkpoint-scrolled(delta); }
-            checkpoint-scrollbar-pointer(kind, y) => { root.checkpoint-scrollbar-pointer(kind, y); }
-            checkpoint-scrollbar-dragged(y) => { root.checkpoint-scrollbar-dragged(y); }
-            checkpoint-viewport-height-changed(h) => { root.checkpoint-viewport-height-changed(h); }
+            visible: !Shell.live-stack-selected;
         }
 
         dock-tabs := FFDockTabs {
             // Hidden in editor mode: the legend shows in their place.
-            shown: root.project-loaded && root.mode == "stacking";
-            active: root.dock-tab;
-            tab-selected(t) => { root.dock-tab-selected(t); }
+            shown: Shell.project-loaded && Shell.mode == "stacking";
+            active: Shell.dock-tab;
+            tab-selected(t) => { Shell.dock-tab-selected(t); }
         }
     }
 
@@ -155,27 +74,11 @@ export component FFDock inherits Rectangle {
         height: parent.height - self.y - ShellGeometry.dock-content-inset;
         // The tabs are gone in editor mode, and with them the Settings
         // panel -- the legend takes the whole dock body there instead.
-        shown: root.project-loaded && root.mode == "stacking" && root.dock-tab == "settings";
+        shown: Shell.project-loaded && Shell.mode == "stacking" && Shell.dock-tab == "settings";
 
         settings-panel := FFSettingsPanel {
             width: 100%;
             height: 100%;
-            rows: root.settings-rows;
-            sticky: root.settings-sticky;
-            scroll-y: root.settings-scroll-y;
-            content-height: root.settings-content-height;
-            enabled: root.settings-enabled;
-            param-changed(section, id, f) => { root.settings-param-changed(section, id, f); }
-            param-stepped(section, id, direction) => { root.settings-param-stepped(section, id, direction); }
-            param-text-edited(section, id, text) => { root.settings-param-text-edited(section, id, text); }
-            algorithm-selected(section, id) => { root.settings-algorithm-selected(section, id); }
-            reset-all => { root.settings-reset-all(); }
-            menu-toggled(section, id) => { root.settings-menu-toggled(section, id); }
-            more-toggled(section) => { root.settings-more-toggled(section); }
-            scrolled(delta) => { root.settings-scrolled(delta); }
-            scrollbar-pointer(kind, y) => { root.settings-scrollbar-pointer(kind, y); }
-            scrollbar-dragged(y) => { root.settings-scrollbar-dragged(y); }
-            viewport-height-changed(h) => { root.settings-viewport-height-changed(h); }
             slider-other-key-pressed(event) => { return root.settings-other-key-pressed(event); }
             slider-other-key-released(event) => { return root.settings-other-key-released(event); }
         }
@@ -187,42 +90,42 @@ export component FFDock inherits Rectangle {
         width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
         height: parent.height - self.y - ShellGeometry.dock-content-inset;
         // The legend always shows in editor mode, tabs or none.
-        shown: root.project-loaded && (root.mode == "editor" || root.dock-tab == "images");
+        shown: Shell.project-loaded && (Shell.mode == "editor" || Shell.dock-tab == "images");
 
         images-panel := FFImagesPanel {
             width: 100%;
             height: 100%;
-            rows: root.images-rows;
-            content-height: root.images-content-height;
-            header-text: root.images-header-text;
-            presentation: root.images-presentation;
+            rows: Shell.images-rows;
+            content-height: Shell.images-content-height;
+            header-text: Shell.images-header-text;
+            presentation: Shell.images-presentation;
             tooltip-max-width: root.tooltip-max-width;
-            list-viewport-y <=> root.images-list-viewport-y;
-            mutable: root.mode == "stacking";
-            enabled: root.images-enabled;
-            job-disabled: !root.images-enabled;
-            legend: root.mode == "editor";
-            sort: root.images-sort;
-            sort-menu-open: root.images-sort-menu-open;
-            dragging-row: root.images-dragging-row;
-            drag-offset: root.images-drag-offset;
-            drag-capture-active: root.images-drag-capture-active;
-            drag-target-row: root.images-drag-target-row;
-            add-frames-requested => { root.images-add-frames-requested(); }
-            sort-menu-toggled => { root.images-sort-menu-toggled(); }
-            sort-selected(picked) => { root.images-sort-selected(picked); }
-            frame-selected(i) => { root.images-frame-selected(i); }
-            frame-keyboard-moved(delta) => { root.images-frame-keyboard-moved(delta); }
+            list-viewport-y <=> Shell.images-list-viewport-y;
+            mutable: Shell.mode == "stacking";
+            enabled: Shell.images-enabled;
+            job-disabled: !Shell.images-enabled;
+            legend: Shell.mode == "editor";
+            sort: Shell.images-sort;
+            sort-menu-open: Shell.images-sort-menu-open;
+            dragging-row: Shell.images-dragging-row;
+            drag-offset: Shell.images-drag-offset;
+            drag-capture-active: Shell.images-drag-capture-active;
+            drag-target-row: Shell.images-drag-target-row;
+            add-frames-requested => { Shell.images-add-frames-requested(); }
+            sort-menu-toggled => { Shell.images-sort-menu-toggled(); }
+            sort-selected(picked) => { Shell.images-sort-selected(picked); }
+            frame-selected(i) => { Shell.images-frame-selected(i); }
+            frame-keyboard-moved(delta) => { Shell.images-frame-keyboard-moved(delta); }
             other-key-pressed(event) => { return root.images-other-key-pressed(event); }
             other-key-released(event) => { return root.images-other-key-released(event); }
-            frame-excluded-toggled(i) => { root.images-frame-excluded-toggled(i); }
-            frame-remove-requested(i) => { root.images-frame-remove-requested(i); }
-            frame-drag-pointer(i, kind, y) => { root.images-frame-drag-pointer(i, kind, y); }
-            viewport-scrolled(offset) => { root.images-viewport-scrolled(offset); }
-            frame-wheel(row, delta) => { return root.images-frame-wheel(row, delta); }
-            scrollbar-pointer(kind, y) => { root.images-scrollbar-pointer(kind, y); }
-            scrollbar-dragged(y) => { root.images-scrollbar-dragged(y); }
-            viewport-height-changed(h) => { root.images-viewport-height-changed(h); }
+            frame-excluded-toggled(i) => { Shell.images-frame-excluded-toggled(i); }
+            frame-remove-requested(i) => { Shell.images-frame-remove-requested(i); }
+            frame-drag-pointer(i, kind, y) => { Shell.images-frame-drag-pointer(i, kind, y); }
+            viewport-scrolled(offset) => { Shell.images-viewport-scrolled(offset); }
+            frame-wheel(row, delta) => { return Shell.images-frame-wheel(row, delta); }
+            scrollbar-pointer(kind, y) => { Shell.images-scrollbar-pointer(kind, y); }
+            scrollbar-dragged(y) => { Shell.images-scrollbar-dragged(y); }
+            viewport-height-changed(h) => { Shell.images-viewport-height-changed(h); }
         }
     }
 
@@ -230,7 +133,7 @@ export component FFDock inherits Rectangle {
         x: ShellGeometry.dock-content-inset + Theme.space-1;
         y: checkpoint-rule.y + checkpoint-rule.height + Theme.space-4;
         height: Theme.text-body.size * Theme.text-body.line-height;
-        visible: !root.project-loaded;
+        visible: !Shell.project-loaded && !Shell.live-stack-selected;
         text: "No project open.";
         color: Theme.text-disabled;
         font-size: Theme.text-body.size;
@@ -241,11 +144,97 @@ export component FFDock inherits Rectangle {
     // The rule under the checkpoint panel, full dock width -- 1 px of
     // `border.default`.
     checkpoint-rule := Rectangle {
+        visible: !Shell.live-stack-selected;
         x: 0px;
         y: checkpoint-panel.y + checkpoint-panel.height;
         width: parent.width;
         height: 1px;
         background: Theme.border-default;
+    }
+
+    if Shell.live-stack-selected: VerticalLayout {
+        x: ShellGeometry.dock-content-inset;
+        y: Theme.space-2;
+        width: parent.width - 2 * ShellGeometry.dock-content-inset;
+        height: parent.height - self.y;
+        spacing: Theme.space-3;
+        // The frame list takes the height the rest leaves.
+        alignment: root.live-list-shown ? LayoutAlignment.stretch : LayoutAlignment.start;
+
+        // The rig header is drawn last, over the tabs, so its popover covers
+        // them; this keeps its place and the info panel's.
+        Rectangle {
+            // A card keeps its side inset from the info panel too.
+            height: rig-header.height + info-panel.height - Theme.space-2 - Theme.space-3
+                + (Shell.live-next-run-shown || Shell.live-run-card.heading != "" ? Theme.space-2 : Theme.space-1);
+        }
+        // One card at a time over the tabs.
+        if Shell.live-next-run-shown: FFRunSummary {
+            heading: "NEXT RUN";
+            note: "from Settings";
+            empty-title: "Range not set yet";
+            empty-body: "Set it in Settings or with the jog bar.";
+            rows: Shell.live-settings.summary;
+        }
+        if Shell.live-run-card.heading != "": FFRunSummary {
+            heading: Shell.live-run-card.heading;
+            status-icon: Shell.live-run-card.status-icon;
+            title: Shell.live-run-card.title;
+            quiet-title: Shell.live-run-card.quiet-title;
+            lines: Shell.live-run-card.lines;
+            gaps: Shell.live-run-card.gaps;
+            gap-lines-shown: Shell.live-run-card.gap-lines-shown;
+            closing-lines: Shell.live-run-card.closing-lines;
+            gaps-viewport-y <=> Shell.live-run-gaps-viewport-y;
+            positions: Shell.live-run-card.positions;
+            positions-viewport-y <=> Shell.live-run-positions-viewport-y;
+            positions-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-positions-scrollbar-pointer(kind, y, cy, ch, vh); }
+            gaps-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-gaps-scrollbar-pointer(kind, y, cy, ch, vh); }
+            positions-scrollbar-dragged(y, ch, vh) => { Shell.live-run-positions-scrollbar-dragged(y, ch, vh); }
+            gaps-scrollbar-dragged(y, ch, vh) => { Shell.live-run-gaps-scrollbar-dragged(y, ch, vh); }
+        }
+        FFDockTabs {
+            shown: true;
+            active: Shell.dock-tab;
+            tab-selected(t) => { Shell.dock-tab-selected(t); }
+        }
+        if Shell.dock-tab == "images" && Shell.live-frames.length == 0: FFPanePlaceholder {
+            width: parent.width;
+            compact: true;
+            content-inset: Theme.space-6;
+            title: "No frames yet";
+            body: "";
+        }
+        if root.live-list-shown: Rectangle {
+            vertical-stretch: 1;
+
+            live-list := FFImagesPanel {
+                x: 0px;
+                y: -Theme.space-1;
+                width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
+                height: parent.height - self.y - ShellGeometry.dock-content-inset;
+                mutable: false;
+                rows: Shell.live-frames;
+                row-flags: Shell.live-frame-flags;
+                content-height: Shell.live-frames-content-height;
+                header-text: Shell.live-frames-header;
+                header-note: Shell.live-frames-note;
+                tooltip-max-width: root.tooltip-max-width;
+                list-viewport-y <=> Shell.live-frames-viewport-y;
+                follows-end: true;
+                at-end <=> Shell.live-frames-at-end;
+                other-key-pressed(event) => { return root.images-other-key-pressed(event); }
+                other-key-released(event) => { return root.images-other-key-released(event); }
+                scrollbar-pointer(kind, y) => {
+                    Shell.live-frames-scrollbar-pointer(kind, y, self.list-viewport-y, Shell.live-frames-content-height, self.viewport-height);
+                }
+                scrollbar-dragged(y) => {
+                    Shell.live-frames-scrollbar-dragged(y, Shell.live-frames-content-height, self.viewport-height);
+                }
+            }
+        }
+        if Shell.dock-tab == "settings": FFLiveSettingsPanel {
+        }
     }
 
     // The 1 px rule at x 1180 that separates the dock from the toolbar and
@@ -256,5 +245,20 @@ export component FFDock inherits Rectangle {
         width: 1px;
         height: parent.height;
         background: Theme.border-default;
+    }
+
+    info-panel := FFLiveInfoPanel {
+        x: 0px;
+        y: rig-header.height;
+        width: parent.width;
+        height: self.preferred-height;
+        visible: Shell.live-stack-selected;
+    }
+
+    rig-header := FFRigHeader {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        visible: Shell.live-stack-selected;
     }
 }

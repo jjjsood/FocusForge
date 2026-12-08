@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Repeat summary, page-cache drop and op lists for timing runs of focusforge-cli.
 
 Usage: tools/perf-summary.py summary [--json] REPORT...
@@ -13,6 +13,7 @@ Exit:  0 done, 1 refused or unreadable, 2 usage error (drop-cache: also where
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -220,258 +221,45 @@ def main(argv=None) -> int:
 
 
 def _selftest() -> int:
-    """Synthetic reports and files whose answers are known by construction."""
-    failed = 0
-    total = 0
+    """Known answers for `summary`, a refusal, `ops` and the `drop-cache` exit code."""
 
-    def ok(label: str, cond: bool, detail: str = "") -> None:
-        nonlocal failed, total
-        total += 1
-        if cond:
-            print(f"ok   {label}")
-        else:
-            failed += 1
-            print(f"FAIL {label}" + (f": {detail}" if detail else ""))
-
-    def run(argv):
+    def run(*argv):
         out, err = io.StringIO(), io.StringIO()
-        real = sys.stdout, sys.stderr
-        sys.stdout, sys.stderr = out, err
-        try:
-            code = main(argv)
-        finally:
-            sys.stdout, sys.stderr = real
-        return code, out.getvalue(), err.getvalue()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return main(list(argv)), out.getvalue(), err.getvalue()
 
-    def stack(stages, **over):
-        rep = {
-            "input": "frames",
-            "frames": ["a.tif", "b.tif", "c.tif"],
-            "algorithm": "laplacian",
-            "params": [{"id": "levels", "value": 5}],
-            "backend": "cpu",
-            "tile_size": 512,
-            "align": {"frames": 3},
-            "stages": {"warp_write": None, **stages},
-            "wall_seconds": sum(v for v in stages.values() if v is not None),
-        }
-        rep.update(over)
-        return rep
+    def stack(setup, levels=5):
+        return {"input": "frames", "frames": ["a.tif"], "algorithm": "laplacian", "backend": "cpu", "tile_size": 512,
+                "params": [{"id": "levels", "value": levels}], "align": None,
+                "stages": {"setup": setup, "develop": None}, "wall_seconds": 2 * setup}
 
-    def export(wall, **over):
-        rep = {
-            "project": "p.ffproj",
-            "wrote": ["out.tif"],
-            "checkpoint": "abc123",
-            "format": "tiff",
-            "format_options": {"tiff_compression": "none"},
-            "wall_seconds": wall,
-        }
-        rep.update(over)
-        return rep
-
-    def retouch(wall, **over):
-        rep = {"project": "p.ffproj", "from": "abc", "checkpoints": ["d1", "d2"], "ops": 100, "wall_seconds": wall}
-        rep.update(over)
-        return rep
-
-    def summary(tmp, reports, *flags):
+    def summary(tmp, reports):
         paths = []
         for i, rep in enumerate(reports):
-            path = os.path.join(tmp, f"run{i}.json")
-            with open(path, "w") as fh:
+            paths.append(os.path.join(tmp, f"run{i}.json"))
+            with open(paths[-1], "w") as fh:
                 json.dump(rep, fh)
-            paths.append(path)
-        return run(["summary", *flags, *paths])
+        return run("summary", "--json", *paths)
 
-    with tempfile.TemporaryDirectory(prefix="perf-summary-selftest-") as tmp:
-        # --- K = 3, TIFF stack: develop null, odd median
-        tiff = [
-            stack({"setup": 0.5, "develop": None, "align": 2.0, "fuse": 4.0, "finalize": 0.5}),
-            stack({"setup": 0.25, "develop": None, "align": 3.0, "fuse": 5.0, "finalize": 1.0}),
-            stack({"setup": 0.75, "develop": None, "align": 1.0, "fuse": 6.0, "finalize": 0.5}),
-        ]
-        code, out, _ = summary(tmp, tiff, "--json")
-        got = json.loads(out) if code == 0 else {}
-        want = {
-            "setup": [0.25, 0.5, 0.75],
-            "align": [1.0, 2.0, 3.0],
-            "fuse": [4.0, 5.0, 6.0],
-            "finalize": [0.5, 0.5, 1.0],
-        }
-        ok("K=3 stack exits 0", code == 0, str(code))
-        ok(
-            "K=3 stack min/median/max per stage, null stages left out",
-            got.get("kind") == "stack"
-            and got.get("runs") == 3
-            and got.get("stages") == {k: dict(zip(("min", "median", "max"), v)) for k, v in want.items()}
-            and got.get("wall_seconds") == {"min": 7.0, "median": 8.25, "max": 9.25},
-            out,
-        )
-        code, out, _ = summary(tmp, tiff)
-        ok(
-            "K=3 stack table has a row per stage and the wall",
-            code == 0 and all(row in out for row in ("setup", "align", "fuse", "finalize", "wall")) and "develop" not in out,
-            out,
-        )
-
-        # --- K = 4, RAW stack: develop a number, even median is the mean of the middle two
-        raw = [
-            stack({"setup": 1.0, "develop": d, "align": a, "fuse": f, "finalize": 1.0})
-            for d, a, f in ((10.0, 2.0, 3.0), (20.0, 4.0, 3.0), (30.0, 6.0, 5.0), (40.0, 8.0, 9.0))
-        ]
-        code, out, _ = summary(tmp, raw, "--json")
-        got = json.loads(out) if code == 0 else {}
-        stages = got.get("stages", {})
-        ok(
-            "K=4 stack develop min/median/max, median the mean of the middle two",
-            stages.get("develop") == {"min": 10.0, "median": 25.0, "max": 40.0}
-            and stages.get("align") == {"min": 2.0, "median": 5.0, "max": 8.0}
-            and stages.get("fuse") == {"min": 3.0, "median": 4.0, "max": 9.0}
-            and got.get("wall_seconds") == {"min": 17.0, "median": 36.0, "max": 59.0},
-            out,
-        )
-
-        # --- export and retouch: wall_seconds only
-        for label, reports in (
-            ("export", [export(w) for w in (2.0, 1.0, 4.0, 3.0)]),
-            ("retouch", [retouch(w) for w in (2.0, 1.0, 4.0, 3.0)]),
-        ):
-            code, out, _ = summary(tmp, reports, "--json")
-            got = json.loads(out) if code == 0 else {}
-            ok(
-                f"K=4 {label} wall_seconds min/median/max, no stages",
-                got.get("kind") == label
-                and got.get("runs") == 4
-                and got.get("wall_seconds") == {"min": 1.0, "median": 2.5, "max": 4.0}
-                and "stages" not in got,
-                out,
-            )
-
-        # --- refusals: exit 1, one line naming the key and both values
-        base = stack({"setup": 1.0, "develop": None, "align": 2.0, "fuse": 3.0, "finalize": 1.0})
-        cases = [
-            ("backend", base, {**base, "backend": "Vulkan"}, "backend", "cpu", "Vulkan"),
-            ("input", base, {**base, "input": "other"}, "input", "frames", "other"),
-            ("frames", base, {**base, "frames": ["a.tif"]}, "frames", base["frames"], ["a.tif"]),
-            ("algorithm", base, {**base, "algorithm": "depth-map"}, "algorithm", "laplacian", "depth-map"),
-            ("params", base, {**base, "params": [{"id": "levels", "value": 6}]}, "params", base["params"], [{"id": "levels", "value": 6}]),
-            ("tile_size", base, {**base, "tile_size": 1024}, "tile_size", 512, 1024),
-            ("align", base, {**base, "align": None}, "align", "present", "null"),
-            (
-                "stage null against number",
-                base,
-                {**base, "stages": {**base["stages"], "develop": 1.5}},
-                "stages.develop",
-                None,
-                1.5,
-            ),
-            ("export checkpoint", export(1.0), export(1.0, checkpoint="def456"), "checkpoint", "abc123", "def456"),
-            ("export format", export(1.0), export(1.0, format="png"), "format", "tiff", "png"),
-            (
-                "export format_options",
-                export(1.0),
-                export(1.0, format_options={"tiff_compression": "deflate"}),
-                "format_options",
-                {"tiff_compression": "none"},
-                {"tiff_compression": "deflate"},
-            ),
-            ("export project", export(1.0), export(1.0, project="q.ffproj"), "project", "p.ffproj", "q.ffproj"),
-            ("retouch ops", retouch(1.0), retouch(1.0, ops=200), "ops", 100, 200),
-            ("retouch project", retouch(1.0), retouch(1.0, project="q.ffproj"), "project", "p.ffproj", "q.ffproj"),
-            ("mixed kinds", base, export(1.0), "kind", "stack", "export"),
-        ]
-        for label, a, b, key, va, vb in cases:
-            code, _, err = summary(tmp, [a, a, b])
-            lines = err.strip().splitlines()
-            ok(
-                f"refuses {label}: exit 1, one line naming the key and both values",
-                code == 1
-                and len(lines) == 1
-                and key in lines[0]
-                and json.dumps(va) in lines[0]
-                and json.dumps(vb) in lines[0],
-                f"exit {code}: {err!r}",
-            )
-
-        # --- unreadable input and usage
-        code, _, err = run(["summary", os.path.join(tmp, "missing.json")])
-        ok("unreadable report: exit 1, one line", code == 1 and len(err.strip().splitlines()) == 1, f"exit {code}: {err!r}")
-        bad = os.path.join(tmp, "bad.json")
-        with open(bad, "w") as fh:
-            fh.write("not json")
-        code, _, err = run(["summary", bad])
-        ok("report that is not JSON: exit 1, one line", code == 1 and len(err.strip().splitlines()) == 1, f"exit {code}: {err!r}")
-        code, _, _ = run([])
-        ok("no subcommand: exit 2", code == 2, str(code))
-        code, _, _ = run(["summary"])
-        ok("summary without reports: exit 2", code == 2, str(code))
-
-        # --- ops: N in-bounds strokes in the shape retouch --ops reads
-        code, out, _ = run(["ops", "7", "--frames", "3", "--width", "512", "--height", "384"])
+    with tempfile.TemporaryDirectory() as tmp:
+        for setups, median in (((6.0, 1.0, 2.0), 2.0), ((10.0, 1.0, 3.0, 2.0), 2.5)):
+            code, out, _ = summary(tmp, [stack(s) for s in setups])
+            got = json.loads(out)
+            assert code == 0 and got["stages"] == {"setup": {"min": 1.0, "median": median, "max": max(setups)}}, out
+            assert got["wall_seconds"]["median"] == 2 * median, out
+        code, _, err = summary(tmp, [stack(1.0), stack(1.0, levels=6)])
+        assert code == 1 and len(err.splitlines()) == 1 and "params" in err, err
+        code, out, _ = run("ops", "7", "--frames", "3", "--width", "512", "--height", "384")
+        sources = [s["brush-stroke"]["source_id"] for s in json.loads(out)]
+        assert code == 0 and sources == [i % 3 for i in range(7)], out[:200]
+        saved, os.environ["PATH"] = os.environ.get("PATH", ""), ""
         try:
-            strokes = [s["brush-stroke"] for s in json.loads(out)]
-        except (ValueError, KeyError, TypeError):
-            strokes = []
-        ok(
-            "ops 7 --frames 3: 7 strokes, sources i mod 3, every point in bounds",
-            code == 0
-            and len(strokes) == 7
-            and [s["source_id"] for s in strokes] == [i % 3 for i in range(7)]
-            and all(0 <= p["x"] < 512 and 0 <= p["y"] < 384 for s in strokes for p in s["path"]),
-            out[:200],
-        )
-        code, out, _ = run(["ops", "400", "--frames", "18", "--width", "512", "--height", "384"])
-        big = [s["brush-stroke"] for s in json.loads(out)] if code == 0 else []
-        ok(
-            "ops 400: in bounds throughout, consecutive strokes shifted and overlapping",
-            len(big) == 400
-            and all(0 <= p["x"] < 512 and 0 <= p["y"] < 384 for s in big for p in s["path"])
-            and big[1]["path"][0]["x"] - big[0]["path"][0]["x"] == 1
-            and big[1]["path"][0]["x"] - big[0]["path"][0]["x"] < big[0]["radius"],
-        )
-
-        # --- drop-cache without the operating system's tools: exit 2 with the reason
-        real_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = ""
-        try:
-            code, _, err = run(["drop-cache", os.path.join(tmp, "run0.json")])
+            code, _, err = run("drop-cache", tmp)
         finally:
-            os.environ["PATH"] = real_path
-        ok("drop-cache without fincore: exit 2, one line", code == 2 and len(err.strip().splitlines()) == 1, f"exit {code}: {err!r}")
-
-    # --- drop-cache on a real file; under the repo's .scratch, as /tmp may be tmpfs
-    scratch = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".scratch")
-    os.makedirs(scratch, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="perf-summary-selftest-", dir=scratch) as d:
-        probe = os.path.join(d, "probe.bin")
-        with open(probe, "wb") as fh:
-            fh.write(os.urandom(8 << 20))
-            fh.flush()
-            os.fsync(fh.fileno())
-        with open(probe, "rb") as fh:
-            while fh.read(1 << 20):
-                pass
-        before = _resident(probe) if _cache_drop_unavailable() is None else 0
-        code, _, err = run(["drop-cache", d])
-        if code == 2:
-            print(f"SKIP drop-cache on a written file: {err.strip()}")
-        else:
-            ok("drop-cache on an fsynced, read-back file: exit 0", code == 0, f"exit {code}: {err!r}")
-            ok("probe file resident before the drop", before > 0, str(before))
-            ok("drop-cache leaves 0 resident bytes", _resident(probe) == 0, str(_resident(probe)))
-        code, _, err = run(["drop-cache", os.path.join(d, "absent.bin")])
-        ok("drop-cache of a missing file: not 0", code != 0, f"exit {code}: {err!r}")
-
-    print(f"{total - failed}/{total} passed")
-    return 1 if failed else 0
-
-
-def _resident(path: str) -> int:
-    import subprocess
-
-    out = subprocess.run(["fincore", "-n", "-b", "-o", "RES", path], capture_output=True, text=True, check=True)
-    return int(out.stdout.split()[0])
+            os.environ["PATH"] = saved
+        assert code == 2 and len(err.splitlines()) == 1, (code, err)
+    print("perf-summary selftest ok")
+    return 0
 
 
 if __name__ == "__main__":

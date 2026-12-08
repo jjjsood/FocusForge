@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Pause, resume and cancel over the tile scheduler's fuse-tile units.
 //!
@@ -43,7 +43,7 @@
 //! [`crate::tile::TileConsumer::abort`] only on a genuine `Err(TileError)`,
 //! never on `Paused` or `Cancelled`. The `.partial` output file a caller
 //! (`crates/cli`) is writing to survives on purpose: it is the resumable
-//! state a later `run_tiles` call or the resume ledger continues from.
+//! state a later `Job::run` call or the resume ledger continues from.
 //! `core::job` neither creates nor renames output files.
 //!
 //! # Data, not presentation
@@ -74,10 +74,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::tile::plan::PlannedTile;
-use crate::tile::{FramePreprocess, TileConsumer, TileControl, TileError, TileScheduler};
+use crate::tile::{TileConsumer, TileControl, TileError, TileScheduler};
 
 /// A job's current phase, reported as data.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStage {
     /// The up-front develop of RAW frames into scratch, before anything
@@ -133,7 +132,7 @@ pub enum JobOutcome {
 /// A job: the scheduler's fuse-tile units, plus the control handle a
 /// different thread can use to request pause, resume or cancel.
 ///
-/// `Job::new` seeds `remaining` from the scheduler's whole plan;
+/// A job holds the scheduler's planned units that are not yet completed;
 /// [`Job::run`] runs one **segment** -- a single
 /// `run_tiles_controlled` call over whatever is left -- and resume is
 /// `control.clear()` then `job.run(...)` again with the *same* consumer
@@ -150,24 +149,23 @@ impl<'a> Job<'a> {
     /// A fresh job over the scheduler's whole plan -- exactly
     /// [`Self::resuming`] with an empty `completed` set, since a fresh job
     /// is the degenerate case of a resume that has nothing to skip.
+    #[cfg(feature = "test-algorithms")]
     pub fn new(scheduler: &'a TileScheduler<'a>) -> Self {
         Self::resuming(scheduler, &[])
     }
 
-    /// Builds a job that resumes from a fresh process, over a control this
-    /// call creates -- exactly [`Self::with_control`] with a fresh
-    /// [`JobControl`], since most callers have no reason to hold a control
-    /// before the job it belongs to exists.
+    /// [`Self::with_control`] over a fresh [`JobControl`].
+    #[cfg(feature = "test-algorithms")]
     pub fn resuming(scheduler: &'a TileScheduler<'a>, completed: &[usize]) -> Self {
         Self::with_control(scheduler, completed, JobControl::new())
     }
 
     /// Builds a job over a `control` the caller already holds, so a caller
     /// driving an alignment stage can call [`JobControl::set_stage`] on it
-    /// before this job exists. Same totals as [`Self::new`] with an empty
-    /// `completed` set, except `remaining` excludes the completed tiles and
-    /// `control` is pre-credited with their units, so `units_done` stays
-    /// honest across a restart.
+    /// before this job exists. The unit total is the whole plan's;
+    /// `remaining` excludes the completed tiles and `control` is
+    /// pre-credited with their units, so `units_done` stays honest across a
+    /// restart.
     pub fn with_control(
         scheduler: &'a TileScheduler<'a>,
         completed: &[usize],
@@ -201,6 +199,7 @@ impl<'a> Job<'a> {
     /// The `Arc`-shared control handle: clone it onto another thread to
     /// pause, resume or cancel this job, or to poll its progress, while
     /// [`Self::run`] is executing.
+    #[cfg(feature = "test-algorithms")]
     pub fn control(&self) -> Arc<JobControl> {
         Arc::clone(&self.control)
     }
@@ -208,21 +207,14 @@ impl<'a> Job<'a> {
     /// Runs one segment: every unit not yet completed, until either every
     /// one of them runs, or a pause/cancel is observed. Resume is
     /// `control.clear()` then calling this again with the same `consumer`.
-    pub fn run(
-        &mut self,
-        preprocess: &dyn FramePreprocess,
-        consumer: &dyn TileConsumer,
-    ) -> Result<JobOutcome, TileError> {
+    pub fn run(&mut self, consumer: &dyn TileConsumer) -> Result<JobOutcome, TileError> {
         // The running clock is bracketed rather than measured afterwards, so
         // the running-time floor sees this segment's elapsed time while the
         // segment is still executing.
         self.control.begin_segment();
-        let result = self.scheduler.run_tiles_controlled(
-            &self.remaining,
-            preprocess,
-            consumer,
-            self.control.as_ref(),
-        );
+        let result =
+            self.scheduler
+                .run_tiles_controlled(&self.remaining, consumer, self.control.as_ref());
         self.control.end_segment();
 
         let controlled = match result {

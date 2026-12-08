@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! Path helpers shared by this crate's integration tests, resolving upward
 //! from `CARGO_MANIFEST_DIR` -- never a bare relative string, since a test
@@ -44,12 +44,7 @@ pub fn read_tiff(path: &Path) -> (u32, u32, u32, Vec<u16>) {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let mut samples = vec![0u16; (width * height * spp) as usize];
-    let full = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let full = Rect::new(0, 0, width, height);
     stack.read_tile_into(0, full, &mut samples).unwrap();
     (width, height, spp, samples)
 }
@@ -66,12 +61,7 @@ pub fn read_f32(path: &Path) -> Vec<f32> {
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     let mut samples = vec![0f32; (width * height * spp) as usize];
-    let full = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let full = Rect::new(0, 0, width, height);
     stack.read_tile_f32_into(0, full, &mut samples).unwrap();
     samples
 }
@@ -98,10 +88,22 @@ pub fn equalization_bits(report: &focusforge_core::equalize::EqualizationReport)
     words
 }
 
-/// A fresh temporary directory under `CARGO_TARGET_TMPDIR`, removed on drop.
+/// A fresh temporary directory under `CARGO_TARGET_TMPDIR`, removed on drop;
+/// its path is absolute on every system.
 #[allow(dead_code)]
 pub fn target_tmp() -> tempfile::TempDir {
-    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temporary directory")
+    let base =
+        std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("the tmp dir is absolutizable");
+    tempfile::tempdir_in(base).expect("temporary directory")
+}
+
+/// A fresh directory `name` under `CARGO_TARGET_TMPDIR`, wiped and recreated.
+#[allow(dead_code)]
+pub fn tmp_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 /// `root` holds no file or directory.

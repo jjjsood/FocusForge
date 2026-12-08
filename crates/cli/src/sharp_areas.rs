@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! `sharp-areas`: how many areas of the image are sharpest in each frame of a
 //! directory, counted by [`focusforge_core::sharp_areas`].
@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use focusforge_core::io::{RawPrecision, open_frame_set_at};
+use focusforge_core::io::{RawPrecision, open_frame_set_with};
 use focusforge_core::job::JobControl;
 use focusforge_core::sharp_areas::{
     SHARP_AREA_PARAMS, count_sharp_areas_reporting_with_backend, develop_for_count,
@@ -37,7 +37,7 @@ pub(crate) fn run(dir: &Path, set: &SetArgs, json: bool, priority: Priority) -> 
     let budget = HostBudget::host_derived(&focusforge_core::host::snapshot());
     // A RAW store at full precision serves the samples a cached develop does,
     // so the counts match a count without the store.
-    let frames = match open_frame_set_at(&paths, budget, RawPrecision::F32) {
+    let frames = match open_frame_set_with(&paths, budget, Some(RawPrecision::F32)) {
         Ok(frames) => frames,
         Err(err) => return crate::fail(err),
     };
@@ -104,9 +104,8 @@ pub(crate) fn run(dir: &Path, set: &SetArgs, json: bool, priority: Priority) -> 
                 .map(|(pair, share)| serde_json::json!({ "pair": pair, "share": share }))
                 .collect::<Vec<_>>(),
         });
-        match serde_json::to_string_pretty(&document) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return crate::fail(format!("failed to serialize JSON: {err}")),
+        if let Err(message) = crate::print_pretty_json(&document) {
+            return crate::fail(message);
         }
     } else {
         for (index, file, count) in rows {

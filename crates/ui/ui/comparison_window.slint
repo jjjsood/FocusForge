@@ -1,11 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 import { Theme } from "theme.slint";
 import { ShellGeometry } from "geometry.slint";
 import { FFPane } from "components/ff_pane.slint";
 import { FFWindowBar } from "components/ff_window_bar.slint";
+import { FFPaneLabel } from "components/ff_pane_label.slint";
+import { GapCellMark, GapLabelMark } from "components/ff_gap_cell.slint";
 import { FFBrushCursor } from "components/ff_brush_cursor.slint";
-import { FFPanePlaceholder } from "components/ff_pane_placeholder.slint";
+import { FFPanePlaceholder, LivePaneCopy } from "components/ff_pane_placeholder.slint";
 import { FFStageView, StageTile } from "components/ff_stage_view.slint";
 
 export { Theme }
@@ -69,13 +71,25 @@ export component ComparisonWindow inherits Window {
     in property <length> stage-image-w;
     in property <length> stage-image-h;
     in property <[StageTile]> stage-tiles: [];
-    in property <bool> stage-inset-visible: false;
-    in property <bool> stage-inset-only: false;
     in property <bool> stage-mosaic-fading: false;
-    in property <bool> stage-inset-fading: false;
-    in property <image> stage-heat;
     in property <string> stage-card-title: "";
     in property <string> stage-card-body: "";
+    // "frame" or "composite" while the Live stack tab is selected; empty otherwise.
+    in property <string> live-pane: "";
+    // Why no live preview runs; empty while one can.
+    in property <string> live-preview-reason: "";
+    // The live preview's caption, on a Composite pane in this window.
+    in property <bool> live-caption-visible: false;
+    in property <bool> live-composite-ready: false;
+    // A failure ended the live preview.
+    in property <bool> live-preview-stopped: false;
+    // The live preview aligns its frames.
+    in property <bool> live-preview-aligned: false;
+    // The bottom edge of the composite's picture, from the pane's top.
+    in property <length> live-image-bottom;
+    // The coverage check's gaps, for a Composite pane in this window.
+    in property <[GapCellMark]> live-gap-cells: [];
+    in property <[GapLabelMark]> live-gap-labels: [];
 
     callback window-drag-pointer(PointerEventButton, bool);
     callback window-minimize-requested();
@@ -165,6 +179,7 @@ export component ComparisonWindow inherits Window {
         label-icon-color: root.pane-label-icon-color;
         message-lines: root.message-lines;
         project-loaded: root.project-loaded;
+        live-stack: root.live-pane != "";
         image-x: root.image-x;
         image-y: root.image-y;
         image-w: root.image-w;
@@ -181,6 +196,8 @@ export component ComparisonWindow inherits Window {
         pixelated: root.pixelated;
         undock-requested => { root.dock-requested(); }
         dock-back: true;
+        gap-cells: root.live-caption-visible ? root.live-gap-cells : [];
+        gap-labels: root.live-caption-visible ? root.live-gap-labels : [];
 
         FFStageView {
             width: parent.width;
@@ -192,11 +209,7 @@ export component ComparisonWindow inherits Window {
             image-w: root.stage-image-w;
             image-h: root.stage-image-h;
             tiles: root.stage-tiles;
-            inset-visible: root.stage-inset-visible;
-            inset-only: root.stage-inset-only;
             mosaic-fading: root.stage-mosaic-fading;
-            inset-fading: root.stage-inset-fading;
-            heat: root.stage-heat;
         }
     }
 
@@ -206,6 +219,27 @@ export component ComparisonWindow inherits Window {
         title: root.stage-card-title;
         body: root.stage-card-body;
         visible: root.project-loaded && root.stage-card-title != "";
+    }
+
+    live-placeholder := FFPanePlaceholder {
+        x: pane.x + (pane.width - self.width) / 2;
+        y: pane.y + (pane.height - self.height) / 2;
+        title: root.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        body: root.live-preview-reason;
+        visible: root.live-pane != "";
+    }
+
+    // Under the picture, and over its bottom edge once it reaches that far
+    // down the pane. Without a picture it sits at the pane's bottom.
+    live-caption := FFPaneLabel {
+        x: pane.x + ShellGeometry.pane-chrome-inset;
+        y: pane.y + min(
+            root.live-composite-ready ? root.live-image-bottom + Theme.space-3 : pane.height,
+            pane.height - ShellGeometry.pane-chrome-inset - self.height);
+        label: root.live-preview-stopped ? LivePaneCopy.caption-stopped
+            : root.live-preview-aligned ? LivePaneCopy.caption-aligned : LivePaneCopy.caption;
+        muted: true;
+        visible: root.live-caption-visible;
     }
 
     cursor-clip := Rectangle {

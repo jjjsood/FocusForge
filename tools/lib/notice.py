@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
 """Render and verify the dependency NOTICE from locked Cargo release graphs."""
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from itertools import takewhile
 from pathlib import Path
 
 TARGETS = (
@@ -20,8 +21,10 @@ TARGETS = (
 )
 TREE_PACKAGE = re.compile(r"^([A-Za-z0-9_-]+) v([^\s]+)(?: \(([^)]+)\))?$")
 ABOUT_COPYRIGHT = re.compile(r"Copyright © [^\";]+")
+TERMS_HEADING = "Additional terms (GNU GPL version 3, section 7)"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 VERSION = re.compile(r"Version vendored: ([0-9.]+)")
+LIBDBUS_VERSION = re.compile(r"^m4_define\(\[dbus_(major|minor|micro)_version\], \[([0-9]+)\]\)$", re.MULTILINE)
 
 
 def run(command: list[str], root: Path) -> str:
@@ -143,6 +146,26 @@ def source_assets(root: Path) -> dict[str, str]:
     }
 
 
+def native_assets(components: list[dict[str, object]]) -> dict[str, str]:
+    """The C library `libdbus-sys` compiles from its bundled sources, where a target links it."""
+    for component in components:
+        if component["name"] != "libdbus-sys":
+            continue
+        manifest = component.get("manifest_path")
+        if not manifest:
+            raise ValueError("libdbus-sys has no manifest path to read its bundled libdbus from")
+        sources = Path(str(manifest)).parent / "vendor/dbus"
+        parts = dict(LIBDBUS_VERSION.findall((sources / "configure.ac").read_text(encoding="utf-8")))
+        if len(parts) != 3:
+            raise ValueError(f"could not read the bundled libdbus version from {sources / 'configure.ac'}")
+        return {
+            "libdbus_version": ".".join(parts[part] for part in ("major", "minor", "micro")),
+            "libdbus_targets": ", ".join(sorted(component["targets"])),  # type: ignore[arg-type]
+            "libdbus_text": (sources / "COPYING").read_text(encoding="utf-8").rstrip(),
+        }
+    return {}
+
+
 def validate_components(components: list[dict[str, object]]) -> None:
     seen: set[tuple[str, str, str]] = set()
     for component in components:
@@ -170,6 +193,11 @@ def render(components: list[dict[str, object]], assets: dict[str, str]) -> str:
         assets["copyright"],
         f"Application license: {assets['license']}",
         "",
+        TERMS_HEADING,
+        f'1. Under section 7(b), every copy and every modified version of FocusForge must preserve the attribution "{assets["copyright"]}" in the Appropriate Legal Notices it displays.',
+        "2. Under section 7(c), every modified version of FocusForge must be marked in reasonable ways as different from the original version, including a visible statement that it is modified and by whom.",
+        '3. Under section 7(e), this license grants no right to use the name "FocusForge" or the FocusForge logos, wordmark or app icon as the name or identity of a modified version, and a modified version may not present itself as the official FocusForge; it may state that it is based on FocusForge. TRADEMARKS.md in the FocusForge source code explains this, including the exception for unmodified builds and packaging-only changes.',
+        "",
         "This file lists Cargo runtime dependencies for the default CLI and GUI release builds.",
         "Target labels show where each component is active. Native runtime libraries are documented by release packaging.",
         "",
@@ -196,6 +224,15 @@ def render(components: list[dict[str, object]], assets: dict[str, str]) -> str:
         assets["lucide_text"],
         "",
     ))
+    if "libdbus_version" in assets:
+        lines.extend((
+            f"- Asset: libdbus {assets['libdbus_version']}",
+            '  License: GPL-2.0-or-later, taken from "AFL-2.1 or GPL-2.0-or-later"',
+            f"  Targets: {assets['libdbus_targets']}",
+            "  License text:",
+            assets["libdbus_text"],
+            "",
+        ))
     return "\n".join(lines)
 
 
@@ -209,6 +246,9 @@ def component_records(text: str) -> dict[str, str]:
         if key.startswith("- Package: "):
             key = f"{key}\n{lines[start + 1]}"
         records[key] = "\n".join(lines[start:end])
+    if TERMS_HEADING in lines:
+        # The terms block ends at its first blank line; the "- " prefix matches the other keys.
+        records["- Additional terms"] = "\n".join(takewhile(bool, lines[lines.index(TERMS_HEADING):]))
     return records
 
 
@@ -235,12 +275,14 @@ def main() -> int:
         return 0
     root = args.root.resolve()
     components = release_components(root)
-    generated = render(components, source_assets(root))
+    generated = render(components, {**source_assets(root), **native_assets(components)})
     notice_path = root / "NOTICE"
     if args.write:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=root, delete=False) as temporary:
             temporary.write(generated)
             temporary_path = Path(temporary.name)
+        # Temporary files are created owner-only; NOTICE ships in release packages.
+        temporary_path.chmod(0o644)
         os.replace(temporary_path, notice_path)
         print(f"OK: wrote {notice_path.name}")
         return 0

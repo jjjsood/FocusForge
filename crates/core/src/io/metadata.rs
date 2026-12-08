@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
 
 //! A source frame's descriptive metadata: EXIF, GPS, an ICC profile, an XMP
 //! packet and an IPTC block, read once from a frame's header and carried
