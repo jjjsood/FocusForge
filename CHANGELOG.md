@@ -6,6 +6,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
 ### Added
 
 - A portable Windows ZIP, `FocusForge-<version>-x86_64-portable.zip`: unpack it anywhere and start FocusForge without installing it or having administrator rights.
