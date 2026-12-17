@@ -53,6 +53,16 @@ fn partly_uncovered(t: &Transform, rect: Rect) -> bool {
     })
 }
 
+/// One unmeasured read: a reader's first read initialises its lock, which
+/// allocates on macOS.
+fn warm_up(reader: &dyn TileReader) {
+    let rect = Rect::new(10, 10, 8, 8);
+    let mut out = [0u16; (8 * 8 * SPP) as usize];
+    reader
+        .read(ReadReq::plain(0, rect).covered(), ReadBuf::U16(&mut out))
+        .unwrap();
+}
+
 /// Tier: synthetic; layer: core integration (own binary).
 #[test]
 fn warped_read_writes_into_out_without_copy_or_fresh_buffers() {
@@ -94,6 +104,7 @@ fn warped_read_writes_into_out_without_copy_or_fresh_buffers() {
     let identity = WarpingReader::new(&inner, FRAME, SPP, vec![Transform::identity()]);
     let mut out = vec![0u16; 64 * 64 * SPP as usize];
     let rect = Rect::new(10, 10, 64, 64);
+    warm_up(&identity);
     let (_, allocations, _, _) = measure(|| {
         identity
             .read(ReadReq::plain(0, rect), ReadBuf::U16(&mut out))
@@ -104,6 +115,7 @@ fn warped_read_writes_into_out_without_copy_or_fresh_buffers() {
     let mut seen = [0usize; 3];
     for (name, t) in transforms {
         let reader = WarpingReader::new(&inner, FRAME, SPP, vec![t]);
+        warm_up(&reader);
         for size in [64u32, 48, 37] {
             let (w, h) = FRAME;
             for (x, y) in [

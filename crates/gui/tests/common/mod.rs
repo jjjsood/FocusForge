@@ -31,6 +31,48 @@ mod reference_stack;
 #[allow(unused_imports)]
 pub use reference_stack::reference_stack_dir;
 
+/// Whether this build draws the key caps the Mac way.
+pub const MAC: bool = cfg!(target_os = "macos");
+
+/// The caps this platform draws for a chord written in the Linux and Windows
+/// words, modifiers in `Ctrl`, `Shift`, `Alt`, `Space` order ahead of the key.
+#[allow(dead_code)]
+pub fn drawn_caps(words: &[&str]) -> Vec<String> {
+    let mut words = words.to_vec();
+    if MAC {
+        // Stable: `Space` and the key keep their places behind the three.
+        words.sort_by_key(|&word| match word {
+            "Alt" => 0,
+            "Shift" => 1,
+            "Ctrl" => 2,
+            _ => 3,
+        });
+    }
+    words
+        .into_iter()
+        .map(|word| match word {
+            "Alt" if MAC => "\u{2325}",
+            "Shift" if MAC => "\u{21E7}",
+            "Ctrl" if MAC => "\u{2318}",
+            word => word,
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`drawn_caps`] written out as one chord.
+#[allow(dead_code)]
+pub fn drawn_chord(words: &[&str]) -> String {
+    drawn_caps(words).join(if MAC { "" } else { " + " })
+}
+
+/// The `Ctrl` cap of a window that words it `word`: a Mac draws the Command
+/// glyph in every language.
+#[allow(dead_code)]
+pub fn drawn_ctrl_cap(word: String) -> String {
+    if MAC { "\u{2318}".into() } else { word }
+}
+
 /// `crates/gui/../..` -- the workspace root.
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -1343,6 +1385,8 @@ pub fn headless_at(controller: AppController, size: slint::PhysicalSize) -> Head
         empty_canvas(),
         Rc::new(RefCell::new(None)),
     );
+    // The bridge installs the real browser opener; a test must not open a page.
+    controller.lock().unwrap().set_url_opener(Arc::new(|_| {}));
     Headless {
         app,
         controller,

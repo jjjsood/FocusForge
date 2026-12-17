@@ -255,7 +255,7 @@ fn flyout_model_header_carries_the_label_and_the_bound_key() {
 
     let p = model(pipette, &table);
     assert_eq!(p.title, PIPETTE);
-    assert_eq!(p.key_caps, ["Alt", "Click"]);
+    assert_eq!(p.key_caps, common::drawn_caps(&["Alt", "Click"]));
     assert!(p.rows.is_empty(), "an empty set has no rows");
     assert_eq!(p.how_to, Some(TextKey::FunctionPipetteHowTo));
     let b = model(brush, &table);
@@ -345,7 +345,7 @@ fn flyout_model_key_caps_spell_each_trigger() {
         ),
     ];
     for (trigger, want) in cases {
-        assert_eq!(key_caps(&trigger), want, "{trigger}");
+        assert_eq!(key_caps(&trigger), common::drawn_caps(&want), "{trigger}");
     }
 }
 
@@ -878,7 +878,7 @@ fn function_search_lists_every_registered_function_and_nothing_else() {
     assert!(rows[0].key_caps.is_empty());
     assert_eq!(rows[1].label, PIPETTE);
     assert_eq!(rows[1].icon, Some("pipette"));
-    assert_eq!(rows[1].key_caps, ["Alt", "Click"]);
+    assert_eq!(rows[1].key_caps, common::drawn_caps(&["Alt", "Click"]));
     assert!(rows.iter().all(|r| !r.muted && r.reason.is_none()));
 
     for query in ["preview", "fuse"] {

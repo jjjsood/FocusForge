@@ -46,7 +46,8 @@ use crate::function_registry::FunctionId;
 use crate::gpu_canvas::{CanvasRenderer, InstallResult};
 use crate::images::LIVE_ROW_HEIGHT;
 use crate::input_map::{
-    Action, Button, Modifiers, Platform, PointerKind, cap_text, chord_separator,
+    Action, Button, FIXED_SHORTCUTS, Modifiers, Platform, PointerKind, cap_text, chord_separator,
+    key_caps,
 };
 use crate::job;
 use crate::live_stack::{self, CardRow, RangeField};
@@ -680,6 +681,16 @@ fn push_control_shortcuts(app: &AppWindow, controller: &AppController) {
     shell.set_jog_stop_shortcut(caps(Action::StopMotion));
     shell.set_overlay_shortcut(caps(Action::ToggleOverlay));
     shell.set_overlay_mode_shortcut(caps(Action::CycleOverlayMode));
+    // The rail writes a chord with a space, on a Mac with nothing between.
+    let separator = match Platform::current() {
+        Platform::Mac => "",
+        Platform::Other => " ",
+    };
+    let rail: Vec<slint::SharedString> = FIXED_SHORTCUTS[..4]
+        .iter()
+        .map(|(trigger, _)| render_caps(app, &key_caps(trigger)).join(separator).into())
+        .collect();
+    shell.set_project_shortcuts(Rc::new(slint::VecModel::from(rail)).into());
 }
 
 /// Fills the Shortcuts tab: its area blocks, its provenance line and the
@@ -7338,6 +7349,7 @@ pub fn install(
             );
         }
     });
+    push_control_shortcuts(app, &controller.lock().unwrap());
     push_calculator(app, &controller.lock().unwrap());
     push_analytics(app, &controller.lock().unwrap());
     forward!(shell.on_analytics_toggled, ctx, move || {

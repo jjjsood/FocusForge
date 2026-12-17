@@ -959,6 +959,14 @@ export global Shell {
     in property <string> function-search-empty-text: "";
     in property <string> function-search-footer-text: "";
     in property <[string]> function-search-key-caps: [@tr("keyboard key" => "Ctrl"), @tr("keyboard key" => "K")];
+    // The projects rail's New, Open, Save and Close, as this platform writes
+    // them; the bridge fills them.
+    in property <[string]> project-shortcuts: [
+        @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "N"),
+        @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "O"),
+        @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "S"),
+        @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "W"),
+    ];
     // The caps of each control's shortcut for its tooltip, empty while unbound.
     in property <[string]> undo-shortcut: [];
     in property <[string]> redo-shortcut: [];

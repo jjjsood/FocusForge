@@ -17,7 +17,7 @@ export component FFProjectsRail inherits Rectangle {
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/plus.svg");
         label: @tr("Projects rail, action" => "New project");
-        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "N");
+        shortcut: Shell.project-shortcuts[0];
         tooltip: @tr("Projects rail, new tooltip" => "Start a project from a folder of images");
         triggered => { Shell.projects-new-project-requested(); }
     }
@@ -27,7 +27,7 @@ export component FFProjectsRail inherits Rectangle {
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/folder-open.svg");
         label: @tr("Projects rail, action" => "Open project…");
-        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "O");
+        shortcut: Shell.project-shortcuts[1];
         tooltip: @tr("Projects rail, open tooltip" => "Pick a saved project file");
         triggered => { Shell.projects-open-project-requested(); }
     }
@@ -37,7 +37,7 @@ export component FFProjectsRail inherits Rectangle {
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/save.svg");
         label: @tr("Projects rail, action" => "Save project");
-        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "S");
+        shortcut: Shell.project-shortcuts[2];
         enabled: Shell.projects-save-enabled;
         tooltip: @tr("Projects rail, save tooltip" => "Write the current project to its file");
         triggered => { Shell.projects-save-project-requested(); }
@@ -48,7 +48,7 @@ export component FFProjectsRail inherits Rectangle {
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/x.svg");
         label: @tr("Projects rail, action" => "Close project");
-        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "W");
+        shortcut: Shell.project-shortcuts[3];
         tooltip: @tr("Projects rail, close tooltip" => "Remove the current tab; you are asked first about unsaved work");
         triggered => { Shell.projects-close-project-requested(); }
     }

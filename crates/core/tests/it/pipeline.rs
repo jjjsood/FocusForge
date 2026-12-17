@@ -1786,7 +1786,19 @@ fn the_host_cap_sets_the_alignment_workers_but_not_the_alignment() {
     let one = run_with_cap("cap_one_worker", 1);
     let two = run_with_cap("cap_two_workers", shared + 2 * per_registration);
     assert_eq!(one.align_workers, Some(1));
-    assert_eq!(two.align_workers, Some(available.min(2)));
+    // The cap binds only where the host budget reaches it. A host with less
+    // free memory keeps its own smaller budget, which holds one worker.
+    let expected = if two.budget_provenance == Provenance::Explicit {
+        available.min(2)
+    } else {
+        1
+    };
+    assert_eq!(
+        two.align_workers,
+        Some(expected),
+        "{:?}",
+        two.budget_provenance
+    );
     for report in [&one, &two] {
         let workers = report.align_workers.unwrap() as u64;
         assert_eq!(

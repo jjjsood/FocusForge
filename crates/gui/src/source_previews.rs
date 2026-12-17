@@ -2142,7 +2142,20 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames/00.tif");
         let raw = saturated_patch_dng();
         let budget = HostBudget::explicit(64 * 1024 * 1024);
-        let worker = PreviewWorker::new_with_workers(Arc::new(super::render_source), 2);
+        // Neither render starts before both are claimed, however fast one is.
+        let entered = std::sync::atomic::AtomicUsize::new(0);
+        let worker = PreviewWorker::new_with_workers(
+            Arc::new(move |source, budget, cancelled| {
+                entered.fetch_add(1, Ordering::AcqRel);
+                let deadline = std::time::Instant::now() + WAIT_BOUND;
+                while entered.load(Ordering::Acquire) < 2 {
+                    assert!(std::time::Instant::now() < deadline, "renders overlap");
+                    std::thread::yield_now();
+                }
+                super::render_source(source, budget, cancelled)
+            }),
+            2,
+        );
         let sources = [tiff, raw.path().to_path_buf()];
         worker.set_visible(
             sources

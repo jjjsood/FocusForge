@@ -307,7 +307,10 @@ fn named_key_triggers_round_trip() {
     }
 
     let caps = |s: &str| key_caps(&s.parse().unwrap());
-    assert_eq!(caps("shift+arrow-left"), ["Shift", "\u{2190}"]);
+    assert_eq!(
+        caps("shift+arrow-left"),
+        common::drawn_caps(&["Shift", "\u{2190}"])
+    );
     assert_eq!(caps("arrow-right"), ["\u{2192}"]);
     assert_eq!(caps("esc"), ["Esc"]);
     assert_eq!(caps("f8"), ["F8"]);
@@ -1685,7 +1688,7 @@ fn input_map_row_follows_search_availability() {
         .into_iter()
         .find(|row| row.label == TextKey::ActionOpenFunctionSearch)
         .expect("the search row");
-    assert_eq!(search.chords, [vec!["Ctrl", "K"]]);
+    assert_eq!(search.chords, [common::drawn_caps(&["Ctrl", "K"])]);
     assert!(search.editable);
 
     c.set_function_bar_capacity(focusforge_gui::function_bar::PIN_LIMIT);
@@ -1755,13 +1758,20 @@ fn open_function_search_rebind_moves_the_hint() {
             loaded.problems
         );
         assert_eq!(loaded.table, InputTable::default(), "{name}: defaults stay");
-        assert_eq!(c.function_search_key_caps(), ["Ctrl", "K"], "{name}");
+        assert_eq!(
+            c.function_search_key_caps(),
+            common::drawn_caps(&["Ctrl", "K"]),
+            "{name}"
+        );
     }
 
     let without = "[input]\n\n[[input.bindings]]\ntrigger = \"shift+wheel\"\nstacking = \"pan\"\neditor = \"brush-size\"\n";
     let (mut c, loaded) = searchable_with_config("rebind_absent", without);
     assert!(loaded.problems.is_empty());
-    assert_eq!(c.function_search_key_caps(), ["Ctrl", "K"]);
+    assert_eq!(
+        c.function_search_key_caps(),
+        common::drawn_caps(&["Ctrl", "K"])
+    );
     press_key(&mut c, "k", CTRL);
     assert!(
         c.function_search_open(),
@@ -2913,7 +2923,7 @@ fn rebinding_a_key_applies_and_survives_a_restart() {
     assert!(editor.apply_shortcut());
     assert_eq!(
         row_caps(&editor, TextKey::ActionToggleOverlay),
-        [["Shift", "V"]]
+        [common::drawn_caps(&["Shift", "V"])]
     );
     assert_eq!(english(&editor.input_source().0), "2 shortcuts changed.");
 
@@ -2952,7 +2962,10 @@ fn rebinding_a_key_applies_and_survives_a_restart() {
 fn control_shortcuts_follow_the_table() {
     let dir = tempfile::tempdir().unwrap();
     let mut editor = shortcuts_open(ShellMode::Editor, dir.path());
-    assert_eq!(editor.action_key_caps(Action::Undo), ["Ctrl", "Z"]);
+    assert_eq!(
+        editor.action_key_caps(Action::Undo),
+        common::drawn_caps(&["Ctrl", "Z"])
+    );
     assert_eq!(editor.action_key_caps(Action::JogBack), ["\u{2190}"]);
 
     let mut table = InputTable::default();
@@ -2965,7 +2978,10 @@ fn control_shortcuts_follow_the_table() {
     assert!(editor.start_listening(undo));
     assert!(editor.shortcut_key("y", CTRL));
     assert!(editor.apply_shortcut());
-    assert_eq!(editor.action_key_caps(Action::Undo), ["Ctrl", "Y"]);
+    assert_eq!(
+        editor.action_key_caps(Action::Undo),
+        common::drawn_caps(&["Ctrl", "Y"])
+    );
 }
 
 #[test]
@@ -2994,7 +3010,7 @@ fn rebinding_to_a_taken_key_is_refused() {
         );
     };
     let taken = |caps: &[&str], holder| ShortcutNotice::Taken {
-        caps: caps.iter().map(|c| c.to_string()).collect(),
+        caps: common::drawn_caps(caps),
         holder,
     };
     let other = |key| ShortcutNotice::Refused(Text::new(key));

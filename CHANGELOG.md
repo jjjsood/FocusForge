@@ -44,6 +44,7 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ### Fixed
 
+- On a Mac the Projects view shows its shortcuts with ⌘ instead of Ctrl.
 - A camera RAW frame shot in portrait is read upright, so such a stack comes out upright when you fuse it.
 - A stack no longer fails when the graphics card runs out of memory: it carries on with less at once or finishes on the processor, and a notification says so.
 - A pause or cancel pressed at the end of alignment is no longer ignored.

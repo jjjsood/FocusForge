@@ -127,7 +127,10 @@ fn shortcuts_tab_follows_the_window_language() {
         [
             "General",
             "New project",
-            "Ctrl + K is used by Search tools."
+            &format!(
+                "{} is used by Search tools.",
+                common::drawn_chord(&["Ctrl", "K"])
+            )
         ]
     );
 
@@ -136,7 +139,7 @@ fn shortcuts_tab_follows_the_window_language() {
     let pseudo = drawn();
     let word = |key| render(&app, &Text::new(key));
     let (ctrl_cap, holder) = (
-        word(TextKey::CapCtrl),
+        common::drawn_ctrl_cap(word(TextKey::CapCtrl)),
         word(TextKey::ActionOpenFunctionSearch),
     );
     focusforge_gui::window_language::apply(Some("en"));
@@ -1492,7 +1495,7 @@ enum MapLine {
 fn map_row(label: &str, caps: &[&str]) -> MapLine {
     MapLine::Row {
         label: label.into(),
-        caps: caps.iter().map(|c| c.to_string()).collect(),
+        caps: common::drawn_caps(caps),
     }
 }
 
@@ -6737,7 +6740,10 @@ fn flyout_close_returns_focus_to_the_canvas() {
 #[test]
 fn function_search_field_caps_follow_the_binding() {
     let rig = bar_rig(common::searchable_editor_controller("field_caps"), 1440);
-    assert_eq!(search_field_caps(&rig.app), ["Ctrl", "K"]);
+    assert_eq!(
+        search_field_caps(&rig.app),
+        common::drawn_caps(&["Ctrl", "K"])
+    );
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -6988,7 +6994,7 @@ fn every_cap_holder_words_ctrl_alike_in_a_translated_window() {
     use slint::Model as _;
 
     let rig = pseudo_bar_rig("pseudo_caps");
-    let ctrl = pseudo_words(&rig, TextKey::CapCtrl, "Ctrl");
+    let ctrl = common::drawn_ctrl_cap(pseudo_words(&rig, TextKey::CapCtrl, "Ctrl"));
     focusforge_gui::bridge::push_input_map_view(&rig.app, &rig.controller.lock().unwrap());
     rig.controller
         .lock()

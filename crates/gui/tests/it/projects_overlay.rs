@@ -2016,6 +2016,36 @@ fn rail_shortcuts_compose_from_key_names() {
     focusforge_gui::window_language::apply(Some("en"));
 }
 
+/// With the bridge installed the rail writes its shortcuts as the platform
+/// does: Command on a Mac.
+#[test]
+fn rail_shortcuts_follow_the_platform() {
+    use slint::Model as _;
+
+    let caps = |name| -> Vec<String> {
+        common::headless(common::controller_with_frames(name, 2))
+            .app
+            .global::<Shell>()
+            .get_project_shortcuts()
+            .iter()
+            .map(Into::into)
+            .collect()
+    };
+    let want = if common::MAC {
+        ["\u{2318}N", "\u{2318}O", "\u{2318}S", "\u{2318}W"]
+    } else {
+        ["Ctrl N", "Ctrl O", "Ctrl S", "Ctrl W"]
+    };
+    assert_eq!(caps("rail_caps"), want);
+
+    // A start selects the language before the bridge installs.
+    focusforge_gui::window_language::apply(Some("qps"));
+    for cap in caps("rail_caps_qps") {
+        assert!(!cap.contains("Ctrl"), "{cap}");
+    }
+    focusforge_gui::window_language::apply(Some("en"));
+}
+
 /// The bell stays reachable over the overview: a pointer press, or Tab to it
 /// and Return, closes the overview and opens the center with the keyboard
 /// inside it, and opening the overview again closes the center without
