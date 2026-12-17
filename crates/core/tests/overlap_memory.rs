@@ -158,8 +158,10 @@ fn worker_bytes((policy, reference): (&str, &str)) -> Option<u64> {
 /// Align workers and in-flight tiles are accounted inside the one host
 /// budget, and the live heap an overlapped run reaches stays inside that
 /// accounting. A sequential run of the same budget gives the whole of it to
-/// the alignment, so the overlap adds at most the tiles' share to its peak and
-/// never runs more workers.
+/// the alignment, so the overlap never accounts more bytes or runs more
+/// workers for it. Peaks are not compared across runs: two chain directions
+/// from the middle frame peak higher than one from the last, and how far
+/// concurrent workers' buffers coincide varies from run to run.
 #[test]
 fn overlapped_peak_live_heap_stays_inside_the_host_budget() {
     let _guard = SERIAL.lock().unwrap();
@@ -204,11 +206,10 @@ fn overlapped_peak_live_heap_stays_inside_the_host_budget() {
                 sequential.report.align_workers
             );
             assert!(
-                run.peak <= sequential.peak + run.report.accounted_bytes_in_flight,
-                "{what}: peak {} B exceeds the sequential {} B by more than the tiles' {} B",
-                run.peak,
-                sequential.peak,
-                run.report.accounted_bytes_in_flight
+                run.report.align_accounted_bytes <= sequential.report.align_accounted_bytes,
+                "{what}: {:?} B of overlapped align workers exceed the sequential {:?} B",
+                run.report.align_accounted_bytes,
+                sequential.report.align_accounted_bytes
             );
         }
     }

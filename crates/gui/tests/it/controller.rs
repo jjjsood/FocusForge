@@ -13044,7 +13044,8 @@ fn portable_locations_are_all_inside_focusforge_data() {
         (&view.crashes, root.join("data/crashes")),
         (&view.scratch, root.join("data/scratch")),
     ] {
-        assert_eq!(row.path, path.display().to_string());
+        // As paths: Windows keeps the `/` of the joined literals.
+        assert_eq!(std::path::Path::new(&row.path), path);
     }
     assert_eq!(
         focusforge_capture_backends::rig::profile_dir(Some(&config)),
@@ -17493,7 +17494,9 @@ fn add_frames_rows_match_a_direct_metadata_read() {
 
 #[test]
 fn two_stack_open_thumbnails_match_in_order() {
-    let root = common::workspace_root().join("fixtures/open-two-stacks");
+    // Absolute, as opening records the frames: Windows resolves the `..` here.
+    let root =
+        std::path::absolute(common::workspace_root().join("fixtures/open-two-stacks")).unwrap();
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, std::slice::from_ref(&root)),

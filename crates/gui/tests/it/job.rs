@@ -1210,7 +1210,11 @@ fn settle_disk_full() {
 fn disk_space_action() {
     let shortfall = |path: &str, dirs: &[&str]| pipeline::VolumeShortfall {
         path: PathBuf::from(path),
-        dirs: dirs.iter().map(PathBuf::from).collect(),
+        // Absolute, as the free-space check records them: Windows adds the drive.
+        dirs: dirs
+            .iter()
+            .map(|dir| std::path::absolute(dir).unwrap())
+            .collect(),
         needed: 10,
         free: 1,
     };

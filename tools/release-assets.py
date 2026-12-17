@@ -32,7 +32,7 @@ WINGET_ID = "FocusForge.FocusForge"
 WINGET_PUBLISHER = "FocusForge"
 WINGET_LICENSE = "GPL-3.0-only"
 WINGET_DESCRIPTION = "Focus stacking with a retouching editor"
-WINGET_SCHEMA = "1.12.0"
+WINGET_SCHEMA = "1.10.0"  # newest the winget on GitHub's Windows runner validates
 
 
 def portable_stem(version: str) -> str:

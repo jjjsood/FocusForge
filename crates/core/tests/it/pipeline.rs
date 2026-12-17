@@ -1772,6 +1772,10 @@ fn the_host_cap_sets_the_alignment_workers_but_not_the_alignment() {
             explicit,
             lax: true,
         });
+        // The host depth map aligns first, so alignment gets the whole cap. An
+        // overlapped fuse would take its tiles in flight out of it, and how
+        // many it holds depends on the core count.
+        request.algorithm = registry::find_stack("depth-map").expect("depth-map registered");
         request.cache = false;
         request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
         request.max_host_memory = Some(cap);

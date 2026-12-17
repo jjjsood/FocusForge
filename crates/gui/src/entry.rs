@@ -406,7 +406,7 @@ impl FrameKind {
     }
 }
 
-/// `paths` against the working folder, `..` kept and symlinks not followed:
+/// `paths` against the working folder, `..` kept (Windows resolves it) and symlinks not followed:
 /// the spelling a saved project records, which a tab's frames must equal. A
 /// path that cannot be made absolute (the empty one) stays as given and is
 /// refused by the caller's own checks.

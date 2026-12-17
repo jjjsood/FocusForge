@@ -18,9 +18,9 @@
 </p>
 
 <p align="center">
-  <a href="https://youtu.be/8dd3vk1xD94"><img src="https://img.youtube.com/vi/8dd3vk1xD94/hqdefault.jpg" alt="Watch the FocusForge promo video on YouTube" width="480"></a>
+  <a href="https://youtu.be/IZVMKWWpyYw"><img src="https://img.youtube.com/vi/IZVMKWWpyYw/hqdefault.jpg" alt="Watch the FocusForge promo video on YouTube" width="480"></a>
   <br>
-  <a href="https://youtu.be/8dd3vk1xD94">Watch the promo video</a>
+  <a href="https://youtu.be/IZVMKWWpyYw">Watch the promo video</a>
 </p>
 
 ## Features

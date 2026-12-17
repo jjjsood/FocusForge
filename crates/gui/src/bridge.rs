@@ -8998,7 +8998,9 @@ mod tests {
                 dir.path().join(name)
             });
             let project = crate::controller::tests::seal_project_with_sources(dir.path(), &sources);
-            std::fs::copy(frames.join("01.tif"), &sources[1]).unwrap();
+            // Written, not copied: a copy keeps the other frame's modification
+            // time on Windows, and with the same size the stamp may not move.
+            std::fs::write(&sources[1], std::fs::read(frames.join("01.tif")).unwrap()).unwrap();
 
             shell.invoke_tab_selected(0);
             assert_eq!(shell.get_frame_label(), "00.tif");

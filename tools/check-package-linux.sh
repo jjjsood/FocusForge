@@ -221,7 +221,7 @@ set +e
 docker run --rm --network=none -e FOCUSFORGE_PRODUCT_ROOT=/product -i -v "$work/artifacts:/artifacts:ro" -v "$work/expected:/checks/expected:ro" -v "$work/result:/checks" -v "$work/symbolicate:/symbol-scratch" -v "$tools:/symbol-scratch/symbol-tools" -v "$root:/product:ro" -v "$root/tools/check-package-linux.sh:/checks/checker.sh:ro" "$checker_image" bash -s -- "$owner_uid" "$owner_gid" <<'APPIMAGE'
 set -euo pipefail
 owner_uid=$1; owner_gid=$2
-trap 'chown -R "$owner_uid:$owner_gid" /symbol-scratch/symbol-tools /checks/appimage /checks/crashes /checks/symbolicate 2>/dev/null || true' EXIT
+trap 'chown -R "$owner_uid:$owner_gid" /checks /symbol-scratch 2>/dev/null || true' EXIT
 cd /checks/expected
 sha256sum -c expected.sha256
 cd /checks
@@ -282,7 +282,7 @@ set +e
 docker run --rm --network=none -e FOCUSFORGE_PRODUCT_ROOT=/product -i -v "$work/artifacts:/artifacts:ro" -v "$work/expected:/checks/expected:ro" -v "$work/result:/checks" -v "$work/symbolicate:/symbol-scratch" -v "$tools:/symbol-scratch/symbol-tools" -v "$root:/product:ro" -v "$root/tools/check-package-linux.sh:/checks/checker.sh:ro" "$checker_image" bash -s -- "$owner_uid" "$owner_gid" <<'DEB'
 set -euo pipefail
 owner_uid=$1; owner_gid=$2
-trap 'chown -R "$owner_uid:$owner_gid" /symbol-scratch/symbol-tools /checks/crashes /checks/symbolicate /checks/deb-info.txt /checks/deb-info.json /checks/deb-smoke 2>/dev/null || true' EXIT
+trap 'chown -R "$owner_uid:$owner_gid" /checks /symbol-scratch 2>/dev/null || true' EXIT
 deb=$(find /artifacts -maxdepth 1 -name '*.deb' -type f -print -quit)
 test -n "$deb"
 version=$(sed -n 's/^focusforge-cli //p' /checks/expected/VERSION)

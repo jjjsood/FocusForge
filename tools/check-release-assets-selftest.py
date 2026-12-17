@@ -105,8 +105,8 @@ def winget(directory: Path) -> None:
             assert sorted(assets.winget_manifest(archive, version, repo, out)) == sorted(files.values()) == sorted(out.iterdir())
             fields = {kind: manifest_fields(path) for kind, path in files.items()}
             for kind, path in files.items():
-                assert path.read_text().startswith(f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.{kind}.1.12.0.schema.json\n"), path
-                for field in (("PackageIdentifier", package), ("PackageVersion", version), ("ManifestType", kind), ("ManifestVersion", "1.12.0")):
+                assert path.read_text().startswith(f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.{kind}.1.10.0.schema.json\n"), path
+                for field in (("PackageIdentifier", package), ("PackageVersion", version), ("ManifestType", kind), ("ManifestVersion", "1.10.0")):
                     assert field in fields[kind], (path.name, field)
             base = f"https://github.com/{repo}/releases/download/v{version}"
             for field in (
